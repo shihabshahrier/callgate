@@ -15,7 +15,13 @@ use super::answer::offer;
 /// binding (`args_hash`, or `args_mac` when anything in the arguments is
 /// redacted: R7.2 on #241), `labels`, `rule`, `reason`, `why` and `offer`,
 /// and a call's item its `seq`.
+///
+/// A plan's (APP-001; data.md, the `approval` record) also has
+/// `sites_total`, `sites_shown` and `unresolved`, and each item its
+/// `verdict`, `rules`, `site` (`line`, `column`), `context` and `depends`.
+/// Only a site whose arguments are all literal has a binding.
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
+    let plan = row.kind == "plan";
     let items: Vec<Value> = row
         .items
         .iter()
@@ -29,7 +35,13 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             }
             fields.insert("tool".into(), json!(item.tool));
             fields.insert("arguments".into(), shown_arguments(arguments));
-            match item.args.parse::<BoundArgs>() {
+            // A plan's site with a dynamic argument binds nothing.
+            let bound = if plan && detail["literal"] != json!(true) {
+                Err(())
+            } else {
+                item.args.parse::<BoundArgs>().map_err(|_| ())
+            };
+            match bound {
                 Ok(BoundArgs::Hash(hash)) => {
                     fields.insert("args_hash".into(), json!(hash.to_string()));
                 }
@@ -48,17 +60,28 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 "offer".into(),
                 shown_arguments(&Value::Object(offer(detail))),
             );
+            if plan {
+                for key in ["verdict", "rules", "site", "context", "depends"] {
+                    fields.insert(key.into(), detail[key].clone());
+                }
+            }
             Value::Object(fields)
         })
         .collect();
-    json!({
+    let mut body = json!({
         "id": row.approval_id,
         "kind": row.kind,
         "run_id": row.run_id,
         "expires_at": crate::runs::rfc3339(row.expires_at_ms),
         "items": items,
         "text": row.text,
-    })
+    });
+    if plan && let Some(first) = row.items.first() {
+        for key in ["sites_total", "sites_shown", "unresolved"] {
+            body[key] = first.detail["plan"][key].clone();
+        }
+    }
+    body
 }
 
 /// `why` as one line: the call that first added each label, as the text

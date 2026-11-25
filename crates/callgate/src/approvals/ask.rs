@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_gate::approvals::{KeyRing, Taint};
+use callgate_gate::approvals::{KeyRing, PlanSummary, Taint};
 use callgate_gate::{Answered, Decision, Refused};
 use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind};
 use callgate_mcp::{CallContext, ClientAsk};
@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, PermitError};
+use super::{Approvals, Asked, Called, Kind, PermitError, PlanItem};
 use crate::suspend::Suspend;
 
 /// How often a waiting call reads its request again, for an answer another
@@ -112,6 +112,32 @@ pub(crate) struct Ask<'a> {
     /// The request this call asked before the run was suspended: a resumed
     /// run's pending call answers from it, and asks nothing new.
     pub(crate) resume: Option<&'a str>,
+}
+
+/// A script's plan to ask about, before it runs (APP-001): one request
+/// for its call sites.
+pub(crate) struct PlanAsk<'a> {
+    pub(crate) run_id: &'a str,
+    /// The sites shown, at most 100, in the order of their lines.
+    pub(crate) items: Vec<PlanItem>,
+    /// The whole script's counts.
+    pub(crate) summary: PlanSummary,
+    /// The call that brought the script, whose client can be asked.
+    pub(crate) client: Option<&'a CallContext>,
+}
+
+/// How a plan's request ended (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanAnswer {
+    /// A person approved it: its bound sites permit their calls
+    /// ([`Approvals::permit_plan`]).
+    Approved { approval_id: String },
+    /// A person denied it.
+    Denied { approval_id: String },
+    /// Nobody answered before it expired.
+    Expired { approval_id: String },
+    /// No request could be made or read.
+    Unavailable,
 }
 
 /// How an ask ended.
@@ -296,46 +322,10 @@ impl Approver {
         // never one read back (finding 9 of the review of #273).
         let row = pending.row;
         let expires_at_ms = row.expires_at_ms;
-        // The callback gets the request until it is answered or expires.
-        let delivery = self.callback.as_ref().map(|callback| {
-            AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
-                self.clone(),
-                self.journal.clone(),
-                ask.run_id.to_owned(),
-                approval_id.clone(),
-                request_body(&row),
-            ))))
-        });
-        // The client, when it can answer (the MCP channel): a 2025-era one
-        // is sent an elicitation; a 2026-07-28 one gets `input_required`.
-        let mut elicitation = None;
-        if let (Some(_), Some(client)) = (&self.mcp, ask.client) {
-            match client.ask() {
-                Some(ClientAsk::Elicit(peer)) => {
-                    // The elicitation runs on its own, and is cancelled at
-                    // the client once the wait ends without its answer.
-                    let decided = Arc::new(Notify::new());
-                    tokio::spawn(
-                        self.clone()
-                            .elicit(peer.clone(), row.clone(), decided.clone()),
-                    );
-                    elicitation = Some(NotifyOnDrop(decided));
-                }
-                Some(ClientAsk::InputRequired) => {
-                    // Never waits on the client: a request no retry took is
-                    // replaced (finding 1 of the review of #273).
-                    // A stored run's `requestState` resumes it (Q3 on
-                    // #280), on any `serve` of the store.
-                    let resumable = ask.suspend.is_some();
-                    if let (Some(input), Some(asked)) =
-                        (client.input(), self.input_required(&row, resumable))
-                    {
-                        input.send_replace(Some(asked));
-                    }
-                }
-                None => {}
-            }
-        }
+        // A stored run's `requestState` resumes it (Q3 on #280), on any
+        // `serve` of the store.
+        let (delivery, elicitation) =
+            self.push(ask.run_id, &row, ask.client, ask.suspend.is_some());
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.clone(), woken.clone());
         let short_wait = ask
@@ -392,6 +382,99 @@ impl Approver {
         drop(delivery);
         drop(elicitation);
         Waited::Answered(waited)
+    }
+
+    /// Pushes request `row` of run `run_id` to the channels that push
+    /// requests: the callback, until it is answered or expires, and the
+    /// client of `client` when it can answer (the MCP channel). A 2025-era
+    /// client is sent an elicitation; a 2026-07-28 one gets
+    /// `input_required`, whose `requestState` resumes the run when
+    /// `resumable`. Each push stops when its guard drops.
+    fn push(
+        self: &Arc<Self>,
+        run_id: &str,
+        row: &ApprovalRow,
+        client: Option<&CallContext>,
+        resumable: bool,
+    ) -> (Option<AbortOnDrop>, Option<NotifyOnDrop>) {
+        let delivery = self.callback.as_ref().map(|callback| {
+            AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
+                self.clone(),
+                self.journal.clone(),
+                run_id.to_owned(),
+                row.approval_id.clone(),
+                request_body(row),
+            ))))
+        });
+        let mut elicitation = None;
+        if let (Some(_), Some(client)) = (&self.mcp, client) {
+            match client.ask() {
+                Some(ClientAsk::Elicit(peer)) => {
+                    // The elicitation runs on its own, and is cancelled at
+                    // the client once the wait ends without its answer.
+                    let decided = Arc::new(Notify::new());
+                    tokio::spawn(
+                        self.clone()
+                            .elicit(peer.clone(), row.clone(), decided.clone()),
+                    );
+                    elicitation = Some(NotifyOnDrop(decided));
+                }
+                Some(ClientAsk::InputRequired) => {
+                    // Never waits on the client: a request no retry took is
+                    // replaced (finding 1 of the review of #273).
+                    if let (Some(input), Some(asked)) =
+                        (client.input(), self.input_required(row, resumable))
+                    {
+                        input.send_replace(Some(asked));
+                    }
+                }
+                None => {}
+            }
+        }
+        (delivery, elicitation)
+    }
+
+    /// The answer to `ask`, a script's plan (APP-001; gate.md, "Plan
+    /// preview", step 4): one request for its sites goes out on every
+    /// channel, and the script waits for it before any worker runs it. The
+    /// wait holds no worker, so the run is never stored for it: it waits
+    /// live until the answer or `[approvals] timeout`. The decided request
+    /// is journaled here, once.
+    pub(crate) async fn ask_plan(self: &Arc<Self>, ask: PlanAsk<'_>) -> PlanAnswer {
+        let pending = match self
+            .engine
+            .request_plan(ask.run_id, ask.items, ask.summary, self.engine.now_ms())
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
+                return PlanAnswer::Unavailable;
+            }
+        };
+        let approval_id = pending.approval_id.clone();
+        let pushed = self.push(ask.run_id, &pending.row, ask.client, false);
+        let woken = Arc::new(Notify::new());
+        lock(&self.waiting).insert(approval_id.clone(), woken.clone());
+        let end = self.wait(&approval_id, &woken, None).await;
+        lock(&self.waiting).remove(&approval_id);
+        drop(pushed);
+        match end {
+            WaitEnd::Decided(row) => {
+                self.engine
+                    .journal_decided(&row, self.engine.now_ms())
+                    .await;
+                match row.state {
+                    ApprovalState::Approved => PlanAnswer::Approved { approval_id },
+                    ApprovalState::Denied => PlanAnswer::Denied { approval_id },
+                    ApprovalState::Expired => PlanAnswer::Expired { approval_id },
+                    ApprovalState::Pending => PlanAnswer::Unavailable,
+                }
+            }
+            // Expired here, and journaled with it.
+            WaitEnd::ExpiredHere => PlanAnswer::Expired { approval_id },
+            WaitEnd::Unavailable | WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
+        }
     }
 
     /// The answer to a resumed run's pending call, from the request it

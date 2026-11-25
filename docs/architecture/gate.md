@@ -307,6 +307,16 @@ Before a script runs (APP-001):
    - Otherwise → run.
 5. **Bind.** Approving the plan creates approval entries for sites whose arguments are fully literal, each bound to its exact arguments hash. Dynamic sites are not pre-approved; at runtime they follow the normal flow (APP-002), unless the approver chose a scoped grant.
 
+How `serve` does it (APP-001; rulings on #213 and on its testability review):
+
+- **Where it runs.** Only with an approval channel configured: with none, nobody could be shown a plan, so the preview is skipped, each call is decided when it runs, and `run_started` records `plan: {"state": "skipped", "cause": "no_channel"}`. The run's states are `analyzing`, then `awaiting_plan_approval` when it asks, then `running`; a rejected run ends `denied` (or `failed` for a `script_error`) with no worker used.
+- **What a site is.** A call under any name the worker binds (`server.tool`, `tools.server.tool`, after `import server`), found wherever the name is bound. Other references to a tool or a tool module (`f = server.tool`, `getattr(…)`) are counted as `unresolved`, and their calls are decided when they run. A site of a tool that is not offered (quarantined) is left out: its call is refused when it runs.
+- **Context.** `in loop` inside `for`, `while`, a comprehension or generator, or a `def`, `async def` or `lambda` body; `conditional` inside `if`/`elif`/`else`, `try`, `match`, a conditional expression, or the right of `and`/`or`; `once` otherwise. A loop anywhere around a site wins.
+- **Unknowns.** A rule whose condition reads a dynamic argument, a label that only a `when` on a dynamic argument adds (counted as added), or the run's call count is not decided: the site's verdict is that of the rules that are, marked "depends on runtime value", and a deny so marked is not certain.
+- **The request.** The first 100 sites by line, each with its tool, arguments, verdict, rules, context and line; the rest are counted ("N more sites not shown; each will ask when it runs"), and so are unresolved references. It is built from the sites only: the script's comments and strings reach it only as escaped argument values.
+- **What approving binds.** Each shown site whose arguments are all literal, whose verdict is `ask` and that is not `in loop` gets a token bound to its tool, its arguments' hash, the run and the user, as a call's approval does (I3). When a call of the run asks, the first unspent such site with the same tool and arguments allows it, once (`allowed_by: "plan"`); a second identical call asks. Any other call that asks is decided at runtime (APP-002).
+- **Bounds.** Nesting deeper than 200, a statement chaining more than 10,000 operators without a bracket, more than 10,000 sites or more than 1,000,000 syntax nodes is a `script_error` before any call, as is a script the parser refuses. The bounds are deterministic, and the parser runs on a thread with a 64 MiB stack, so no input overflows the host's stack.
+
 The extractor is a parser over untrusted input, so it is fuzzed (TRU-003).
 
 ## Approvals

@@ -32,7 +32,8 @@ use serde_json::json;
 
 /// What a replay needs to start the same run again: the script, the stubs
 /// and names it started with (#222 OQ1: a catalog change during the wait
-/// changes nothing), its seed and clock, and its limits.
+/// changes nothing), its seed and clock, its limits, and the plan a person
+/// approved before it ran (APP-001).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
@@ -48,6 +49,11 @@ pub(crate) struct Snapshot {
     pub(crate) cpu_ms: u64,
     /// The conversation it belongs to, as the journal keeps it.
     pub(crate) conversation: Option<String>,
+    /// The request of the plan a person approved before the script ran
+    /// (APP-001): its sites not yet spent still approve their calls after
+    /// the resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) plan: Option<String>,
 }
 
 impl Snapshot {
@@ -69,7 +75,15 @@ impl Snapshot {
             max_calls: request.max_calls,
             cpu_ms: request.cpu_ms,
             conversation: conversation.map(str::to_owned),
+            plan: None,
         }
+    }
+
+    /// The snapshot of a run under the plan of request `plan`, when a person
+    /// approved one (APP-001).
+    pub(crate) fn planned(mut self, plan: Option<&str>) -> Self {
+        self.plan = plan.map(str::to_owned);
+        self
     }
 
     /// The request that runs the same script again.

@@ -104,6 +104,7 @@ pub struct RunRecord {
     mode: Option<String>,
     client: Option<String>,
     conversation: Option<String>,
+    plan_skipped: Option<String>,
 }
 
 impl RunRecord {
@@ -128,6 +129,7 @@ impl RunRecord {
             mode: None,
             client: None,
             conversation: None,
+            plan_skipped: None,
         }
     }
 
@@ -176,6 +178,14 @@ impl RunRecord {
     /// The conversation the run belongs to.
     pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
         self.conversation = Some(conversation_id.into());
+        self
+    }
+
+    /// A script's plan preview (APP-001) was skipped, and why: `no_channel`
+    /// when no approval channel is configured (ruling on #213). Stored as
+    /// `plan: {"state": "skipped", "cause": <cause>}`.
+    pub fn plan_skipped(mut self, cause: impl Into<String>) -> Self {
+        self.plan_skipped = Some(cause.into());
         self
     }
 }
@@ -417,12 +427,18 @@ impl ResultRecord {
     }
 }
 
-/// A run's state, as a `run_state` record gives it (APP-006; runtime.md,
-/// "Run lifecycle"; data.md, "Phase 2 records"). A run that never asks a
-/// person writes none: its `run_started` and `run_finished` say it all.
+/// A run's state, as a `run_state` record gives it (APP-001, APP-006;
+/// runtime.md, "Run lifecycle"; data.md, "Phase 2 records"). A run that
+/// never asks a person and has no plan preview writes none: its
+/// `run_started` and `run_finished` say it all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunStateKind {
+    /// The script's plan is extracted and decided, before any worker
+    /// (APP-001).
+    Analyzing,
+    /// One request for the whole plan waits for a person's answer (APP-001).
+    AwaitingPlanApproval,
     /// A worker is executing the script: after a live answer, or on resume.
     Running,
     /// A call waits for a person's answer, the worker held.
@@ -432,9 +448,12 @@ pub enum RunStateKind {
 }
 
 impl RunStateKind {
-    /// `running`, `awaiting_call_approval` or `suspended`.
+    /// `analyzing`, `awaiting_plan_approval`, `running`,
+    /// `awaiting_call_approval` or `suspended`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Analyzing => "analyzing",
+            Self::AwaitingPlanApproval => "awaiting_plan_approval",
             Self::Running => "running",
             Self::AwaitingCallApproval => "awaiting_call_approval",
             Self::Suspended => "suspended",
@@ -607,6 +626,30 @@ pub struct ApprovalRecord {
     pub response: String,
     /// From the request to its answer or expiry, in milliseconds.
     pub latency_ms: u64,
+    /// A plan request's counts (APP-001); `None` for a call's.
+    pub plan: Option<PlanCounts>,
+}
+
+/// What a plan request (APP-001) says of the whole script, beside its items
+/// (data.md, the `approval` record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanCounts {
+    /// Every call site the extractor found.
+    pub sites_total: u64,
+    /// The sites shown as items: at most 100.
+    pub sites_shown: u64,
+    /// The references to tools it could not follow.
+    pub unresolved: u64,
+}
+
+/// Where a plan item's call site is (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRecord {
+    /// 1-based line and column.
+    pub line: u64,
+    pub column: u64,
+    /// `once`, `conditional` or `in loop`.
+    pub context: String,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -636,8 +679,9 @@ pub struct ApprovalRecordItem {
     pub arguments: Value,
     /// What the approval bound them by, as the request showed it: their
     /// hash, or their MAC when anything in them is redacted (R7.2 on #241).
-    /// The record keeps it as it is and never recomputes it.
-    pub args: BoundArgs,
+    /// The record keeps it as it is and never recomputes it. `None` for a
+    /// plan's site whose arguments are not all literal (APP-001).
+    pub args: Option<BoundArgs>,
     /// The verdict that asked.
     pub verdict: String,
     /// The rules that matched.
@@ -647,6 +691,8 @@ pub struct ApprovalRecordItem {
     pub why: Vec<Taint>,
     /// The call's sequence in the run, for a call's request.
     pub sequence: Option<u64>,
+    /// A plan item's site (APP-001).
+    pub site: Option<SiteRecord>,
 }
 
 /// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
@@ -1787,6 +1833,11 @@ impl Writer {
                     ("script_hash", script_hash.map(Value::from)),
                     ("script_truncated", truncated.map(|_| Value::Bool(true))),
                     ("script_bytes", truncated.map(Value::from)),
+                    (
+                        "plan",
+                        run.plan_skipped
+                            .map(|cause| json!({"state": "skipped", "cause": cause})),
+                    ),
                 ] {
                     if let (Some(value), Value::Object(data)) = (value, &mut data) {
                         data.insert(key.to_owned(), value);
@@ -2049,20 +2100,27 @@ impl Writer {
                 // bound by hash that still hold a value to redact here are
                 // stored with no hash at all, so none of a secret is kept.
                 match item.args {
-                    BoundArgs::Mac(args_mac) => {
+                    Some(BoundArgs::Mac(args_mac)) => {
                         data["redacted"] = json!(true);
                         data["args_mac"] = json!(args_mac.to_string());
                     }
-                    BoundArgs::Hash(_) if redacted => data["redacted"] = json!(true),
-                    BoundArgs::Hash(hash) => data["args_hash"] = json!(hash.to_string()),
+                    Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
+                    Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
+                    // A plan's site with a dynamic argument binds nothing.
+                    None if redacted => data["redacted"] = json!(true),
+                    None => {}
                 }
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
                 }
+                if let Some(site) = &item.site {
+                    data["site"] = json!({"line": site.line, "column": site.column});
+                    data["context"] = json!(site.context);
+                }
                 data
             })
             .collect();
-        json!({
+        let mut data = json!({
             "approval_id": record.approval_id,
             "kind": record.kind,
             "text": self.redact_text(&record.text),
@@ -2073,7 +2131,13 @@ impl Writer {
             "response": record.response,
             "latency_ms": record.latency_ms,
             "at_ms": at_ms,
-        })
+        });
+        if let Some(plan) = record.plan {
+            data["sites_total"] = json!(plan.sites_total);
+            data["sites_shown"] = json!(plan.sites_shown);
+            data["unresolved"] = json!(plan.unresolved);
+        }
+        data
     }
 
     fn call_data(&mut self, call: &CallRecord, at_ms: u64) -> Value {

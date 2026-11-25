@@ -446,6 +446,11 @@ pub enum Answered {
     /// this call and was spent ([`approvals::approve`]), which only the gate
     /// makes (finding 11 of the architect's review of #273).
     Approved(approvals::Approval),
+    /// A person approved it in the plan of its script, before the script
+    /// ran (APP-001): the proof that the plan item's token verified for this
+    /// call and was spent. Allows as [`Approved`](Self::Approved) does, with
+    /// `allowed_by: "plan"`.
+    Planned(approvals::Approval),
     /// A person denied it.
     Denied {
         /// The approval request.
@@ -588,8 +593,9 @@ impl Gate {
 
     /// The call `ticket` holds, decided again with `answered` (data.md,
     /// "Phase 2 records", an answered ask): a second decision record, after
-    /// the ask's. An approval is an allow with `allowed_by: "approval"` and
-    /// the approval's id, and the only way an ask gets a permit; a denial,
+    /// the ask's. An approval is an allow with `allowed_by: "approval"` (or
+    /// `"plan"`, for a plan's approval) and the approval's id, and the only
+    /// way an ask gets a permit; a denial,
     /// an expiry and a request that could not be made are denies with
     /// `approval_denied`, `approval_expired` and `approval_unavailable`. As
     /// for [`check`](Self::check), the record is written before this
@@ -609,7 +615,17 @@ impl Gate {
                     Some(approval.approval_id().to_owned()),
                 )
             }
-            Answered::Approved(approval) => (
+            Answered::Planned(approval)
+                if approval.proves(&asked.tool, &asked.args_hash, &asked.run_id) =>
+            {
+                (
+                    Verdict::Allow,
+                    None,
+                    Some("plan".to_owned()),
+                    Some(approval.approval_id().to_owned()),
+                )
+            }
+            Answered::Approved(approval) | Answered::Planned(approval) => (
                 Verdict::Deny,
                 Some("approval_unavailable".to_owned()),
                 None,

@@ -1,0 +1,570 @@
+//! Plan preview in `serve` (APP-001; gate.md, "Plan preview"; the rulings
+//! on #213 and on its testability review). Before a script runs:
+//!
+//! 1. **Extract.** Its call sites are read from its text
+//!    ([`callgate_catalog::plan`]), under the names the worker binds. A
+//!    script the parser refuses, or that passes a bound, is a
+//!    `script_error`. A site of a tool that is not offered (quarantined) is
+//!    left out: its call is refused when it runs.
+//! 2. **Simulate taint.** Every source site counts as run before every sink
+//!    site: the run's taint for each site is the source labels of all of
+//!    them. A `when` that reads a dynamic argument counts as holding.
+//! 3. **Evaluate.** The gate previews each site
+//!    ([`Gate::preview`](callgate_gate::Gate::preview)): a rule that reads a
+//!    dynamic argument, a label only such a `when` adds, or the run's call
+//!    count is "depends on runtime value".
+//! 4. **Decide.** A certain deny at any site, in any context, rejects the
+//!    script, naming the site's line, the rule and its reason. Otherwise,
+//!    any `ask` makes one request: the first [`MAX_SHOWN`] sites by line.
+//!    Otherwise the script runs with no request.
+//!
+//! Nothing here runs the script, records a decision or allows a call.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use callgate_catalog::plan::{Context, Plan, PlanError, Site, Tools, extract};
+use callgate_gate::approvals::{PlanSite, PlanSummary, Taint};
+use callgate_gate::{Call, RunState};
+use callgate_policy::labels::{LabelUse, split};
+use callgate_policy::{Caller, Unknowns, Verdict};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use serde_json::{Value, json};
+
+use crate::approvals::{Asked, PlanItem};
+use crate::calls::Calls;
+use crate::listing::Lookup;
+
+/// Most sites a plan request shows (ruling 2 on #213); the rest are counted,
+/// and each asks when it runs.
+pub(crate) const MAX_SHOWN: usize = 100;
+
+/// What the preview decided for a script.
+#[derive(Debug)]
+pub(crate) enum Decided {
+    /// No `ask` and no certain deny: it runs, with no request.
+    Run,
+    /// A certain deny at a site: it is rejected before it runs.
+    Rejected(ModelError),
+    /// One request for its plan.
+    Ask {
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+    },
+}
+
+/// One site, as the preview decided it.
+struct Decision {
+    site: Site,
+    /// The tool, as `server.tool`.
+    tool: String,
+    arguments: Value,
+    dynamic: Vec<String>,
+    labels: Vec<String>,
+    verdict: Verdict,
+    depends: bool,
+    rules: Vec<String>,
+    rule: Option<String>,
+    reason: Option<String>,
+}
+
+/// The plan of script `code`, run `run_id`, decided: what happens before it
+/// runs. `Err` for a script with no plan, which is a `script_error`.
+pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
+    let (_, names) = calls.script_tools().await;
+    // The worker's names, `module.function`, and the tool each is.
+    let mut tools = Tools::new();
+    let mut real: HashMap<String, String> = HashMap::new();
+    for (stub, tool) in names {
+        if let Some((module, function)) = stub.split_once('.') {
+            tools
+                .entry(module.to_owned())
+                .or_default()
+                .insert(function.to_owned());
+        }
+        real.insert(stub, tool);
+    }
+    let source = code.to_owned();
+    // Parsing is CPU work, off the async threads; it runs on a thread of
+    // its own with a large stack, inside `extract`.
+    let plan: Plan = match tokio::task::spawn_blocking(move || extract(&source, &tools)).await {
+        Ok(plan) => plan?,
+        Err(error) => {
+            // A panic in the extractor is a bug; the script does not run
+            // without its plan.
+            tracing::error!(run_id, error = %error, "a script's plan could not be extracted");
+            return Ok(Decided::Rejected(unextracted(run_id)));
+        }
+    };
+    let unresolved = plan.unresolved;
+    // Each site's tool, as its server lists it now.
+    let mut found: HashMap<String, Option<rmcp::model::Tool>> = HashMap::new();
+    let mut kept = Vec::new();
+    for site in plan.sites {
+        let Some(name) = real.get(&site.tool).cloned() else {
+            continue;
+        };
+        if !found.contains_key(&name) {
+            let offered = match name.split_once('.') {
+                Some((server, tool)) => match calls.lookup(server, tool).await {
+                    Ok(Lookup::Offered(tool)) => Some(tool),
+                    _ => None,
+                },
+                None => None,
+            };
+            found.insert(name.clone(), offered);
+        }
+        if let Some(Some(tool)) = found.get(&name) {
+            kept.push((site, name, tool.clone()));
+        }
+    }
+    // Pass 1: each site's labels, and the taint of the whole script.
+    let mut labelled = Vec::with_capacity(kept.len());
+    let mut why: Vec<Taint> = Vec::new();
+    for (site, name, tool) in kept {
+        let server = name.split_once('.').map_or("", |(server, _)| server);
+        let arguments = site.arguments_json();
+        let dynamic = site.dynamic_keys();
+        let (uses, unknown) = calls.preview_labels(server, &tool, &arguments, &dynamic);
+        for label in split(&uses).0 {
+            if !why.iter().any(|had| had.label == label) {
+                why.push(Taint {
+                    label,
+                    tool: name.clone(),
+                    run_id: None,
+                });
+            }
+        }
+        labelled.push((site, name, arguments, dynamic, uses, unknown));
+    }
+    let taint: BTreeSet<String> = why.iter().map(|t| t.label.clone()).collect();
+    // Pass 2: each site, decided with that taint.
+    let mut decided = Vec::with_capacity(labelled.len());
+    for (site, name, arguments, dynamic, uses, unknown) in labelled {
+        decided.push(decide(
+            calls, run_id, &taint, site, name, arguments, dynamic, uses, unknown,
+        ));
+    }
+    decided.sort_by_key(|d| (d.site.line, d.site.column));
+    if let Some(denied) = decided
+        .iter()
+        .find(|d| d.verdict == Verdict::Deny && !d.depends)
+    {
+        return Ok(Decided::Rejected(rejected(run_id, denied)));
+    }
+    if !decided.iter().any(|d| d.verdict == Verdict::Ask) {
+        return Ok(Decided::Run);
+    }
+    let summary = PlanSummary {
+        sites_total: decided.len(),
+        sites_shown: decided.len().min(MAX_SHOWN),
+        unresolved,
+    };
+    let items = decided
+        .into_iter()
+        .take(MAX_SHOWN)
+        .map(|d| item(d, &why))
+        .collect();
+    Ok(Decided::Ask { items, summary })
+}
+
+/// The gate's preview of one site, in a run whose taint is `taint`.
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    calls: &Calls,
+    run_id: &str,
+    taint: &BTreeSet<String>,
+    site: Site,
+    tool: String,
+    arguments: Value,
+    dynamic: Vec<String>,
+    uses: Vec<LabelUse>,
+    unknown: Vec<String>,
+) -> Decision {
+    let mut labels: Vec<String> = uses.iter().map(|used| used.label.clone()).collect();
+    labels.sort();
+    labels.dedup();
+    let call = Call::new(&tool, arguments.clone())
+        .caller(Caller::Code)
+        .labels(uses);
+    let run = RunState::new(run_id).taint(taint.iter().cloned());
+    let unknowns = Unknowns {
+        arguments: dynamic.clone(),
+        labels: unknown,
+        // How many calls run before it is known only when the script runs.
+        run_calls: true,
+    };
+    let preview = calls.preview(&call, &run, &unknowns);
+    let evaluation = preview.evaluation;
+    Decision {
+        site,
+        tool,
+        arguments,
+        dynamic,
+        labels,
+        verdict: evaluation.verdict,
+        depends: preview.depends,
+        rules: evaluation.matched,
+        rule: evaluation.rule,
+        reason: evaluation.reason,
+    }
+}
+
+/// A site's item in the plan's request.
+fn item(decision: Decision, why: &[Taint]) -> PlanItem {
+    let verdict = verdict_text(decision.verdict);
+    let literal = decision.site.literal;
+    // Approving binds a literal `ask` site outside a loop to its arguments;
+    // a loop's site would cover one iteration only (ruling 1 on #213).
+    let bound =
+        literal && decision.verdict == Verdict::Ask && decision.site.context != Context::InLoop;
+    PlanItem {
+        asked: Asked {
+            tool: decision.tool,
+            arguments: decision.arguments,
+            labels: decision.labels,
+            verdict: verdict.to_owned(),
+            rules: decision.rules,
+            rule: decision.rule,
+            reason: decision.reason,
+            why: why.to_vec(),
+            sequence: None,
+        },
+        site: PlanSite {
+            line: decision.site.line,
+            column: decision.site.column,
+            context: decision.site.context.as_str().to_owned(),
+            verdict: verdict.to_owned(),
+            depends: decision.depends,
+            bound,
+        },
+        literal,
+        dynamic: decision.dynamic,
+    }
+}
+
+fn verdict_text(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Allow => "allow",
+        Verdict::Ask => "ask",
+        Verdict::Deny => "deny",
+    }
+}
+
+/// The error of a script rejected for a certain deny at `site` (criterion
+/// 6): the site's line, the deciding rule and its reason, so the model can
+/// rewrite the script.
+fn rejected(run_id: &str, denied: &Decision) -> ModelError {
+    let line = denied.site.line;
+    let tool = &denied.tool;
+    let (message, reason) = match &denied.rule {
+        Some(rule) => (
+            format!(
+                "The script was not run: its call to `{tool}` on line {line} is not allowed by \
+                 rule `{rule}`."
+            ),
+            denied
+                .reason
+                .clone()
+                .unwrap_or_else(|| "The policy denies this call.".to_owned()),
+        ),
+        None => (
+            format!("The script was not run: its call to `{tool}` on line {line} is not allowed."),
+            "No rule in the policy allows this tool, and callgate denies what no rule allows."
+                .to_owned(),
+        ),
+    };
+    let mut details = BTreeMap::new();
+    details.insert("run_id", json!(run_id));
+    details.insert("line", json!(line));
+    details.insert("column", json!(denied.site.column));
+    details.insert("tool", json!(tool));
+    if let Some(rule) = &denied.rule {
+        details.insert("rule", json!(rule));
+    }
+    ModelError::new(
+        ErrorCode::Denied,
+        message,
+        reason,
+        "Rewrite the script without that call, or ask the user.",
+    )
+    .details(json!(details))
+}
+
+/// The error of a script whose plan could not be extracted for a reason of
+/// callgate's own.
+fn unextracted(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        "callgate could not read the script's tool calls before running it, so it did not run it.",
+        "Every script's calls are read and decided before it runs.",
+        format!("Run the script again; if it keeps failing, tell the user (run `{run_id}`)."),
+    )
+    .details(json!({"run_id": run_id}))
+}
+
+/// The `script_error` of a script with no plan (criterion 10, ruling 8):
+/// the parser refused it, or it passed a bound.
+pub(crate) fn script_error(run_id: &str, error: &PlanError) -> ModelError {
+    let mut details = json!({"run_id": run_id});
+    if let PlanError::Syntax { line, column, .. } = error {
+        details["line"] = json!(line);
+        details["column"] = json!(column);
+    }
+    let next = match error {
+        PlanError::Syntax { .. } => "Fix the syntax error and run the script again.",
+        _ => "Split the work into smaller, simpler scripts.",
+    };
+    ModelError::new(
+        ErrorCode::ScriptError,
+        format!("The script was not run: {error}."),
+        "Every script's tool calls are read before it runs, and this one cannot be read.",
+        next,
+    )
+    .details(details)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use callgate_catalog::plan::{Tools, extract};
+    use callgate_gate::{Call, Gate, MemoryDecisionLog, Outcome, RunState};
+    use callgate_policy::labels::split;
+    use callgate_policy::{Caller, Unknowns, Verdict};
+    use rmcp::model::Tool;
+    use serde_json::{Map, json};
+
+    use crate::tool_labels::ToolLabels;
+
+    const TOOLS: &[&str] = &[
+        "list_orders",
+        "get_order",
+        "refund",
+        "email_customer",
+        "delete_customer",
+        "read_message",
+        "reply",
+        "export",
+    ];
+
+    /// Every kind of condition a rule or a label can have: by tool, by
+    /// argument (comparisons, `has`, `in`, `matches`), by label, by the
+    /// run's taint, by the caller and by the run's call count, with every
+    /// verdict, and a tool no rule allows.
+    const POLICY: &str = r#"
+[[label]]
+tools = ["shop.list_orders", "shop.get_order"]
+add   = ["private"]
+
+[[label]]
+tools = ["shop.read_message"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["shop.reply", "shop.email_customer"]
+add   = ["egress"]
+
+[[label]]
+tools = ["shop.reply"]
+when  = 'has(args.to) && args.to == "everyone"'
+add   = ["public"]
+
+[[label]]
+tools = ["shop.refund", "shop.delete_customer"]
+add   = ["write"]
+
+[[label]]
+tools = ["shop.delete_customer"]
+when  = 'has(args.hard) && args.hard'
+add   = ["destructive"]
+
+[[rule]]
+id      = "reads"
+tools   = ["shop.list_orders", "shop.get_order", "shop.read_message"]
+verdict = "allow"
+
+[[rule]]
+id      = "replies"
+tools   = ["shop.reply", "shop.email_customer"]
+verdict = "allow"
+
+[[rule]]
+id      = "refunds"
+tools   = ["shop.refund"]
+verdict = "ask"
+reason  = "Refunds need a person."
+
+[[rule]]
+id      = "small-refunds"
+tools   = ["shop.refund"]
+when    = "args.amount <= 20 && caller == 'code'"
+verdict = "allow"
+
+[[rule]]
+id      = "big-refunds"
+tools   = ["shop.refund"]
+when    = "args.amount > 1000"
+verdict = "deny"
+reason  = "Refunds over 1000 are never made."
+
+[[rule]]
+id      = "vip-orders"
+tools   = ["shop.refund", "shop.get_order"]
+when    = 'has(args.order) && args.order.matches("^vip-")'
+verdict = "ask"
+
+[[rule]]
+id      = "no-broadcast"
+when    = '"public" in tool.sinks'
+verdict = "deny"
+reason  = "Replies go to one customer."
+
+[[rule]]
+id      = "no-hard-deletes"
+when    = '"destructive" in tool.sinks'
+verdict = "deny"
+
+[[rule]]
+id      = "soft-deletes"
+tools   = ["shop.delete_customer"]
+verdict = "ask"
+
+[[rule]]
+id      = "tainted-egress"
+when    = 'run.seen("untrusted") && "egress" in tool.sinks'
+verdict = "ask"
+reason  = "This run read untrusted content."
+
+[[rule]]
+id      = "private-out"
+when    = 'run.seen("private") && "egress" in tool.sinks && args.to in ["everyone", "press@example.com"]'
+verdict = "deny"
+
+[[rule]]
+id      = "busy-runs"
+tools   = ["shop.get_order"]
+when    = "run.calls > 5"
+verdict = "ask"
+"#;
+
+    /// Scripts with literal sites, each reaching other rules.
+    const CORPUS: &[&str] = &[
+        "orders = shop.list_orders()\n\
+         order = shop.get_order(order='o-1')\n\
+         shop.refund(order='o-1', amount=5)\n\
+         shop.email_customer(to='c@example.com', body='Refunded.')\n",
+        "shop.refund(order='o-2', amount=500)\n\
+         shop.refund(order='o-3', amount=5000)\n\
+         shop.refund(order='vip-4', amount=5)\n\
+         shop.get_order(order='vip-9')\n",
+        "shop.reply(to='c-1', text='Hello')\n\
+         print(shop.read_message(id='m-1'))\n",
+        "shop.reply(to='everyone', text='Sale!')\n\
+         shop.reply(text='no recipient')\n",
+        "for i in range(3):\n\
+         \x20   shop.delete_customer(id='c-1')\n\
+         if True:\n\
+         \x20   shop.delete_customer(id='c-2', hard=True)\n\
+         shop.delete_customer(id='c-3', hard=False)\n",
+        "order = shop.get_order(order='o-1')\n\
+         shop.email_customer(to='press@example.com', body='Order o-1')\n\
+         shop.email_customer(to='c@example.com', body='Order o-1')\n",
+        "import tools\n\
+         tools.shop.export(table='orders')\n\
+         import shop as s\n\
+         s.refund(order='o-5', amount=20, note=None, tags=['a', 1, 2.5, True])\n",
+    ];
+
+    fn tool(name: &str) -> Tool {
+        let mut schema = Map::new();
+        schema.insert("type".into(), json!("object"));
+        Tool::new(
+            name.to_owned(),
+            format!("The {name} tool."),
+            Arc::new(schema),
+        )
+    }
+
+    /// Note 2 on #288: the preview is the gate's own evaluation, so for
+    /// every literal site of the corpus, with the same facts, it gives what
+    /// `check` gives at runtime: the verdict, the rules that matched and the
+    /// reason, and it never "depends" when nothing is unknown.
+    #[tokio::test]
+    async fn app_001_a_literal_sites_preview_is_its_check() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("callgate.toml");
+        let text = format!("version = 1\n\n[server.shop]\ncommand = \"true\"\n{POLICY}");
+        let loaded = crate::config::load(&path, text.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(loaded.policy, log.clone()).approvals(true);
+        let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
+        let tools: Tools = [(
+            "shop".to_owned(),
+            TOOLS.iter().map(|name| (*name).to_owned()).collect(),
+        )]
+        .into();
+        let mut compared = 0;
+        let mut verdicts = BTreeSet::new();
+        for script in CORPUS {
+            let plan = extract(script, &tools).expect("a plan");
+            // The taint the preview simulates: every source site's labels.
+            let mut sites = Vec::new();
+            let mut taint = BTreeSet::new();
+            for site in plan.sites {
+                let name = site.tool.split_once('.').map_or("", |(_, name)| name);
+                let shown = tool(name);
+                let arguments = site.arguments_json();
+                let (uses, unknown) = labels.resolve("shop", &shown).preview_uses(
+                    &arguments,
+                    Caller::Code,
+                    &site.dynamic_keys(),
+                );
+                taint.extend(split(&uses).0);
+                sites.push((site, shown, arguments, uses, unknown));
+            }
+            for (site, shown, arguments, uses, unknown) in sites {
+                if !site.literal {
+                    continue;
+                }
+                let at = format!("{script:?}, line {}", site.line);
+                // A literal site's labels are the call's.
+                let runtime = labels
+                    .resolve("shop", &shown)
+                    .uses(&arguments, Caller::Code);
+                assert_eq!(uses, runtime, "{at}");
+                assert!(unknown.is_empty(), "{at}");
+                let call = Call::new(&site.tool, arguments)
+                    .caller(Caller::Code)
+                    .labels(uses);
+                for calls in [0, 9] {
+                    let run = RunState::new("run_1")
+                        .calls(calls)
+                        .taint(taint.iter().cloned());
+                    let preview = gate.preview(&call, &run, &Unknowns::default());
+                    let outcome = gate.check(&call, &run).await;
+                    let decided = log.records().pop().expect("a decision");
+                    let verdict = match outcome {
+                        Outcome::Allowed(_) => Verdict::Allow,
+                        Outcome::NeedsApproval(_) => Verdict::Ask,
+                        Outcome::Denied(decision) => decision.verdict,
+                    };
+                    let evaluation = preview.evaluation;
+                    assert_eq!(evaluation.verdict, verdict, "{at}, {calls} calls");
+                    assert_eq!(evaluation.matched, decided.rules, "{at}, {calls} calls");
+                    assert_eq!(evaluation.reason, decided.reason, "{at}, {calls} calls");
+                    assert!(!preview.depends, "{at}, {calls} calls");
+                    verdicts.insert(format!("{verdict:?}"));
+                    compared += 1;
+                }
+            }
+        }
+        // The corpus reaches every verdict, through every site.
+        assert_eq!(
+            verdicts.into_iter().collect::<Vec<_>>(),
+            ["Allow", "Ask", "Deny"]
+        );
+        assert!(compared >= 40, "{compared} comparisons");
+    }
+}

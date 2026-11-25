@@ -16,6 +16,10 @@
 //! - **`permit`** turns one approved item into permission for one call: its
 //!   token verified against the stored binding, the binding against the
 //!   call, then the item spent by compare-and-set (invariant I3).
+//! - **Plans** (APP-001): `request_plan` asks once for a script's call
+//!   sites, before it runs. Approving one mints a token only for the sites
+//!   it binds, each literal `ask` site outside a loop; `permit_plan` spends
+//!   one of them for a call of the run that matches it exactly.
 //! - **`expire`** turns one pending request past its expiry into
 //!   `approval_expired`, journaled once its seals are checked.
 //!
@@ -40,7 +44,7 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
-pub(crate) use ask::{Approver, Ask, PauseClock, Waited};
+pub(crate) use ask::{Approver, Ask, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Replay, Resume};
@@ -51,12 +55,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use callgate_gate::approvals::{
-    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, approve, check,
-    check_seal, render, seal, sign,
+    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, PlanSite, PlanSummary, PlanView, Request,
+    Spend, Taint, approve, check, check_seal, render, render_plan, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, Journal, NoMacKey, StoreError,
+    ApprovalStore, Journal, NoMacKey, PlanCounts, SiteRecord, StoreError,
 };
 use serde_json::{Value, json};
 
@@ -69,19 +73,38 @@ mod key_ring;
 
 pub(crate) use key_ring::parse_key_ring;
 
-/// What a request asks about: one call. A plan's sites (APP-001) join when
-/// plans make requests.
+/// What a request asks about: one call, or the call sites of a script
+/// before it runs (APP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Call,
+    Plan,
 }
 
 impl Kind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Call => "call",
+            Self::Plan => "plan",
         }
     }
+}
+
+/// One call site of a plan request (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlanItem {
+    /// The call as the site makes it: its tool, and its arguments with each
+    /// dynamic one as `"dynamic(<expression text>)"`, with the preview's
+    /// decision. A site has no sequence.
+    pub(crate) asked: Asked,
+    /// Where it is, and what the preview decided.
+    pub(crate) site: PlanSite,
+    /// Whether every argument is literal, so the site's arguments are the
+    /// call's.
+    pub(crate) literal: bool,
+    /// The arguments known only when the call runs: never offered as a
+    /// grant's constraint.
+    pub(crate) dynamic: Vec<String>,
 }
 
 /// One call a request asks about, as the host built it from the call and
@@ -219,6 +242,23 @@ impl From<StoreError> for PermitError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
     }
+}
+
+/// Whether a spent item a permit finds is journaled as `approval_invalid`:
+/// always for a call's request; never for a plan's site, which a second
+/// identical call finds spent (APP-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Used {
+    Journaled,
+    Quiet,
+}
+
+/// Whether approving `row` mints a token for `item`: every item of a
+/// call's request, and a plan's sites that bind their call (APP-001). The
+/// `bound` flag is in the item's sealed detail, so it cannot be changed in
+/// the store.
+fn binds(row: &ApprovalRow, item: &ApprovalItem) -> bool {
+    row.kind != Kind::Plan.as_str() || item.detail["bound"] == json!(true)
 }
 
 /// The store's compare-and-set spend, done before the gate makes the proof
@@ -380,6 +420,40 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        self.prepare_with(run_id, kind, items, None, now_ms)
+    }
+
+    /// Makes and stores the one request for the plan of run `run_id`'s
+    /// script (APP-001): `items`, the sites shown, and `summary`, the whole
+    /// script's counts. Approving it mints a token only for each site it
+    /// binds ([`PlanSite::bound`]).
+    pub(crate) async fn request_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let mut asked = Vec::with_capacity(items.len());
+        let mut sites = Vec::with_capacity(items.len());
+        for item in items {
+            asked.push(item.asked);
+            sites.push((item.site, item.literal, item.dynamic));
+        }
+        let pending =
+            self.prepare_with(run_id, Kind::Plan, asked, Some((sites, summary)), now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    fn prepare_with(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        plan: Option<(Vec<(PlanSite, bool, Vec<String>)>, PlanSummary)>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
@@ -414,7 +488,17 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = render(&request, now_ms);
+        let text = match &plan {
+            Some((sites, summary)) => render_plan(
+                &request,
+                &PlanView {
+                    summary: *summary,
+                    sites: sites.iter().map(|(site, ..)| site.clone()).collect(),
+                },
+                now_ms,
+            ),
+            None => render(&request, now_ms),
+        };
         let mut row = ApprovalRow {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -432,12 +516,35 @@ impl Approvals {
         };
         for (index, (asked, (arguments, args))) in items.iter().zip(bound).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let mut detail = detail(asked, &arguments);
+            // A plan's item: its site, sealed with the rest (APP-001).
+            if let (Some((sites, summary)), Value::Object(fields)) = (&plan, &mut detail)
+                && let Some((site, literal, dynamic)) = sites.get(index)
+            {
+                fields.insert(
+                    "site".into(),
+                    json!({"line": site.line, "column": site.column}),
+                );
+                fields.insert("context".into(), json!(site.context));
+                fields.insert("depends".into(), json!(site.depends));
+                fields.insert("bound".into(), json!(site.bound));
+                fields.insert("literal".into(), json!(literal));
+                fields.insert("dynamic".into(), json!(dynamic));
+                fields.insert(
+                    "plan".into(),
+                    json!({
+                        "sites_total": summary.sites_total,
+                        "sites_shown": summary.sites_shown,
+                        "unresolved": summary.unresolved,
+                    }),
+                );
+            }
             let mut stored = ApprovalItem {
                 item,
                 tool: asked.tool.clone(),
                 args: args.to_string(),
                 seal: String::new(),
-                detail: detail(asked, &arguments),
+                detail,
             };
             stored.seal = seal(
                 &self.keys,
@@ -498,8 +605,12 @@ impl Approvals {
             .map_err(AnswerError::Invalid)?;
         let mut decided = row.clone();
         if answer == Answer::Approve {
-            for bound in &bindings {
-                decided.tokens.insert(bound.item, sign(&self.keys, bound));
+            // A plan's site that binds nothing gets no token: it is decided
+            // when it runs (APP-001).
+            for (stored, bound) in row.items.iter().zip(&bindings) {
+                if binds(&row, stored) {
+                    decided.tokens.insert(bound.item, sign(&self.keys, bound));
+                }
             }
         }
         decided.state = match answer {
@@ -531,6 +642,69 @@ impl Approvals {
         item: u32,
         call: &Called<'_>,
         now_ms: u64,
+    ) -> Result<Approval, PermitError> {
+        self.permit_item(approval_id, item, call, now_ms, Used::Journaled)
+            .await
+    }
+
+    /// The proof that request `approval_id`, the approved plan of run
+    /// `call.run_id`, approves `call` (APP-001; gate.md, "Plan preview",
+    /// step 5): the first of its bound sites with the call's tool and
+    /// arguments that is not spent yet, which this spends. `None` when none
+    /// is left: each site covers one call (I3), so a second identical call
+    /// asks when it runs. A token that does not verify is journaled as
+    /// `approval_invalid`, as [`permit`](Self::permit) does.
+    pub(crate) async fn permit_plan(
+        &self,
+        approval_id: &str,
+        call: &Called<'_>,
+        now_ms: u64,
+    ) -> Option<Approval> {
+        let row = match self.store.approval(approval_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's approval cannot be read");
+                return None;
+            }
+        };
+        if row.kind != Kind::Plan.as_str()
+            || row.state != ApprovalState::Approved
+            || row.run_id != call.run_id
+        {
+            return None;
+        }
+        let (_, args) = self.journal().ok()?.bind_arguments(call.arguments).ok()?;
+        let args = args.to_string();
+        let candidates = row
+            .items
+            .iter()
+            .filter(|item| binds(&row, item) && item.tool == call.tool && item.args == args);
+        for item in candidates {
+            match self
+                .permit_item(approval_id, item.item, call, now_ms, Used::Quiet)
+                .await
+            {
+                Ok(approval) => return Some(approval),
+                // Spent by an earlier call: the next identical site may be
+                // left.
+                Err(PermitError::Invalid(Invalid::AlreadyUsed)) => {}
+                Err(error) => {
+                    tracing::warn!(approval_id, error = ?error, "a plan's site permits nothing");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    async fn permit_item(
+        &self,
+        approval_id: &str,
+        item: u32,
+        call: &Called<'_>,
+        now_ms: u64,
+        used: Used,
     ) -> Result<Approval, PermitError> {
         let row = self
             .store
@@ -587,6 +761,11 @@ impl Approvals {
             Err(Invalid::Expired) => {
                 self.invalid(&row, Invalid::Expired).await;
                 Err(PermitError::Expired)
+            }
+            // A plan's site spent by an earlier call is no forgery: the
+            // call asks (APP-001).
+            Err(Invalid::AlreadyUsed) if used == Used::Quiet => {
+                Err(PermitError::Invalid(Invalid::AlreadyUsed))
             }
             Err(invalid) => {
                 self.invalid(&row, invalid).await;
@@ -744,6 +923,7 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
 /// The `approval` record of a request decided or expired at `now_ms`,
 /// with `bindings`, its items' checked bindings, in order.
 fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecord {
+    let plan = row.kind == Kind::Plan.as_str();
     let strings = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -768,11 +948,14 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
                 item: item.item,
                 tool: item.tool.clone(),
                 arguments: item.detail["arguments"].clone(),
-                args: bound.args,
+                // A plan's site with a dynamic argument has no arguments to
+                // bind: its shown ones hold `dynamic(...)` (APP-001).
+                args: (!plan || item.detail["literal"] == json!(true)).then_some(bound.args),
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
                 why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
+                site: plan.then(|| site_record(&item.detail)),
             })
             .collect(),
         expires_at_ms: row.expires_at_ms,
@@ -780,6 +963,30 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
         approver: row.approver.clone(),
         response: row.state.as_str().to_owned(),
         latency_ms: now_ms.saturating_sub(row.created_ms),
+        plan: row
+            .items
+            .first()
+            .filter(|_| plan)
+            .map(|item| plan_counts(&item.detail)),
+    }
+}
+
+/// A plan item's site, from its detail (APP-001).
+fn site_record(detail: &Value) -> SiteRecord {
+    SiteRecord {
+        line: detail["site"]["line"].as_u64().unwrap_or(0),
+        column: detail["site"]["column"].as_u64().unwrap_or(0),
+        context: detail["context"].as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+/// A plan request's counts, from an item's detail (APP-001).
+fn plan_counts(detail: &Value) -> PlanCounts {
+    let count = |key: &str| detail["plan"][key].as_u64().unwrap_or(0);
+    PlanCounts {
+        sites_total: count("sites_total"),
+        sites_shown: count("sites_shown"),
+        unresolved: count("unresolved"),
     }
 }
 
@@ -1672,6 +1879,253 @@ mod tests {
                 Err(AnswerError::Expired),
                 "{name}"
             );
+        }
+    }
+
+    // --- APP-001: a plan's request -----------------------------------------------------
+
+    /// A site of a plan request: a refund on `line`, with `arguments`.
+    fn plan_item(
+        line: usize,
+        arguments: Value,
+        context: &str,
+        bound: bool,
+        dynamic: &[&str],
+    ) -> PlanItem {
+        PlanItem {
+            asked: Asked {
+                tool: "shop.refund".to_owned(),
+                arguments,
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                rule: Some("refunds".to_owned()),
+                reason: Some("Refunds need a person.".to_owned()),
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: PlanSite {
+                line,
+                column: 1,
+                context: context.to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound,
+            },
+            literal: dynamic.is_empty(),
+            dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+        }
+    }
+
+    fn refund(arguments: &Value) -> Called<'_> {
+        Called {
+            run_id: "run_1",
+            tool: "shop.refund",
+            arguments,
+        }
+    }
+
+    const SUMMARY: PlanSummary = PlanSummary {
+        sites_total: 5,
+        sites_shown: 4,
+        unresolved: 1,
+    };
+
+    /// Approved, journaled at `NOW_MS + 1_000`: a plan with a bound literal
+    /// site (line 1), the same call again on line 2, a dynamic site (line
+    /// 3) and a literal site in a loop (line 4).
+    async fn approved_plan(fixture: &Fixture) -> String {
+        let literal = json!({"order": "o-1", "amount": 5});
+        let pending = fixture
+            .engine
+            .request_plan(
+                "run_1",
+                vec![
+                    plan_item(1, literal.clone(), "once", true, &[]),
+                    plan_item(2, literal.clone(), "conditional", true, &[]),
+                    plan_item(
+                        3,
+                        json!({"order": "dynamic(order)", "amount": 5}),
+                        "once",
+                        false,
+                        &["order"],
+                    ),
+                    plan_item(
+                        4,
+                        json!({"order": "o-4", "amount": 5}),
+                        "in loop",
+                        false,
+                        &[],
+                    ),
+                ],
+                SUMMARY,
+                NOW_MS,
+            )
+            .await
+            .expect("requested");
+        let id = pending.approval_id;
+        fixture
+            .engine
+            .answer(&id, Answer::Approve, "local", "terminal", NOW_MS + 1_000)
+            .await
+            .expect("approved");
+        journal_decided(fixture, &id, NOW_MS + 1_000).await;
+        id
+    }
+
+    /// Gate.md, "Plan preview", step 5, and ruling 1 on #213: approving a
+    /// plan mints a token only for each literal `ask` site outside a loop.
+    /// A dynamic site and a loop's site get none, so nothing permits their
+    /// calls, not even a call whose arguments are the dynamic site's shown
+    /// text.
+    #[tokio::test]
+    async fn app_001_approving_a_plan_binds_only_its_literal_sites_outside_loops() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            assert_eq!(row.kind, "plan", "{name}");
+            assert_eq!(
+                row.tokens.keys().copied().collect::<Vec<u32>>(),
+                [1, 2],
+                "{name}: tokens only for the bound sites"
+            );
+            let engine = &fixture.engine;
+            let shown = json!({"order": "dynamic(order)", "amount": 5});
+            let looped = json!({"order": "o-4", "amount": 5});
+            for (what, args) in [("the dynamic site", &shown), ("the loop's site", &looped)] {
+                assert!(
+                    engine
+                        .permit_plan(&id, &refund(args), NOW_MS + 2_000)
+                        .await
+                        .is_none(),
+                    "{name}: {what} permits nothing"
+                );
+            }
+            // Another run's call is not the plan's.
+            let literal = json!({"order": "o-1", "amount": 5});
+            let other = Called {
+                run_id: "run_2",
+                ..refund(&literal)
+            };
+            assert!(
+                engine
+                    .permit_plan(&id, &other, NOW_MS + 2_000)
+                    .await
+                    .is_none(),
+                "{name}: another run's call"
+            );
+        }
+    }
+
+    /// Note 1 on #288 and invariant I3: each bound site permits one call. Two
+    /// identical sites permit two identical calls, and a third asks: the
+    /// plan permits nothing more, and a spent site is no forgery, so nothing
+    /// is journaled as `approval_invalid`.
+    #[tokio::test]
+    async fn app_001_each_bound_site_permits_one_call() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let engine = &fixture.engine;
+            let literal = json!({"order": "o-1", "amount": 5});
+            for round in 1..=2 {
+                let approval = engine
+                    .permit_plan(&id, &refund(&literal), NOW_MS + 2_000)
+                    .await;
+                assert_eq!(
+                    approval.as_ref().map(Approval::approval_id),
+                    Some(id.as_str()),
+                    "{name}: call {round}"
+                );
+            }
+            assert!(
+                engine
+                    .permit_plan(&id, &refund(&literal), NOW_MS + 3_000)
+                    .await
+                    .is_none(),
+                "{name}: a third identical call asks"
+            );
+            let records = fixture.records("run_1").await;
+            assert!(
+                records
+                    .iter()
+                    .all(|(kind, _)| *kind != EntryKind::ApprovalInvalid),
+                "{name}: {records:?}"
+            );
+        }
+    }
+
+    /// Data.md, the `approval` record, and criterion 9: a plan's record has
+    /// its counts, and each item its site and context; only an item whose
+    /// arguments are all literal has `args_hash`.
+    #[tokio::test]
+    async fn app_001_a_plans_record_has_its_sites_and_counts() {
+        for (name, fixture) in fixtures().await {
+            approved_plan(&fixture).await;
+            let records = fixture.records("run_1").await;
+            let (kind, record) = &records[0];
+            assert_eq!(*kind, EntryKind::Approval, "{name}");
+            assert_eq!(record["kind"], "plan", "{name}");
+            assert_eq!(
+                (
+                    &record["sites_total"],
+                    &record["sites_shown"],
+                    &record["unresolved"]
+                ),
+                (&json!(5), &json!(4), &json!(1)),
+                "{name}"
+            );
+            let items = record["items"].as_array().expect("items");
+            assert_eq!(items.len(), 4, "{name}");
+            assert_eq!(items[2]["site"], json!({"line": 3, "column": 1}), "{name}");
+            assert_eq!(items[3]["context"], "in loop", "{name}");
+            assert_eq!(
+                items[0]["args_hash"],
+                json!(args_hash(&json!({"order": "o-1", "amount": 5})).to_string()),
+                "{name}"
+            );
+            assert_eq!(items[2]["args_hash"], Value::Null, "{name}: dynamic");
+            assert!(
+                items[3]["args_hash"].is_string(),
+                "{name}: literal, in a loop"
+            );
+        }
+    }
+
+    /// The request body a channel gets (`approvals watch --json`, the
+    /// callback): the plan's counts, each item's verdict, site, context and
+    /// whether it depends on a runtime value, and a binding only for a site
+    /// whose arguments are literal. A dynamic argument is never offered as a
+    /// grant's constraint.
+    #[tokio::test]
+    async fn app_001_a_plans_body_shows_its_sites() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let body = body::request_body(&row);
+            assert_eq!(body["kind"], "plan", "{name}");
+            assert_eq!(body["sites_total"], 5, "{name}");
+            assert_eq!(body["sites_shown"], 4, "{name}");
+            assert_eq!(body["unresolved"], 1, "{name}");
+            let item = |n: usize| body["items"][n].clone();
+            assert_eq!(item(0)["verdict"], "ask", "{name}");
+            assert_eq!(item(0)["rules"], json!(["refunds"]), "{name}");
+            assert_eq!(item(0)["site"]["line"], 1, "{name}");
+            assert_eq!(item(1)["context"], "conditional", "{name}");
+            assert_eq!(item(0)["depends"], false, "{name}");
+            assert!(item(0)["args_hash"].is_string(), "{name}");
+            assert_eq!(item(2)["args_hash"], Value::Null, "{name}");
+            assert_eq!(item(2)["arguments"]["order"], "dynamic(order)", "{name}");
+            assert_eq!(item(2)["offer"], json!({"amount": 5}), "{name}");
         }
     }
 }

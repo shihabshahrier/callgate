@@ -25,12 +25,13 @@ use callgate_journal::{
     RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
-use callgate_policy::Caller;
+use callgate_policy::labels::LabelUse;
+use callgate_policy::{Caller, Preview, Unknowns};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::approvals::{Approver, Ask, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup};
@@ -87,6 +88,10 @@ pub(crate) struct Calls {
     /// Each label once, with the call that first added it, in the order
     /// the run read them.
     taints: Mutex<HashMap<String, Vec<Taint>>>,
+    /// The plan a person approved, for each script run that has one
+    /// (APP-001): the request whose bound sites its calls are spent from,
+    /// until the run ends or is stored.
+    plans: Mutex<HashMap<String, String>>,
 }
 
 impl fmt::Debug for Calls {
@@ -124,6 +129,7 @@ impl Calls {
             recording: false,
             sizes: SizeLimits::default(),
             taints: Mutex::default(),
+            plans: Mutex::default(),
         }
     }
 
@@ -303,12 +309,14 @@ impl Calls {
 
     /// Starts the run of the Python script `code` (`execute_code`, mode
     /// `code`), in Tier 0, with `wall_ms` to run. The journal stores the
-    /// script redacted.
+    /// script redacted, and why its plan preview was skipped, when it was
+    /// (APP-001: `no_channel`).
     pub(crate) async fn start_script(
         &self,
         code: &str,
         wall_ms: u64,
         conversation: Option<&str>,
+        plan_skipped: Option<&str>,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
@@ -318,6 +326,9 @@ impl Calls {
             .script(code)
             .tier(0)
             .wall_ms(wall_ms);
+        if let Some(cause) = plan_skipped {
+            run = run.plan_skipped(cause);
+        }
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
@@ -564,10 +575,47 @@ impl Calls {
         }
     }
 
-    /// Forgets run `run_id`'s taint: the run has ended, or is suspended and
-    /// its taint is rebuilt from its journal when it resumes (APP-006).
-    pub(crate) fn forget_taint(&self, run_id: &str) {
+    /// Forgets run `run_id`'s taint and plan: the run has ended, or is
+    /// suspended, and its taint is rebuilt from its journal and its plan
+    /// read from its snapshot when it resumes (APP-006).
+    pub(crate) fn forget_run(&self, run_id: &str) {
         lock(&self.taints).remove(run_id);
+        lock(&self.plans).remove(run_id);
+    }
+
+    /// Run `run_id`'s calls are approved by the plan of request
+    /// `approval_id`, which a person approved before the script ran
+    /// (APP-001): an `ask` is answered from its bound sites first.
+    pub(crate) fn planned(&self, run_id: &str, approval_id: &str) {
+        lock(&self.plans).insert(run_id.to_owned(), approval_id.to_owned());
+    }
+
+    /// The approved plan of run `run_id`, when it has one (APP-001).
+    pub(crate) fn plan_of(&self, run_id: &str) -> Option<String> {
+        lock(&self.plans).get(run_id).cloned()
+    }
+
+    /// The labels of a plan's call site to `server`'s `tool` with
+    /// `arguments`, whose `dynamic` ones are known only when it runs
+    /// (APP-001): as a script's call to it would have them, where a `when`
+    /// on a dynamic argument counts as holding, and those labels on their
+    /// own (`callgate_policy::labels::Resolved::preview_uses`).
+    pub(crate) fn preview_labels(
+        &self,
+        server: &str,
+        tool: &Tool,
+        arguments: &Value,
+        dynamic: &[String],
+    ) -> (Vec<LabelUse>, Vec<String>) {
+        self.labels
+            .resolve(server, tool)
+            .preview_uses(arguments, Caller::Code, dynamic)
+    }
+
+    /// The gate's preview of `call` in `run`, with `unknowns` not known
+    /// before the script runs (APP-001): nothing is recorded or allowed.
+    pub(crate) fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
+        self.gate.preview(call, run, unknowns)
     }
 
     /// One call of a run: checked against its tool's input schema,
@@ -727,10 +775,26 @@ impl Calls {
                 return CallEnd::Denied(error);
             }
             Outcome::NeedsApproval(ticket) => {
+                // APP-001: a site of the run's approved plan that binds this
+                // call answers first, and is spent; a resumed call asked
+                // already, so no plan covered it.
+                let planned = match (&self.approver, resume, self.plan_of(run_id)) {
+                    (Some(approver), None, Some(plan)) => {
+                        let engine = approver.engine();
+                        let called = Called {
+                            run_id,
+                            tool: &namespaced,
+                            arguments: call.args(),
+                        };
+                        engine.permit_plan(&plan, &called, engine.now_ms()).await
+                    }
+                    _ => None,
+                };
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                let waited = match &self.approver {
-                    Some(approver) => {
+                let waited = match (planned, &self.approver) {
+                    (Some(approval), _) => Waited::Answered(Answered::Planned(approval)),
+                    (None, Some(approver)) => {
                         approver
                             .ask(Ask {
                                 run_id,
@@ -746,7 +810,7 @@ impl Calls {
                             })
                             .await
                     }
-                    None => Waited::Answered(Answered::Unavailable),
+                    (None, None) => Waited::Answered(Answered::Unavailable),
                 };
                 let answered = match waited {
                     Waited::Answered(answered) => answered,
@@ -945,7 +1009,7 @@ impl Calls {
 
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
-        self.forget_taint(run_id);
+        self.forget_run(run_id);
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
@@ -964,6 +1028,18 @@ impl Calls {
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry
             .run_started(run_id, "code", Some(0), from.trace());
+    }
+
+    /// Ends a script's run before any worker ran it (APP-001): `end`, with
+    /// `answer`'s code: its plan was refused, or it has none.
+    pub(crate) async fn refuse_script(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
+        self.forget_run(run_id);
+        let mut record = finished(run_id, end, answer);
+        if let Some(code) = answer_code(answer) {
+            record = record.code(code);
+        }
+        self.journal.run_finished(record).await;
+        self.telemetry.run_finished(run_id, answer_code(answer));
     }
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
@@ -998,7 +1074,7 @@ impl Calls {
         output: Option<&str>,
         limit: Option<&str>,
     ) {
-        self.forget_taint(run_id);
+        self.forget_run(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
             record = record.output(output);

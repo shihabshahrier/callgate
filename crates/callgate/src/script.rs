@@ -48,13 +48,14 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::PauseClock;
+use crate::approvals::{PauseClock, PlanAnswer, PlanAsk};
 use crate::calls::{
     CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
+use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
@@ -221,9 +222,22 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
+        // APP-001: with an approval channel, the script's plan is decided
+        // before any worker runs it; with none, nobody could be shown it,
+        // and each call is decided when it runs (ruling on #213).
+        let previewing = calls.approver().is_some();
+        let skipped = (!previewing).then_some("no_channel");
         let run_id = calls
-            .start_script(code, self.limits.wall_ms, conversation, from)
+            .start_script(code, self.limits.wall_ms, conversation, skipped, from)
             .await;
+        let plan = if previewing {
+            match self.preview(calls, &run_id, code, from).await {
+                Ok(plan) => plan,
+                Err(answer) => return answer,
+            }
+        } else {
+            None
+        };
         let (stubs, names) = calls.script_tools().await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
@@ -237,7 +251,7 @@ impl Scripts {
         let snapshot = self
             .suspensions
             .as_ref()
-            .map(|_| Snapshot::of(&request, LOCAL_USER, conversation));
+            .map(|_| Snapshot::of(&request, LOCAL_USER, conversation).planned(plan.as_deref()));
         let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
         let host = Host {
@@ -256,6 +270,66 @@ impl Scripts {
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, &run_id, host, outcome).await
+    }
+
+    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
+    /// `run_id` `analyzing`, before any worker: the run is rejected for a
+    /// certain deny or a script with no plan, asks once for its plan, or
+    /// goes on `running`. `Ok` with the approved plan's request, when there
+    /// was one; `Err` with the answer of a run that ended here.
+    async fn preview(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> Result<Option<String>, CallToolResult> {
+        let journal = calls.journal();
+        journal.run_state(run_id, RunStateKind::Analyzing).await;
+        let refuse = |error: ModelError, end: RunEnd| async move {
+            let answer = error_result(&error);
+            calls.refuse_script(run_id, end, &answer).await;
+            Err::<Option<String>, CallToolResult>(answer)
+        };
+        let mut approved = None;
+        match crate::plan::analyze(calls, run_id, code).await {
+            Err(error) => {
+                return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
+            }
+            Ok(Decided::Rejected(error)) => return refuse(error, RunEnd::Denied).await,
+            Ok(Decided::Run) => {}
+            Ok(Decided::Ask { items, summary }) => {
+                let Some(approver) = calls.approver() else {
+                    return refuse(
+                        plan_refused(run_id, &PlanAnswer::Unavailable),
+                        RunEnd::Denied,
+                    )
+                    .await;
+                };
+                journal
+                    .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                    .await;
+                let answer = approver
+                    .ask_plan(PlanAsk {
+                        run_id,
+                        items,
+                        summary,
+                        client: Some(from),
+                    })
+                    .await;
+                match answer {
+                    PlanAnswer::Approved { approval_id } => {
+                        calls.planned(run_id, &approval_id);
+                        approved = Some(approval_id);
+                    }
+                    refused => {
+                        return refuse(plan_refused(run_id, &refused), RunEnd::Denied).await;
+                    }
+                }
+            }
+        }
+        journal.run_state(run_id, RunStateKind::Running).await;
+        Ok(approved)
     }
 
     /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
@@ -556,6 +630,11 @@ impl Scripts {
         };
         calls.taint(run_id, recorded.taint(&why));
         let snapshot = stored.snapshot;
+        // The plan a person approved before the script ran still approves
+        // the calls of its sites not spent yet (APP-001).
+        if let Some(plan) = &snapshot.plan {
+            calls.planned(run_id, plan);
+        }
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
         let scope = Scope::of(from);
@@ -786,7 +865,7 @@ impl Scripts {
                         .await;
                     // Its taint is in its journal, and a resume rebuilds it
                     // from there, on whichever `serve` resumes it.
-                    calls.forget_taint(&run_id);
+                    calls.forget_run(&run_id);
                     return waiting(&run_id, &approval_id, expires_at_ms);
                 }
                 Some(Stop::Failed(error)) => {
@@ -1451,6 +1530,43 @@ impl Host<'_> {
 }
 
 /// `executor_unavailable`.
+/// The error of a script whose plan a person refused, or nobody answered
+/// (APP-001): no call of it was made.
+fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
+    let (code, message, reason, approval_id) = match answer {
+        PlanAnswer::Denied { approval_id } => (
+            ErrorCode::ApprovalDenied,
+            "The script was not run: the person asked to approve its plan refused it.",
+            "The approver denied the script's tool calls, so none was made.",
+            Some(approval_id),
+        ),
+        PlanAnswer::Expired { approval_id } => (
+            ErrorCode::ApprovalExpired,
+            "The script was not run: its plan was not approved in time.",
+            "Nobody answered the approval request for its tool calls before it expired.",
+            Some(approval_id),
+        ),
+        PlanAnswer::Approved { .. } | PlanAnswer::Unavailable => (
+            ErrorCode::ApprovalUnavailable,
+            "The script was not run: its plan needs a person's approval, and the request could \
+             not be made.",
+            "No approval request could be made or read for its tool calls.",
+            None,
+        ),
+    };
+    let mut details = json!({"run_id": run_id});
+    if let Some(approval_id) = approval_id {
+        details["approval_id"] = json!(approval_id);
+    }
+    ModelError::new(
+        code,
+        message,
+        reason,
+        "Do not run it again on your own; ask the user.",
+    )
+    .details(details)
+}
+
 fn unavailable() -> ModelError {
     ModelError::new(
         ErrorCode::ExecutorUnavailable,
