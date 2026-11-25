@@ -29,6 +29,8 @@ Validates a config without starting servers or resolving secrets. `FILE` default
 
 Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
 
+A valid config also lists, on stderr after a `note:` line, the paths `serve` refuses every call to name (#297; gate.md, "Protected paths"): the config and its included files, `callgate.lock`, the journal's store and its side files, the `file` secrets backend's file, and callgate's own directories (the journal's, the secrets file's and the state directory), each as configured and, where it differs, with symlinks resolved. A second `note:` lists the journal's or secrets file's directory when it is shared with the project, where only callgate's own files are protected. `--quiet` leaves both out.
+
 Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 (#181). A valid config still warns:
 - for each condition that reads taint, which is evaluated fail-closed until GAT-004 and GAT-005 (Phase 2);
 - for each `allow` rule whose condition reads a custom label negated (`!("finance" in tool.sources)`): no default gives a custom label, so the rule allows every tool the `[[label]]` entries do not label (R2 on #207);

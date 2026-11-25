@@ -411,7 +411,8 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
                 | ErrorCode::ApprovalUnavailable
                 | ErrorCode::ApprovalDenied
                 | ErrorCode::NotCallableFromCode
-                | ErrorCode::BudgetExceeded => CallErrorKind::Denied,
+                | ErrorCode::BudgetExceeded
+                | ErrorCode::ProtectedPath => CallErrorKind::Denied,
                 ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,

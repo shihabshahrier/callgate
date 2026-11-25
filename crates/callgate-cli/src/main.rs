@@ -468,6 +468,38 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
             for warning in &summary.warnings {
                 err!("{}", render(&name, warning, "warning", output));
             }
+            // #297 criterion 3: the paths `serve` refuses every call that
+            // names, so an operator knows why one was refused.
+            if let Ok(loaded) = config::load(path, &bytes)
+                && !output.quiet
+            {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let home = config::home();
+                let protected = callgate::protected::Protected::of(&loaded, &cwd, home.as_deref());
+                errln!(
+                    "{name}: {}: protected paths: callgate refuses every call that names one \
+                     of these files or directories, or a path under such a directory (its \
+                     config, policy, lock, journal, secrets and state):",
+                    output.label_as("hint", "note")
+                );
+                for listed in protected.listed() {
+                    errln!("  {}", escape::line(&listed.display().to_string()));
+                }
+                if !protected.shared.is_empty() {
+                    errln!(
+                        "{name}: {}: these directories are shared with the project, so only \
+                         callgate's own files in them are protected:",
+                        output.label_as("hint", "note")
+                    );
+                    for shared in &protected.shared {
+                        errln!(
+                            "  {} ({})",
+                            escape::line(&shared.dir.display().to_string()),
+                            shared.what
+                        );
+                    }
+                }
+            }
             if output.json {
                 print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
             } else if !output.quiet {

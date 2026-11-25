@@ -158,6 +158,9 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
 ## How a decision is made
 
 ```
+0. Protected paths (#297; I4): if any string in the call's arguments names a path callgate keeps for itself,
+   the decision is deny (`protected_path`), and steps 1 to 5 do not run: no rule, preset, grant, approval or
+   budget is consulted. See "Protected paths" below.
 1. Resolve the tool's labels (operator → trusted annotations → pessimistic default, plus argument-dependent labels).
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
@@ -185,6 +188,7 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | Code | When |
 |---|---|
 | `no_matching_rule` | No rule matched (default deny) |
+| `protected_path` | The arguments name a protected path (step 0, #297); before any rule |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
 | `approval_unavailable` | The verdict is ask, and no approval channel is configured (in Phase 1, always) (#217) |
 | `approval_denied` | The verdict is ask, and the approver refused. The model gets this code, not `denied`: a person refused, so it must not retry and should ask the user (#238 item 3) |
@@ -195,6 +199,31 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | `decision_log_unavailable` | The decision record could not be written, so the call is refused |
 
 A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
+
+### Protected paths
+
+No call may name a path callgate keeps for itself (#297; invariant I4). A sandboxed script cannot write callgate's files, but an allowed tool of a server with file access could, so the gate refuses such calls before its policy.
+
+- **What is protected,** computed when `serve` starts (ruling (B) on #297):
+  - **files**, always, by exact path: the config file and every file it includes, `callgate.lock`, the journal's store with its SQLite side files (`-wal`, `-shm`, `-journal`), and the `file` secrets backend's file;
+  - **callgate's own directories**, with everything under them: the journal's directory, the `file` secrets backend's directory, and callgate's state directory (`callgate/` in the user data directory).
+  - A directory is **shared** when it is the config's directory or the working directory, an ancestor of either, the home directory or `/`. A shared directory protects only callgate's files in it: a call may write a new file beside a journal kept in the project, but not over the journal, its side files, the config or the secrets file. The default layout, with the journal in the user data directory, protects that directory whole.
+  - Each path is taken as configured (made absolute against `serve`'s working directory) and canonical, with symlinks resolved.
+- **What names one: the fail-safe rules** (the ruling on #309). No server's reading of a string can be known, so any string in the arguments, a key or a value at any depth, is refused when **any** reading of it names something protected:
+  1. **Every reading.** The string, and each percent-decoded form, decoded again until nothing changes (at most 3 rounds), at any length. The work is linear, so there is no length cutoff. Bytes that are not UTF-8 decode to U+FFFD, as a lossy server reads them, so one bad escape never hides the others (R1 in the re-check of #309).
+  2. **The basename rule.** A reading whose last component is a protected file's name (`callgate.toml`, an included file's, `callgate.lock`, each store file and its `-wal`, `-shm` and `-journal`, the secrets file), whatever comes before it, with `\` a separator too. This catches a file named through another directory, a symlink or a rename, a path split across two arguments, `$PWD/…` and `~user/…`.
+  3. **Tokens.** Each reading split on whitespace, quotes, `#`, `?`, `=`, `,`, `;` and `|`, each token read by rules 1 and 2 and decoded on its own, and every string inside a reading that parses as a JSON value: an object, an array or a string (two levels deep). This catches `file://…#x`, shell strings and JSON in a string.
+  4. **Case and Unicode.** Every comparison is NFKC-normalized and lower-cased, and plainly lower-cased too, on every platform. This catches case- and normalization-insensitive file systems (APFS), and compatibility forms such as the fullwidth solidus.
+  5. **`/proc` and `/dev`.** While a reading is resolved (`~` is `serve`'s `HOME`, a relative path is under `serve`'s working directory, and `.`, `..` and doubled `/` are resolved without the file system), `/proc/self/cwd` and `/proc/thread-self/cwd` (and `/proc/self/task/<tid>/cwd`) are each working directory callgate knows: `serve`'s own, as given and canonical, which its stdio servers inherit. Each reading is checked. `/proc/self/root` is `/`. Refused outright: `cwd` or `root` of a numeric pid, which may sit anywhere; any `..` after a `cwd` or `root` link; `environ`, `mem`, `maps`, `cmdline`, `map_files` and `fd*` under any `/proc/<x>/`; and `/dev/fd`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`. `/proc/self/cwd` alone names a working directory, which is shared, so it is not refused.
+  6. **NUL.** A reading holding a NUL is read again up to it.
+
+  A resolved reading names a protected path when it equals a protected file or directory, or lies under a protected directory. The working directory, the project root and other ancestors are not refused themselves, so listing a project still works.
+- **Residuals** (documented, not patched; the ruling on #309):
+  - **Relocation at run time** by a server with real file system access: a symlink to the project made by one call, or the project renamed away and back, puts a protected file under a path the gate never saw. Only OS-level confinement closes this (#313). The basename rule still refuses any later call that names a protected file's name, and a config in callgate's own config directory, which is protected whole, narrows it.
+  - **Servers that expand `$VAR`** or run shell strings: the basename rule covers the file's name, not what the expansion gives.
+  - **Windows paths** (Phase 5).
+- **Fail-safe.** False positives are accepted: a string that looks like one of these paths, or names a file of the same name anywhere, is refused even where the tool would not open it. `callgate check` lists the protected paths and the shared directories. `callgate doctor`'s policy check warns of a stdio server whose command, arguments or working directory lie inside a protected directory, and of a config, journal or secrets file kept in a shared directory.
+- **Deterministic.** The host gives the paths, its working directories and its home, as `/`-separated text. The gate reads only strings, never the file system, and does not use `std::path`.
 
 ## Presets
 

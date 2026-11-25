@@ -305,6 +305,11 @@ pub(crate) async fn open(
     let redaction = loaded.needs_journal_mac();
     let approvals = loaded.needs_approval_key();
     let recording = loaded.needs_result_key();
+    // #297 (I4): the paths no call may name, from where `serve` runs.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected =
+        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -426,7 +431,8 @@ pub(crate) async fn open(
     let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .protecting(protected);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(

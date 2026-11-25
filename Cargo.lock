@@ -743,6 +743,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "trybuild",
+ "unicode-normalization",
 ]
 
 [[package]]

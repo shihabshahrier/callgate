@@ -10,6 +10,7 @@
 pub mod approvals;
 mod budgets;
 mod canonical;
+pub mod protected;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,13 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use callgate_policy::{CallFacts, Caller, DenyCode, Evaluation, Policy, Verdict};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
+pub use protected::ProtectedPaths;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -504,6 +506,8 @@ pub struct Gate {
     next_id: AtomicU64,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
+    /// The paths no call may name (#297; I4); none by default.
+    protected: ProtectedPaths,
 }
 
 impl fmt::Debug for Gate {
@@ -525,6 +529,7 @@ impl Gate {
             ledger: None,
             next_id: AtomicU64::new(1),
             approvals: false,
+            protected: ProtectedPaths::default(),
         }
     }
 
@@ -625,6 +630,13 @@ impl Gate {
         }
     }
 
+    /// The gate, refusing with `protected_path`, before its policy, every
+    /// call whose arguments name one of `paths` (#297; invariant I4).
+    pub fn protecting(mut self, paths: ProtectedPaths) -> Gate {
+        self.protected = paths;
+        self
+    }
+
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
     /// budgets and no ledger refuses every call they apply to: they cannot
     /// be counted, and an uncounted budget must not let calls through.
@@ -644,8 +656,22 @@ impl Gate {
             .sinks(sinks)
             .run_calls(run.calls)
             .run_taint(run.taint.iter().cloned());
-        let evaluation = self.policy.evaluate(&facts);
+        // #297 (I4): a call that names a protected path is refused before
+        // the policy runs, so no rule, preset, grant or approval lifts it.
+        let refused = self.protected.named_in(&call.args).is_some();
+        let evaluation = if refused {
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: Some(PROTECTED_REASON.to_owned()),
+                rule: None,
+            }
+        } else {
+            self.policy.evaluate(&facts)
+        };
         let code = match (evaluation.verdict, evaluation.code) {
+            _ if refused => Some("protected_path"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
@@ -702,6 +728,12 @@ impl Gate {
         }
     }
 }
+
+/// The model's reason for a `protected_path` refusal. It names no path: an
+/// error never shows a host path (errors.md).
+const PROTECTED_REASON: &str = "Its arguments name a path callgate keeps for itself: its \
+     config, policy, lock, journal, keys or state. No call may name one, whatever the policy \
+     says.";
 
 impl Gate {
     /// Step 5 on `decision`: records every budget that applies, and turns

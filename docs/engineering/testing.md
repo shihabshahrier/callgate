@@ -106,6 +106,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
 | `redact_json` | `callgate_secrets::PlainNumber` | CRD-003: what parses as a number is a JSON number to serde; `redact_json` is deterministic and a second pass changes nothing; no number it gives back holds an all-digit secret as written or, with 4 or more significant digits, by value; a top-level number it leaves a number is unchanged |
 | `traceparent` | `callgate_proto::SpanContext` | What parses is exactly 55 characters of version `00`, with neither id all zeros, and writes back to text that parses to the same context (JRN-006) |
+| `protected_paths` | `callgate_gate::ProtectedPaths` | Any text is judged without a panic, the same way twice; whenever a reference oracle (the string read lexically as it is, lexically once percent-decoded, or by its last component) names a protected file, the gate refuses it; through JSON arguments, what `named_in` reports is a string `names` refuses, and a protected path is found at any depth (GAT-002, #297, the fail-safe rules on #309) |
 
 ## Box nightly
 

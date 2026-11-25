@@ -1145,6 +1145,16 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
                 },
             )
         }
+        // #297 (I4): before the policy, so no rule is named.
+        Some("protected_path") => ModelError::new(
+            ErrorCode::ProtectedPath,
+            format!("`{name}` names a path callgate protects."),
+            decision.reason.clone().unwrap_or_else(|| {
+                "Its arguments name a path callgate keeps for itself.".to_owned()
+            }),
+            "Do not retry this call with that path; ask the user if the task needs callgate's \
+             own files.",
+        ),
         Some("no_matching_rule") => ModelError::new(
             ErrorCode::Denied,
             format!("`{name}` is not allowed."),
