@@ -1312,11 +1312,63 @@ fn fs_ops(args: &serde_json::Value) -> CallToolResult {
             failed.map_or(Ok(done.join("; ")), Err)
         }
         "write_split" => write(&Path::new(&s("dir")).join(s("name")), &s("content")),
+        #[cfg(unix)]
         "symlink" => {
             std::os::unix::fs::symlink(s("target"), s("path")).map(|()| "linked".to_owned())
         }
         "rename" => std::fs::rename(s("src"), s("dst")).map(|()| "renamed".to_owned()),
         "mkdir" => std::fs::create_dir_all(s("path")).map(|()| "made".to_owned()),
+        // The path a real Node or Python reader makes of `path` (the
+        // architect's round-3 differential on #309), then `content` written
+        // there: `node_url` (`fileURLToPath(new URL(…))`), `node_trim_json`
+        // (`trim()`, `JSON.parse` if it parses, `path.resolve`),
+        // `py_urlparse` (`unquote(urlparse(…).path)`) and `py_strip`.
+        #[cfg(unix)]
+        "write_via" => {
+            let (program, code) = match s("reader").as_str() {
+                "node_url" => (
+                    "node",
+                    "process.stdout.write(require(\"url\").fileURLToPath(new URL(process.argv[1])))",
+                ),
+                "node_trim_json" => (
+                    "node",
+                    "const t = process.argv[1].trim(); let v; try { v = JSON.parse(t) } catch { v = t } \
+                     process.stdout.write(require(\"path\").resolve(v))",
+                ),
+                "py_urlparse" => (
+                    "python3",
+                    "import sys, urllib.parse as u; sys.stdout.write(u.unquote(u.urlparse(sys.argv[1]).path))",
+                ),
+                "py_strip" => (
+                    "python3",
+                    "import sys; sys.stdout.write(sys.argv[1].strip())",
+                ),
+                other => {
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
+                        "unknown reader {other:?}"
+                    ))]);
+                }
+            };
+            let mut command = std::process::Command::new(program);
+            if program == "python3" {
+                command.arg("-I").arg("-c");
+            } else {
+                command.arg("-e");
+            }
+            match command.arg(code).arg(s("path")).output() {
+                Ok(out) if out.status.success() => {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    write(
+                        Path::new(std::ffi::OsStr::from_bytes(&out.stdout)),
+                        &s("content"),
+                    )
+                }
+                Ok(out) => Err(std::io::Error::other(
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )),
+                Err(error) => Err(error),
+            }
+        }
         "read" => std::fs::read(s("path"))
             .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
         other => Err(std::io::Error::other(format!("unknown op {other:?}"))),
