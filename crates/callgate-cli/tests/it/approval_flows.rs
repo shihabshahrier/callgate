@@ -193,6 +193,12 @@ impl Setup {
         listed.as_array().cloned().expect("a JSON array")
     }
 
+    /// Approves the plan request that comes before a script runs (APP-001,
+    /// ruling on #288): its id and run id.
+    pub(crate) async fn approve_plan(&self) -> (String, String) {
+        crate::support::approve_plan(|args| self.callgate(args)).await
+    }
+
     /// Waits until exactly one approval is pending, and gives it.
     pub(crate) async fn one_pending(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -449,10 +455,13 @@ async fn app_005_a_call_nobody_answers_expires_at_the_timeout() {
 async fn app_005_a_script_waits_for_its_call_approval() {
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
+    // The refund's argument is dynamic, so the plan, approved first, does
+    // not approve it, and it asks when it runs (APP-001, ruling on #288).
     let script = script_in_background(
         &client,
-        "print(svc.ping())\nprint(svc.refund(order='o-1'))\n",
+        "print(svc.ping())\nprint(svc.refund(order='o-' + '1'))\n",
     );
+    setup.approve_plan().await;
     let id = id_of(&setup.one_pending().await);
     assert_eq!(
         setup.received("ping"),
@@ -471,6 +480,42 @@ async fn app_005_a_script_waits_for_its_call_approval() {
         text(&answer)
     );
     assert_eq!(setup.received("refund"), 1);
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_waits_for_its_plans_approval_before_any_call() {
+    // The plan path (APP-001): the script's plan is the one request, listed
+    // as `kind: "plan"` before any call is made; approved on the terminal,
+    // it approves the literal refund too, so the script runs to its end
+    // with no second request.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let script = script_in_background(
+        &client,
+        "print(svc.ping())\nprint(svc.refund(order='o-1'))\n",
+    );
+    let pending = setup.one_pending().await;
+    assert_eq!(pending["kind"], "plan", "{pending}");
+    assert_eq!(setup.received("ping"), 0, "a call before the plan's answer");
+    assert_eq!(
+        setup
+            .callgate(&["approvals", "approve", &id_of(&pending)])
+            .code,
+        Some(0)
+    );
+    let answer = script.await.expect("task");
+    let output = answer
+        .value()
+        .and_then(|v| v["output"].as_str().map(str::to_owned));
+    assert_eq!(
+        output.as_deref(),
+        Some("pong\nrefunded\n"),
+        "{}",
+        text(&answer)
+    );
+    assert_eq!(setup.received("refund"), 1);
+    assert!(setup.pending().is_empty(), "a second request");
     stop(child, client).await;
 }
 
