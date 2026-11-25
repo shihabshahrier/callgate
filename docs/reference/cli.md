@@ -174,6 +174,8 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 - `expired`: a stored run whose approval request expired with nobody answering. Until `serve` ends the run (as it starts, or at a `resume_run` of it), this is derived from the request in the same file, judged on the command's clock; `runs` itself stays read-only (Q6 on #280);
 - `interrupted`: a run that waited for an approval and went on (its answer came, or a `resume_run` resumed it), with no end, though its wall-time limit and 30 s have passed since it went on. callgate stopped mid-way; `resume_run` continues it (APP-006; A2 of the review of #280). Derived when the journal is read and never written; `duration_ms` is `null`.
 
+A journal store that only `callgate tools` has opened holds the pending tools (CON-004), and no journal until `serve` first opens it. `runs` lists no runs there, and `runs show` finds none (#295). A store with any of the journal's own tables (`budget_counters`, `approvals`, `results` and the rest) but no `journal_entries` is damaged, and `runs` fails on it.
+
 A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
 
 ### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--config <FILE>] [--json]`

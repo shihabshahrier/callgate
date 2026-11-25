@@ -76,7 +76,8 @@ rstest.workspace = true
 serde_json.workspace = true
 # Scratch programs for the `[servers]` command tests (CON-006).
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
+# `test-util`: paused time, so the discover probe's 10 s passes at once (#295).
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "test-util", "time"] }
 trybuild.workspace = true
 
 [lints]
