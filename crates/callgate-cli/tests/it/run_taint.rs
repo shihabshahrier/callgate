@@ -541,7 +541,9 @@ async fn gat_004_callgates_own_refusals_add_nothing() {
     let mut wrong = Vec::new();
     for (what, code) in [
         ("denied", "svc.blocked()"),
-        ("invalid_arguments", "svc.typed(n='not a number')"),
+        // Unpacked, so EXE-005's type check, which refuses a literal of the
+        // wrong type before the run, leaves it to the host's schema check.
+        ("invalid_arguments", "svc.typed(**{'n': 'not a number'})"),
         ("timeout", "slow.hang()"),
         ("server_unavailable", "crashy.go()"),
     ] {
