@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use callgate_catalog::{
     Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
 };
+use callgate_journal::SecretValues as _;
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
@@ -35,8 +36,10 @@ use crate::calls::{
     Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
+use crate::outputs::Scope;
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
+use crate::sizes::{Keep, Shaped, text_answer};
 
 /// The run mode of a `call_tool` call (#36).
 const MODE: &str = "direct";
@@ -188,6 +191,11 @@ impl CodeMode {
             .as_ref()
             .map(|schema| Value::Object((**schema).clone()));
         let secrets = calls.secrets();
+        // DAT-002: past `result_kb`, the rest is kept for a later script of
+        // the session, as EXE-004 keeps a script's output.
+        let max = calls.size_limits().result_bytes();
+        let outputs = self.scripts.outputs();
+        let scope = Scope::of(from);
         // Code mode forwards no server's progress (decision on #19).
         calls
             .run(
@@ -198,7 +206,14 @@ impl CodeMode {
                 call_arguments,
                 from,
                 None,
-                |result| normalized(name, &result, output_schema.as_ref(), secrets),
+                |run_id, result| {
+                    // A kept result carries its run's taint, this call's
+                    // labels, to a script that reads it (GAT-004).
+                    let taint = calls.run_why(run_id);
+                    let keep: Keep<'_> =
+                        Box::new(move |text| outputs.store(scope, run_id, text, &taint));
+                    normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
+                },
             )
             .await
     }
@@ -296,22 +311,33 @@ fn text_result(text: String) -> CallToolResult {
 /// (TYP-003), a string as it is and anything else as JSON; a tool's error as
 /// a DX-002 `tool_error`. The tool's message is redacted before each cut on
 /// its way (#146); the whole answer is redacted again before it is sent.
+/// The text is redacted before it is cut at `max` bytes, and `keep` keeps
+/// the whole of it (DAT-002).
 fn normalized(
     name: &str,
     result: &CallToolResult,
     output_schema: Option<&Value>,
     secrets: &LoadedSecrets,
-) -> CallToolResult {
+    max: usize,
+    keep: Keep<'_>,
+) -> Shaped {
     match normalize_redacted(result, output_schema, Some(secrets)) {
-        Normalized::Value(Value::String(text)) => text_result(text),
-        Normalized::Value(value) => text_result(value.to_string()),
-        Normalized::ToolError { message } => error_result(&ModelError::with_outside_reason(
-            ErrorCode::ToolError,
-            format!("`{name}` reported an error."),
-            &message,
-            "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
-            Some(secrets),
-        )),
+        Normalized::Value(Value::String(text)) => text_answer(secrets.text(&text), max, keep),
+        // The JSON pass redacts strings and keys, never numbers (#290): the
+        // text pass after it catches a numeric secret before the cut (B1 of
+        // the review of #271).
+        Normalized::Value(value) => {
+            text_answer(secrets.text(&secrets.redact(&value).to_string()), max, keep)
+        }
+        Normalized::ToolError { message } => {
+            Shaped::whole(error_result(&ModelError::with_outside_reason(
+                ErrorCode::ToolError,
+                format!("`{name}` reported an error."),
+                &message,
+                "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+                Some(secrets),
+            )))
+        }
     }
 }
 
