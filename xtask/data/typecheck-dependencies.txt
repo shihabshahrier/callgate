@@ -6,7 +6,6 @@
 # alone. Add a crate only with the architect's approval.
 aho-corasick
 allocator-api2
-android_system_properties
 anstyle
 anyhow
 arc-swap
@@ -19,7 +18,6 @@ bitvec
 boxcar
 bstr
 bumpalo
-byteorder
 callgate-confine
 callgate-proto
 camino
@@ -27,11 +25,10 @@ castaway
 cfg-if
 chacha20
 char_str
-chrono
 collection_literals
 colored
 compact_str
-core-foundation-sys
+constant_time_eq
 cpufeatures
 crc32fast
 crossbeam-deque
@@ -50,22 +47,26 @@ equivalent
 fastrand
 filetime
 foldhash
+form_urlencoded
 funty
 futures-core
 futures-task
 futures-util
 get-size-derive2
 get-size2
+getrandom
 hashbrown
 hashlink
 heck
-iana-time-zone
-iana-time-zone-haiku
 icu_collections
 icu_locale_core
+icu_normalizer
+icu_normalizer_data
 icu_properties
 icu_properties_data
 icu_provider
+idna
+idna_adapter
 indexmap
 interpolator
 intrusive-collections
@@ -81,7 +82,6 @@ landlock
 libc
 litemap
 lock_api
-log
 manyhow
 manyhow-macros
 matchit
@@ -100,6 +100,7 @@ parking_lot
 parking_lot_core
 path-slash
 pathdiff
+percent-encoding
 phf
 phf_generator
 phf_macros
@@ -114,6 +115,7 @@ psm
 quote
 quote-use
 quote-use-macros
+r-efi
 radium
 rand
 rand_core
@@ -143,6 +145,7 @@ ruff_python_trivia
 ruff_ranged_value
 ruff_source_file
 ruff_text_size
+ruff_unicode_names2
 rustc-hash
 rustversion
 ryu
@@ -198,7 +201,7 @@ unicode-general-category
 unicode-ident
 unicode-normalization
 unicode-width
-unicode_names2
+url
 utf8_iter
 utf_types
 uuid
@@ -207,12 +210,7 @@ wasm-bindgen-macro
 wasm-bindgen-macro-support
 wasm-bindgen-shared
 web-time
-windows-core
-windows-implement
-windows-interface
 windows-link
-windows-result
-windows-strings
 windows-sys
 winnow
 writeable
@@ -221,6 +219,8 @@ yoke
 yoke-derive
 zerofrom
 zerofrom-derive
+zeroize
+zeroize_derive
 zerotrie
 zerovec
 zerovec-derive

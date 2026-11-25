@@ -60,7 +60,7 @@ getrandom = "0.4.3"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
-jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # General Category and Default_Ignorable_Code_Point for the fail-safe view of
 # untrusted text (R7.3 on #241). Already in the tree through url and Monty.
 icu_properties = "2.4.0"
@@ -113,26 +113,29 @@ clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
-# Exactly 1.5.0 (#228 step 2): EXE-005's type checker, `monty-type-checking`
-# 1.5.0, pins `monty-types =1.5.0`, and the checker and the runtime must agree
-# on semantics. The checker (#228 step 3) also needs `salsa`,
-# `salsa-macros` and `salsa-macro-rules` at `=0.28.2`: 1.5.0 does not build
-# against 0.28.5 or 0.28.6. A Monty upgrade moves all of them together.
-monty = { version = "=1.5.0", default-features = false }
-monty-types = { version = "=1.5.0", default-features = false }
+# Exactly 1.7.0 (#228 step 2; the ruling of 2026-11-25): EXE-005's type
+# checker, `monty-type-checking` 1.7.0, pins `monty-types =1.7.0`, and the
+# checker and the runtime must agree on semantics. 1.5.0's checker built
+# only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
+# 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
+# monty, monty-types, monty-alloc, monty-type-checking, the salsa pins and
+# the ruff pins below together (ADR-013).
+monty = { version = "=1.7.0", default-features = false }
+monty-types = { version = "=1.7.0", default-features = false }
 # EXE-005's type checker (`callgate-typecheck`; #228): `ty`, as Monty embeds
 # it, at Monty's version, with its typeshed built in.
-monty-type-checking = { version = "=1.5.0", default-features = false }
-# `monty-type-checking` 1.5.0 builds only against salsa 0.28.2 (0.28.5 and
-# 0.28.6 break it; the #228 spike), so the three salsa crates are pinned
-# here, for the checker alone. A Monty upgrade moves them with it.
-salsa = { version = "=0.28.2", default-features = false }
-salsa-macros = "=0.28.2"
-salsa-macro-rules = "=0.28.2"
+monty-type-checking = { version = "=1.7.0", default-features = false }
+# `monty-type-checking` 1.7.0 asks for salsa 0.28.5, but its `ty` 0.0.21
+# does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
+# so the three salsa crates are pinned at 0.28.5 for the checker alone.
+# 0.28.5 is the first release without RUSTSEC-2026-0308.
+salsa = { version = "=0.28.5", default-features = false }
+salsa-macros = "=0.28.5"
+salsa-macro-rules = "=0.28.5"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
-monty-alloc = { version = "=1.5.0", default-features = false }
+monty-alloc = { version = "=1.7.0", default-features = false }
 # Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
 # deny-all.
 seccompiler = { version = "0.5.0", default-features = false }
@@ -151,9 +154,9 @@ rstest = "0.28.0"
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
 # (TYP-001). Internal Astral crates, so exact versions.
-ruff_python_ast = "=0.0.14"
-ruff_python_parser = "=0.0.14"
-ruff_text_size = "=0.0.14"
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = "=0.0.21"
+ruff_text_size = "=0.0.21"
 # A descriptor without close-on-exec, for the sandbox test that a worker
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }

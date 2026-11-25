@@ -25,6 +25,8 @@ callgate-proto = { path = "../crates/callgate-proto" }
 callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
 callgate-policy = { path = "../crates/callgate-policy" }
+# CRD-003 (#290): the redactor's numbers.
+callgate-secrets = { path = "../crates/callgate-secrets" }
 # EXE-005 (#228): the type checker, which reads the model's script.
 callgate-typecheck = { path = "../crates/callgate-typecheck" }
 libfuzzer-sys = "0.4.13"
@@ -134,13 +136,22 @@ doc = false
 bench = false
 
 [[bin]]
+name = "redact_json"
+path = "fuzz_targets/redact_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "typecheck_request"
 path = "fuzz_targets/typecheck_request.rs"
 test = false
 doc = false
+bench = false
 
 [[bin]]
 name = "typecheck_answer"
 path = "fuzz_targets/typecheck_answer.rs"
 test = false
 doc = false
+bench = false

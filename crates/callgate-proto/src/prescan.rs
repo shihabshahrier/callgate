@@ -187,7 +187,7 @@ pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
             TokenKind::Newline => counts.statement(),
             TokenKind::Indent => counts.blocks += 1,
             TokenKind::Dedent => counts.blocks = counts.blocks.saturating_sub(1),
-            TokenKind::Name
+            TokenKind::Identifier
             | TokenKind::Int
             | TokenKind::Float
             | TokenKind::Complex

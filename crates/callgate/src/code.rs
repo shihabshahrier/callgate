@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use callgate_catalog::{
     Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
 };
-use callgate_journal::SecretValues as _;
+use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -332,12 +332,16 @@ fn normalized(
     keep: Keep<'_>,
 ) -> Shaped {
     match normalize_redacted(result, output_schema, Some(secrets)) {
-        Normalized::Value(Value::String(text)) => text_answer(secrets.text(&text), max, keep),
-        // The JSON pass redacts strings and keys, never numbers (#290): the
-        // text pass after it catches a numeric secret before the cut (B1 of
-        // the review of #271).
+        // The value goes through the shared, number-aware redaction before
+        // it becomes text, as a script's does (B1 of the architect's review
+        // of #293); then the text pass, which finds a secret's digits as
+        // written, before the cut (B1 of the review of #271).
         Normalized::Value(value) => {
-            text_answer(secrets.text(&secrets.redact(&value).to_string()), max, keep)
+            let text = match SecretValues::redact(secrets, &value) {
+                Value::String(text) => text,
+                value => value.to_string(),
+            };
+            text_answer(secrets.text(&text), max, keep)
         }
         Normalized::ToolError { message } => {
             Shaped::whole(error_result(&ModelError::with_outside_reason(

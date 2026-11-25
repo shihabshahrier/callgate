@@ -18,7 +18,7 @@ callgate-proto.workspace = true
 # `ty`, as Monty embeds it (EXE-005), and the module stubs it reads.
 monty-type-checking.workspace = true
 monty-types.workspace = true
-# Pins only: `monty-type-checking` 1.5.0 builds against salsa 0.28.2 alone.
+# Pins only: `monty-type-checking` 1.7.0's `ty` builds against salsa 0.28.5 alone.
 salsa.workspace = true
 salsa-macros.workspace = true
 salsa-macro-rules.workspace = true

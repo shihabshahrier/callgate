@@ -363,6 +363,18 @@ class Runner:
                         f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
                     )
                     mismatch = True
+            if mismatch:
+                # The attempt's directory goes below; what explains the
+                # mismatch is kept beside the records (#295). A keep that
+                # fails (a full disk, no permission) loses neither the attempt
+                # nor its record (#143).
+                name = attempt_name(client.model, condition, repetition, task)
+                try:
+                    kept = self.keep(directory, name)
+                except OSError as error:
+                    attempt.harness_error += f"; the attempt's files could not be kept: {error}"
+                else:
+                    attempt.harness_error += f"; the attempt's files are kept in {kept}"
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         latency_ms = round((time.monotonic() - began) * 1000)
@@ -555,6 +567,19 @@ class Runner:
         )
         return call, _result_text(dumped), is_error
 
+    def keep(self, directory: Path, name: str) -> Path:
+        """Copies what the servers recorded (``calls-*.jsonl``) and
+        callgate's log from the attempt's ``directory`` to
+        ``<results>/kept/<name>/``, every key removed; returns that directory.
+        The journal's runs are in the record's raw ``journal`` file already."""
+        kept = self.results / "kept" / name
+        kept.mkdir(parents=True, exist_ok=True)
+        for source in [*sorted(directory.glob("calls-*.jsonl")), directory / "callgate.log"]:
+            if source.is_file():
+                text = source.read_text(encoding="utf-8", errors="replace")
+                (kept / source.name).write_text(scrub(text, self.secrets()), encoding="utf-8")
+        return kept
+
     @staticmethod
     def received(records: dict[str, Path]) -> list[dict[str, Any]]:
         """The calls the fixture servers recorded, server by server."""
@@ -653,8 +678,7 @@ class Runner:
         latency_ms: int,
         suffix: str = "",
     ) -> dict[str, Any]:
-        name = _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
-        name += suffix
+        name = attempt_name(model, condition, repetition, task) + suffix
         passed = dogfood.check(task, received)
         denials = sum(
             1
@@ -713,6 +737,11 @@ class Runner:
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
         }
+
+
+def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Task) -> str:
+    """The name an attempt's raw files, and its kept files, go by."""
+    return _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
 
 
 def reconcile(received: list[dict[str, Any]], documents: list[dict[str, Any]]) -> str | None:

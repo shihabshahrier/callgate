@@ -13,7 +13,7 @@ Status: draft v0.1 · 2026-11-01 · requirements EXE-*, APP-006, JRN-004
 
 | Tier | Engine | Isolation | Platforms | Use | Phase |
 |---|---|---|---|---|---|
-| 0 Python | Monty 1.5 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
+| 0 Python | Monty 1.7 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
 | 0 JavaScript | rquickjs 0.14 (quickjs-ng); TypeScript types stripped with oxc | Same worker process + OS sandbox | Same | JS/TS scripts | 5 |
 | 1 Python | Full CPython 3.14 on WASI via eryx 0.12 (wasmtime 50) | WASM sandbox inside the OS-sandboxed worker | Linux, macOS, Windows | Scripts Monty cannot run (generators, classes with inheritance, more stdlib) | 5 (earlier if decision D2 says so) |
 | 1 Linux servers | gVisor (`runsc`) | User-space kernel | Linux | Heavier stdlib work on shared servers | 5 |

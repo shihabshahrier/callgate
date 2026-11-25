@@ -43,7 +43,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- **Decision:** Monty 1.5 (`monty`, `monty-type-checking`; MIT; 1.4 until #228) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
+- **Decision:** Monty 1.7 (`monty`, `monty-type-checking`; MIT, and Python-2.0.1 for the three CPython stdlib modules `monty` 1.7 embeds; 1.4 until #228, 1.7 by the ruling of 2026-11-25 on #228, see ADR-013) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
 - **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
 - **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
 
@@ -108,7 +108,9 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- **Python:** `ruff_python_parser` pinned to the same version Monty uses (0.0.14), so parsing behaviour matches the interpreter. It is an internal Astral crate with frequent breaking releases; we upgrade together with Monty.
+- **Python:** `ruff_python_parser` pinned to the same version Monty uses (0.0.21 since Monty 1.7.0; it was 0.0.14), so parsing behaviour matches the interpreter. It is an internal Astral crate with frequent breaking releases; we upgrade together with Monty.
+
+**Addendum, 2026-11-25 (the ruling on #228):** Monty moves to 1.7.0 and the ruff pins to `=0.0.21`, for the worker and for EXE-005's type checker together. The checker is `monty-type-checking`, which must match the interpreter's version. Version 1.5.0 builds only against `salsa` 0.28.2, which has RUSTSEC-2026-0308, a use-after-free reachable from the text it parses. Its tree also carried 8 `zip` advisories (RUSTSEC-2026-0367, 0368, 0369, 0429, 0545, 0546, 0547, 0548) and RUSTSEC-2026-0403 (`zstd-safe`). 1.7.0 takes `salsa` 0.28.6, `zip` 9.8 and `zstd-safe` 8.4, which clear all of them. We don't ship a known use-after-free in the process that parses the model's text, even confined, so waiving the advisories on 1.5.0 was refused.
 - **JavaScript/TypeScript:** `oxc_parser` 0.156 (also used to strip TypeScript types before QuickJS).
 
 ## ADR-014: Tier 0 JavaScript = rquickjs
@@ -158,7 +160,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Python Tier 0 | monty, monty-type-checking | 1.4 | MIT |
 | JS Tier 0 | rquickjs | 0.14 | MIT |
 | TS strip, JS parse | oxc | 0.156 | MIT |
-| Python parse | ruff_python_parser | 0.0.14 (Monty's pin) | MIT |
+| Python parse | ruff_python_parser | 0.0.21 (Monty's pin) | MIT |
 | Policy conditions | cel | 0.15 | MIT |
 | Linux sandbox | landlock, seccompiler | 0.4.7, 0.5.0 | MIT OR Apache-2.0; Apache-2.0 OR BSD-3 |
 | Windows sandbox | rappct, win32job | 0.13, 2.0 | MIT; MIT OR Apache-2.0 |

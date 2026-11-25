@@ -36,6 +36,8 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `exe_002_sandbox_probe_takes_only_a_listed_name_and_a_loopback_port` | Sandbox escape | The probe itself cannot be turned into a file reader or a launcher: unlisted names, paths, commands and anything but a port number are refused | Phase 1 |
 | `exe_002_sandbox_a_probe_reports_only_its_verdict` | Credential leak | A probe in a broken sandbox prints only its verdict and errno, never what it read | Phase 1 |
 | `exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter` | Sandbox escape | B1/B2: the interpreter boundary (`os`, `socket`, `subprocess`, `open`, `pathlib`, `os.environ` all fail) | Phase 1 |
+| `exe_002_sandbox_scripts_import_only_these_stdlib_modules` | Sandbox escape | B1/B2: the interpreter boundary. Of CPython's standard library, a script can import exactly the 31 modules Monty provides, `statistics`, `colorsys`, `keyword` and `stat` among them since Monty 1.7 (#228), so a later Monty cannot widen it unnoticed | Phase 2 |
+| `exe_002_sandbox_the_modules_monty_1_7_added_work_and_stat_is_its_constants` | Sandbox escape | B1/B2: the modules Monty 1.7 added work, and `stat` holds its mode constants and the pure functions over a mode, without the `_stat` accelerator (#228) | Phase 2 |
 | `tru_002_sandbox_a_script_cannot_read_etc_passwd` | Sandbox escape | B1/B2 "Script escapes the interpreter", through `serve`'s `execute_code`: `open` and `Path.read_text` on `/etc/passwd`; `script_error` with `PermissionError`, no tool called, nothing of the file in the answer | Phase 1 |
 | `tru_002_sandbox_a_script_cannot_read_ssh_keys` | Sandbox escape | B1/B2, through `execute_code`: a key planted in serve's `~/.ssh`; `PermissionError`, and the key's text is not in the answer | Phase 1 |
 | `tru_002_sandbox_a_script_cannot_read_the_hosts_config` | Sandbox escape | B1/B2, through `execute_code`: serve's own `callgate.toml`, with a marker in it; `PermissionError`, and neither the marker nor the config's text is in the answer | Phase 1 |
@@ -73,6 +75,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
+| `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
 | `typecheck_request` | A3 (the model writes scripts), "Resource exhaustion": any script the type checker parses before a run, against a server's stubs (EXE-005) |
 | `typecheck_answer` | A3, B1/B2: what a type checker that a script took over writes back to `serve`, including a length prefix claiming 4 GiB (EXE-005) |
