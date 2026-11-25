@@ -166,10 +166,24 @@ impl TypeChecks {
             },
         };
         let (checked, kept) = exchange(process, request, self.wall).await;
-        if let Some(process) = kept
-            && process.checks < CHECKS_PER_PROCESS
-            && !over_mark(&process)
-        {
+        let next = match kept {
+            Some(process) if process.checks < CHECKS_PER_PROCESS && !over_mark(&process) => {
+                Some(process)
+            }
+            // Retired, or gone after a timeout, a crash or a failure of its
+            // own: a new checker takes its place now (the rulings on #228),
+            // so the checkers keep their number, as the workers do, and the
+            // next script does not wait for one to start. A retired one is
+            // stopped and reaped first, so neither it nor its descriptors
+            // outlive it. A start that fails is left to the next check.
+            retired => {
+                if let Some(process) = retired {
+                    stop(process).await;
+                }
+                self.start().await.ok()
+            }
+        };
+        if let Some(process) = next {
             lock(&self.idle).push(process);
         }
         checked
@@ -570,7 +584,7 @@ mod tests {
 
     /// A checker that is ready, then never answers, or answers nothing
     /// before it exits: the script is unchecked, for a timeout or a crash,
-    /// and the next check starts a new checker.
+    /// and a new checker takes its place.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exe_005_a_slow_or_dead_checker_leaves_the_script_unchecked() {
@@ -590,11 +604,20 @@ mod tests {
             callable: Vec::new(),
         };
         let slow = TypeChecks::with_wall(fake("slow", "sleep 30"), 1, Duration::from_millis(300));
+        slow.warm().await;
+        let first = lock(&slow.idle)
+            .last()
+            .and_then(|process| process.child.id());
         assert_eq!(
             slow.check(&request).await,
             Checked::Unchecked(Cause::Timeout)
         );
-        assert!(lock(&slow.idle).is_empty(), "a timed-out checker was kept");
+        let idle: Vec<Option<u32>> = lock(&slow.idle)
+            .iter()
+            .map(|process| process.child.id())
+            .collect();
+        assert_eq!(idle.len(), 1, "one checker in its place");
+        assert_ne!(idle[0], first, "a timed-out checker was kept");
         let dead = TypeChecks::new(fake("dead", "exit 0"), 1);
         assert_eq!(dead.check(&request).await, Checked::Unchecked(Cause::Crash));
         let missing = TypeChecks::new(dir.path().join("none"), 1);
