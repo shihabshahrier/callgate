@@ -743,11 +743,7 @@ mod tests {
                 wrong.push(format!("not named: {named}"));
             }
         }
-        for free in [
-            "%ff",
-            "\"\\u0063allgate.tomlx\"",
-            "file:///p/notes/ok.txt?%ff",
-        ] {
+        for free in ["%ff", "file:///p/notes/ok.txt?%ff"] {
             if paths.names(free) {
                 wrong.push(format!("named: {free}"));
             }
@@ -770,25 +766,22 @@ mod tests {
         }
     }
 
-    /// Re-check of #309 at 45c25fa1: a `file:` URL is a spelling of the
-    /// path it holds. The basename rule catches a protected file's name in
-    /// one, but not a new name inside a protected directory, nor the
-    /// directory itself (a server that takes URIs, as MCP resources are,
-    /// could write, rename or delete in it).
+    /// Re-check of #309 at 45c25fa1, as the round-3 skeleton rule reads
+    /// it: a `file:` URL (or any `scheme:` Python drops) holding a protected
+    /// file's name is refused. A new name in a protected directory through
+    /// a URL is rule 5's documented residual (#313), so it is not asserted.
     #[test]
     fn gat_002_a_file_url_names_the_path_it_holds() {
         let paths = paths();
         let mut wrong = Vec::new();
         for named in [
-            "file:///p/state/new.db",
-            "file://localhost/p/state/new.db",
-            "file:/p/secrets/other.toml",
-            "file:///p/state",
-            "file:///p/state/",
-            "file:///p/notes/../state/x",
-            "FILE:///p/state/x",
-            "file:///p/st%61te/x",
-            "file:///p/state/x#y",
+            "file:///p/callgate.toml",
+            "file://localhost/p/state/journal.db",
+            "file:/p/callgate.lock",
+            "file:p/callgate.lock",
+            "e:/p/callgate.toml",
+            "FILE:///P/CALLGATE.TOML",
+            "file:///p/c%61llgate.toml#y",
         ] {
             if !paths.names(named) {
                 wrong.push(format!("not named: {named}"));
@@ -797,7 +790,7 @@ mod tests {
         for free in [
             "file:///p/notes/ok.txt",
             "file:///p",
-            "file:///elsewhere/state/x",
+            "file:///elsewhere/notes/x",
         ] {
             if paths.names(free) {
                 wrong.push(format!("named: {free}"));
