@@ -311,13 +311,23 @@ const SCHEMA: &[&str] = &[
     )",
 ];
 
-/// The tables [`SqliteStore::open`] creates, by name, as its schema
-/// statements name them.
-fn journal_tables() -> impl Iterator<Item = &'static str> {
+/// Every schema statement [`SqliteStore::open`] runs, in order: the
+/// journal's, the approvals', the recorded results' and the suspended runs'
+/// (APP-006). [`journal_tables`] reads the same list, so a table `serve`
+/// makes always counts as the journal's.
+fn schema() -> impl Iterator<Item = &'static str> {
     SCHEMA
         .iter()
         .chain(crate::approvals::SCHEMA)
         .chain(crate::results::SCHEMA)
+        .chain(crate::suspended::SCHEMA)
+        .copied()
+}
+
+/// The tables [`SqliteStore::open`] creates, by name, as its schema
+/// statements name them.
+fn journal_tables() -> impl Iterator<Item = &'static str> {
+    schema()
         .filter_map(|statement| statement.strip_prefix("CREATE TABLE IF NOT EXISTS "))
         .filter_map(|rest| rest.split_whitespace().next())
 }
@@ -398,12 +408,7 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        for &statement in SCHEMA
-            .iter()
-            .chain(crate::approvals::SCHEMA)
-            .chain(crate::results::SCHEMA)
-            .chain(crate::suspended::SCHEMA)
-        {
+        for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
         Ok(SqliteStore { pool })
@@ -1148,6 +1153,50 @@ mod tests {
                 .expect("entries")
                 .entries
                 .is_empty()
+        );
+    }
+
+    /// The merge of #300 into APP-006 (#280): a store `serve` made that kept
+    /// only its stored runs (`suspended`) and lost every other table is a
+    /// damaged journal too, not one that has none.
+    #[tokio::test]
+    async fn app_006_a_store_left_with_its_stored_runs_is_not_read_as_empty() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("store");
+        for statement in [
+            "DROP TRIGGER journal_entries_no_update",
+            "DROP TRIGGER journal_entries_no_delete",
+            "DROP TABLE journal_entries",
+            "DROP TABLE budget_counters",
+            "DROP TABLE approvals",
+            "DROP TABLE approval_spends",
+            "DROP TABLE results",
+        ] {
+            sqlx::query(statement)
+                .execute(&store.pool)
+                .await
+                .expect(statement);
+        }
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .expect("tables");
+        assert_eq!(left, ["suspended"]);
+        store.pool.close().await;
+        let reader = JournalReader::open(&path).await.expect("open");
+        let query = RunQuery {
+            now_ms: 2000,
+            since_ms: None,
+            status: None,
+            run_id: None,
+            limit: 10,
+        };
+        assert!(
+            reader.runs(&query).await.is_err(),
+            "a store with only `suspended` left read as one with no journal"
         );
     }
 
