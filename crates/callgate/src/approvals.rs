@@ -90,6 +90,22 @@ impl Kind {
     }
 }
 
+/// What [`Approvals::request_plan`] signs a plan's script for.
+const PLAN_SCRIPT: &str = "plan_script";
+
+/// The item a plan's claim spends (APP-001): items are numbered from 1, so
+/// it is none of them. Whoever spends it first, the `serve` whose script
+/// waits or a retry on another, ends the plan's run or runs its script.
+const PLAN_CLAIM: u32 = 0;
+
+/// What a plan request keeps beside its items (APP-001).
+struct PlanParts {
+    sites: Vec<PlanItemSite>,
+    summary: PlanSummary,
+    /// The script's MAC for [`PLAN_SCRIPT`] under the approval key ring.
+    script_mac: String,
+}
+
 /// What a plan item adds to its call, kept in its sealed detail (APP-001).
 #[derive(Debug, Clone, PartialEq)]
 struct PlanItemSite {
@@ -435,11 +451,17 @@ impl Approvals {
     /// script (APP-001): `items`, the sites shown, and `summary`, the whole
     /// script's counts. Approving it mints a token only for each site it
     /// binds ([`PlanSite::bound`]).
+    ///
+    /// The request also keeps `script`'s MAC under the approval key ring,
+    /// sealed with each item: a retry on another `serve`, which has only the
+    /// script it is sent, runs it only if it is this one
+    /// ([`plan_script_is`](Self::plan_script_is)).
     pub(crate) async fn request_plan(
         &self,
         run_id: &str,
         items: Vec<PlanItem>,
         summary: PlanSummary,
+        script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
         let mut asked = Vec::with_capacity(items.len());
@@ -452,8 +474,12 @@ impl Approvals {
                 dynamic: item.dynamic,
             });
         }
-        let pending =
-            self.prepare_with(run_id, Kind::Plan, asked, Some((sites, summary)), now_ms)?;
+        let plan = PlanParts {
+            sites,
+            summary,
+            script_mac: self.sign_for(PLAN_SCRIPT, script),
+        };
+        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
         self.insert(&pending).await?;
         Ok(pending)
     }
@@ -463,7 +489,7 @@ impl Approvals {
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
-        plan: Option<(Vec<PlanItemSite>, PlanSummary)>,
+        plan: Option<PlanParts>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
@@ -501,11 +527,11 @@ impl Approvals {
                 .collect(),
         };
         let text = match &plan {
-            Some((sites, summary)) => render_plan(
+            Some(plan) => render_plan(
                 &request,
                 &PlanView {
-                    summary: *summary,
-                    sites: sites.iter().map(|shown| shown.site.clone()).collect(),
+                    summary: plan.summary,
+                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
                 },
                 now_ms,
             ),
@@ -530,13 +556,14 @@ impl Approvals {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let mut detail = detail(asked, &arguments);
             // A plan's item: its site, sealed with the rest (APP-001).
-            if let (Some((sites, summary)), Value::Object(fields)) = (&plan, &mut detail)
+            if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
                 && let Some(PlanItemSite {
                     site,
                     literal,
                     dynamic,
-                }) = sites.get(index)
+                }) = plan.sites.get(index)
             {
+                let summary = &plan.summary;
                 fields.insert(
                     "site".into(),
                     json!({"line": site.line, "column": site.column}),
@@ -552,6 +579,7 @@ impl Approvals {
                         "sites_total": summary.sites_total,
                         "sites_shown": summary.sites_shown,
                         "unresolved": summary.unresolved,
+                        "script_mac": plan.script_mac,
                     }),
                 );
             }
@@ -712,6 +740,70 @@ impl Approvals {
             }
         }
         None
+    }
+
+    /// Claims the plan of request `approval_id` (APP-001), by
+    /// compare-and-set in the store: `true` for the one claimer that ends
+    /// its run or runs its script, `false` for any later one. The `serve`
+    /// whose script waits claims it once the request is decided, and so
+    /// does a `requestState` retry on another `serve`: only one of them
+    /// journals the answer and goes on.
+    pub(crate) async fn claim_plan(&self, approval_id: &str) -> Result<bool, StoreError> {
+        self.store.spend_approval(approval_id, PLAN_CLAIM).await
+    }
+
+    /// Whether plan request `row` was made for `script` at `now_ms`: its
+    /// sealed MAC of the script verifies (APP-001).
+    pub(crate) fn plan_script_is(&self, row: &ApprovalRow, script: &str, now_ms: u64) -> bool {
+        let mac = row
+            .items
+            .first()
+            .and_then(|item| item.detail["plan"]["script_mac"].as_str());
+        row.kind == Kind::Plan.as_str()
+            && mac.is_some_and(|mac| self.check_for(PLAN_SCRIPT, mac, script, now_ms).is_ok())
+    }
+
+    /// Whether plan request `row` asks about `items` and `summary`, as a
+    /// preview of the same script derives them again (APP-001): the same
+    /// counts, and each site's tool, bound arguments, place, context,
+    /// verdict and binding, in order. A retry on another `serve` runs the
+    /// script only if they match: a changed catalog or policy that changes
+    /// the plan refuses it.
+    pub(crate) fn plan_matches(
+        &self,
+        row: &ApprovalRow,
+        items: &[PlanItem],
+        summary: &PlanSummary,
+    ) -> bool {
+        let Ok(journal) = self.journal() else {
+            return false;
+        };
+        let Some(first) = row.items.first() else {
+            return false;
+        };
+        let counts = &first.detail["plan"];
+        if row.kind != Kind::Plan.as_str()
+            || row.items.len() != items.len()
+            || counts["sites_total"] != json!(summary.sites_total)
+            || counts["sites_shown"] != json!(summary.sites_shown)
+            || counts["unresolved"] != json!(summary.unresolved)
+        {
+            return false;
+        }
+        row.items.iter().zip(items).all(|(stored, item)| {
+            let detail = &stored.detail;
+            let site = &item.site;
+            let args = journal
+                .bind_arguments(&item.asked.arguments)
+                .map(|(_, args)| args.to_string());
+            stored.tool == item.asked.tool
+                && args.is_ok_and(|args| args == stored.args)
+                && detail["site"] == json!({"line": site.line, "column": site.column})
+                && detail["context"] == json!(site.context)
+                && detail["verdict"] == json!(site.verdict)
+                && detail["bound"] == json!(site.bound)
+                && detail["literal"] == json!(item.literal)
+        })
     }
 
     async fn permit_item(
@@ -1975,6 +2067,7 @@ mod tests {
                     ),
                 ],
                 SUMMARY,
+                "shop.refund(order='o-1', amount=5)\n",
                 NOW_MS,
             )
             .await

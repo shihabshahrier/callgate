@@ -26,7 +26,7 @@
 //!   run's call answers from the request it asked the first time
 //!   ([`Ask::resume`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,8 @@ pub(crate) struct PlanAsk<'a> {
     pub(crate) items: Vec<PlanItem>,
     /// The whole script's counts.
     pub(crate) summary: PlanSummary,
+    /// The script, whose MAC the request keeps.
+    pub(crate) script: &'a str,
     /// The call that brought the script, whose client can be asked.
     pub(crate) client: Option<&'a CallContext>,
 }
@@ -136,6 +138,9 @@ pub(crate) enum PlanAnswer {
     Denied { approval_id: String },
     /// Nobody answered before it expired.
     Expired { approval_id: String },
+    /// A `requestState` retry on another `serve` claimed the plan first,
+    /// and goes on with it there: this one does nothing more.
+    Elsewhere { approval_id: String },
     /// No request could be made or read.
     Unavailable,
 }
@@ -187,6 +192,10 @@ pub(crate) struct Approver {
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
+    /// The waits whose answer was taken in this process (APP-001): a plan
+    /// answered through the `mcp` channel elsewhere belongs to the retry
+    /// that carried the answer, which runs its script on its own `serve`.
+    answered_here: Mutex<HashSet<String>>,
 }
 
 impl Approver {
@@ -199,6 +208,7 @@ impl Approver {
             mcp: None,
             resume_keys: None,
             waiting: Mutex::new(HashMap::new()),
+            answered_here: Mutex::new(HashSet::new()),
         }
     }
 
@@ -245,6 +255,7 @@ impl Approver {
     /// stored in this process.
     pub(crate) fn answered(&self, approval_id: &str) {
         if let Some(woken) = lock(&self.waiting).get(approval_id) {
+            lock(&self.answered_here).insert(approval_id.to_owned());
             woken.notify_one();
         }
     }
@@ -334,6 +345,7 @@ impl Approver {
             .map(|suspend| Instant::now() + suspend.short_wait());
         let end = self.wait(&approval_id, &woken, short_wait).await;
         lock(&self.waiting).remove(&approval_id);
+        lock(&self.answered_here).remove(&approval_id);
         let waited = match end {
             WaitEnd::ShortWaitOver => {
                 // The callback keeps delivering the request while it is
@@ -438,12 +450,21 @@ impl Approver {
     /// preview", step 4): one request for its sites goes out on every
     /// channel, and the script waits for it before any worker runs it. The
     /// wait holds no worker, so the run is never stored for it: it waits
-    /// live until the answer or `[approvals] timeout`. The decided request
-    /// is journaled here, once.
+    /// live until the answer or `[approvals] timeout`. Once it is decided,
+    /// the plan is claimed ([`Approvals::claim_plan`]): a 2026-07-28 client's
+    /// retry on another `serve` may have claimed it first, and goes on there
+    /// ([`PlanAnswer::Elsewhere`]). The claimer journals the decided request,
+    /// once.
     pub(crate) async fn ask_plan(self: &Arc<Self>, ask: PlanAsk<'_>) -> PlanAnswer {
         let pending = match self
             .engine
-            .request_plan(ask.run_id, ask.items, ask.summary, self.engine.now_ms())
+            .request_plan(
+                ask.run_id,
+                ask.items,
+                ask.summary,
+                ask.script,
+                self.engine.now_ms(),
+            )
             .await
         {
             Ok(pending) => pending,
@@ -458,9 +479,25 @@ impl Approver {
         lock(&self.waiting).insert(approval_id.clone(), woken.clone());
         let end = self.wait(&approval_id, &woken, None).await;
         lock(&self.waiting).remove(&approval_id);
+        let here = lock(&self.answered_here).remove(&approval_id);
         drop(pushed);
         match end {
+            // A 2026-07-28 client's retry carried the answer to another
+            // `serve`, which runs the script there once it claims the plan
+            // (ruling on #288): this wait leaves it to that retry, whose
+            // client gets the result.
+            WaitEnd::Decided(row) if row.channel.as_deref() == Some("mcp") && !here => {
+                PlanAnswer::Elsewhere { approval_id }
+            }
             WaitEnd::Decided(row) => {
+                match self.engine.claim_plan(&approval_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                    Err(error) => {
+                        tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
+                        return PlanAnswer::Unavailable;
+                    }
+                }
                 self.engine
                     .journal_decided(&row, self.engine.now_ms())
                     .await;

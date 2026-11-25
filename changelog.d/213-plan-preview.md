@@ -10,6 +10,9 @@
   and "depends on runtime value" where a rule reads such a value. Approving it approves each
   call site whose arguments are all literal and that is not in a loop, once; every other call
   is decided when it runs, and asks then if it must. A denied or expired plan makes no call.
+- A 2026-07-28 client's retry of a plan's `input_required` works on any `callgate serve` of the
+  same store: that `serve` analyzes the retried script again and runs it under the plan only if
+  it is the same script with the same plan, once.
 - A script the plan reader cannot parse, or that nests deeper than 200 levels, chains more than
   10,000 operators in one statement or has more than 10,000 tool calls, is a `script_error`
   before any call.

@@ -128,14 +128,14 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 
 ```
 created → analyzing → (awaiting_plan_approval) → running ⇄ (awaiting_call_approval) → done | failed | denied
-                                         │                         │
-                                         └──── suspended (stored) ─┘ → resumed on any replica
+                                                                    │
+                                                         suspended (stored) → resumed on any replica
 ```
 
 | State | Meaning |
 |---|---|
 | `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in a worker (#228). Skipped, with `run_started`'s `plan` saying so, when no approval channel is configured (ruling on #213) |
-| `awaiting_plan_approval` | One approval request for the whole plan. The run holds no worker yet, so it waits live until the answer or the request's expiry, and is not stored: a run is stored only once a worker runs it (APP-001) |
+| `awaiting_plan_approval` | One approval request for the whole plan. The run holds no worker yet, so it waits live until the answer or the request's expiry, and is not stored: a run is stored only once a worker runs it (APP-001). A 2026-07-28 client's retry of the plan's `input_required` works on any `serve` of the store, which analyzes the script again (interface.md, "The MCP channel") |
 | `running` | A worker is executing the script |
 | `awaiting_call_approval` | A runtime call needs a decision |
 | `suspended` | The run is stored and holds no worker |
