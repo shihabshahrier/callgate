@@ -560,7 +560,14 @@ impl Scripts {
             },
             None => Vec::new(),
         };
-        calls.taint(run_id, recorded.taint(&why));
+        // What the other calls of its batch added after it asked comes
+        // once its batch is decided again (EXE-006 with APP-006).
+        let later = recorded.added_after_decision(stored.sequence);
+        let (later, asked): (Vec<Taint>, Vec<Taint>) = recorded
+            .taint(&why)
+            .into_iter()
+            .partition(|taint| later.contains(&taint.label));
+        calls.taint(run_id, asked);
         let snapshot = stored.snapshot;
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
@@ -582,6 +589,7 @@ impl Scripts {
                 pending: stored.sequence,
                 approval_id: stored.approval_id,
                 reached: std::sync::atomic::AtomicBool::new(false),
+                later: Mutex::new(later),
             }),
             stop: Mutex::new(None),
             results: Results::new(self.limits.run_results_mb),
@@ -846,6 +854,11 @@ struct Replay {
     /// Whether the replay made a call or read at `pending` or later: one
     /// that ends without has diverged (E2 of the re-review of #280).
     reached: std::sync::atomic::AtomicBool,
+    /// The taint the other calls of `pending`'s batch added after it was
+    /// decided (EXE-006): added once that batch is decided again, so the
+    /// pending call is decided as it first was, and every later call with
+    /// the run's whole taint ([`Recorded::added_after_decision`]).
+    later: Mutex<Vec<Taint>>,
 }
 
 impl Replay {
@@ -1276,6 +1289,10 @@ impl ToolHost for Host<'_> {
         let Some(first) = calls.first().map(|call| call.seq) else {
             return;
         };
+        let pending_here = self
+            .replay
+            .as_ref()
+            .is_some_and(|replay| calls.iter().any(|call| call.seq == replay.pending));
         {
             // Until it is answered; a call dropped mid-way stays in the map.
             let mut in_flight = self
@@ -1333,6 +1350,18 @@ impl ToolHost for Host<'_> {
                 Prepared::Ended(outcome) => self.settled_outcome(call.seq, outcome, &done).await,
                 Prepared::Begun(started) => begun.push((call, started)),
             }
+        }
+        // A replay's pending call is decided again with the taint the run
+        // had when it asked; what the other calls of its batch added while
+        // it waited comes now, before any later call is decided.
+        if pending_here && let Some(replay) = &self.replay {
+            let later = std::mem::take(
+                &mut *replay
+                    .later
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            );
+            self.calls.taint(self.run_id, later);
         }
         let (asking, allowed): (Vec<_>, Vec<_>) = begun
             .into_iter()

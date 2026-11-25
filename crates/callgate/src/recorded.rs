@@ -36,7 +36,10 @@
 //! journal holds what each result and read added (`labels_added`), so
 //! [`Recorded::taint`] gives the run's taint back, from the chain that
 //! [`Recorded::read`] verified, and the replay starts with it: the pending
-//! call and every later one are decided with the taint the run had.
+//! call and every later one are decided with the taint the run had. A
+//! pending call of a batch (EXE-006) was decided before the batch's
+//! results came back (ruling 1 on #229), so what they added is held back
+//! until its batch is decided again ([`Recorded::added_after_decision`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,8 +90,11 @@ pub(crate) struct Recorded {
     sent: BTreeSet<u64>,
     /// What the run's results and reads added to its taint, in the order
     /// they added it: each label once, a result's with its call's tool, a
-    /// read's with its source run (GAT-004).
-    taint: Vec<Taint>,
+    /// read's with its source run (GAT-004). Each with the position in the
+    /// journal of the entry that added it.
+    taint: Vec<(usize, Taint)>,
+    /// Per sequence, the position in the journal of its first decision.
+    decided_at: BTreeMap<u64, usize>,
 }
 
 /// The function a script reads its kept outputs with.
@@ -137,17 +143,21 @@ impl Recorded {
         let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
         let mut sent = BTreeSet::new();
-        let mut taint: Vec<Taint> = Vec::new();
-        let mut add = |label: &str, tool: &str, run_id: Option<&str>| {
-            if !taint.iter().any(|had| had.label == label) {
-                taint.push(Taint {
-                    label: label.to_owned(),
-                    tool: tool.to_owned(),
-                    run_id: run_id.map(str::to_owned),
-                });
+        let mut decided_at = BTreeMap::new();
+        let mut taint: Vec<(usize, Taint)> = Vec::new();
+        let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
+            if !taint.iter().any(|(_, had)| had.label == label) {
+                taint.push((
+                    at,
+                    Taint {
+                        label: label.to_owned(),
+                        tool: tool.to_owned(),
+                        run_id: run_id.map(str::to_owned),
+                    },
+                ));
             }
         };
-        for entry in entries {
+        for (at, entry) in entries.into_iter().enumerate() {
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -165,12 +175,15 @@ impl Recorded {
                 EntryKind::ReadOutput => {
                     let source = entry.data["source_run_id"].as_str().map(str::to_owned);
                     for label in &added {
-                        add(label, READ_OUTPUT, source.as_deref());
+                        add(at, label, READ_OUTPUT, source.as_deref());
                     }
                     reads.entry(seq).or_insert(entry);
                 }
-                EntryKind::Decision if entry.data["verdict"] == "allow" => {
-                    sent.insert(seq);
+                EntryKind::Decision => {
+                    decided_at.entry(seq).or_insert(at);
+                    if entry.data["verdict"] == "allow" {
+                        sent.insert(seq);
+                    }
                 }
                 EntryKind::Result => {
                     let tool = calls
@@ -179,7 +192,7 @@ impl Recorded {
                         .unwrap_or_default()
                         .to_owned();
                     for label in &added {
-                        add(label, &tool, None);
+                        add(at, label, &tool, None);
                     }
                 }
                 _ => {}
@@ -191,6 +204,7 @@ impl Recorded {
             reads,
             sent,
             taint,
+            decided_at,
         })
     }
 
@@ -202,12 +216,29 @@ impl Recorded {
     pub(crate) fn taint(&self, why: &[Taint]) -> Vec<Taint> {
         self.taint
             .iter()
-            .map(|taint| {
+            .map(|(_, taint)| {
                 why.iter()
                     .find(|named| named.label == taint.label)
                     .cloned()
                     .unwrap_or_else(|| taint.clone())
             })
+            .collect()
+    }
+
+    /// The labels of [`taint`](Self::taint) first added after call `seq`
+    /// was first decided: by the other calls of its batch (EXE-006), whose
+    /// results came back while it asked. The run decided it without them
+    /// (ruling 1 on #229), so a replay decides it again without them, and
+    /// adds them once its batch is decided; none is dropped. None for a
+    /// call the journal holds no decision of.
+    pub(crate) fn added_after_decision(&self, seq: u64) -> Vec<String> {
+        let Some(&decided) = self.decided_at.get(&seq) else {
+            return Vec::new();
+        };
+        self.taint
+            .iter()
+            .filter(|(at, _)| *at > decided)
+            .map(|(_, taint)| taint.label.clone())
             .collect()
     }
 
@@ -1053,5 +1084,62 @@ mod tests {
                 taint("finance", "repo.get_file", None),
             ]
         );
+    }
+
+    /// EXE-006 with APP-006: a gather's calls are decided before any of
+    /// their results comes back (ruling 1 on #229), so the labels its other
+    /// calls added after the asking call was decided are the ones a replay
+    /// holds back from it, in the journal's order; a label the run had
+    /// before is not among them, nor one added again.
+    #[tokio::test]
+    async fn exe_006_the_labels_a_gather_added_after_its_ask_was_decided() {
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(&journal, &gate, 1, "repo.get_issue", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})).labels_added(["untrusted"]),
+            )
+            .await;
+        // The gather: 2 and 4 allowed, 3 asked about, each decided in turn
+        // before any goes out.
+        sent(&journal, &gate, 2, "repo.get_file", &args, None).await;
+        journal
+            .call(CallRecord::new(RUN, 3, "repo.refund", args.clone()))
+            .await;
+        let asking = Gate::new(
+            Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy"),
+            journal.clone(),
+        )
+        .approvals(true);
+        let decided = asking
+            .check(
+                &Call::new("repo.refund", args.clone()).sequence(3),
+                &RunState::new(RUN).calls(2),
+            )
+            .await;
+        assert!(matches!(decided, Outcome::NeedsApproval(_)));
+        sent(&journal, &gate, 4, "repo.fetch", &args, None).await;
+        // Their results, back while 3 waits.
+        journal
+            .result(
+                ResultRecord::new(RUN, 4, CallStatus::Ok, json!({}))
+                    .labels_added(["finance", "untrusted"]),
+            )
+            .await;
+        journal
+            .result(ResultRecord::new(RUN, 2, CallStatus::Ok, json!({})).labels_added(["private"]))
+            .await;
+        let recorded = recorded(&journal).await;
+
+        assert_eq!(recorded.added_after_decision(3), ["finance", "private"]);
+        // 4 was decided after 3, and before any result of the gather.
+        assert_eq!(recorded.added_after_decision(4), ["finance", "private"]);
+        assert_eq!(
+            recorded.added_after_decision(1),
+            ["untrusted", "finance", "private"]
+        );
+        // A sequence with no decision holds nothing back.
+        assert!(recorded.added_after_decision(9).is_empty());
     }
 }
