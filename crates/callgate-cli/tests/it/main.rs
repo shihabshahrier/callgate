@@ -46,6 +46,7 @@ mod redteam;
 mod resume_key;
 mod run_taint;
 mod runs;
+mod runtime_ask;
 mod schema;
 mod secrets;
 mod serve;
