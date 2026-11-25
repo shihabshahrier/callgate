@@ -1246,6 +1246,11 @@ fn con_002_with_the_env_store_init_succeeds_once_the_variables_exist() {
             "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
             "aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=",
         ),
+        // It sends approval requests in code mode, so `serve` needs the
+        // approval, resume and result keys too (Q5 on #280).
+        ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEYS[0].1),
+        ("CALLGATE_SECRET_CALLGATE_RESUME_KEY", APPROVAL_KEYS[1].1),
+        ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", APPROVAL_KEYS[2].1),
     ];
 
     let result = machine.init_with_env(&env, &["--secrets", "env"]);
@@ -1351,8 +1356,12 @@ fn con_002_the_env_and_file_stores_list_the_journal_key() {
     assert!(!machine.callgate_toml().exists());
     assert!(!result.stderr.contains("CANARY"), "{}", result.stderr);
 
-    // With the key in the file, `init` writes the config.
+    // With the key in the file, and the approval, resume and result keys
+    // its config needs (Q5 on #280), `init` writes the config.
     text.push_str("\"callgate.journal-mac\" = \"aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=\"\n");
+    for (name, value) in APPROVAL_KEYS {
+        text.push_str(&format!("\"{name}\" = \"{value}\"\n"));
+    }
     std::fs::write(&file, &text).expect("write secrets");
     let result = machine.init(&["--secrets", "file"]);
     assert_eq!(result.code, Some(0), "{}", result.stderr);
@@ -1461,17 +1470,63 @@ fn con_002_a_journal_key_that_is_not_a_key_is_never_printed() {
     }
 }
 
-/// #179: a config without secrets needs no journal key, so the `env`
-/// store writes it at once.
+/// #179: a config without secrets needs no journal key. It sends
+/// approval requests in code mode, so `serve` needs the approval, resume
+/// and result keys (Q5 on #280): the `env` store lists those, and not the
+/// journal key, and writes the config once they are exported.
 #[test]
 fn con_002_without_secrets_the_env_store_needs_no_journal_key() {
     let machine = Machine::new().with_claude_code();
 
     let result = machine.init(&["--secrets", "env"]);
 
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    for (name, _) in APPROVAL_KEYS {
+        let variable = format!(
+            "export CALLGATE_SECRET_{}=",
+            name.to_uppercase().replace(['.', '-'], "_")
+        );
+        assert!(
+            result.stderr.contains(&variable),
+            "{variable}:\n{}",
+            result.stderr
+        );
+    }
+    assert!(
+        !result.stderr.contains("JOURNAL_MAC"),
+        "the journal key is asked for:\n{}",
+        result.stderr
+    );
+    assert!(!machine.callgate_toml().exists());
+
+    let env = [
+        ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEYS[0].1),
+        ("CALLGATE_SECRET_CALLGATE_RESUME_KEY", APPROVAL_KEYS[1].1),
+        ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", APPROVAL_KEYS[2].1),
+    ];
+    let result = machine.init_with_env(&env, &["--secrets", "env"]);
+
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     assert!(machine.callgate_toml().exists());
 }
+
+/// The approval, resume and result keys `serve` needs for the config
+/// `init` writes, which sends approval requests in code mode (Q5 on #280):
+/// each 32 bytes as base64, the first two one-line rings.
+const APPROVAL_KEYS: [(&str, &str); 3] = [
+    (
+        "callgate.approval-key",
+        "aW5pdC1hcHByb3ZhbC1rZXktcTUtb24tIzI4MC0zMmI=",
+    ),
+    (
+        "callgate.resume-key",
+        "aW5pdC1yZXN1bWUta2V5LXE1LW9uLSMyODAtMzJieXQ=",
+    ),
+    (
+        "callgate.result-key",
+        "aW5pdC1yZXN1bHQta2V5LXE1LW9uLSMyODAtMzJieXQ=",
+    ),
+];
 
 /// #179: "run `callgate init …` again" repeats the flags given, so
 /// following it writes the same config, quoted for a shell.
@@ -1521,8 +1576,9 @@ fn crd_001_the_file_stores_lines_filled_in_let_init_succeed() {
         .collect();
     assert_eq!(
         lines.len(),
-        3,
-        "two secrets and the journal key:\n{}",
+        6,
+        "two secrets, the journal key, and the approval, resume and result keys (Q5 on \
+         #280):\n{}",
         first.stderr
     );
     for line in &lines {
