@@ -756,3 +756,30 @@ async fn jrn_003_printed_text_cannot_forge_the_report() {
         "the printed block is gone: {blocks:#?}"
     );
 }
+
+/// CRD-003 (#290, #293) in JRN-003's report: a numeric credential is
+/// redacted wherever it appears, so its length does not show in the size
+/// of the call that returned it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_003_a_calls_size_does_not_tell_a_numeric_secrets_length() {
+    let setup = Setup::new("");
+    let mut sizes = Vec::new();
+    for token in ["4111111111111111", "41111111111111111111111111"] {
+        let (child, client) = setup.serve(&[("CALLGATE_SECRET_SVC_TOKEN", token)]).await;
+        let answer = run(&client, "svc.whoami()\nraise ValueError('stop')\n").await;
+        stop(child, client).await;
+        let listed = calls(&answer);
+        assert_eq!(listed.len(), 1, "{answer}");
+        assert_eq!(listed[0]["status"], "ok", "{answer}");
+        assert!(
+            !answer.to_string().contains(token),
+            "the credential reached the model: {answer}"
+        );
+        sizes.push(listed[0]["size"].clone());
+    }
+    assert!(sizes[0].is_u64(), "{sizes:?}");
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the size differs with the credential's length: {sizes:?}"
+    );
+}
