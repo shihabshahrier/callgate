@@ -1,0 +1,3 @@
+Web development involves HTML, CSS, and JavaScript.
+Frontend frameworks like React are popular.
+Backend development uses languages like Python and Node.js.
