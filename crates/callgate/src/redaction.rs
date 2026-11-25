@@ -312,6 +312,15 @@ impl callgate_mcp::LineRedactor for LoadedSecrets {
         self.redactor()
             .map_or(0, |redactor| redactor.partial_suffix(text))
     }
+
+    fn number_holds_secret(&self, number: f64) -> bool {
+        let (Some(redactor), Some(number)) =
+            (self.redactor(), serde_json::Number::from_f64(number))
+        else {
+            return false;
+        };
+        redactor.number_holds_secret(&number)
+    }
 }
 
 impl SecretValues for LoadedSecrets {
@@ -348,9 +357,15 @@ enum Shape {
     /// A JSON Schema: its keywords are the protocol's, the names and values
     /// in it the server's.
     Schema,
+    /// A text block's text: data, and when it is wholly one JSON object or
+    /// array (the normalizer's rule), that JSON redacted as JSON, so a
+    /// server that mirrors `structuredContent` in its text shows there what
+    /// `structuredContent` hides (R1 of the architect's review of #293).
+    /// Prose is matched as text.
+    JsonText,
 }
 
-use Shape::{Data, List, Named, Object, Schema, Word};
+use Shape::{Data, JsonText, List, Named, Object, Schema, Word};
 
 /// `CallToolResult` (MCP 2025-11-25, and the `resultType` of multi-round-trip
 /// requests).
@@ -369,7 +384,7 @@ const CONTENT_BLOCK: Shape = Object(&[
         "type",
         Word(&["text", "image", "audio", "resource", "resource_link"]),
     ),
-    ("text", Data),
+    ("text", JsonText),
     ("data", Data),
     ("mimeType", Data),
     ("resource", RESOURCE_CONTENTS),
@@ -546,6 +561,15 @@ fn walk(redactor: &Redactor, shape: &'static Shape, value: &Value) -> Value {
         (Word(_), Value::Array(items)) => {
             Value::Array(items.iter().map(|v| walk(redactor, shape, v)).collect())
         }
+        (JsonText, Value::String(text)) => match callgate_catalog::parse_structure(text) {
+            // Replaced only when redaction changed it, so JSON with no
+            // secret keeps its own formatting.
+            Some(json) => match redactor.redact_json(&json) {
+                redacted if redacted != json => Value::String(redacted.to_string()),
+                _ => redactor.redact_json(value),
+            },
+            None => redactor.redact_json(value),
+        },
         _ => redactor.redact_json(value),
     }
 }
