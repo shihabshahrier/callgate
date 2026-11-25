@@ -211,22 +211,59 @@ impl ProtectedPaths {
             .any(|name| skeleton.contains(name.as_str()))
     }
 
-    /// Rule 4: the folded reading holds a `/proc` or `/dev` link: as it is,
-    /// with repeated `/` and `/./` collapsed (as the kernel reads them), or,
-    /// when it is absolute, resolved lexically (`/dev/x/../fd`). A relative
-    /// `proc/...` counts when a working directory is `/`.
+    /// Rule 4: the folded reading holds a `/proc` or `/dev` link anywhere,
+    /// as it is or with repeated `/` and `/./` collapsed (as the kernel
+    /// reads them), or resolves to one as a path ([`Self::resolves_to_link`]).
+    /// Each is also read with `\` as `/`, as a WHATWG URL reader reads a
+    /// `file:` URL (`file:///proc\self\environ` is `/proc/self/environ`),
+    /// and as rule 5 reads directories.
     fn links(&self, folded: &str) -> bool {
-        let mut forms = vec![folded.to_owned(), collapsed(folded)];
-        if folded.starts_with('/') {
-            forms.push(lexical(folded));
+        let slashed = folded.contains('\\').then(|| folded.replace('\\', "/"));
+        std::iter::once(folded)
+            .chain(slashed.as_deref())
+            .any(|text| {
+                holds_link(text) || holds_link(&collapsed(text)) || self.resolves_to_link(text)
+            })
+    }
+
+    /// Rule 4: `text` whole, or a token of it as quote-stripping, JSON and
+    /// shell readers cut it, resolves lexically to a path that starts with
+    /// a `/proc` or `/dev` link: `..` resolved (`"/dev/shm/../fd/1"`), a
+    /// URL's path read as absolute, as a WHATWG reader reads it
+    /// (`file:proc/self/environ`, `file:///dev/x/../fd/3`), and a relative
+    /// path read from each working directory (`proc/self/environ` from `/`,
+    /// but not `dev/fd/3` from `/p`). Only text that holds `proc` or `dev`,
+    /// or is read from a working directory that does, can.
+    fn resolves_to_link(&self, text: &str) -> bool {
+        let mentions = |text: &str| text.contains("proc") || text.contains("dev");
+        if !mentions(text) && !self.work_dirs.iter().any(|dir| mentions(dir)) {
+            return false;
         }
-        forms
-            .iter()
-            .any(|form| LINKS.iter().any(|link| form.contains(link)))
-            || (self.work_dirs.contains("/")
-                && forms
-                    .iter()
-                    .any(|form| form.trim_start_matches("./").starts_with("proc/")))
+        // Cut as rule 5 cuts, but not at `:`, so a URL keeps its scheme.
+        let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let mut distinct = BTreeSet::new();
+        let tokens = text
+            .split(move |c: char| c.is_whitespace() || separator(c))
+            .chain(text.split(separator))
+            .filter(move |token| !token.is_empty() && distinct.insert(*token));
+        std::iter::once(text).chain(tokens).any(|form| {
+            let mut paths = Vec::new();
+            if let Some(rest) = without_scheme(form) {
+                paths.push(if rest.starts_with('/') {
+                    rest.to_owned()
+                } else {
+                    format!("/{rest}")
+                });
+            }
+            if form.starts_with('/') {
+                paths.push(form.to_owned());
+            } else {
+                paths.extend(self.work_dirs.iter().map(|dir| format!("{dir}/{form}")));
+            }
+            paths.iter().any(|path| {
+                starts_with_link(&lexical(path)) || starts_with_link(&lexical(&url_lexical(path)))
+            })
+        })
     }
 
     /// Rule 5 over the forms of `form` readers may see: controls removed,
@@ -419,6 +456,17 @@ fn without_controls(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() && *c != '\u{feff}')
         .collect()
+}
+
+/// Whether `text` holds a `/proc` or `/dev` link anywhere (rule 4).
+fn holds_link(text: &str) -> bool {
+    LINKS.iter().any(|link| text.contains(link))
+}
+
+/// Whether the absolute path `path` starts with a `/proc` or `/dev` link
+/// (rule 4).
+fn starts_with_link(path: &str) -> bool {
+    LINKS.iter().any(|link| path.starts_with(link))
 }
 
 /// `text` with each run of `/` one `/`, and each `/./` one `/`.
@@ -1156,6 +1204,62 @@ mod tests {
                 "file:///dev\\fd\\3",
             ],
             &["file:///p\\notes\\ok.txt", "notes\\proc.md"],
+        );
+    }
+
+    /// Rule 4: a URL's path is read as a WHATWG reader resolves it, with
+    /// or without `//` after the scheme, and with `..` resolved:
+    /// `fileURLToPath(new URL("file:proc/self/environ"))` is
+    /// `/proc/self/environ`, and `file:///dev/x/../fd/3` is `/dev/fd/3`
+    /// (both checked with Node).
+    #[test]
+    fn gat_002_rule_4_a_url_path_is_read_as_a_url_reader_resolves_it() {
+        judged(
+            &paths(),
+            &[
+                "file:proc/self/environ",
+                "FILE:proc/1/environ",
+                "file:dev/fd/3",
+                "file:proc\\self\\environ",
+                "file:\\\\localhost\\proc\\1",
+                "file:///dev/x/../fd/3",
+                "file://localhost/dev/x/%2e%2e/tcp/127.0.0.1/80",
+                "file:///dev\\x\\..\\stdin",
+            ],
+            &[
+                "file:notes/proc.md",
+                "file:///p/notes/x/../ok.txt",
+                "https://example.com/procedures/dev",
+            ],
+        );
+    }
+
+    /// Rule 4: a path inside quotes, JSON or a shell string is resolved as
+    /// a reader that cuts it out would resolve it. `/dev/shm` exists, so
+    /// `"/dev/shm/../fd/1"` opens `/dev/fd/1` (cases from the differential's
+    /// `/dev` links, which JSON and quote-stripping readers opened).
+    #[test]
+    fn gat_002_rule_4_a_quoted_or_embedded_path_is_resolved() {
+        judged(
+            &paths(),
+            &[
+                "\"/dev/shm/../fd/1\"",
+                "'/dev/x/../fd",
+                "[\"/dev/8/../fd\"]",
+                "[\"/dev/x\\u002f../fd\"]",
+                "{\"path\": \"/dev/x/../stdin\"}",
+                "cat /dev/shm/../fd/0",
+                "\"file:proc/self/environ\"",
+                "[\"file:///dev/x/../fd/3\"]",
+                "x ../../dev/shm/../stdin",
+                "'file:///proc\\self\\environ'",
+            ],
+            &[
+                "dev/fd/3",
+                "\"notes/dev/x/../fd\"",
+                "[\"devices/x/../fd\"]",
+                "procedure ../notes",
+            ],
         );
     }
 

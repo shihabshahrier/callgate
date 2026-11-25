@@ -11,6 +11,7 @@
   name once only its letters and digits are kept, lower-cased: so
   `callgate.toml` is found in any spelling, directory, URL or JSON. Any
   `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` is refused too,
+  also with `..` resolved and `\` read as `/` as URL readers read them,
   and, best effort, any path into a protected directory. False positives
   are accepted: text that mentions a protected file's name is refused. No
   rule, preset or approval lifts it. A journal or secrets file kept in the
