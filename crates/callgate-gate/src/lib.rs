@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Preview, Unknowns, Verdict};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -625,6 +625,34 @@ impl Gate {
         }
     }
 
+    /// What the policy sees of `call` in `run`: the call's labels (the
+    /// pessimistic default when it has none), and the facts conditions read.
+    /// [`check`](Self::check) and [`preview`](Self::preview) decide with the
+    /// same facts.
+    fn facts(call: &Call, run: &RunState) -> (Vec<LabelUse>, CallFacts) {
+        let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
+        let (sources, sinks) = labels::split(&used);
+        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
+            .caller(call.caller)
+            .sources(sources)
+            .sinks(sinks)
+            .run_calls(run.calls)
+            .run_taint(run.taint.iter().cloned());
+        (used, facts)
+    }
+
+    /// A plan preview's decision on `call` (APP-001; note 2 on #288): the
+    /// policy's verdict on the same facts [`check`](Self::check) decides
+    /// with, in the policy's own evaluation, deciding only the rules whose
+    /// conditions read nothing in `unknowns`. Nothing is recorded, no budget
+    /// is counted and no permit is made: a preview allows no call. A deny
+    /// with [`Preview::depends`](callgate_policy::Preview::depends) false is
+    /// certain.
+    pub fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
+        let (_, facts) = Self::facts(call, run);
+        self.policy.preview(&facts, unknowns)
+    }
+
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
     /// budgets and no ledger refuses every call they apply to: they cannot
     /// be counted, and an uncounted budget must not let calls through.
@@ -636,14 +664,7 @@ impl Gate {
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
-        let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
-        let (sources, sinks) = labels::split(&used);
-        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
-            .caller(call.caller)
-            .sources(sources)
-            .sinks(sinks)
-            .run_calls(run.calls)
-            .run_taint(run.taint.iter().cloned());
+        let (used, facts) = Self::facts(call, run);
         let evaluation = self.policy.evaluate(&facts);
         let code = match (evaluation.verdict, evaluation.code) {
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),

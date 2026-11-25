@@ -18,8 +18,8 @@ mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
-pub use plan::Plan;
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted};
+pub use plan::Plan;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
     MAX_DEPTH, Note, python_functions, python_noted_stub, python_noted_tool_stub, python_stub,

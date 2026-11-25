@@ -233,9 +233,7 @@ fn prescan(source: &str) -> Result<(), PlanError> {
                 // (`f()()()`, `a[0][0]`), bracket nesting or not.
                 chain += 1;
             }
-            TokenKind::Lbrace
-            | TokenKind::FStringStart
-            | TokenKind::TStringStart => brackets += 1,
+            TokenKind::Lbrace | TokenKind::FStringStart | TokenKind::TStringStart => brackets += 1,
             TokenKind::Rpar
             | TokenKind::Rsqb
             | TokenKind::Rbrace
@@ -607,7 +605,11 @@ impl Walker<'_> {
         Ok(())
     }
 
-    fn parameters(&mut self, parameters: &ast::Parameters, context: Context) -> Result<(), PlanError> {
+    fn parameters(
+        &mut self,
+        parameters: &ast::Parameters,
+        context: Context,
+    ) -> Result<(), PlanError> {
         for parameter in parameters.iter_non_variadic_params() {
             self.option(parameter.default.as_deref(), context)?;
             self.option(parameter.parameter.annotation.as_deref(), context)?;
@@ -891,7 +893,11 @@ fn literal(expr: &Expr) -> Option<Value> {
         },
         Expr::BooleanLiteral(boolean) => Some(Value::Bool(boolean.value)),
         Expr::NoneLiteral(_) => Some(Value::Null),
-        Expr::List(list) => list.iter().map(literal).collect::<Option<Vec<_>>>().map(Value::Array),
+        Expr::List(list) => list
+            .iter()
+            .map(literal)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
         Expr::Tuple(tuple) => tuple
             .iter()
             .map(literal)
@@ -915,7 +921,11 @@ fn number_value(number: &Number, negative: bool) -> Option<Value> {
     match number {
         Number::Int(int) => {
             let value = int.as_i64()?;
-            let value = if negative { value.checked_neg()? } else { value };
+            let value = if negative {
+                value.checked_neg()?
+            } else {
+                value
+            };
             Some(Value::from(value))
         }
         Number::Float(float) => {
@@ -1079,9 +1089,8 @@ mod tests {
     /// Positional arguments and `**` make a site's arguments unknown.
     #[test]
     fn app_001_positional_and_spread_arguments_are_not_literal() {
-        let plan = plan(
-            "shop.refund('o-1', amount=5)\nshop.refund(**{'order': 'o-1'})\nshop.refund()\n",
-        );
+        let plan =
+            plan("shop.refund('o-1', amount=5)\nshop.refund(**{'order': 'o-1'})\nshop.refund()\n");
         assert!(!plan.sites[0].literal);
         assert_eq!(plan.sites[0].arguments_json()["#1"], "o-1");
         assert!(!plan.sites[1].literal);
@@ -1144,7 +1153,10 @@ mod tests {
         let enough: String = (0..MAX_SITES)
             .map(|i| format!("shop.get_order(order='o-{i}')\n"))
             .collect();
-        assert_eq!(extract(&enough, &tools).map(|p| p.sites.len()), Ok(MAX_SITES));
+        assert_eq!(
+            extract(&enough, &tools).map(|p| p.sites.len()),
+            Ok(MAX_SITES)
+        );
     }
 
     /// Hostile shapes that would overflow a walk's or a drop's stack

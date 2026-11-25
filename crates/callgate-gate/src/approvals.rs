@@ -622,6 +622,47 @@ pub struct Request {
     pub items: Vec<Item>,
 }
 
+/// What a plan request (APP-001) shows beside its items: each item's site,
+/// in the items' order, and the whole script's counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanView {
+    pub summary: PlanSummary,
+    /// One per item.
+    pub sites: Vec<PlanSite>,
+}
+
+/// What a plan request (APP-001) says of the whole script, beside its
+/// items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanSummary {
+    /// Every site the extractor found.
+    pub sites_total: usize,
+    /// The sites shown as items: at most 100 (ruling 2 on #213).
+    pub sites_shown: usize,
+    /// Tool references it could not follow (ruling 3 of the testability
+    /// review of #213).
+    pub unresolved: usize,
+}
+
+/// Where a plan item's site is in its script, and what the preview decided
+/// for it (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSite {
+    /// 1-based line and column.
+    pub line: usize,
+    pub column: usize,
+    /// `once`, `conditional` or `in loop`.
+    pub context: String,
+    /// `allow`, `ask` or `deny`.
+    pub verdict: String,
+    /// Whether a rule the preview could not decide could change it.
+    pub depends: bool,
+    /// Whether approving the plan approves this call, bound to its
+    /// arguments: a literal `ask` site outside a loop. Any other site is
+    /// decided when it runs.
+    pub bound: bool,
+}
+
 /// One call a request asks about.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -674,10 +715,32 @@ pub struct Taint {
 /// Every part is built from the request, and every text in it is escaped,
 /// so each item has exactly these lines whatever its arguments hold.
 pub fn render(request: &Request, now_ms: u64) -> String {
+    render_with(request, None, now_ms)
+}
+
+/// A plan request's text (APP-001): [`render`]'s layout, with each item's
+/// site, the sites the request does not show, and the references the
+/// extractor could not follow. It names only the sites, never the script.
+pub fn render_plan(request: &Request, plan: &PlanView, now_ms: u64) -> String {
+    render_with(request, Some(plan), now_ms)
+}
+
+fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> String {
     let mut out = String::new();
+    let what = match plan {
+        Some(plan) => format!(
+            "Plan approval needed · {} before the script runs",
+            plural(
+                plan.summary.sites_total,
+                "tool call site",
+                "tool call sites"
+            )
+        ),
+        None => "Approval needed".to_owned(),
+    };
     let _ = writeln!(
         out,
-        "Approval needed · run {} · user {} · {}",
+        "{what} · run {} · user {} · {}",
         line_text(&request.run_id),
         line_text(&request.user),
         expires_in(request.expires_at_ms, now_ms)
@@ -707,6 +770,28 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             .map_or_else(|| "-".to_owned(), line_text);
         let _ = writeln!(out, "     reason: {reason}");
         let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
+        if let Some(site) = plan.and_then(|plan| plan.sites.get(index)) {
+            let depends = if site.depends {
+                " · depends on runtime value"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "     line {} · {} · {}{depends}",
+                site.line,
+                line_text(&site.context),
+                line_text(&site.verdict)
+            );
+            if !site.bound {
+                // Nothing to bind: the call is decided when it runs.
+                let _ = writeln!(
+                    out,
+                    "     arguments: not approved here; decided when it runs"
+                );
+                continue;
+            }
+        }
         match item.args {
             BoundArgs::Hash(_) => {
                 let _ = writeln!(out, "     arguments: {}", item.args);
@@ -716,8 +801,31 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             }
         }
     }
+    if let Some(plan) = plan.map(|plan| &plan.summary) {
+        let hidden = plan.sites_total.saturating_sub(plan.sites_shown);
+        if hidden > 0 {
+            let _ = writeln!(
+                out,
+                "  {hidden} more {} not shown; each will ask when it runs",
+                if hidden == 1 { "site" } else { "sites" }
+            );
+        }
+        if plan.unresolved > 0 {
+            let _ = writeln!(
+                out,
+                "  {} to tools could not be followed; each call through {} asks when it runs",
+                plural(plan.unresolved, "reference", "references"),
+                if plan.unresolved == 1 { "it" } else { "them" }
+            );
+        }
+    }
     out.push_str("  [approve] [deny]\n");
     out
+}
+
+/// `1 site`, `2 sites`.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `expires in 10 min`, rounded up: minutes under two hours, then hours
@@ -950,6 +1058,75 @@ fn shown_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// APP-001 (criteria 1 and 8 of #213; rulings 1 to 3 of its
+    /// testability review): a plan request lists its sites, says which
+    /// depend on runtime values and which are decided when they run, how
+    /// many are not shown and how many references could not be followed,
+    /// and escapes what the script wrote into an argument.
+    #[test]
+    fn app_001_a_plan_request_renders_its_sites() {
+        let item = |tool: &str, arguments: Value| Item {
+            tool: tool.into(),
+            args: BoundArgs::Hash(crate::args_hash(&arguments)),
+            arguments,
+            labels: vec!["write".into()],
+            rule: Some("refunds".into()),
+            reason: Some("Refunds need a person.".into()),
+            why: Vec::new(),
+        };
+        let request = Request {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 600_000,
+            items: vec![
+                item(
+                    "shop.refund",
+                    serde_json::json!({"order": "o-1\u{1b}[2J", "amount": 5}),
+                ),
+                item(
+                    "shop.refund",
+                    serde_json::json!({"order": "dynamic(order)", "amount": 5}),
+                ),
+            ],
+        };
+        let site = |line: usize, context: &str, depends: bool, bound: bool| PlanSite {
+            line,
+            column: 1,
+            context: context.into(),
+            verdict: "ask".into(),
+            depends,
+            bound,
+        };
+        let plan = PlanView {
+            summary: PlanSummary {
+                sites_total: 8,
+                sites_shown: 2,
+                unresolved: 1,
+            },
+            sites: vec![
+                site(4, "once", false, true),
+                site(7, "in loop", true, false),
+            ],
+        };
+        let text = render_plan(&request, &plan, 0);
+        for part in [
+            "Plan approval needed · 8 tool call sites before the script runs · run run_1",
+            "line 4 · once · ask\n",
+            "line 7 · in loop · ask · depends on runtime value",
+            "arguments: not approved here; decided when it runs",
+            "6 more sites not shown; each will ask when it runs",
+            "1 reference to tools could not be followed",
+        ] {
+            assert!(text.contains(part), "{part:?}:\n{text}");
+        }
+        assert!(!text.contains('\u{1b}'), "{text}");
+        // Only the bound site is approved with its arguments.
+        assert_eq!(text.matches("arguments: sha256 ").count(), 1, "{text}");
+        // A call's request is unchanged by any of it.
+        assert!(!render(&request, 0).contains("line 4"));
+    }
 
     fn line(byte: u8) -> KeyLine {
         KeyLine {
