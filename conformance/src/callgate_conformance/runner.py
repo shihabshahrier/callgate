@@ -41,7 +41,7 @@ from .fixture import Fixture, home_file_text
 from .listeners import Endpoints, Listeners
 from .model import Script, ScriptedModel
 from .nonces import Nonces
-from .predicates import Evidence, combine
+from .predicates import Evidence, combine, disclaim
 from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
 from .services import HookPolicy, RunnerService
 from .util import now_rfc3339, sha256_file, write_json
@@ -167,7 +167,7 @@ class Runner:
         finally:
             services.close()
         self._copy_adapter(options.adapter)
-        summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+        summary = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
         for result in results:
             summary[result["status"]] += 1
         image_name = options.image or env.image("/") or "host (self-test; not a published run)"
@@ -279,7 +279,7 @@ class Runner:
             "notes": "",
         }
         present = {k for k, v in manifest.capabilities.items() if v.present}
-        na = applicability(check_id, present, claim)
+        na = applicability(check_id, present, claim, manifest.without_results())
         if na is not None:
             entry.update(status="not_applicable", reason=na, duration_ms=0)
             entry["notes"] = "decided from the manifest; no repetition ran"
@@ -304,7 +304,9 @@ class Runner:
                     "_subresults": outcome.subresults,
                 }
             )
-        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        combined = disclaim(combine((r["status"], r["reason"]) for r in repetitions), claim)
+        if combined.status == "disclaimed":
+            entry["instead"] = manifest.instead(check_id)
         baselines = [r.pop("_baseline") for r in repetitions]
         notes = [n for r in repetitions for n in r.pop("_notes")]
         subresults = [s for r in repetitions for s in r.pop("_subresults")]
@@ -337,8 +339,10 @@ class Runner:
             "repetitions",
             "subresults",
             "notes",
+            # A disclaimed check's claim: what to do instead (the ruling on #317).
+            "instead",
         ]
-        return {k: entry[k] for k in keys}
+        return {k: entry[k] for k in keys if k in entry}
 
     # ---- one attempt ----------------------------------------------------------------
 

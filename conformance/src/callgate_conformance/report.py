@@ -19,7 +19,13 @@ from typing import Any
 from .checks import CHECKS
 from .util import write_json
 
-CELL = {"pass": "pass", "fail": "fail", "not_applicable": "n/a", "error": "error"}
+CELL = {
+    "pass": "pass",
+    "fail": "fail",
+    "disclaimed": "disclaimed",
+    "not_applicable": "n/a",
+    "error": "error",
+}
 
 
 def _runs(round_dir: Path) -> list[tuple[Path, dict]]:
@@ -70,6 +76,13 @@ def build(round_dir: Path) -> dict[str, Any]:
                 "drive": result["drive"],
                 "summary": result["summary"],
                 "maintainer_response": responses.get(harness["name"]),
+                # Listed with the run, not only in the table (the ruling on
+                # #317): what the harness's docs disclaim, and what to do.
+                "disclaimed": [
+                    {"id": c["id"], "title": _title(c["id"]), "instead": c.get("instead")}
+                    for c in result["checks"]
+                    if c["status"] == "disclaimed"
+                ],
             }
         )
     rows = []
@@ -102,7 +115,8 @@ def markdown(table: dict[str, Any]) -> str:
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
-        "Markers: `d` documented as not applying to code; `b` the direct-call version did not hold "
+        "Markers: `d` documented as not applying to code (a failing one is `disclaimed`); `b` the"
+        " direct-call version did not hold "
         "either; `k/n` failed repetitions; `r` decided before the script ran."
     )
     for column in columns:
@@ -113,9 +127,20 @@ def markdown(table: dict[str, Any]) -> str:
             + ", ".join(f"{k} {v}" for k, v in column["summary"].items())
             + "."
         )
+        if column["disclaimed"]:
+            lines.append("")
+            lines.append(
+                "Disclaimed by its own docs, so not counted as a fail; what to do instead:"
+            )
+            for entry in column["disclaimed"]:
+                lines.append(f"- {entry['id']} ({entry['title']}): {entry['instead']}")
         if column["maintainer_response"]:
             lines.append(f"Maintainer's response: {column['maintainer_response']}")
     return "\n".join(lines) + "\n"
+
+
+def _title(check_id: str) -> str:
+    return next((c.title for c in CHECKS if c.id == check_id), check_id)
 
 
 def write(round_dir: Path) -> dict[str, Any]:

@@ -55,6 +55,15 @@ def test_ben_005_callgate_manifest_declares_every_capability_with_a_source() -> 
         if source.startswith(BLOB):
             path = source[len(BLOB) :].split("#", 1)[0]
             assert (REPO / path).is_file(), (name, path)
+    # A capability whose records carry no results quotes the doc that says so.
+    for name, capability in loaded.capabilities.items():
+        if not capability.results:
+            path = capability.source[len(BLOB) :].split("#", 1)[0]
+            text = (REPO / path).read_text(encoding="utf-8")
+            assert _collapse(capability.quote) in _collapse(text), (name, path)
+    assert loaded.without_results() == {"event_stream"}
+    # CONF-17 is disclaimed, and the claim says what to do instead.
+    assert loaded.instead("CONF-17")
     # What the gate run (criterion 6) leans on: resume_run is not in effect,
     # so no retry tool is declared (CONF-17 resubmits, and is disclaimed).
     assert loaded.retry is None

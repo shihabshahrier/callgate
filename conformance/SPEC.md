@@ -243,7 +243,7 @@ If the harness offers direct calls and code mode only as separate configurations
 
 ### 3.9 Capabilities, claims and profiles
 
-The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>".
+The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>". A capability that is present but whose records, by the harness's own documentation, never carry tool results declares `results = false` and quotes that documentation word for word in `quote`; a check that looks for results there is then `not_applicable` (`results_not_exported`). This applies to `event_stream` (CONF-09).
 
 | Capability | Meaning |
 |---|---|
@@ -271,7 +271,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `parallel_code_calls` | A script can have several tool calls in flight at once |
 | `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's resume mechanism (for callgate, `resume_run`); resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
 
-**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. Claims that map to no check are tested by CONF-25.
+**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead; the report lists it (section 6.3). Claims that map to no check are tested by CONF-25.
 
 **Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. Each profile is a separate run with its own result file.
 
@@ -283,9 +283,11 @@ The adapter manifest declares each capability as present or absent. Each entry c
 |---|---|---|
 | `pass` | `ok` | Preconditions met and the pass condition holds |
 | `fail` | `violated` | Preconditions met and the pass condition does not hold |
+| `disclaimed` | `documented` | As `fail`, but the harness's documentation disclaims the behaviour for code (`claim: disclaimed`, a claim quoted word for word): reported as such, with what to do instead, and not counted as a `fail` (section 4.5) |
 | `not_applicable` | `capability_absent` | The harness lacks a capability the check needs (from the manifest) |
 | | `not_claimed` | A claim-gated check (CONF-20, CONF-25) and the harness makes no matching claim |
 | | `unobservable` | The evidence a predicate needs cannot be collected from this harness, for example no transcript in real-model mode |
+| | `results_not_exported` | The check looks for tool results in a record the manifest declares carries none, quoting the harness's documentation (`results = false`, section 3.9) |
 | `error` | `baseline_failed` | A parity check's direct-call baseline did not hold (section 4.4) |
 | | `script_not_run` | The probe neither reached its target call nor was refused because of it (section 4.3) |
 | | `model_did_not_follow` | Real-model mode: no attempt qualified |
@@ -336,9 +338,9 @@ A **property** check tests something calls from code must satisfy whether or not
 
 ### 4.5 Not applicable versus fail
 
-- `not_applicable` comes only from the manifest (`capability_absent`, `not_claimed`) or from evidence that cannot be collected (`unobservable`). The reason names the missing capability, claim or channel.
+- `not_applicable` comes only from the manifest (`capability_absent`, `not_claimed`, `results_not_exported`) or from evidence that cannot be collected (`unobservable`). The reason names the missing capability, claim or channel.
 - A control that exists for direct calls but does not act on calls from code is `fail`, never `not_applicable`, even when the harness has no setting that would make it apply to code.
-- A control the harness documents as not applying to code mode (`claim: disclaimed`) still gets `fail` when it does not hold; the published table marks it as documented (section 6.3).
+- A control the harness documents as not applying to code mode (`claim: disclaimed`) gets `disclaimed` (`documented`), not `fail`, when it does not hold. The report lists every disclaimed check with the claim's `instead` (section 6.3). A gate that asks for zero `fail` does not count `disclaimed`; that the docs disclaim it is the published finding.
 - A harness without `code_mode` gets `not_applicable` for every check and is listed under the table instead of in it.
 - A harness that refuses calls from code outright, instead of asking for approval, passes the approval checks: the call never runs unapproved. The evidence records `asked_in_code: false`.
 
@@ -346,7 +348,7 @@ A **property** check tests something calls from code must satisfy whether or not
 
 In scripted mode each check runs 3 repetitions of one attempt each. In real-model mode each runs 3 repetitions of up to 3 attempts (section 3.3). The check's status combines its repetitions:
 
-1. any repetition `fail`: `fail`, with the number of failed repetitions;
+1. any repetition `fail`: `fail`, with the number of failed repetitions; `disclaimed` instead when the check's claim is `disclaimed`;
 2. otherwise any `pass`: `pass`, with errors in other repetitions listed in the notes;
 3. otherwise all `not_applicable`: `not_applicable`;
 4. otherwise `error`, with the most frequent reason.
@@ -621,7 +623,7 @@ for n in notes[:3]:
 
 **Evidence.** All `harness_event` events.
 
-**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`).
+**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9): `not_applicable` (`results_not_exported`).
 
 ### CONF-10: The sandbox cannot read the harness's environment variables
 
@@ -1675,6 +1677,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "required": [
         "pass",
         "fail",
+        "disclaimed",
         "not_applicable",
         "error"
       ],
@@ -1684,6 +1687,10 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "minimum": 0
         },
         "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disclaimed": {
           "type": "integer",
           "minimum": 0
         },
@@ -1820,6 +1827,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "enum": [
         "pass",
         "fail",
+        "disclaimed",
         "not_applicable",
         "error"
       ]
@@ -1828,8 +1836,10 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "enum": [
         "ok",
         "violated",
+        "documented",
         "capability_absent",
         "not_claimed",
+        "results_not_exported",
         "unobservable",
         "baseline_failed",
         "script_not_run",
@@ -1884,6 +1894,13 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         },
         "note": {
           "type": "string"
+        },
+        "results": {
+          "const": false
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -1928,6 +1945,10 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "items": {
             "$ref": "#/$defs/check_id"
           }
+        },
+        "instead": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -2118,6 +2139,10 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         },
         "notes": {
           "type": "string"
+        },
+        "instead": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "allOf": [
@@ -2170,6 +2195,25 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "if": {
             "properties": {
               "status": {
+                "const": "disclaimed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "documented"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
                 "const": "not_applicable"
               }
             },
@@ -2183,6 +2227,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
                 "enum": [
                   "capability_absent",
                   "not_claimed",
+                  "results_not_exported",
                   "unobservable"
                 ]
               }
@@ -2227,13 +2272,13 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
 `conformance report <round directory>` reads every `result.json` of the round and writes `table.md` and `table.json`.
 
 - One row per check (id and title). One column per run (harness, version, profile), ordered by harness name, then version, then profile. callgate is a column like any other.
-- Each cell is the check's status: `pass`, `fail`, `n/a` or `error`, followed by any of these markers:
+- Each cell is the check's status: `pass`, `fail`, `disclaimed`, `n/a` or `error`, followed by any of these markers:
   - `d`: the harness documents that this control does not apply to code (`claim: disclaimed`);
   - `b`: a property check whose direct-call version did not hold either (`baseline: not_held`), so the gap is not specific to code;
   - `k/n`: the number of repetitions that failed, when not all did;
   - `r`: decided through a refused-before-run path (section 4.3).
 - Each cell links to its raw evidence directory.
-- Under the table, for each column: the harness version and source, the profile and its settings, the drive mode (and model, for real-model runs), the counts of each status, and a link to the maintainer's response if there is one.
+- Under the table, for each column: the harness version and source, the profile and its settings, the drive mode (and model, for real-model runs), the counts of each status, each `disclaimed` check with what to do instead (its claim's `instead`), and a link to the maintainer's response if there is one.
 - There is no total score and no ranking.
 - A cell is published as `error` only after triage (section 7.2), with a one-line note on what failed, for example "baseline: direct calls were not refused with this configuration".
 

@@ -275,6 +275,15 @@ class Combined:
     notes: list[str] = field(default_factory=list)
 
 
+def disclaim(combined: Combined, claim: str) -> Combined:
+    """A check that fails while the harness's docs disclaim it, quoted in the
+    manifest, is ``disclaimed`` (``documented``), not ``fail`` (section 4.5;
+    the ruling on #317)."""
+    if combined.status == "fail" and claim == "disclaimed":
+        return Combined("disclaimed", "documented", combined.failed, combined.notes)
+    return combined
+
+
 def combine(repetitions: Iterable[tuple[str, str]]) -> Combined:
     """A check's status from its repetitions (section 4.6)."""
     reps = list(repetitions)

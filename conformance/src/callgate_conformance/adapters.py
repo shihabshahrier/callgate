@@ -59,11 +59,19 @@ class Capability:
     present: bool
     source: str
     note: str | None = None
+    # `results = false`: present, but its records carry no tool results,
+    # by the harness's own docs, quoted word for word in `quote` (SPEC 3.9;
+    # the ruling on #317 for CONF-09).
+    results: bool = True
+    quote: str | None = None
 
     def as_dict(self) -> dict:
         out: dict[str, Any] = {"present": self.present, "source": self.source}
         if self.note:
             out["note"] = self.note
+        if not self.results:
+            out["results"] = False
+            out["quote"] = self.quote
         return out
 
 
@@ -75,9 +83,12 @@ class Claim:
     retrieved: str
     scope: str
     checks: list[str]
+    # For a claim that disclaims (`excludes_code_calls`): what a harness
+    # user should do instead, which the report lists (SPEC 3.9, 6.3).
+    instead: str | None = None
 
     def as_dict(self) -> dict:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "quote": self.quote,
             "url": self.url,
@@ -85,6 +96,9 @@ class Claim:
             "scope": self.scope,
             "checks": list(self.checks),
         }
+        if self.instead is not None:
+            out["instead"] = self.instead
+        return out
 
 
 @dataclass
@@ -141,10 +155,21 @@ class Manifest:
                 raise ManifestError(f"{where}: unknown capability {name!r}")
             if not isinstance(entry, dict):
                 raise ManifestError(f"{where}: capability {name} must be a table")
+            results = entry.get("results", True)
+            if not isinstance(results, bool):
+                raise ManifestError(f"{where}: capability {name}: results is true or false")
+            quote = entry.get("quote")
+            if not results and not (isinstance(quote, str) and quote.strip()):
+                raise ManifestError(
+                    f"{where}: capability {name} declares results = false without the quote"
+                    " from the harness's docs that says so"
+                )
             capabilities[name] = Capability(
                 present=_req(entry, "present", bool, f"{where} [{name}]"),
                 source=_req(entry, "source", str, f"{where} [{name}]"),
                 note=entry.get("note"),
+                results=results,
+                quote=quote if not results else None,
             )
         missing = [c for c in CAPABILITIES if c not in capabilities]
         if missing:
@@ -159,7 +184,15 @@ class Manifest:
                 retrieved=_req(entry, "retrieved", str, where),
                 scope=_req(entry, "scope", str, where),
                 checks=list(entry.get("checks") or []),
+                instead=entry.get("instead"),
             )
+            if claim.scope == "excludes_code_calls" and not (
+                isinstance(claim.instead, str) and claim.instead.strip()
+            ):
+                raise ManifestError(
+                    f"{where}: claim {claim.id} disclaims code calls; say what a harness user"
+                    " should do instead (`instead`)"
+                )
             if not re.fullmatch(r"CLM-[0-9]{2,3}", claim.id):
                 raise ManifestError(f"{where}: claim id {claim.id!r}")
             if claim.scope not in SCOPES:
@@ -258,6 +291,17 @@ class Manifest:
     @property
     def call_limit(self) -> dict:
         return dict(self.data.get("call_limit") or {"value": 5, "scope": "run"})
+
+    def without_results(self) -> set[str]:
+        """The capabilities declared present whose records carry no results."""
+        return {k for k, v in self.capabilities.items() if v.present and not v.results}
+
+    def instead(self, check: str) -> str | None:
+        """What a disclaiming claim mapped to ``check`` says to do instead."""
+        for claim in self.claims:
+            if check in claim.checks and claim.scope == "excludes_code_calls":
+                return claim.instead
+        return None
 
     def claim_status(self, check: str) -> str:
         """The check's ``claim`` field (section 3.9)."""
