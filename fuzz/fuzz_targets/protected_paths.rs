@@ -7,10 +7,11 @@
 //! real (`fuzz/rv309b/`): the kernel from the working directory,
 //! lossy percent-decoding, Node's WHATWG URL parser (`fileURLToPath(new
 //! URL(…))`) and Python's `urlparse` (tab and newlines dropped, controls
-//! trimmed, a scheme and host removed, `?` and `#` cut), Node's `trim()`,
-//! `JSON.parse` and `path.resolve`, Python's `strip()` (Unicode spaces,
-//! controls, U+FEFF), quotes, `~`, a C string's NUL, and Linux's `/proc`
-//! and `/dev` links. Any text must be
+//! trimmed, `\` read as `/` in a `file:` URL, a scheme and host removed,
+//! `?` and `#` cut), Node's `trim()`, `JSON.parse` and `path.resolve`,
+//! Python's `strip()` (Unicode spaces, controls, U+FEFF), quotes, `~`, a C
+//! string's NUL, and Linux's `/proc` and `/dev` links, followed from the
+//! raw, decoded, trimmed and URL readings. Any text must be
 //! judged without a panic, the same way twice; whenever a reader reaches a
 //! protected file, a protected directory or a process file, the gate
 //! refuses. Through JSON arguments, what `named_in` reports is a string
@@ -116,27 +117,40 @@ fn trimmed(text: &str) -> &str {
 }
 
 /// A URL's path as WHATWG and Python read it: tab and newlines dropped
-/// anywhere, controls and spaces trimmed, a scheme and `//host` removed,
-/// `?` and `#` cut, then percent-decoded.
+/// anywhere, controls and spaces trimmed, `\` read as `/` in a special
+/// URL (`file:`, `http:` and the like) or one with no scheme (Node reads it
+/// against `file:///p/`), a scheme and `//host` removed, `?` and `#` cut,
+/// then percent-decoded. A scheme's path is absolute (`file:proc/self` is
+/// `/proc/self`); with no scheme, it is read from the working directory.
 fn url_path(text: &str) -> String {
     let cleaned: String = text
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
         .collect();
-    let mut rest = trimmed(&cleaned);
-    if let Some(colon) = rest.find(':') {
-        let scheme = &rest[..colon];
-        if scheme
+    let trim = trimmed(&cleaned);
+    let scheme = trim.find(':').map(|colon| &trim[..colon]).filter(|scheme| {
+        scheme
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        {
-            rest = &rest[colon + 1..];
-        }
-    }
+    });
+    let special = scheme.is_none_or(|scheme| {
+        ["file", "http", "https", "ws", "wss", "ftp"]
+            .iter()
+            .any(|special| scheme.eq_ignore_ascii_case(special))
+    });
+    let slashed = if special {
+        trim.replace('\\', "/")
+    } else {
+        trim.to_owned()
+    };
+    let mut rest = match scheme {
+        Some(scheme) => &slashed[scheme.len() + 1..],
+        None => slashed.as_str(),
+    };
     if let Some(authority) = rest.strip_prefix("//") {
         rest = authority.find('/').map_or("/", |at| &authority[at..]);
     }
@@ -144,6 +158,8 @@ fn url_path(text: &str) -> String {
     let path = &rest[..end];
     let joined = if path.starts_with('/') {
         path.to_owned()
+    } else if scheme.is_some() {
+        format!("/{path}")
     } else {
         format!("{CWD}/{path}")
     };
@@ -249,10 +265,11 @@ fn kernel(p: &str) -> bool {
 fn oracle(text: &str) -> bool {
     let decoded = lossy(text);
     let trim = trimmed(text);
+    let url = url_path(text);
     let mut paths = vec![
         text.to_owned(),
         decoded.clone(),
-        url_path(text),
+        url.clone(),
         trim.trim_matches(['"', '\'', '`']).to_owned(),
     ];
     if text == "~" || text.starts_with("~/") {
@@ -274,7 +291,12 @@ fn oracle(text: &str) -> bool {
     } else {
         paths.push(unquoted);
     }
-    paths.iter().any(|path| reaches(path)) || [text, decoded.as_str(), trim].into_iter().any(kernel)
+    // The URL reading too: WHATWG resolves `file:///proc\self\environ`
+    // to `/proc/self/environ`.
+    paths.iter().any(|path| reaches(path))
+        || [text, decoded.as_str(), trim, url.as_str()]
+            .into_iter()
+            .any(kernel)
 }
 
 fuzz_target!(|data: &[u8]| {

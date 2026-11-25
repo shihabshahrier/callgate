@@ -4,8 +4,11 @@
 // JSON.parse) read each string; a reading "names" a protected file when its
 // last component, lower-cased (also NFC/NFD), is a protected file's name, or
 // it equals (or lies under) a protected path. Protocol: JSON strings, one
-// per line; a `null` line ends a batch; then one JSON line per string: the
-// readers that name a protected path, as [[reader, path], ...].
+// per line; a `null` line ends a batch; then one JSON line per string:
+// [hits, paths]. `hits` are the readers that name a protected path, as
+// [[reader, path], ...]; `paths` are the other paths the readers opened,
+// each once with its first reader, for differential.py to follow through
+// Linux's `/proc` and `/dev` links (rule 4).
 'use strict';
 const path = require('path');
 const { fileURLToPath } = require('url');
@@ -123,6 +126,7 @@ const READERS = {
 
 function hits(s) {
   const found = [];
+  const opened = new Map();
   for (const [name, reader] of Object.entries(READERS)) {
     let paths;
     try {
@@ -135,9 +139,10 @@ function hits(s) {
         found.push([name, p]);
         break;
       }
+      if (typeof p === 'string' && !opened.has(p)) opened.set(p, name);
     }
   }
-  return found;
+  return [found, [...opened].map(([p, name]) => [name, p])];
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });

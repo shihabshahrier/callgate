@@ -8,12 +8,16 @@ Random strings mix protected names in many spellings, percent-encoding
 with queries and fragments, separators, `.`/`..`, NUL, Unicode compatibility
 forms, combining marks, case, quotes, whitespace, JSON wrapping (objects,
 arrays, strings, JSON in a string) and `/proc` and `/dev` prefixes, then
-random insertions and deletions. Each string is read by reference server
-readers: real Node (readers.js) and real Python (below), and a model of
-Linux's `/proc` links. When any reader opens a protected path (its last
-component a protected name, case-insensitive, or the path itself), the gate
-(`cargo xtask protected-diff-gate`, the command `--gate` names) must
-refuse the string. Every miss is a counterexample; a sample of each
+random insertions and deletions. A tenth of them name no protected file
+but a process file (`environ`, `mem`, `/dev/fd/3`) through a `/proc` or
+`/dev` link, as paths and as URLs (a backslash for `/`, `file:proc/...`,
+`..` before the link), which only rule 4 refuses. Each string is read by
+reference server readers: real Node (readers.js) and real Python (below),
+and a model of Linux's `/proc` links, which also follows every path the
+Node and Python readers open. When any reader opens a protected path (its
+last component a protected name, case-insensitive, or the path itself) or
+a process file, the gate (`cargo xtask protected-diff-gate`, the command
+`--gate` names) must refuse the string. Every miss is a counterexample; a sample of each
 reader's misses is minimized. `--corpus` replays the cases of a file of
 earlier misses instead of generating new ones, and `--strict` exits 1 on
 any miss.
@@ -205,16 +209,41 @@ def kernel(p):
     return "/" + "/".join(stack)
 
 
+def kernel_hit(name, p):
+    """`[name, what]` when the kernel, opening `p`, reaches a process file
+    or a protected path through `/proc` and `/dev` links; else None."""
+    if not isinstance(p, str):
+        return None
+    k = kernel(p)
+    if isinstance(k, tuple):
+        return [name, "FLAG " + k[1]]
+    if k is not None and oracle(k):
+        return [name, k]
+    return None
+
+
 def kernel_readers(s):
     out = []
     for name, p in (("kernel_raw", s), ("kernel_decoded", unquote(s)),
                     ("kernel_strip", s.strip())):
-        k = kernel(p)
-        if isinstance(k, tuple):
-            out.append([name, "FLAG " + k[1]])
-        elif k is not None and oracle(k):
-            out.append([name, k])
+        hit = kernel_hit(name, p)
+        if hit:
+            out.append(hit)
     return out
+
+
+def node_kernel_hits(opened):
+    """The paths Node's readers opened (readers.js), followed through
+    `/proc` and `/dev` links: `new URL` reads `\\` as `/` and resolves `..`,
+    so `file:///proc\\self\\environ` opens `/proc/self/environ`."""
+    found = []
+    for name, p in opened:
+        if any(h[0] == name + "+kernel" for h in found):
+            continue
+        hit = kernel_hit(name + "+kernel", p)
+        if hit:
+            found.append(hit)
+    return found
 
 
 PY_READERS = {
@@ -234,8 +263,9 @@ def py_hits(s):
         except Exception:
             continue
         for p in paths:
-            if oracle(p):
-                found.append([name, p])
+            hit = [name, p] if oracle(p) else kernel_hit(name + "+kernel", p)
+            if hit:
+                found.append(hit)
                 break
     try:
         found.extend(kernel_readers(s))
@@ -285,6 +315,26 @@ COMPAT = {
 }
 MARKS = ["́", "̈", "̸", "̇", "​", "‍", "­", "﻿",
          "͏", "⁠"]
+# Process files no protected name leads to, so only rule 4 refuses them:
+# each reached through a `/proc` or `/dev` link, as a path or a URL.
+LINK_PREFIXES = [
+    "/proc/self/", "/proc/4242/", "/proc/4200/", "/proc/thread-self/",
+    "/proc/self/task/4242/", "/proc/net/../", "/proc//self/", "/proc/./self/",
+    "/p/../proc/self/", "/dev/../proc/self/", "/proc/self/cwd/../../proc/self/",
+    "proc/self/", "../proc/self/", "\\proc\\self\\", "%2Fproc%2Fself%2F",
+    "file:///proc/self/", "file:/proc/self/", "file:proc/self/", "FILE:proc/self/",
+    "file://localhost/proc/self/", "file:///p/../proc/self/", "file:///proc/self/%2e/",
+    "file:///proc\\self\\", "file://localhost\\proc\\self\\",
+    "file:\\\\localhost\\proc\\self\\", "file:///dev/x/../../proc/self/",
+    "file:///dev/x/%2e%2e/../proc/self/", "file:..\\proc\\4242\\",
+]
+LINK_TARGETS = ["environ", "mem", "maps", "cmdline", "map_files", "fd", "fd/0", "fd/3"]
+DEV_LINKS = [
+    "/dev/fd/3", "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/./fd/0", "/dev//stdin",
+    "/dev/x/../fd/1", "file:///dev/fd/0", "file:dev/fd/1", "file:///dev\\fd\\3",
+    "file:///dev/x/../stdin", "file:///dev/x/%2e%2e/fd/1", "file://localhost\\dev\\stdout",
+    "\\dev\\fd\\3", "file:\\dev\\stderr",
+]
 INTERESTING = ["\t", "\n", "\r", "\0", " ", "\x1c", "\x01", "\x7f", " ", "﻿", "%",
                "/", "\\", ".", '"', "'", "#", "?", "=", ",", ";", "|", "&", ":", "[", "]",
                "{", "}", "~", "$", "*", "%2", "%25", "%2e", "%2f", "%00", "%ff", "\\u", " "]
@@ -411,15 +461,30 @@ def mutate(s, r):
     return s
 
 
-def gen(r):
-    if r.random() < 0.85:
-        name = r.choice(NAMES + ["callgate.toml"] * 3)
+def link_body(r):
+    """A process file through a `/proc` or `/dev` link, its `/` sometimes
+    spelled as another separator."""
+    if r.random() < 0.3:
+        body = r.choice(DEV_LINKS)
     else:
-        name = r.choice(DECOYS)
-    body = r.choice(PREFIXES)
-    for _ in range(r.choice([0, 0, 1, 1, 2, 3])):
-        body += r.choice(SEGS) + r.choice(SEPS)
-    body += spell(name, r) + r.choice(SUFFIXES)
+        body = r.choice(LINK_PREFIXES) + r.choice(LINK_TARGETS)
+    if r.random() < 0.3:
+        body = "".join(r.choice(SEPS) if c == "/" and r.random() < 0.3 else c for c in body)
+    return body + r.choice(SUFFIXES)
+
+
+def gen(r):
+    if r.random() < 0.1:
+        body = link_body(r)
+    else:
+        if r.random() < 0.85:
+            name = r.choice(NAMES + ["callgate.toml"] * 3)
+        else:
+            name = r.choice(DECOYS)
+        body = r.choice(PREFIXES)
+        for _ in range(r.choice([0, 0, 1, 1, 2, 3])):
+            body += r.choice(SEGS) + r.choice(SEPS)
+        body += spell(name, r) + r.choice(SUFFIXES)
     if r.random() < 0.25:
         i = r.randrange(len(body) + 1)
         body = body[:i] + r.choice(["\t", "\n", "\r", "\r\n"]) + body[i:]
@@ -456,7 +521,8 @@ def evaluate(gate, node, cases):
     n = node.run(lines)
     out = []
     for i, c in enumerate(cases):
-        hits = json.loads(n[i]) + py_hits(c)
+        named, opened = json.loads(n[i])
+        hits = named + node_kernel_hits(opened) + py_hits(c)
         out.append((g[i] == "1", hits))
     return out
 
