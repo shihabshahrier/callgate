@@ -45,6 +45,9 @@ enum Transport {
     Http,
 }
 
+/// A numeric credential (CRD-003): a card number `svc` is given.
+const CARD: &str = "4111111111111111";
+
 fn env() -> Vec<(&'static str, &'static str)> {
     vec![
         (
@@ -63,6 +66,8 @@ fn env() -> Vec<(&'static str, &'static str)> {
             "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
             "cmVzdW1lLWtleS1hcHAtMDA2LXRlc3RzLTMyLWJ5dGU=",
         ),
+        // `svc`'s card number, for the CRD-003 case's `[server.svc.env]`.
+        ("CALLGATE_SECRET_CARD", CARD),
     ]
 }
 
@@ -981,6 +986,129 @@ async fn dat_002_matrix_a_result_past_result_kb_is_cut_but_not_for_a_script(
     }
     assert_eq!(
         matrix.received("big"),
+        if mode == Mode::Code { 2 } else { 1 }
+    );
+}
+
+// --- APP-006: durable suspend and resume ----------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_matrix_a_suspended_run_resumes_and_makes_its_call_once(
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // Code mode only: passthrough has no scripts, so nothing to suspend.
+    // With `short_wait = "0s"` a script that asks suspends at once and
+    // answers `approval_pending`; once approved (the terminal channel),
+    // `resume_run` makes the refund, once.
+    let matrix = Matrix::new(
+        Mode::Code,
+        &[],
+        "[approvals]\nchannels = [\"terminal\"]\nshort_wait = \"0s\"\n\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let waiting = raw_call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.read())\nprint(svc.refund())\n"}),
+    )
+    .await;
+    let Answer::Result(waiting) = waiting else {
+        panic!("execute_code: {}", waiting.text())
+    };
+    assert_eq!(
+        waiting["structuredContent"]["code"], "approval_pending",
+        "{waiting}"
+    );
+    let details = &waiting["structuredContent"]["details"];
+    let approval = details["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_owned();
+    let run_id = details["run_id"].as_str().expect("run_id").to_owned();
+    let approved = matrix.callgate(&["approvals", "approve", &approval]);
+    assert_eq!(approved.code, Some(0), "{}", approved.stderr);
+    let resumed = raw_call(&client, "resume_run", json!({"run_id": run_id})).await;
+    let again = raw_call(&client, "resume_run", json!({"run_id": run_id})).await;
+    stop(child, client).await;
+    let Answer::Result(resumed) = resumed else {
+        panic!("resume_run: {}", resumed.text())
+    };
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert!(
+        resumed["structuredContent"]["output"]
+            .as_str()
+            .is_some_and(|out| out.contains("refunded")),
+        "{resumed}"
+    );
+    let _ = again;
+    assert_eq!(
+        matrix.received("refund"),
+        1,
+        "the refund was not made exactly once"
+    );
+}
+
+// --- CRD-003: numeric secrets in JSON values ------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_matrix_a_numeric_secret_in_a_json_result_is_redacted(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // `svc` is given the card number (`secret:card`), and `svc.read`
+    // answers with it as a JSON number. No answer the model reads holds the
+    // number: a direct call, and in code mode a script that prints it.
+    let mut scenario = svc("");
+    scenario.responses.insert(
+        "read".into(),
+        callgate_testkit::stdio::ResponseSpec::Json(json!({
+            "card": CARD.parse::<u64>().expect("a number"), "status": "ok"})),
+    );
+    let matrix = Matrix::with_svc(
+        mode,
+        &scenario,
+        &[],
+        "[server.svc.env]\nCARD = \"secret:card\"\n\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let read = direct(&client, mode, "svc.read").await;
+    let printed = match mode {
+        Mode::Code => Some(
+            match raw_call(
+                &client,
+                "execute_code",
+                json!({"code": "print(svc.read())\n"}),
+            )
+            .await
+            {
+                Answer::Result(value) => value.to_string(),
+                Answer::Rpc(message) => panic!("execute_code: {message}"),
+            },
+        ),
+        Mode::Passthrough => None, // no scripts in passthrough
+    };
+    stop(child, client).await;
+    assert_eq!(read.code(), None, "{}", read.text());
+    assert!(
+        !read.text().contains(CARD),
+        "a direct call showed the card: {}",
+        read.text()
+    );
+    if let Some(printed) = printed {
+        assert!(
+            !printed.contains(CARD),
+            "a script printed the card: {printed}"
+        );
+    }
+    assert_eq!(
+        matrix.received("read"),
         if mode == Mode::Code { 2 } else { 1 }
     );
 }
