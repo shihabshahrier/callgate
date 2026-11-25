@@ -321,8 +321,8 @@ struct Project {
 }
 
 impl Project {
-    /// `servers` in `mode`, every listing limit at its largest, a journal,
-    /// and a rule allowing every tool.
+    /// `servers` in `mode`, every listing limit and `result_kb` at its
+    /// largest, a journal, and a rule allowing every tool.
     fn new(mode: &str, servers: &str) -> Project {
         Project::pinning(mode, servers, &[])
     }
@@ -340,7 +340,7 @@ impl Project {
             &format!(
                 "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n\
                  [limits]\nlisting_mb = 256\nlisting_tools = 10000\ntool_description_kb = 1024\n\
-                 tool_schema_kb = 1024\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
+                 tool_schema_kb = 1024\nresult_kb = 16384\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
                  verdict = \"allow\"\n",
                 format!("sqlite:{}", dir.path().join("journal.db").display()),
             ),
