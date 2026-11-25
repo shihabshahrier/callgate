@@ -13,6 +13,10 @@
 //! - `message` is the server's text: redacted (CRD-003), control characters
 //!   escaped, and cut at [`MAX_MESSAGE_CHARS`] characters, an escape never
 //!   split.
+//! - `progress` and `total` are numbers the protocol types as numbers, so
+//!   they cannot be redacted to a marker: a notification where either holds
+//!   a secret is dropped, and a warning says so once per call (B4 of the
+//!   architect's review of #293).
 //! - Notifications that arrive before the call's answer reach the client
 //!   before it.
 //! - Each forwarded notification's `progress` is past the last one's, as the
@@ -252,6 +256,8 @@ pub(crate) struct Forward<'a> {
     last: Option<f64>,
     /// Notifications over the rate, or not past the last one, dropped.
     pub(crate) dropped: u64,
+    /// Whether a notification was dropped for a secret in its numbers.
+    secret_dropped: bool,
 }
 
 impl<'a> Forward<'a> {
@@ -262,12 +268,28 @@ impl<'a> Forward<'a> {
             sent: VecDeque::with_capacity(MAX_PER_SECOND),
             last: None,
             dropped: 0,
+            secret_dropped: false,
         }
     }
 
     /// Forwards `notification`, unless its `progress` is not past the last
     /// one forwarded, or [`MAX_PER_SECOND`] went in the last second.
     pub(crate) async fn pass(&mut self, notification: ProgressNotificationParam) {
+        let holds = |number: f64| {
+            self.redactor
+                .is_some_and(|redactor| redactor.number_holds_secret(number))
+        };
+        if holds(notification.progress) || notification.total.is_some_and(holds) {
+            self.dropped += 1;
+            if !self.secret_dropped {
+                self.secret_dropped = true;
+                tracing::warn!(
+                    "a server's progress notification held a secret value in its numbers, \
+                     so it was not forwarded"
+                );
+            }
+            return;
+        }
         if self.last.is_some_and(|last| notification.progress <= last) {
             self.dropped += 1;
             return;
@@ -347,6 +369,42 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(update);
         }
+    }
+
+    /// A redactor whose only secret is the number 4,111.
+    struct Numbers;
+
+    impl LineRedactor for Numbers {
+        fn redact(&self, line: &str) -> String {
+            line.to_owned()
+        }
+
+        fn number_holds_secret(&self, number: f64) -> bool {
+            number == 4_111.0
+        }
+    }
+
+    /// B4 of the architect's review of #293: a notification whose
+    /// `progress` or `total` holds a secret is dropped and counted; the
+    /// others still pass.
+    #[tokio::test]
+    async fn crd_003_a_progress_number_that_holds_a_secret_is_dropped() {
+        let sink = Recorded(Mutex::new(Vec::new()));
+        let mut forward = Forward::new(&sink, Some(&Numbers));
+        forward.pass(notice(1, 4_111.0)).await;
+        let mut total = notice(1, 2.0);
+        total.total = Some(4_111.0);
+        forward.pass(total).await;
+        forward.pass(notice(1, 3.0)).await;
+        let got: Vec<f64> = sink
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|update| update.progress)
+            .collect();
+        assert_eq!(got, vec![3.0]);
+        assert_eq!(forward.dropped, 2);
     }
 
     struct Masks(&'static str);

@@ -18,6 +18,7 @@ mod group;
 mod http;
 mod line;
 mod listing;
+mod probe;
 mod progress;
 mod server;
 mod server_lists;

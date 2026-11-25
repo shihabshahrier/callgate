@@ -27,6 +27,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
+use crate::probe::{Probe, patience};
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -500,12 +501,22 @@ async fn connect(
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
+            // #295: the server answers a `server/discover` of callgate's
+            // before rmcp's 10 s probe starts, so a server slow to start is
+            // not lost to it. The patience leaves a server that ignores the
+            // probe its fallback within the timeout, which bounds the whole
+            // start (#300).
+            let config_for_client = client_config();
+            let mut probe = Probe::new(transport);
+            probe
+                .warm(&config_for_client, patience(config.timeout))
+                .await;
             let transport = Watched {
-                inner: transport,
+                inner: probe,
                 routes,
                 epoch,
             };
-            client_config()
+            config_for_client
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
@@ -541,8 +552,11 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // A slow server's late answer to the `server/discover` probe
+            // is dropped once rmcp falls back to `initialize` (#295).
+            // A late answer to a given-up probe is dropped (#295).
             let transport = Watched {
-                inner: transport,
+                inner: Probe::new(transport),
                 routes,
                 epoch,
             };
@@ -662,7 +676,7 @@ impl Revision {
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets
 /// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
-fn lifecycle() -> ClientLifecycleMode {
+pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -671,7 +685,7 @@ fn lifecycle() -> ClientLifecycleMode {
 
 /// callgate as an MCP client: no client capabilities (no sampling, roots or
 /// elicitation are offered to downstream servers).
-fn client_config() -> ClientConfig {
+pub(crate) fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("callgate", env!("CARGO_PKG_VERSION")),
