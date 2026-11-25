@@ -2285,3 +2285,69 @@ async fn app_006_replayed_calls_count_toward_calls_per_run() {
         "the server got other calls"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_replayed_calls_are_charged_once_to_a_run_budget() {
+    // #311, criterion 4: a run budget of 2 pings. The script pings, asks
+    // for a refund, then tries two more pings: the second of those is
+    // refused. A run resumed after the refund's approval charges the ping
+    // it replays neither twice (which would refuse the first new ping) nor
+    // not at all (which would let the second through): same output, same
+    // calls, as the run approved live.
+    const PINGS: &str = "svc.ping()\n\
+                         svc.refund(order='o-1')\n\
+                         for i in range(2):\n\
+                         \x20   try:\n\
+                         \x20       svc.ping()\n\
+                         \x20       print('ping', i)\n\
+                         \x20   except PermissionError:\n\
+                         \x20       print('refused', i)\n";
+    let budgeted = |short_wait: &str| {
+        let setup = Setup::new(short_wait, false, "");
+        setup.write_config(
+            short_wait,
+            false,
+            "[[budget]]\nid = \"pings\"\nscope = \"run\"\ntools = [\"svc.ping\"]\nmax_calls = 2\n",
+            "ask",
+        );
+        setup
+    };
+    let live = budgeted("5m");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let run = tokio::spawn(async move { peer.call_tool(execute(PINGS)).await });
+    let mut approved = false;
+    while !run.is_finished() {
+        if !approved && let [one] = live.pending().as_slice() {
+            live.approve(one["id"].as_str().expect("id"));
+            approved = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uninterrupted =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    assert_eq!(
+        output(&uninterrupted),
+        "ping 0\nrefused 1\n",
+        "{uninterrupted}"
+    );
+
+    let resumed_setup = budgeted("0s");
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": PINGS})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = resumed_setup.one_pending().await;
+    stop(child, client).await;
+    resumed_setup.approve(&approval);
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    assert_eq!(output(&resumed), output(&uninterrupted), "{resumed}");
+    assert_eq!(
+        resumed_setup.calls(),
+        live.calls(),
+        "the server got other calls"
+    );
+}
