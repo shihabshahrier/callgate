@@ -1173,8 +1173,12 @@ impl Host<'_> {
     }
 
     /// A call served from its recorded outcome, in the answer's calls:
-    /// with the status its outcome had the first time.
+    /// with the status its outcome had the first time, and, for a call its
+    /// server answered, the size of what the script got (JRN-003): the
+    /// recorded outcome is that, so a resumed run's report lists the call
+    /// as the uninterrupted run's does.
     fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+        let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
         match outcome {
             ToolOutcome::Error(error) => {
                 let status = match error.code() {
@@ -1190,7 +1194,12 @@ impl Host<'_> {
                     | ErrorCode::ToolQuarantined => "rejected",
                     _ => "failed",
                 };
-                self.record(seq, tool, status, Some(error));
+                // The script got the error's text as its exception.
+                let size = (status == "tool_error").then(|| bytes(error.text().len()));
+                self.record_sized(seq, tool, status, Some(error), size);
+            }
+            ToolOutcome::Result(value) => {
+                self.record_sized(seq, tool, "ok", None, Some(bytes(json_len(value))));
             }
             _ => self.record(seq, tool, "ok", None),
         }
