@@ -477,7 +477,8 @@ async fn app_001_each_site_shows_its_literals_its_dynamic_values_and_its_context
     expect(21, "body", json!("if in for"), "in loop");
     expect(22, "body", json!("lambda"), "in loop");
     assert!(wrong.is_empty(), "{}\n{request}", wrong.join("\n"));
-    assert_eq!(request["sites_total"], json!(13), "{request}");
+    // Twelve call sites: line 3 is checked twice above, once per argument.
+    assert_eq!(request["sites_total"], json!(12), "{request}");
 }
 
 // --- criterion 3: every name the worker binds ---------------------------------------------
@@ -686,7 +687,7 @@ async fn app_001_a_plan_with_no_ask_and_no_deny_runs_with_no_request() {
         shown["approvals"].as_array().is_none_or(Vec::is_empty),
         "{shown}"
     );
-    let states: Vec<&str> = shown["states"]
+    let states: Vec<&str> = shown["run"]["states"]
         .as_array()
         .map(|s| s.iter().filter_map(|s| s["state"].as_str()).collect())
         .unwrap_or_default();
@@ -884,15 +885,21 @@ async fn app_001_the_run_moves_through_its_states_and_the_journal_holds_one_appr
     let _ = watch.start_kill();
     stop(child, client).await;
 
+    // cli.md, "runs show": `run.states` lists the `run_state` records, and
+    // `run.state` is the state now, the final one once the run ended
+    // (data.md: the final state stays in `run_finished`).
     let states = |run_id: &str| -> Vec<String> {
-        setup.shown(run_id)["states"]
+        let run = &setup.shown(run_id)["run"];
+        let mut states: Vec<String> = run["states"]
             .as_array()
             .map(|s| {
                 s.iter()
                     .filter_map(|s| s["state"].as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        states.extend(run["state"].as_str().map(str::to_owned));
+        states
     };
     assert_eq!(
         states(&run_id)[..3],
