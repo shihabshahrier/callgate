@@ -396,12 +396,9 @@ impl Approver {
         answers
     }
 
-    /// Sends request `pending` out through the channels that push it: the
-    /// callback, which gets it until it is answered or expires (or until
-    /// the guard drops), and the client, when it can answer (the MCP
-    /// channel): a 2025-era one is sent an elicitation, cancelled once its
-    /// guard drops; a 2026-07-28 one gets `input_required`, whose
-    /// `requestState` resumes the run when it is `resumable`.
+    /// Sends request `pending` out through the channels that push it, each
+    /// until its guard drops; a 2026-07-28 client's `requestState` resumes
+    /// the run when it is `resumable`.
     fn send_out(
         self: &Arc<Self>,
         pending: &Pending,
@@ -411,6 +408,7 @@ impl Approver {
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
         let row = &pending.row;
+        // The callback gets the request until it is answered or expires.
         let delivery = self.callback.as_ref().map(|callback| {
             AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
                 self.clone(),
@@ -420,6 +418,8 @@ impl Approver {
                 request_body(row),
             ))))
         });
+        // The client, when it can answer (the MCP channel): a 2025-era one
+        // is sent an elicitation; a 2026-07-28 one gets `input_required`.
         let mut elicitation = None;
         if let (Some(_), Some(client)) = (&self.mcp, client) {
             match client.ask() {
