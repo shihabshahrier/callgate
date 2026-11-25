@@ -1097,3 +1097,233 @@ fn gat_008_cli_md_documents_both_commands() {
         "cli.md still names `policy check`"
     );
 }
+
+// --- review of #276 (I2): the deciding rule, and an ask under `[approvals]` ------------------
+
+/// A policy whose deciding rule sorts after another matching rule: an
+/// allow (`a-mail`), an ask (`m-busy`) and a deny (`z-no-mail-after-finance`)
+/// can all match one call, and the strongest decides.
+const ORDERED: &str = r#"version = 1
+
+[label_kinds]
+sources = ["finance"]
+
+[[rule]]
+id      = "a-mail"
+tools   = ["mail.*"]
+verdict = "allow"
+
+[[rule]]
+id      = "m-busy"
+when    = 'run.calls > 3'
+verdict = "ask"
+reason  = "A busy run needs a person."
+
+[[rule]]
+id      = "z-no-mail-after-finance"
+tools   = ["mail.*"]
+when    = 'run.seen("finance")'
+verdict = "deny"
+reason  = "No mail after finance."
+"#;
+
+#[test]
+fn gat_008_explain_names_the_deciding_rule_not_the_first_matching_one() {
+    // `rule` is the rule that decided the call, which here sorts after
+    // `a-mail` in `rules`. Showing the first sorted match instead would
+    // name an allow rule for an ask or a deny.
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("callgate.toml"), ORDERED).expect("config");
+    for (name, call, verdict, rule, rules) in [
+        (
+            "ask",
+            json!({"tool": "mail.send", "arguments": {}, "labels": ["egress"], "run_calls": 5}),
+            "ask",
+            "m-busy",
+            json!(["a-mail", "m-busy"]),
+        ),
+        (
+            "deny",
+            json!({"tool": "mail.send", "arguments": {}, "labels": ["egress"], "run_calls": 5,
+                   "run_taint": ["finance"]}),
+            "deny",
+            "z-no-mail-after-finance",
+            json!(["a-mail", "m-busy", "z-no-mail-after-finance"]),
+        ),
+    ] {
+        std::fs::write(dir.path().join("call.json"), call.to_string()).expect("call");
+        let text = run(dir.path(), &["policy", "explain", "call.json"]);
+        assert_eq!(text.code, Some(0), "{name}: {}", text.stderr);
+        insta::assert_snapshot!(format!("gat_008_explain_deciding_rule_{name}"), text.stdout);
+        let json = run(dir.path(), &["policy", "explain", "call.json", "--json"]);
+        assert_eq!(json.code, Some(0), "{name}: {}", json.stderr);
+        let document = json_of(&json);
+        assert_eq!(document["verdict"], verdict, "{name}: {document}");
+        assert_eq!(document["rule"], rule, "{name}: {document}");
+        assert_eq!(document["rules"], rules, "{name}: {document}");
+    }
+
+    // The same as fixtures: `policy test` compares the deciding rule.
+    std::fs::write(
+        dir.path().join("fixtures.toml"),
+        r#"
+[[fixture]]
+name      = "mail in a busy run"
+tool      = "mail.send"
+arguments = {}
+labels    = ["egress"]
+run_calls = 5
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "m-busy"
+rules   = ["a-mail", "m-busy"]
+
+[[fixture]]
+name      = "mail after finance in a busy run"
+tool      = "mail.send"
+arguments = {}
+labels    = ["egress"]
+run_calls = 5
+run_taint = ["finance"]
+[fixture.expect]
+verdict = "deny"
+code    = "denied_by_rule"
+rule    = "z-no-mail-after-finance"
+rules   = ["a-mail", "m-busy", "z-no-mail-after-finance"]
+"#,
+    )
+    .expect("fixtures");
+    let passing = run(dir.path(), &["policy", "test", "fixtures.toml"]);
+    assert_eq!(
+        passing.code,
+        Some(0),
+        "{}\n{}",
+        passing.stdout,
+        passing.stderr
+    );
+    std::fs::write(
+        dir.path().join("wrong.toml"),
+        r#"
+[[fixture]]
+name      = "the first sorted match is not the deciding rule"
+tool      = "mail.send"
+arguments = {}
+labels    = ["egress"]
+run_calls = 5
+[fixture.expect]
+verdict = "ask"
+rule    = "a-mail"
+"#,
+    )
+    .expect("fixtures");
+    let wrong = run(dir.path(), &["policy", "test", "wrong.toml"]);
+    assert_eq!(wrong.code, Some(1), "{}\n{}", wrong.stdout, wrong.stderr);
+    assert!(
+        wrong.stderr.contains("rule m-busy"),
+        "the decided rule is shown: {}",
+        wrong.stderr
+    );
+}
+
+/// [`BUDGETED`]'s rules without budgets, with approvals in use.
+const ASKING: &str = r#"version = 1
+
+[approvals]
+channels = ["terminal"]
+
+[[rule]]
+id      = "reads"
+tools   = ["svc.read"]
+verdict = "allow"
+
+[[rule]]
+id      = "sends"
+tools   = ["svc.send"]
+verdict = "ask"
+reason  = "Sends need a person."
+"#;
+
+#[test]
+fn gat_008_an_ask_under_approvals_waits_for_a_person() {
+    // With `[approvals] channels`, `serve`'s gate holds an ask for a person
+    // and gives it no code; only without approvals is it refused at once
+    // as `approval_unavailable`. `policy test` and `explain` decide as that
+    // gate does.
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("callgate.toml"), ASKING).expect("config");
+    std::fs::write(
+        dir.path().join("fixtures.toml"),
+        r#"
+[[fixture]]
+name      = "a send waits for a person"
+tool      = "svc.send"
+arguments = {}
+labels    = ["egress"]
+[fixture.expect]
+verdict = "ask"
+rule    = "sends"
+rules   = ["sends"]
+
+[[fixture]]
+name      = "an approved send"
+tool      = "svc.send"
+arguments = {}
+labels    = ["egress"]
+approved  = true
+[fixture.expect]
+verdict = "allow"
+rules   = ["sends"]
+"#,
+    )
+    .expect("fixtures");
+    let passing = run(dir.path(), &["policy", "test", "fixtures.toml"]);
+    assert_eq!(
+        passing.code,
+        Some(0),
+        "{}\n{}",
+        passing.stdout,
+        passing.stderr
+    );
+
+    std::fs::write(
+        dir.path().join("wrong.toml"),
+        r#"
+[[fixture]]
+name      = "no approval_unavailable under approvals"
+tool      = "svc.send"
+arguments = {}
+labels    = ["egress"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+"#,
+    )
+    .expect("fixtures");
+    let wrong = run(dir.path(), &["policy", "test", "wrong.toml"]);
+    assert_eq!(wrong.code, Some(1), "{}\n{}", wrong.stdout, wrong.stderr);
+    assert!(
+        wrong.stderr.contains("decided:  ask, code none"),
+        "{}",
+        wrong.stderr
+    );
+
+    std::fs::write(
+        dir.path().join("call.json"),
+        json!({"tool": "svc.send", "arguments": {}, "labels": ["egress"]}).to_string(),
+    )
+    .expect("call");
+    let json = run(dir.path(), &["policy", "explain", "call.json", "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let document = json_of(&json);
+    assert_eq!(document["verdict"], "ask", "{document}");
+    assert_eq!(document["code"], Value::Null, "{document}");
+    assert_eq!(document["rule"], "sends", "{document}");
+    let text = run(dir.path(), &["policy", "explain", "call.json"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(
+        !text.stdout.contains("approval_unavailable"),
+        "{}",
+        text.stdout
+    );
+}

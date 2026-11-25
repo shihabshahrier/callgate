@@ -1719,4 +1719,285 @@ per   = "20/h"
         assert_eq!(both.code.as_deref(), Some("budget_exceeded"));
         assert_eq!(both.approved, Some(Approved::NotUsed(Verdict::Deny)));
     }
+
+    /// Review of #276 (I4): an approved fixture's allow is the record
+    /// `Gate::answer` writes for a verified approval, which names it
+    /// (`approval_id`), not a copy of the ask's record made to look allowed.
+    #[tokio::test]
+    async fn gat_008_an_approved_allow_is_the_gates_answer_to_the_approval() {
+        let decider = decider();
+        let approved = decider
+            .decide(
+                &call(r#"{"tool": "svc.send", "arguments": {"to": "a"}, "labels": ["egress"], "approved": true}"#),
+                "c.json",
+            )
+            .await
+            .expect("decided");
+        assert_eq!(approved.verdict, Verdict::Allow);
+        let shown = approved.json();
+        assert_eq!(shown["approval_id"], "apr_fixture", "{shown}");
+
+        // Nothing else names an approval.
+        for other in [
+            r#"{"tool": "svc.send", "arguments": {"to": "a"}, "labels": ["egress"]}"#,
+            r#"{"tool": "svc.get", "arguments": {}, "labels": [], "approved": true}"#,
+        ] {
+            let decided = decider
+                .decide(&call(other), "c.json")
+                .await
+                .expect("decided");
+            let shown = decided.json();
+            assert!(
+                shown.get("approval_id").is_none_or(Value::is_null),
+                "{other}: {shown}"
+            );
+        }
+    }
+
+    /// Every budget has counted nothing, as for a fresh run.
+    struct Fresh;
+
+    #[async_trait]
+    impl BudgetLedger for Fresh {
+        async fn charge(
+            &self,
+            charges: &[Charge],
+            _take: bool,
+        ) -> Result<Vec<BudgetUse>, LedgerError> {
+            Ok(charges
+                .iter()
+                .map(|charge| BudgetUse {
+                    id: charge.id.clone(),
+                    limit: charge.limit,
+                    count: 0,
+                    resets_at_ms: None,
+                    resets_at: None,
+                })
+                .collect())
+        }
+    }
+
+    /// The verdict, code, deciding rule and matching rules of a decision.
+    type Seen = (String, Option<String>, Option<String>, Vec<String>);
+
+    /// Criterion 4, folding in the architect's agreement probe from the
+    /// review of #276: on 400 generated calls per config, the decider and
+    /// a gate built as `serve` builds it (the compiled policy with presets,
+    /// `ToolLabels` resolving annotations and `[[label]]` entries with
+    /// `when`, run taint, the caller, `run.calls`, a fresh budget ledger,
+    /// approvals as configured) agree on the verdict, the code, the
+    /// deciding rule and every matching rule. Once without approvals and
+    /// once with `[approvals] channels`, where an ask waits with no code.
+    #[tokio::test]
+    async fn gat_008_the_decider_agrees_with_the_gate_as_serve_builds_it() {
+        const CONFIG: &str = r#"version = 1
+
+[policy]
+presets = ["no-trifecta", "ask-on-write"]
+
+[label_kinds]
+sources = ["finance"]
+
+[[label]]
+tools = ["fin.*"]
+add   = ["finance"]
+
+[[label]]
+tools = ["gh.get_file"]
+when  = 'args.repo == "internal"'
+add   = ["private"]
+
+[[rule]]
+id      = "base"
+tools   = ["gh.*", "fin.*", "mail.*"]
+verdict = "allow"
+
+[[rule]]
+id      = "no-mail-after-finance"
+tools   = ["mail.*"]
+when    = 'run.seen("finance")'
+verdict = "deny"
+reason  = "No mail after finance."
+
+[[rule]]
+id      = "busy"
+when    = 'run.calls > 3'
+verdict = "ask"
+
+[[budget]]
+id        = "mails"
+scope     = "run"
+tools     = ["mail.*"]
+max_calls = 3
+"#;
+        let configs = [
+            CONFIG.to_owned(),
+            CONFIG.replacen(
+                "\n[policy]",
+                "\n[approvals]\nchannels = [\"terminal\"]\n\n[policy]",
+                1,
+            ),
+        ];
+        let mut codes = BTreeSet::new();
+        for (which, text) in configs.iter().enumerate() {
+            let load = || {
+                config::load(Path::new("callgate.toml"), text.as_bytes())
+                    .unwrap_or_else(|problems| panic!("{problems:?}"))
+            };
+            let decider = Decider::new(load());
+            let loaded = load();
+            assert_eq!(loaded.approvals_in_use(), which == 1);
+            let gate = Gate::new(
+                loaded.policy.clone(),
+                Arc::new(callgate_gate::MemoryDecisionLog::new()),
+            )
+            .with_ledger(Arc::new(Fresh))
+            .approvals(loaded.approvals_in_use());
+
+            let mut seed: u64 = 0x2760_2026;
+            let mut next = |n: u64| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % n
+            };
+            let tools = [
+                "gh.get_file",
+                "gh.create_issue",
+                "fin.read",
+                "mail.send",
+                "other.x",
+            ];
+            let all = [
+                "untrusted",
+                "private",
+                "finance",
+                "write",
+                "egress",
+                "public",
+                "destructive",
+            ];
+            let taints = ["untrusted", "private", "finance"];
+            let mut wrong = Vec::new();
+            for i in 0..400 {
+                let tool = tools[usize::try_from(next(5)).expect("small")];
+                let repo = if next(2) == 0 { "internal" } else { "site" };
+                let arguments = json!({"repo": repo});
+                let code_caller = next(2) == 0;
+                let caller = if code_caller {
+                    Caller::Code
+                } else {
+                    Caller::Direct
+                };
+                let run_calls = next(6);
+                let run_taint: Vec<&str> =
+                    taints.iter().copied().filter(|_| next(3) == 0).collect();
+                let mode = next(3);
+                let mut fixture = json!({"tool": tool, "arguments": arguments,
+                                         "caller": if code_caller { "code" } else { "direct" },
+                                         "run_taint": run_taint, "run_calls": run_calls});
+                let (server, name) = tool.split_once('.').expect("server.tool");
+                let uses: Vec<LabelUse> = if mode == 0 {
+                    let given: Vec<&str> = all.iter().copied().filter(|_| next(3) == 0).collect();
+                    fixture["labels"] = json!(given);
+                    let mut uses: Vec<LabelUse> = given
+                        .iter()
+                        .map(|label| LabelUse {
+                            label: (*label).to_owned(),
+                            kind: if taints.contains(label) {
+                                Kind::Source
+                            } else {
+                                Kind::Sink
+                            },
+                            from: Origin::Operator,
+                            entry: None,
+                        })
+                        .collect();
+                    uses.sort_by(|a, b| a.label.cmp(&b.label));
+                    uses
+                } else {
+                    let trust = mode == 1;
+                    let annotations = json!({"readOnlyHint": next(2) == 0,
+                                             "openWorldHint": next(2) == 0});
+                    fixture["annotations"] = annotations.clone();
+                    fixture["trust_annotations"] = json!(trust);
+                    let definition: rmcp::model::Tool = serde_json::from_value(json!({
+                        "name": name, "inputSchema": {"type": "object"},
+                        "annotations": annotations}))
+                    .expect("tool");
+                    let trusted: BTreeSet<String> = if trust {
+                        BTreeSet::from([server.to_owned()])
+                    } else {
+                        BTreeSet::new()
+                    };
+                    crate::tool_labels::ToolLabels::new(loaded.labels.clone(), trusted)
+                        .resolve(server, &definition)
+                        .uses(&fixture["arguments"], caller)
+                };
+                let request = Call::new(tool, fixture["arguments"].clone())
+                    .caller(caller)
+                    .labels(uses);
+                let run = RunState::new(format!("run_{i}"))
+                    .calls(run_calls)
+                    .taint(run_taint.iter().map(|t| (*t).to_owned()));
+                let by_gate: Seen = match gate.check(&request, &run).await {
+                    Outcome::Allowed(permit) => {
+                        ("allow".into(), None, None, permit.rules().to_vec())
+                    }
+                    Outcome::Denied(d) => (d.verdict.as_str().into(), d.code, d.rule, d.rules),
+                    Outcome::NeedsApproval(t) => {
+                        let d = t.decision();
+                        (
+                            "ask".into(),
+                            d.code.clone(),
+                            d.rule.clone(),
+                            d.rules.clone(),
+                        )
+                    }
+                };
+                let parsed = FixtureCall::parse("c.json", fixture.to_string().as_bytes())
+                    .unwrap_or_else(|e| panic!("{e}"));
+                let decided = decider.decide(&parsed, "c.json").await.expect("decided");
+                let by_fixture: Seen = (
+                    decided.verdict.as_str().into(),
+                    decided.code.clone(),
+                    decided.rule.clone(),
+                    decided.rules.clone(),
+                );
+                codes.insert(format!(
+                    "{which}:{}:{}",
+                    by_gate.0,
+                    by_gate.1.as_deref().unwrap_or("-")
+                ));
+                if by_gate != by_fixture {
+                    wrong.push(format!(
+                        "{fixture}\n  gate:    {by_gate:?}\n  fixture: {by_fixture:?}"
+                    ));
+                }
+                let again = decider.decide(&parsed, "c.json").await.expect("decided");
+                if again.json() != decided.json() {
+                    wrong.push(format!("{fixture}: not deterministic"));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "config {which}: {} differ:\n{}",
+                wrong.len(),
+                wrong.join("\n")
+            );
+        }
+        // Both configs reach an allow, a deny by rule and an ask; the ask
+        // is `approval_unavailable` only without approvals.
+        for seen in [
+            "0:allow:-",
+            "0:deny:denied_by_rule",
+            "0:ask:approval_unavailable",
+            "1:allow:-",
+            "1:deny:denied_by_rule",
+            "1:ask:-",
+        ] {
+            assert!(codes.contains(seen), "no {seen}: {codes:?}");
+        }
+        assert!(!codes.contains("1:ask:approval_unavailable"), "{codes:?}");
+    }
 }
