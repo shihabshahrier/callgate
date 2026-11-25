@@ -4,7 +4,7 @@
 //! every string in a call's arguments, which the model wrote, must be
 //! refused when any reader a server might use opens a protected path with
 //! it. The oracle models the readers the review's differential ran for
-//! real (`fuzz/protected-diff/`): the kernel from the working directory,
+//! real (`fuzz/rv309b/`): the kernel from the working directory,
 //! lossy percent-decoding, WHATWG and Python URL parsing (tab and newlines
 //! dropped, controls trimmed, a scheme and host removed, `?` and `#` cut),
 //! trimming (Unicode spaces, controls, U+FEFF), quotes, JSON, `~`, a C

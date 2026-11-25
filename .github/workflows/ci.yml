@@ -229,7 +229,7 @@ jobs:
       # 100,000 new cases at seed 309; any miss fails.
       - name: Protected-path differential
         if: hashFiles('bench/uv.lock') != ''
-        run: cargo xtask protected-diff
+        run: cargo xtask protected-diff --cases 100000 --seed 309
 
   conformance:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)

@@ -220,8 +220,11 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ));
         // The protected-path differential (GAT-002, the ruling on #309).
-        let mut differential =
-            xtask_step("bench: protected-path differential", &["protected-diff"]);
+        // The cases and seed are written out, as ci.yml writes them.
+        let mut differential = xtask_step(
+            "bench: protected-path differential",
+            &["protected-diff", "--cases", "100000", "--seed", "309"],
+        );
         differential.timeout = minutes(30);
         steps.push(differential);
     }

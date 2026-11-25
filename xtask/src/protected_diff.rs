@@ -1,6 +1,6 @@
 //! `cargo xtask protected-diff` (GAT-002, invariant I4; probe round 3 on
 //! #309): the random-input differential for the gate's protected-path
-//! check. `fuzz/protected-diff/differential.py` generates strings and reads
+//! check. `fuzz/rv309b/differential.py` generates strings and reads
 //! each with real Node (`readers.js`) and Python readers and a model of
 //! Linux's `/proc` links; whenever a reader opens a protected path, the
 //! gate must refuse the string. It replays the corpus of earlier misses
@@ -83,7 +83,7 @@ pub fn gate() -> ExitCode {
 /// fails on any miss, when fewer cases ran than asked, or when `python3`
 /// or `node` is missing.
 pub fn run(root: &Path, cases: u64, seed: u64) -> ExitCode {
-    let dir = root.join("fuzz/protected-diff");
+    let dir = root.join("fuzz/rv309b");
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("protected-diff: cannot find the xtask binary");
         return ExitCode::FAILURE;
