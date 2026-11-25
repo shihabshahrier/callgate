@@ -19,14 +19,16 @@
 //! names something protected. False positives are accepted.
 //! 1. **Every reading.** The string, and each percent-decoded form,
 //!    decoded again until nothing changes (at most 3 rounds), at any
-//!    length (the work is linear).
+//!    length (the work is linear). Bytes that are not UTF-8 decode to
+//!    U+FFFD, so a decoding failure never hides the escapes around it.
 //! 2. **The basename rule.** A reading whose last component is a protected
 //!    file's name (`callgate.toml`, the included files', `callgate.lock`,
 //!    each store file and its `-wal`, `-shm` and `-journal`, the secrets
 //!    file), whatever comes before it, `\` counted as a separator too.
 //! 3. **Tokens.** Each reading split on whitespace, quotes, `#`, `?`, `=`,
-//!    `,`, `;` and `|`, each token read by rules 1 and 2; and every string
-//!    inside a reading that parses as a JSON object or array.
+//!    `,`, `;` and `|`, each token read by rules 1 and 2, decoded on its
+//!    own; and every string inside a reading that parses as a JSON value
+//!    (an object, an array or a string).
 //! 4. **Case and Unicode.** Every comparison is NFKC-normalized and
 //!    lower-cased, on every platform: NFKC folds all NFC does, and
 //!    compatibility forms such as the fullwidth solidus. The plain
@@ -174,32 +176,28 @@ impl ProtectedPaths {
 
     fn names_at(&self, text: &str, depth: usize) -> bool {
         // Rule 1: the string and each decoded form.
-        let mut readings = vec![text.to_owned()];
-        for _ in 0..DECODE_ROUNDS {
-            let last = readings.last().map_or("", String::as_str);
-            if !last.contains('%') {
-                break;
+        for reading in decoded_readings(text) {
+            if self.names_one(&reading) {
+                return true;
             }
-            let decoded = percent_decoded(last);
-            if decoded == last {
-                break;
-            }
-            readings.push(decoded);
-        }
-        for reading in &readings {
-            // Rule 3: the reading whole, and each token of it.
-            if self.names_one(reading)
-                || reading
-                    .split(|c: char| c.is_whitespace() || TOKEN_SEPARATORS.contains(&c))
-                    .filter(|token| !token.is_empty() && token.len() < reading.len())
-                    .any(|token| self.names_one(token))
+            // Rule 3: each token, itself read by rules 1 and 2: decoded on
+            // its own, so an escape elsewhere in the string hides nothing.
+            if reading
+                .split(|c: char| c.is_whitespace() || TOKEN_SEPARATORS.contains(&c))
+                .filter(|token| !token.is_empty() && token.len() < reading.len())
+                .any(|token| {
+                    decoded_readings(token)
+                        .iter()
+                        .any(|decoded| self.names_one(decoded))
+                })
             {
                 return true;
             }
-            // Rule 3: strings inside JSON.
+            // Rule 3: the strings of a reading that is a JSON value (an
+            // object, an array or a string).
             if depth < JSON_DEPTH
-                && reading.trim_start().starts_with(['{', '['])
-                && let Ok(value) = serde_json::from_str::<Value>(reading)
+                && reading.trim_start().starts_with(['{', '[', '"'])
+                && let Ok(value) = serde_json::from_str::<Value>(&reading)
                 && self.json_names(&value, depth + 1)
             {
                 return true;
@@ -411,8 +409,28 @@ fn lexical(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// `text` and each percent-decoded form of it, decoded again until nothing
+/// changes, at most [`DECODE_ROUNDS`] times (rule 1).
+fn decoded_readings(text: &str) -> Vec<String> {
+    let mut readings = vec![text.to_owned()];
+    for _ in 0..DECODE_ROUNDS {
+        let last = readings.last().map_or("", String::as_str);
+        if !last.contains('%') {
+            break;
+        }
+        let decoded = percent_decoded(last);
+        if decoded == last {
+            break;
+        }
+        readings.push(decoded);
+    }
+    readings
+}
+
 /// `text` with each `%XX` hex escape decoded once; an escape that is not
-/// two hex digits, or bytes that are not UTF-8, are kept as they are.
+/// two hex digits is kept as it is. Bytes that are not UTF-8 become U+FFFD,
+/// as servers that decode lossily read them: a decoding failure never
+/// means no decoded reading (R1 in the re-check of #309).
 fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -432,7 +450,7 @@ fn percent_decoded(text: &str) -> String {
         out.push(bytes[at]);
         at += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

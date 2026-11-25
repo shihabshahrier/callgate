@@ -54,7 +54,8 @@ fn lexical(text: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// The oracle's decoding: each `%XX` once, ASCII hex only.
+/// The oracle's decoding: each `%XX` once, ASCII hex only; bytes that are
+/// not UTF-8 become U+FFFD, as lossy servers read them.
 fn decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -72,7 +73,7 @@ fn decoded(text: &str) -> String {
         out.push(bytes[at]);
         at += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether the oracle's plain readings name a protected file.
