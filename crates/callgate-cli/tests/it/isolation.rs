@@ -875,7 +875,10 @@ async fn crd_002_linux_serve_and_its_children_hold_no_secret_in_proc_environ() {
         .map(|(name, value)| format!("{name}={value}\n"))
         .collect();
     let found = leaks(&text, &secrets);
-    assert!(found.is_empty(), "serve's /proc/<pid>/environ holds {found:?}");
+    assert!(
+        found.is_empty(),
+        "serve's /proc/<pid>/environ holds {found:?}"
+    );
 
     // Every process serve started: no `CALLGATE_SECRET_*`, and a secret
     // only where its server names it (`ECHO_SECRET` in echo's).
@@ -902,4 +905,69 @@ async fn crd_002_linux_serve_and_its_children_hold_no_secret_in_proc_environ() {
     }
     assert!(read > 0, "no child's environment could be read");
     session.stop().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn crd_002_doctor_reports_that_env_secrets_are_kept_out_of_its_environment() {
+    // #312, criterion 4: doctor starts the servers too, so it re-execs
+    // without its `env`-backend secrets, as serve does, and the secrets
+    // check says so; with none set, it says that.
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami"],
+        &[("echo-token", TOKEN)],
+    );
+    let variables: Vec<(String, String)> = setup
+        .secrets
+        .iter()
+        .map(|(name, value)| {
+            (
+                format!(
+                    "CALLGATE_SECRET_{}",
+                    name.to_ascii_uppercase().replace(['-', '.'], "_")
+                ),
+                value.clone(),
+            )
+        })
+        .collect();
+    let env: Vec<(&str, &str)> = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let secrets_check = |env: &[(&str, &str)]| {
+        let run = crate::support::callgate_with_env(
+            setup.dir.path(),
+            setup.dir.path(),
+            env,
+            &["doctor", "--json"],
+        );
+        let found = leaks(&format!("{}{}", run.stdout, run.stderr), &setup.hidden());
+        assert!(found.is_empty(), "doctor printed {found:?}");
+        let document: Value = serde_json::from_str(&run.stdout)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+        document["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|c| c["name"] == "secrets"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no secrets check: {document}"))
+    };
+    let scrubbed = secrets_check(&env);
+    assert_eq!(scrubbed["status"], "ok", "{scrubbed}");
+    assert_eq!(scrubbed["details"]["environment"], "scrubbed", "{scrubbed}");
+    assert_eq!(
+        scrubbed["details"]["environment_variables"],
+        json!(variables.len()),
+        "{scrubbed}"
+    );
+    assert!(
+        scrubbed["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("kept out of callgate's exec-time environment")),
+        "{scrubbed}"
+    );
+    let none = secrets_check(&[]);
+    assert_eq!(none["details"]["environment"], "none_set", "{none}");
 }

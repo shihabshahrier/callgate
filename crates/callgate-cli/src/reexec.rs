@@ -1,9 +1,11 @@
-//! `serve` keeps no `env`-backend secret in its exec-time environment
-//! (#111, CRD-002). On macOS the sandbox cannot stop a process of the same
-//! user from reading another's arguments and environment as they were at
-//! exec (`KERN_PROCARGS2`), and `unsetenv` does not change them. So when
-//! `serve` starts with `CALLGATE_SECRET_*` variables set, it re-execs itself
-//! once, before it starts any worker or server:
+//! A command that starts downstream servers (`serve`, `doctor`, `tools`)
+//! keeps no `env`-backend secret in its exec-time environment (CRD-002).
+//! Any process of the same user, a downstream server among them, can read
+//! another's environment as it was at exec: on Linux from
+//! `/proc/<pid>/environ` (#312), on macOS through `KERN_PROCARGS2` (#111).
+//! `unsetenv` changes neither. So when such a command starts with
+//! `CALLGATE_SECRET_*` variables set, it re-execs itself once, before it
+//! starts any worker or server:
 //!
 //! 1. It writes the variables to a pipe and closes the write end.
 //! 2. It clears `CLOEXEC` on the read end only, and execs its own binary
@@ -13,10 +15,14 @@
 //!    and hands them to the `env` backend
 //!    ([`callgate::secrets::hand_over_env_secrets`]).
 //!
-//! [`HANDOFF_VAR`] also stops a second re-exec. If anything fails, `serve`
-//! refuses to start: it never goes on with secrets in its environment.
-//! Linux needs none of this (Landlock and seccomp refuse the read), so only
-//! macOS calls it; the rest is plain unix and tested on Linux.
+//! 4. On Linux it reads `/proc/self/environ`, what other processes see,
+//!    and refuses to go on if a `CALLGATE_SECRET_*` is still there.
+//!
+//! [`HANDOFF_VAR`] also stops a second re-exec. If anything fails, the
+//! command refuses to start: it never goes on with secrets in its
+//! environment. A worker's sandbox refuses the read on Linux (Landlock and
+//! seccomp), but a downstream server runs unconfined, so the scrub runs on
+//! every unix.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
@@ -31,28 +37,81 @@ pub(crate) const HANDOFF_VAR: &str = "CALLGATE_SERVE_SECRETS_FD";
 /// before the exec never blocks.
 const MAX_HANDOFF_BYTES: usize = 16 * 1024;
 
-/// Re-execs `serve` without its `CALLGATE_SECRET_*` variables when any is
-/// set, or takes over the ones a re-exec handed it. On success of a
+/// What [`without_env_secrets`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scrub {
+    /// No `CALLGATE_SECRET_*` was set: nothing to keep out.
+    NoneSet,
+    /// This many variables crossed a re-exec, and the exec-time
+    /// environment holds none of them.
+    HandedOver(usize),
+}
+
+impl Scrub {
+    /// `none_set` or `scrubbed`, as `doctor --json` reports it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Scrub::NoneSet => "none_set",
+            Scrub::HandedOver(_) => "scrubbed",
+        }
+    }
+}
+
+/// Re-execs the command without its `CALLGATE_SECRET_*` variables when any
+/// is set, or takes over the ones a re-exec handed it. On success of a
 /// re-exec this does not return.
-pub(crate) fn without_env_secrets() -> Result<(), String> {
+pub(crate) fn without_env_secrets() -> Result<Scrub, String> {
     if let Some(fd) = std::env::var_os(HANDOFF_VAR) {
         let vars = receive(&fd)?;
+        let count = vars.len();
         if !callgate::secrets::hand_over_env_secrets(vars) {
             return Err("the env-backend secrets were handed over twice".into());
         }
-        return Ok(());
+        let left = exec_time_secret_names()?;
+        if !left.is_empty() {
+            return Err(format!(
+                "its exec-time environment still names {} after the re-exec",
+                left.join(", ")
+            ));
+        }
+        return Ok(Scrub::HandedOver(count));
     }
     let (secrets, rest) = split(std::env::vars_os());
     if secrets.is_empty() {
-        return Ok(());
+        return Ok(Scrub::NoneSet);
     }
     let read = send(&secrets)?;
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot find callgate's own executable to re-exec: {error}"))?;
     let error = exec(&exe, std::env::args_os().skip(1), rest, &read);
     Err(format!(
-        "cannot re-exec `serve` without its env-backend secrets: {error}"
+        "cannot re-exec without the env-backend secrets: {error}"
     ))
+}
+
+/// The `CALLGATE_SECRET_*` names in this process's exec-time environment:
+/// on Linux, `/proc/self/environ`, as any process of the same user reads
+/// it; elsewhere the environment as it is, which after an exec with no
+/// change since is the same.
+fn exec_time_secret_names() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "linux")]
+    let names: Vec<String> = std::fs::read("/proc/self/environ")
+        .map_err(|error| format!("cannot read /proc/self/environ: {error}"))?
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let name = entry.split(|byte| *byte == b'=').next()?;
+            name.starts_with(ENV_PREFIX.as_bytes())
+                .then(|| String::from_utf8_lossy(name).into_owned())
+        })
+        .collect();
+    #[cfg(not(target_os = "linux"))]
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with(ENV_PREFIX).then(|| name.into_owned())
+        })
+        .collect();
+    Ok(names)
 }
 
 /// Variables as the `env` backend reads them: UTF-8 names and values.
