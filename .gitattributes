@@ -1,0 +1,2 @@
+# Vendored benchmark suites (BEN-002, ruling 1 on #259).
+bench/suites/** linguist-vendored

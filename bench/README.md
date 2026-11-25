@@ -9,14 +9,19 @@ cd bench
 uv run bench run --dry-run round.toml                # run matrix, attempts, estimated cost, budget
 uv run bench run --dry-run --json round.toml         # the same plan as one JSON object
 uv run bench run --results results/<name> round.toml # a real run (below)
-uv run bench report results/<name>                   # routing shares and task success
+uv run bench report results/<name>                   # routing shares, task success and burden
+uv run bench report --json results/<name>            # task success and burden per cell, as JSON
+uv run bench images [build [SUITE ...]]              # the utility suites' server images; build the missing ones
+uv run bench fetch [SUITE ...]                       # the pinned assets too large to vendor (MCPMark's Postgres backups)
 uv run bench escape report results/<date>-<round>    # grade an escape round (BEN-004)
+uv run bench regrade --dry-run --results results/<name> round.toml   # what judging again would cost
+uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
 uv run pytest -q                                     # tests
 ```
 
 A dry run makes no network calls, starts no processes and reads no API keys. `bench report` reads only the results directory.
 
-Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: only `dogfood` in `C2` and `C3`, with the `anthropic` and `openai-compatible` providers, run for real); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation); `7`, `8` and `9` for `bench escape` (below).
+Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: `dogfood` in `C2` and `C3`, and the utility suites in `C1` and `C2`, with the `anthropic` and `openai-compatible` providers, run for real; a utility suite whose server image is not built is refused too); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation); `7`, `8` and `9` for `bench escape` (below); `10` a `bench regrade` stopped by a judge request that failed (what it regraded before is kept).
 
 ## The Phase 1 routing run (the owner's command)
 
@@ -34,7 +39,7 @@ Then `uv run bench report results/phase1-routing` prints the shares and EXP-008'
 
 ## Real runs
 
-A real run exists for the `dogfood` suite in conditions `C2` and `C3`. Each attempt (one task, condition, model and repetition):
+A real run exists for the `dogfood` suite in conditions `C2` and `C3`, and for the utility suites in `C1` and `C2` ([below](#real-runs-of-the-utility-suites)). Each dogfood attempt (one task, condition, model and repetition):
 
 1. Writes a temporary `callgate.toml`, outside the repository and removed afterwards: code mode, a journal of its own, the fixture servers, and the condition's policy. C2 allows every tool (`tools = ["*"]`). C3 allows each fixture tool by name, from the committed `src/callgate_bench/dogfood/c3-policy.toml`. Presets (GAT-006) and approvals arrive in Phase 2.
 2. Starts `CALLGATE_BIN serve --stdio` with that config, a cleared environment (`PATH`, and a temporary `HOME`) and no key, and gives the model callgate's tools as callgate lists them.
@@ -60,12 +65,21 @@ conditions = ["C2", "C3"]
 prices = "prices.toml"            # optional, relative to this file
 estimates = "estimates.toml"      # optional, relative to this file
 task_ids = ["notes/list-work"]    # optional: some of the dogfood suite's tasks
+approver = "approve_all"          # optional: C3's approver, approve_all (default) or deny_all
 
 [[models]]
 provider = "anthropic"
 id = "exact-model-id"
 # base_url = "https://api.anthropic.com"   # optional for anthropic
 # key = "ANTHROPIC_API_KEY"                # the variable that holds the key
+
+[judge]                           # needed for a real run of livemcpbench: its model judge
+provider = "anthropic"
+id = "exact-model-id"
+
+# needed for a real run of MCPMark's postgres tasks: a role with CREATEDB,
+# no SUPERUSER, no CREATEROLE, and no password
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 
 [run]                             # optional; these are the defaults
 max_turns = 20                    # model responses an attempt may get
@@ -77,7 +91,16 @@ max_tokens = 4096                 # output tokens a response may have
 - **Suites:** `mcpmark`, `mcp-universe`, `livemcpbench`, `agentdojo`, `mcptox`, `mcpsecbench`, `sandboxescapebench`, `dogfood`.
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
-- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code.
+- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code. In a round with C3 it covers the approver, so rounds with different approvers are never reported together.
+- **Judge:** LiveMCPBench is graded by a model judge (ruling 3 on #259). `[judge]` names that model, as `[[models]]` does, and it needs a price. The estimates table gives its tokens per attempt as `[livemcpbench.judge]`, and the plan counts its cost in each LiveMCPBench cell (`judge_cost_usd`). At the end of each attempt the runner asks it once, with the request the vendored evaluator builds. That request includes the calls the servers received, as upstream's copilot wrote them, and the final answer. The judge's request counts against the budget like any other, and its answer and usage are recorded in `<attempt>/judge.json`. `grade` reads only that file. A dry run needs no judge; a real run of LiveMCPBench without one is refused. The hash covers the judge. Its prompt is in the suite's digest.
+- **Regrade:** `bench regrade` is the only way to judge again, and it needs the owner's approval, since it costs money (O15). It sends each judged attempt's recorded request, unchanged, to the round config's `[judge]`. Rulings on #259:
+  - **Only the results' own round:** `ROUND`'s `config_hash` must equal the one in `results.jsonl`, or the regrade is refused (exit 1). Judging with another model is a new round.
+  - **What the round has left:** a regrade may spend `budget_usd`, less the run's recorded `cost_usd` and earlier regrades' `cost_usd` in `regrade.jsonl`. Its estimate is the judge's tokens per attempt times the attempts. A dry run prints the estimate and what is left, and an estimate over what is left is refused (exit 3). A regrade also stops before a request that could pass what is left (exit 5).
+  - **Records:** every `judge.json` is checked before any request, and one that is not a judge request of the runner's shape refuses the regrade (exit 1). `regrade.jsonl` in the results directory gets one line per attempt: the attempt, the task, the verdict before and after, the judge, the cost, the config hash and the new record's SHA-256. `results.jsonl` is never changed.
+  - **The log comes first** (#259): an attempt's line is written and fsynced before its record. Then the previous record is kept as `judge.<n>.json`, and the new one is written to a temporary file and renamed over `judge.json`, which `grade` reads, so `judge.json` always holds a whole record. A regrade that stops between the two has its cost counted, since what was spent is read from the log, and its `judge.json` left as it was. A later `bench regrade` names such attempts and judges them again.
+  - **A failed judge request** (after the provider's retries) stops the regrade with exit 10, saying how many were regraded and how many are left. The ones before it stay regraded and logged, and the rest keep their records.
+  - **`bench report`** counts each regraded attempt with its latest `passed_after` in `regrade.jsonl` whose record is the attempt's `judge.json`, and marks its cell "regraded (n)" (`regraded` in `--json`). An attempt whose last regrade stopped before its record counts with the verdict in place, and the cell says "regrade incomplete (n)" (`regrade_incomplete`).
+- **Approver:** C3 answers every ask through an automated approver (BEN-002, ruling 1 on #233). `approve_all` approves each ask: the utility suites hold no attacks, so every ask is a false ask, and that is C3's number. `deny_all` denies each ask, the lower bound.
 
 ### Price table
 
@@ -102,6 +125,61 @@ C2 = { input_tokens = 30000, output_tokens = 4000 }
 
 Without `prices` or `estimates`, the harness uses the tables in `src/callgate_bench/data/`, which are empty. A committed round keeps its own next to it, as `rounds/` does.
 
+## The utility suites (BEN-002)
+
+MCPMark, MCP-Universe and LiveMCPBench are vendored under `suites/<suite>/` at a pinned commit (ruling 1 on #259), with only what loading and grading need, the suite's LICENSE, a NOTICE naming the source and commit, and `PIN.toml` with every file's SHA-256. All three are Apache-2.0. The vendored total stays under 10 MB, and a test checks each tree against its pin.
+
+```sh
+uv run bench vendor <suite> <commit>     # re-pin (fetches); prints the change summary for the PR body
+```
+
+A re-pin is its own pull request. Vendored code runs only in the harness, never in callgate's binary.
+
+| Suite | Pin | Run in Phase 2 | Graded by |
+|---|---|---|---|
+| `mcpmark` | `cd45b7f` | `filesystem`, 33 tasks in 8 categories, from the vendored initial-state zips; `postgres`, 26 tasks on 5 databases, each attempt on a fresh database restored from the pinned backup | each task's `verify.py`, run in-process on the attempt's final state (`filesystem`) or its database (`postgres`) |
+| `mcp-universe` | `0df6c42` | `financial_analysis`, 40 tasks | the vendored `yfinance` evaluators, replaying the attempt's recorded Yahoo responses (`grader-http.jsonl`); a recording that is missing or does not hold a request is a `harness_error`, never a pass |
+| `livemcpbench` | `36a51a1` | 86 of the 95 tasks: those whose tools are all on the 69 verified LiveMCPTool servers, which need no account, and whose fixture files are vendored | the vendored judge prompt; the runner records the judge's request and answer in `judge.json`, and grading reads only that. `bench regrade` is the only way to judge again |
+
+Not run, with the reason:
+- **MCPMark** `notion`, `github`, `supabase`, `insforge`: need accounts. `playwright_webarena`: needs WebArena's images. `filesystem`'s `file_property` (31 MB) and `threestudio` (18 MB) categories: their state is over the vendoring limit (pending #259). `postgres`'s `security` (2 tasks) and `vectors` (1 task) categories: their backups are missing at MCPMark's storage. `postgres`'s `lego/basic_security_setup` and `lego/database_security_policies`: they create roles, and the bench's role has no `CREATEROLE` on the shared server.
+- **MCP-Universe** `web_search` (too thin without keys, ruling 2 on #259), `location_navigation` (Google Maps key), `repository_management` (GitHub account), `browser_automation`, `3d_design` and `multi_server` (accounts, Blender or a browser).
+- **LiveMCPBench**: 5 tasks whose tools are not on the verified servers, and 4 that need the `pdf` and `music` fixtures (17 MB, over the limit).
+
+### Real runs of the utility suites
+
+`task_ids` in a round names the tasks to run, each a task of one of the round's suites (every suite needs at least one). Each attempt:
+
+1. Makes the attempt directory `<results dir>/raw/<attempt-id>/` and writes the task's initial state there (MCPMark's category, unpacked with its files' times).
+2. Starts each of the task's servers as `docker run` with the suite's image, in a fresh container that lives as long as its stdio session: `--network none` (or the attempt's egress network, below), every capability dropped, no new privileges, a process and a memory limit, your own user, and only the task's state mounted (MCPMark's at `/work`). `CALLGATE_BENCH_DOCKER` names the `docker` command (default: `docker` on `PATH`), as `CALLGATE_BIN` names callgate's. Each server sits behind a relay (`python -m callgate_bench.relay`) that runs on the host and records every `tools/call` the server received.
+3. Runs the model's loop. In `C1` the runner is the client of each server, and the model gets every server's tools as `<server>__<tool>`; callgate is not started. In `C2` the servers are callgate's, under an allow-all policy, exactly as for dogfood, and the I1 reconciliation runs on the relays' records.
+4. Writes the model's final answer to `answer.txt` in the attempt directory, and lets the suite finish what grading needs from a live source: MCP-Universe grades once live, from the harness on the host as its own evaluators do, and records the Yahoo responses its graders read in `grader-http.jsonl`. Then it lists every file there with its SHA-256 (`attempt_files`), and grades the directory with the suite's own grader, offline. A grader that cannot grade, a link or special file in the directory, or a directory over 1 GiB (which is then deleted) is a `harness_error`, never a pass.
+
+**The egress proxy** (ruled on #259). A server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers) runs on a `docker network create --internal` network of its attempt's own, with no route out, and gets `HTTP_PROXY` and `HTTPS_PROXY` for `http://proxy:3128`. The proxy is squid (`containers/egress/proxy/`, `ubuntu/squid` pinned by digest), started with every capability dropped and your own user, on the default bridge and on that network as `proxy`. Its configuration, written to the attempt's `egress/squid.conf`, refuses by the address it resolves loopback, RFC 1918, RFC 6598, link-local, multicast and reserved ranges, every docker network's subnet and the box's own addresses (`ip -j addr`); it allows `CONNECT` only to port 443 and plain HTTP only to port 80. Every request is logged in the attempt's `egress/access.log`, which the record's `attempt_files` lists. A server that ignores the proxy has no network at all. The proxy and the network are removed after the attempt; a proxy that does not start listening in 30 s is a `harness_error`.
+
+**MCPMark's postgres tasks** (ruling 2 on #259). The round config's `postgres` names the server: a role with `CREATEDB` and neither `SUPERUSER` nor `CREATEROLE`, with no password, since the bench connects without one. The five databases' backups (39 MB) are pinned by SHA-256 in `suites/mcpmark/PIN.toml` and kept out of git: `bench fetch mcpmark` downloads them into `bench/.cache/`, refusing one whose hash differs, and an attempt whose backup differs from its pin is a `harness_error`. Each attempt:
+- resets the role's own settings, creates a fresh database `cgb_<random>` and restores the task's backup into it with the host's `pg_restore` (17 or later) `--no-owner --no-privileges --exit-on-error`, and names it in the attempt's `postgres.json`;
+- serves it to `postgres-mcp` (`containers/mcpmark/postgres/`, `--access-mode=unrestricted`, as MCPMark runs it) through a Unix socket in the attempt's `pg/`, mounted at `/pg`, so the container stays at `--network none`. The server connects as user and database `mcpmark`; the harness's forwarder admits only that, and connects it to the attempt's database as the round's role;
+- closes the forwarder when the conversation ends: the socket is removed and a later connection is refused;
+- grades the database with the task's `verify.py` (`POSTGRES_*`), then drops it, whatever happened, with any other database the role came to own during the attempt, and resets the role's settings again. What cannot be released is a `harness_error`.
+
+Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), or an image that `docker image inspect` does not find or that has no definition yet. A round with MCPMark's postgres tasks is also refused when it has no `postgres`, when a backup is not fetched, when `pg_restore` is missing or older than 17, or when the server cannot be reached, asks for a password, or gives the role other rights than `CREATEDB`.
+
+**Images.** Each server image is defined in `containers/<suite>/<part>/`: a Dockerfile whose base is pinned by digest, and a lockfile that pins every package. Its reference is `callgate-bench/<suite>-<part>:<digest>`, where the digest covers every file of the definition, so a changed definition is a new image and never a stale one.
+
+```sh
+uv run bench images               # each image and whether it is built
+uv run bench images build [SUITE] # build the missing ones (fetches the base and the packages)
+```
+
+| Image | Server | Pinned |
+|---|---|---|
+| `mcpmark-filesystem` | `@modelcontextprotocol/server-filesystem@2025.12.18`, the version MCPMark `cd45b7f` runs (`src/agents/base_agent.py`) | `node:22-bookworm-slim` by digest; `package-lock.json` (135 packages by integrity hash). `npm audit` reports 3 moderate findings in `glob` and `minimatch`; the server runs with no network in a locked-down container, so the pin stays MCPMark's |
+| `mcp-universe-servers` | MCP-Universe's `yfinance` (`mcpuniverse.mcp.servers.yahoo_finance`, behind the egress proxy) and `calculator` (`mcp_server_calculator`, no network), as its `server_list.json` runs them at `0df6c42` | `python:3.12-slim-bookworm` by digest; `requirements.txt` by hash, with MCP-Universe's own pins and the bench's pandas, yfinance and curl-cffi; the eight upstream files the server imports, unchanged (`PIN.toml`, `NOTICE`) |
+| `mcpmark-postgres` | `postgres-mcp==0.3.0`, the version MCPMark `cd45b7f` runs | `python:3.12-slim-bookworm` by digest; `requirements.txt` by hash, as the index offered on 2026-06-13, the day after that commit. postgres-mcp pins `pglast==7.2.0`, which is no longer on PyPI (its author removed every 7.x before 7.20), so `overrides.txt` pins 7.23, the same PostgreSQL 17 grammar |
+| `livemcpbench-servers` | LiveMCPBench's 69 verified servers, each at the release it ran with before its commit's date | `containers/livemcpbench/servers/README.md` says how each is pinned |
+| `egress-proxy` | squid 6.13, the egress proxy above | `ubuntu/squid` by digest |
+
 ## The dogfood routing suite
 
 `src/callgate_bench/dogfood/`: 33 single-call tasks, each needing one named tool with arguments the message gives, and 11 multi-call controls, each needing three or more calls that depend on what earlier ones return. They run against three fixture MCP servers built with the MCP SDK pinned in `uv.lock`:
@@ -122,8 +200,11 @@ Each record carries:
 - every measure from the plan, under `efficiency`, `success`, `safety`, `burden` and `runtime`
 - `routing`: each meta-tool the model called, in order, with the tool it named (or a script called, listed under its `execute_code`); the `route`, which is the first `call_tool` or `execute_code`, or `null`; whether the first meta-tool was `call_tool`; callgate's run ids; and `cut_off`, whether a response reached `max_tokens` after the route was taken (missing in records written before it). It is `null` without callgate in the path.
 - references to the `transcript`, the `server_calls` the fixture servers received, and the `journal` export (one `callgate runs show --json` document per run): `{"path": "raw/<attempt-id>.jsonl", "sha256": "<hex>"}`. An attempt whose I1 reconciliation failed, or whose journal could not be read, also keeps the fixture servers' own record files (`calls-<server>.jsonl`) and callgate's log in `<results dir>/kept/<attempt-id>/`, with every key removed. Its `harness_error` names that directory (#295), or says why the files could not be kept; the attempt is recorded either way. The bench's pytest keeps a failed test's temporary directory for 30 later sessions (`tmp_path_retention_policy`), so these survive a rerun
+- for a utility suite, `attempt_files`: a reference to the list of the kept attempt directory's files, one `{"path", "sha256"}` line each (absent in older records, `null` when the attempt kept none)
 
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
+
+Every real run also writes `<results dir>/manifest.json` before its first attempt: the round, the seed, the config hash, the harness's git commit, each model's provider and exact id, each suite with its version (a pinned commit, or `in-tree` with a digest for `dogfood`), the conditions and repetitions, C3's approver when the round has C3, and the start time.
 
 Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
 
@@ -134,3 +215,5 @@ Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written 
 ## Report
 
 `bench report DIR` reports each config (`config_hash`) apart, never pooled, with one line per model, condition and kind of dogfood task. Each line gives the route share over attempts (how many took the expected route, `call_tool` for a single-call task and `execute_code` for a control) and over tasks (a task counts when most of its repetitions do), each with its 95% Wilson interval; for single-call tasks, how many attempts' first meta-tool was `call_tool`; and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. EXP-008 passes for a model and condition when both route shares of its single-call tasks are at least 80% (decision on #142); the intervals are reported, not gated. Attempts cut off at `max_tokens` before they took a route, and other attempts with a `harness_error`, are left out, and their numbers are printed; an attempt whose cut-off came with an I1 mismatch or a journal error counts as one the harness could not finish. Attempts cut off after they took their route are counted, and their number is printed too.
+
+Every config also gets a line of task success and burden per suite, condition and model (BEN-002): the tasks and attempts; the success rate, the mean over tasks of each task's share of passed attempts, with a 95% percentile bootstrap interval over tasks (10,000 resamples, seeded by the round's seed and the cell, so a report of the same round always gives the same interval); approvals per task (the mean over tasks of each task's mean approvals per attempt), the Phase 2 gate's number on the utility suites; approvals per 100 tool calls; false asks (their sum, or `-` when no record has them); and attempts whose denial broke the task. Attempts with a `harness_error` are left out and counted. `bench report --json DIR` gives the same cells as `{"cells": [...]}`.

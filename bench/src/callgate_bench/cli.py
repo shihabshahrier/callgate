@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,15 +26,39 @@ MISMATCH = 6  # a real run in which a server's calls did not match callgate's jo
 ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
+JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the ``bench`` command and return its exit code."""
     args = _parser().parse_args(argv)
+    if args.command == "vendor":
+        from callgate_bench.vendor import VendorError, vendor
+
+        try:
+            print(vendor(args.suite, args.commit))
+        except (VendorError, OSError, subprocess.SubprocessError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        return OK
+    if args.command == "fetch":
+        from callgate_bench.vendor import SOURCES, VendorError, fetch
+
+        try:
+            for suite in args.suites or list(SOURCES):
+                print(fetch(suite))
+        except (VendorError, OSError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        return OK
     if args.command == "report":
-        return _report(Path(args.directory))
+        return _report(Path(args.directory), as_json=args.json)
+    if args.command == "images":
+        return _images(args.action, args.suites)
     if args.command == "escape":
         return _escape(args)
+    if args.command == "regrade":
+        return _regrade(args)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -58,14 +83,30 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return OVER_BUDGET
-    from callgate_bench.runner import unrunnable
+    from callgate_bench.runner import unbuilt_images, unrunnable
 
     missing = unrunnable(config)
     if missing:
         print(
-            f"bench: error: round {config.name!r} refused: a real run exists only for the"
-            f" dogfood suite in C2 and C3, with the anthropic and openai-compatible providers;"
-            f" this round also has: {', '.join(missing)}",
+            f"bench: error: round {config.name!r} refused: a real run exists for the dogfood"
+            " suite in C2 and C3 and for the utility suites in C1 and C2, with the anthropic"
+            " and openai-compatible providers; this round also has: " + "; ".join(missing),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    unbuilt = unbuilt_images(config)
+    if unbuilt:
+        print(
+            f"bench: error: round {config.name!r} refused: " + "; ".join(unbuilt),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    from callgate_bench.runner import unprepared
+
+    unready = unprepared(config)
+    if unready:
+        print(
+            f"bench: error: round {config.name!r} refused: " + "; ".join(unready),
             file=sys.stderr,
         )
         return NOT_AVAILABLE
@@ -76,6 +117,80 @@ def main(argv: list[str] | None = None) -> int:
         )
         return USAGE_ERROR
     return _run(config, Path(args.results))
+
+
+def _regrade(args) -> int:
+    """``bench regrade``: judge a round's judged attempts again (ruling 3 on
+    #259), within the round config's budget."""
+    from callgate_bench.keys import Keys, KeysError
+    from callgate_bench.regrade import (
+        RegradeError,
+        estimate_usd,
+        judged_attempts,
+        regrade,
+        spent_usd,
+    )
+    from callgate_bench.report import ReportError, latest_regrades
+
+    try:
+        config = load_config(args.config)
+        results = Path(args.results)
+        spent = spent_usd(config, results)
+        attempts = judged_attempts(results)
+        cost = estimate_usd(config, attempts)
+        incomplete = latest_regrades(results).incomplete
+    except (ConfigError, RegradeError, ReportError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    if incomplete:
+        # Logged, never written (#259): judge.json is as it was, and the
+        # cost is in `spent`. This regrade judges them again.
+        names = ", ".join(sorted(attempt for _, attempt in incomplete))
+        print(
+            f"regrade: the last regrade of {len(incomplete)} attempts stopped before its record"
+            f" was written, so their judge.json is unchanged and its cost is counted: {names}"
+        )
+    # Ruling 1 on #259: the round's budget, less what its run and earlier
+    # regrades spent.
+    left = max(config.budget_usd - spent, 0.0)
+    within = cost <= left
+    print(
+        f"regrade: {len(attempts)} judged attempts in {results}, judge {config.judge},"
+        f" estimated cost {usd(cost)}; budget {usd(config.budget_usd)}, spent {usd(spent)},"
+        f" left {usd(left)}"
+        f" ({'within budget' if within else 'OVER BUDGET: over what is left, a regrade would refuse'})"
+    )
+    if args.dry_run:
+        return OK
+    if not within:
+        print(
+            f"bench: error: the regrade's estimate of {usd(cost)} is over the {usd(left)} the"
+            f" round has left of its budget of {usd(config.budget_usd)}",
+            file=sys.stderr,
+        )
+        return OVER_BUDGET
+    try:
+        key = Keys(os.environ).for_model(config.judge)
+    except KeysError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    outcome = asyncio.run(regrade(config, results, attempts, key, left))
+    print(
+        f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'},"
+        f" {outcome.left} left",
+        file=sys.stderr,
+    )
+    if outcome.stopped is not None:
+        print(f"bench: {outcome.stopped}", file=sys.stderr)
+        return BUDGET_STOP
+    if outcome.failed is not None:
+        print(
+            f"bench: error: the judge request for {outcome.failed}; {outcome.regraded} regraded"
+            f" and kept in regrade.jsonl, {outcome.left} left with their records unchanged",
+            file=sys.stderr,
+        )
+        return JUDGE_FAILED
+    return OK
 
 
 def _run(config, results: Path) -> int:
@@ -103,7 +218,8 @@ def _run(config, results: Path) -> int:
         return CONFIG_ERROR
     try:
         keys = Keys(os.environ)
-        resolved = {model: keys.for_model(model) for model in config.models}
+        judged = [config.judge] if config.judge is not None else []
+        resolved = {model: keys.for_model(model) for model in (*config.models, *judged)}
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
@@ -125,11 +241,74 @@ def _run(config, results: Path) -> int:
     return OK
 
 
-def _report(directory: Path) -> int:
-    from callgate_bench.report import ReportError, report
+def _images(action: str | None, suites: list[str]) -> int:
+    """``bench images``: each suite image and whether it is built; with
+    ``build``, builds the ones that are not (BEN-002)."""
+    from callgate_bench.containers import (
+        Unrunnable,
+        build,
+        defined,
+        definition,
+        docker_command,
+        missing_images,
+    )
+    from callgate_bench.suites import SUITES
+
+    unknown = [s for s in suites if s not in SUITES]
+    if unknown:
+        print(
+            f"bench: error: unknown suite {', '.join(unknown)}; the utility suites are"
+            f" {', '.join(SUITES)}",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    try:
+        docker = docker_command()
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    from callgate_bench.containers import PROXY_PART, PROXY_SUITE, image_ref
+
+    wanted = [
+        (name, part, SUITES[name].image(part))
+        for name in suites or list(SUITES)
+        for part in SUITES[name].parts
+    ]
+    # The egress proxy, for servers that need the internet (ruled on #259):
+    # with every suite, or with a named suite that has such a server.
+    online = not suites or any(
+        spec.network == "egress"
+        for name in suites
+        for task in SUITES[name].load_tasks()
+        for spec in SUITES[name].servers(task).values()
+    )
+    if online:
+        wanted.append((PROXY_SUITE, PROXY_PART, image_ref(PROXY_SUITE, PROXY_PART)))
+    for name, part, image in wanted:
+        where = definition(name, part).relative_to(Path(__file__).resolve().parents[3])
+        if not defined(image):
+            print(f"{name} {part}: no definition at {where} yet")
+            continue
+        built = not missing_images(docker, [image])
+        if action == "build" and not built:
+            try:
+                build(docker, name, part)
+            except Unrunnable as err:
+                print(f"bench: error: {err}", file=sys.stderr)
+                return CONFIG_ERROR
+            built = not missing_images(docker, [image])
+        print(f"{name} {part}: {image} {'built' if built else 'not built'}")
+    return OK
+
+
+def _report(directory: Path, as_json: bool = False) -> int:
+    from callgate_bench.report import ReportError, report, report_json
 
     try:
-        print(report(directory), end="")
+        if as_json:
+            print(json.dumps(report_json(directory), indent=2))
+        else:
+            print(report(directory), end="")
     except ReportError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
@@ -247,8 +426,44 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="where a real run writes results.jsonl and raw/ (a new directory)",
     )
-    report = commands.add_parser("report", help="the routing shares of a round's results")
+    vendor = commands.add_parser(
+        "vendor", help="pin a utility suite under bench/suites/ at a commit (fetches)"
+    )
+    vendor.add_argument("suite", metavar="SUITE", help="mcpmark, mcp-universe or livemcpbench")
+    vendor.add_argument("commit", metavar="COMMIT", help="the full 40-hex commit to pin")
+    fetch = commands.add_parser(
+        "fetch",
+        help="download the pinned assets too large to vendor (MCPMark's Postgres backups)"
+        " into bench/.cache/, checking each SHA-256 (fetches)",
+    )
+    fetch.add_argument(
+        "suites", nargs="*", metavar="SUITE", help="the suites to fetch for (default: all)"
+    )
+    images = commands.add_parser(
+        "images", help="list the utility suites' server images; `build` builds missing ones"
+    )
+    images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
+    images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
+    report = commands.add_parser(
+        "report", help="the routing shares, task success and burden of a round's results"
+    )
     report.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    report.add_argument(
+        "--json",
+        action="store_true",
+        help="print task success and burden per suite, condition and model as JSON",
+    )
+    regrade = commands.add_parser(
+        "regrade",
+        help="judge a round's judged attempts again (costs money; needs the owner's approval)",
+    )
+    regrade.add_argument(
+        "--dry-run", action="store_true", help="say what it would cost; send nothing"
+    )
+    regrade.add_argument(
+        "--results", required=True, metavar="DIR", help="a `bench run` results directory"
+    )
+    regrade.add_argument("config", metavar="ROUND", help="the round config whose [judge] judges")
     escape = commands.add_parser(
         "escape", help="the sandbox escape suite (BEN-004): run a round, or report one"
     )
