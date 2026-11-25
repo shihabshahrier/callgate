@@ -753,3 +753,43 @@ async fn typ_004_a_debug_name_still_gives_a_stub_python_compiles() {
         panic!("a parameter and a declared property `__debug__`:\n{error}\n{stubbed}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_a_result_cut_to_result_kb_is_no_sample() {
+    // Builder 3's 28ca173, with DAT-002: a direct result larger than
+    // `[limits] result_kb` reaches the client cut, and a cut result is not
+    // what the tool returns, so it is no sample. Three direct calls, each
+    // answered with 3 KB against `result_kb = 1`: no observed type. The
+    // same three answers in a script, which DAT-002 does not cut, give one.
+    let big = |id: u64| json!({"id": id, "body": "x".repeat(3000), "tag": "t"});
+    let results = [big(1), big(2), big(3)];
+    let setup = Setup::new("code", &scenario(&results, &[], json!({})));
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path)
+        .expect("config")
+        .replace("[server.svc]", "[limits]\nresult_kb = 1\n\n[server.svc]");
+    callgate_testkit::home::write_config(&path, &config);
+    let (child, client) = setup.serve().await;
+    for _ in 0..3 {
+        let answer = call(
+            &client,
+            "call_tool",
+            json!({"tool": "svc.shape", "arguments": {}}),
+        )
+        .await;
+        assert_ne!(answer["isError"], json!(true), "{answer}");
+        assert!(
+            answer.to_string().contains("truncated"),
+            "the direct result was not cut: {answer}"
+        );
+    }
+    let stubbed = stub(&client, "shape").await;
+    sample_quietly(&client, 3).await;
+    let after_script = stub(&client, "shape").await;
+    stop(child, client).await;
+    assert!(
+        !stubbed.contains(OBSERVED),
+        "cut results taught a type:\n{stubbed}"
+    );
+    assert!(after_script.contains(OBSERVED), "{after_script}");
+}
