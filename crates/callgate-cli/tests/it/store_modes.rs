@@ -74,13 +74,18 @@ impl Setup {
     /// `svc` in passthrough, `svc.ping` allowed, the journal at
     /// `<dir>/state/journal.db`. The `state` directory is not made here.
     fn new() -> Setup {
+        Self::with_journal("state/journal.db")
+    }
+
+    /// The same, the journal at `<dir>/<journal>`.
+    fn with_journal(journal: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&svc());
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
              [[rule]]\nid = \"ping\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
-            journal = format!("sqlite:{}", dir.path().join("state/journal.db").display()),
+            journal = format!("sqlite:{}", dir.path().join(journal).display()),
             command = svc.program().display().to_string(),
             args = svc.args(),
         );
@@ -514,4 +519,39 @@ fn jrn_001_data_md_says_the_store_is_private_on_unix_only() {
         "data.md's paragraph on the store's modes names neither `chmod 600` nor Windows: \
          {paragraph}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_journal_beside_the_project_config_is_checked_by_its_files() {
+    // Ruling (B) on #299: a journal kept beside the config sits in the
+    // project's directory, which is shared (ruling (B) on #297): its mode
+    // is not callgate's to refuse, so `serve` starts in a 755 or 775
+    // project, and the store's files are 600 there as anywhere. A store
+    // file wider than 600 is still refused, naming `chmod 600`.
+    for project in [0o755, 0o775] {
+        let setup = Setup::with_journal("journal.db");
+        std::fs::set_permissions(setup.path(), std::fs::Permissions::from_mode(project))
+            .expect("chmod");
+        let (child, client) = setup.serve().await;
+        let answer = ping(&client).await;
+        assert_ne!(answer["isError"], json!(true), "{project:03o}: {answer}");
+        stop(child, client).await;
+        assert_eq!(mode(setup.path()), project, "the project is left as it was");
+        for name in ["journal.db", "journal.db-wal", "journal.db-shm"] {
+            let path = setup.path().join(name);
+            if path.exists() {
+                assert_eq!(mode(&path), 0o600, "{project:03o}: {name}");
+            }
+        }
+
+        let journal = setup.path().join("journal.db");
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let (code, said) = setup.run(&["serve", "--stdio"]).await;
+        assert_ne!(code, Some(0), "{project:03o}: serve started:\n{said}");
+        assert!(
+            said.contains(&format!("chmod 600 {}", journal.display())),
+            "{project:03o}: the fix is not named:\n{said}"
+        );
+        assert_eq!(mode(&journal), 0o644, "never tightened silently");
+    }
 }

@@ -2098,7 +2098,14 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
         .map_err(|error| Failure::io(error.to_string()))?;
     bytes.push(b'\n');
     let dir = record.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)
+    // callgate's own data directory, which also holds the default journal:
+    // the user's alone (#299).
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
         .map_err(|error| Failure::io(format!("cannot create {}: {error}", dir.display())))?;
     replace(&record, &bytes, 0o600)
         .map_err(|error| Failure::io(format!("cannot write {}: {error}", record.display())))

@@ -43,14 +43,18 @@ impl From<StoreError> for RunsError {
 }
 
 /// Opens the journal at `path` read-only. A journal that does not exist is
-/// an error, and is not created.
-pub async fn open(path: &Path) -> Result<JournalReader, RunsError> {
+/// an error, and is not created. `config` is the main config file the path
+/// came from, if any: a store callgate would refuse is refused here too
+/// (#299).
+pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, RunsError> {
     if !path.exists() {
         return Err(RunsError(format!(
             "there is no journal at {}",
             path.display()
         )));
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
     JournalReader::open(path).await.map_err(|error| {
         RunsError(format!(
             "cannot read the journal {}: {error}",

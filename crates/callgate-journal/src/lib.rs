@@ -56,7 +56,7 @@ pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
 };
 
 use chain::{entry_hash, hex, hex_sha256};

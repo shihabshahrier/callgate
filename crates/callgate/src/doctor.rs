@@ -230,6 +230,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // Every command that opens the store refuses it when its files
+            // are wider than 600, or others can reach callgate's own journal
+            // directory (#299, ruling (B)).
+            if let Some(problem) = loaded.journal.path.as_deref().and_then(|journal| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::protected::journal_access(journal, Some(&loaded.path), &cwd).err()
+            }) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {problem}"));
+                check.status = Status::Fail;
+                check = check.fix(
+                    "make the journal's directory (`chmod 700`) and files (`chmod 600`) the \
+                     user's alone, as named; every command that opens the store refuses it \
+                     until they are",
+                );
+            }
             // `serve` refuses to start on a lock that does not parse (CON-004).
             if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));

@@ -230,7 +230,7 @@ The record of every run and call (data.md, "Journal").
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `store` | string | `callgate/journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |
+| `store` | string | `callgate/journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. On Unix the store's files are made at mode 600, and every command that opens the store refuses a store file wider than 600, and callgate's own journal directory when group or world can reach it (data.md, "Storage"; #299). |
 | `redact` | array of strings | `[]` | argument paths | Arguments kept out of the journal: the journal keeps their MAC, not their value (data.md, "Redaction"). |
 | `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |

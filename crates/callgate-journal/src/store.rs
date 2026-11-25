@@ -162,6 +162,77 @@ pub struct StoreError {
     message: String,
 }
 
+/// Why the store at `path` may not be opened (#299, as ruled): one of its
+/// files (`journal.db`, `-wal`, `-shm`) is wider than 600, as one an
+/// earlier callgate wrote. The store holds the journal, the approvals, the
+/// sealed results and the observed types, so its files are the user's
+/// alone, as the `file` secrets backend's file is, wherever they sit. A
+/// file is never tightened silently, which would hide that it was
+/// readable. Every opener refuses it, the read-only ones too. (The host
+/// checks the directory, where it is callgate's own.) Unix only.
+pub fn store_privacy(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = Path::new(&name);
+            if let Ok(metadata) = std::fs::metadata(file) {
+                let found = metadata.permissions().mode() & 0o777;
+                if found & 0o077 != 0 {
+                    return Some(format!(
+                        "the journal file {} is readable by other users (mode {found:03o}); \
+                         run `chmod 600 {}`",
+                        file.display(),
+                        file.display()
+                    ));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// [`store_privacy`] as an error.
+pub(crate) fn private_store(path: &Path) -> Result<(), StoreError> {
+    store_privacy(path).map_or(Ok(()), |problem| Err(StoreError::new(problem)))
+}
+
+/// Creates the store file `path`, empty and mode 600, when it does not
+/// exist yet, so whichever process opens the store first leaves it the
+/// user's alone: SQLite then gives its `-wal` and `-shm` files the
+/// database file's mode (#299). An existing file is left as it is.
+pub(crate) fn create_private(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(StoreError::new(format!(
+                    "cannot create the journal {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl StoreError {
     /// An error with this message.
     pub fn new(message: impl Into<String>) -> Self {
@@ -360,6 +431,8 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         durability: Durability,
     ) -> Result<SqliteStore, StoreError> {
+        private_store(path.as_ref())?;
+        create_private(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)
@@ -579,6 +652,7 @@ impl JournalReader {
     /// Opens the journal at `path` read-only. A file that does not exist is
     /// an error, and is not created.
     pub async fn open(path: impl AsRef<Path>) -> Result<JournalReader, StoreError> {
+        private_store(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .read_only(true)
@@ -920,6 +994,60 @@ impl Store for SqliteStore {
 mod tests {
     use super::*;
 
+    /// #299, as ruled: a store whose files are wider than 600 is refused
+    /// by every opener, the read-only reader too, naming the fix, and never
+    /// tightened; a new store is made private.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jrn_001_a_wide_store_file_is_refused_by_every_opener() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        set(dir.path(), 0o700);
+        let store = SqliteStore::open(&path)
+            .await
+            .expect("a private store opens");
+        store.pool.close().await;
+        assert_eq!(mode(&path), 0o600);
+        assert!(store_privacy(&path).is_none());
+
+        // The directory is the host's to judge (ruling (B) on #299): the
+        // store's own files are what this checks.
+        set(dir.path(), 0o755);
+        assert!(store_privacy(&path).is_none());
+        assert!(JournalReader::open(&path).await.is_ok());
+        set(dir.path(), 0o700);
+
+        for file in [path.clone(), dir.path().join("journal.db-wal")] {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .expect("file");
+            set(&file, 0o644);
+            let problem = store_privacy(&path).expect("refused");
+            assert!(
+                problem.contains(&format!("chmod 600 {}", file.display())),
+                "{problem}"
+            );
+            assert!(JournalReader::open(&path).await.is_err());
+            // Never tightened silently.
+            assert_eq!(mode(&file), 0o644);
+            set(&file, 0o600);
+        }
+        assert!(JournalReader::open(&path).await.is_ok());
+    }
+
     /// D2 of the architect's review of #300: a journal `serve` made, with
     /// a run in it, whose `journal_entries` table is lost (a damaged or
     /// partly restored file). The other tables `serve` makes are still
@@ -1071,6 +1199,64 @@ mod tests {
         assert!(reader.neighbours("run_A").await.is_err());
         assert!(reader.entries("run_A").await.is_err());
         assert!(reader.ids_with_prefix("run", 5).await.is_err());
+    }
+
+    /// #299, as ruled: a store whose directory others can reach, or whose
+    /// files are wider than 600, is refused by every opener, the
+    /// read-only reader too, naming the fix; a new store is made private.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jrn_001_an_open_or_wide_store_is_refused_by_every_opener() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        set(dir.path(), 0o700);
+        let store = SqliteStore::open(&path)
+            .await
+            .expect("a private store opens");
+        store.pool.close().await;
+        assert_eq!(mode(&path), 0o600);
+        assert!(store_privacy(&path).is_none());
+
+        set(dir.path(), 0o750);
+        let problem = store_privacy(&path).expect("refused");
+        assert!(
+            problem.contains(&format!("chmod 700 {}", dir.path().display())),
+            "{problem}"
+        );
+        assert!(SqliteStore::open(&path).await.is_err());
+        assert!(JournalReader::open(&path).await.is_err());
+        assert!(crate::PendingTools::open(&path).await.is_err());
+        set(dir.path(), 0o700);
+
+        for file in [path.clone(), dir.path().join("journal.db-wal")] {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .expect("file");
+            set(&file, 0o644);
+            let problem = store_privacy(&path).expect("refused");
+            assert!(
+                problem.contains(&format!("chmod 600 {}", file.display())),
+                "{problem}"
+            );
+            assert!(JournalReader::open(&path).await.is_err());
+            // Never tightened silently.
+            assert_eq!(mode(&file), 0o644);
+            set(&file, 0o600);
+        }
+        assert!(JournalReader::open(&path).await.is_ok());
     }
 
     fn rate(counter: &str, limit: u64, window_ms: i64) -> CounterCharge {
