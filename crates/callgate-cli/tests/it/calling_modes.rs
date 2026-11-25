@@ -127,10 +127,25 @@ impl Project {
         calls
     }
 
-    /// The journal's record of the one call to `tool`.
+    /// [`Project::calls`] once `ready` holds for them, waiting up to
+    /// `LIMIT`. The journal queues its entries and writes them after the
+    /// answer, without waiting for the store, so a read right after an
+    /// answer can come before the entry is written (#307).
+    fn calls_when(&self, ready: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + LIMIT;
+        loop {
+            let calls = self.calls();
+            if ready(&calls) || std::time::Instant::now() >= deadline {
+                return calls;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The journal's record of the one call to `tool`, once it is written.
     fn call_of(&self, tool: &str) -> Value {
         let calls: Vec<Value> = self
-            .calls()
+            .calls_when(|calls| calls.iter().any(|c| c["tool"] == json!(tool)))
             .into_iter()
             .filter(|c| c["tool"] == json!(tool))
             .collect();
@@ -237,10 +252,11 @@ async fn exp_004_a_code_only_tool_is_called_from_scripts_and_refused_by_call_too
     .await;
     assert_ne!(run.is_error, Some(true), "{}", text(&run));
     assert_eq!(project.received("secret"), 1);
+    let by_script = |c: &Value| c["tool"] == json!("svc.secret") && c["caller"] == json!("code");
     let from_script: Vec<Value> = project
-        .calls()
+        .calls_when(|calls| calls.iter().any(by_script))
         .into_iter()
-        .filter(|c| c["tool"] == json!("svc.secret") && c["caller"] == json!("code"))
+        .filter(by_script)
         .collect();
     assert_eq!(from_script.len(), 1, "{from_script:#?}");
     assert_eq!(
