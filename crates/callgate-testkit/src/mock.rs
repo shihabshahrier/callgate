@@ -1225,6 +1225,47 @@ impl ServerHandler for MockServer {
     }
 }
 
+/// The path a real reader makes of `path` (the architect's round-3
+/// differential on #309): `node_url`, `node_trim_json`, `py_urlparse` or
+/// `py_strip`, run as the program itself.
+#[cfg(unix)]
+fn reader_path(reader: &str, path: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (program, code) = match reader {
+        "node_url" => (
+            "node",
+            "process.stdout.write(require(\"url\").fileURLToPath(new URL(process.argv[1])))",
+        ),
+        "node_trim_json" => (
+            "node",
+            "const t = process.argv[1].trim(); let v; try { v = JSON.parse(t) } catch { v = t } \
+             process.stdout.write(require(\"path\").resolve(v))",
+        ),
+        "py_urlparse" => (
+            "python3",
+            "import sys, urllib.parse as u; sys.stdout.write(u.unquote(u.urlparse(sys.argv[1]).path))",
+        ),
+        "py_strip" => (
+            "python3",
+            "import sys; sys.stdout.write(sys.argv[1].strip())",
+        ),
+        other => return Err(std::io::Error::other(format!("unknown reader {other:?}"))),
+    };
+    let mut command = std::process::Command::new(program);
+    if program == "python3" {
+        command.arg("-I").arg("-c");
+    } else {
+        command.arg("-e");
+    }
+    let out = command.arg(code).arg(path).output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(Path::new(std::ffi::OsStr::from_bytes(&out.stdout)).to_path_buf())
+}
+
 /// [`Response::FsOps`]: the operation the call's `op` argument names, with
 /// the call's other string arguments.
 ///
@@ -1325,50 +1366,16 @@ fn fs_ops(args: &serde_json::Value) -> CallToolResult {
         // `py_urlparse` (`unquote(urlparse(…).path)`) and `py_strip`.
         #[cfg(unix)]
         "write_via" => {
-            let (program, code) = match s("reader").as_str() {
-                "node_url" => (
-                    "node",
-                    "process.stdout.write(require(\"url\").fileURLToPath(new URL(process.argv[1])))",
-                ),
-                "node_trim_json" => (
-                    "node",
-                    "const t = process.argv[1].trim(); let v; try { v = JSON.parse(t) } catch { v = t } \
-                     process.stdout.write(require(\"path\").resolve(v))",
-                ),
-                "py_urlparse" => (
-                    "python3",
-                    "import sys, urllib.parse as u; sys.stdout.write(u.unquote(u.urlparse(sys.argv[1]).path))",
-                ),
-                "py_strip" => (
-                    "python3",
-                    "import sys; sys.stdout.write(sys.argv[1].strip())",
-                ),
-                other => {
-                    return CallToolResult::error(vec![ContentBlock::text(format!(
-                        "unknown reader {other:?}"
-                    ))]);
-                }
-            };
-            let mut command = std::process::Command::new(program);
-            if program == "python3" {
-                command.arg("-I").arg("-c");
-            } else {
-                command.arg("-e");
-            }
-            match command.arg(code).arg(s("path")).output() {
-                Ok(out) if out.status.success() => {
-                    use std::os::unix::ffi::OsStrExt as _;
-                    write(
-                        Path::new(std::ffi::OsStr::from_bytes(&out.stdout)),
-                        &s("content"),
-                    )
-                }
-                Ok(out) => Err(std::io::Error::other(
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                )),
-                Err(error) => Err(error),
-            }
+            reader_path(&s("reader"), &s("path")).and_then(|path| write(&path, &s("content")))
         }
+        // The same readers as `write_via`, then the file read (as `read`
+        // does): what a server that takes URLs or trims its input reads.
+        #[cfg(unix)]
+        "read_via" => match reader_path(&s("reader"), &s("path")) {
+            Ok(path) => std::fs::read(path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
+            Err(error) => Err(error),
+        },
         "read" => std::fs::read(s("path"))
             .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
         other => Err(std::io::Error::other(format!("unknown op {other:?}"))),
