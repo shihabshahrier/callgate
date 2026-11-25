@@ -13,7 +13,7 @@ Status: draft v0.1 · 2026-11-01 · requirements EXE-*, APP-006, JRN-004
 
 | Tier | Engine | Isolation | Platforms | Use | Phase |
 |---|---|---|---|---|---|
-| 0 Python | Monty 1.4 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
+| 0 Python | Monty 1.5 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
 | 0 JavaScript | rquickjs 0.14 (quickjs-ng); TypeScript types stripped with oxc | Same worker process + OS sandbox | Same | JS/TS scripts | 5 |
 | 1 Python | Full CPython 3.14 on WASI via eryx 0.12 (wasmtime 50) | WASM sandbox inside the OS-sandboxed worker | Linux, macOS, Windows | Scripts Monty cannot run (generators, classes with inheritance, more stdlib) | 5 (earlier if decision D2 says so) |
 | 1 Linux servers | gVisor (`runsc`) | User-space kernel | Linux | Heavier stdlib work on shared servers | 5 |
@@ -177,7 +177,7 @@ How each limit ends a run:
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
 - **Suspensions.** Every tool call, `callgate.read_output` and name lookup suspends the interpreter, and the worker counts them all. Past `calls_per_run` + 1,000 the run fails with `suspensions`, its own limit (decision on #109), not `tool_calls`: a script that stays within its tool calls can still loop on reads or lookups, and this bounds it. The worker is killed and replaced, as for every limit.
-- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty 1.4 makes it catchable on purpose, and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
+- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty makes it catchable on purpose (1.4 and 1.5), and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
 
 The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`, and a handle to the rest (EXE-004, interface.md). The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 

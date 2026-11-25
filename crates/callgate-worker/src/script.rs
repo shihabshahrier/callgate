@@ -628,15 +628,23 @@ impl Modules {
     }
 
     /// What the worker answers for an operation Monty hands to the host.
+    ///
+    /// An import is answered from the host modules only, by its module name:
+    /// Monty 1.5 also sends a search path for a `.py` file, which the worker
+    /// never reads (scripts have no files), so any other module is not found.
     fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
         match call {
-            OsFunctionCall::Import(name) if name == TOOLS_MODULE => {
+            OsFunctionCall::Import(import) if import.module == TOOLS_MODULE => {
                 ExtFunctionResult::Return(self.tools())
             }
-            OsFunctionCall::Import(name) => match self.module(name) {
+            OsFunctionCall::Import(import) => match self.module(&import.module) {
                 Some(module) => ExtFunctionResult::Return(module),
-                None => ExtFunctionResult::NotFound(name.clone()),
+                None => ExtFunctionResult::NotFound(import.module.clone()),
             },
+            // `typing.get_type_hints()` of a tool function (Monty 1.5): no
+            // hints, as Monty gives when a host does not handle it. A tool's
+            // types are in its stub, which `get_tool` shows.
+            OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
             OsFunctionCall::ImportStubs(names) => {
                 ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
             }
@@ -824,6 +832,41 @@ def get_customer(*, id: str) -> Any: ...
             !tools.contains("read_output"),
             "`tools` holds the host module: {tools}"
         );
+    }
+
+    /// Monty 1.5 (#228 step 2): an import is answered from the host modules
+    /// by its module name, and its file search path is never read, so a
+    /// module that is not a server's, `tools` or `callgate` is not found,
+    /// even with a search path; `typing.get_type_hints()` of a tool function
+    /// is `{}`, not an error.
+    #[test]
+    fn exe_002_imports_name_host_modules_only_and_type_hints_are_empty() {
+        let modules = Modules::parse(STUBS);
+        let import = |module: &str| {
+            modules.os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: module.to_owned(),
+                search_path: vec!["/".to_owned(), "/tmp".to_owned()],
+            }))
+        };
+        for found in ["repo", "my_crm", "tools", HOST_MODULE] {
+            assert!(
+                matches!(import(found), ExtFunctionResult::Return(ref module) if module.type_name() == "module"),
+                "{found}"
+            );
+        }
+        for missing in ["os", "sys", "repo.list_issues", "secrets"] {
+            assert!(
+                matches!(import(missing), ExtFunctionResult::NotFound(ref name) if name == missing),
+                "{missing}"
+            );
+        }
+        let hints = modules.os_call(&OsFunctionCall::GetTypeHints(
+            monty_types::TypeHintsTarget::Function("repo.list_issues".to_owned()),
+        ));
+        let ExtFunctionResult::Return(hints) = hints else {
+            panic!("get_type_hints: {hints:?}");
+        };
+        assert_eq!(to_json(hints.as_ref()), serde_json::json!({}));
     }
 
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {

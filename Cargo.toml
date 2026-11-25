@@ -111,12 +111,17 @@ clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
-monty = { version = "1.4.0", default-features = false }
-monty-types = { version = "1.4.0", default-features = false }
+# Exactly 1.5.0 (#228 step 2): EXE-005's type checker, `monty-type-checking`
+# 1.5.0, pins `monty-types =1.5.0`, and the checker and the runtime must agree
+# on semantics. The checker (#228 step 3) also needs `salsa`,
+# `salsa-macros` and `salsa-macro-rules` at `=0.28.2`: 1.5.0 does not build
+# against 0.28.5 or 0.28.6. A Monty upgrade moves all of them together.
+monty = { version = "=1.5.0", default-features = false }
+monty-types = { version = "=1.5.0", default-features = false }
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
-monty-alloc = { version = "1.4.0", default-features = false }
+monty-alloc = { version = "=1.5.0", default-features = false }
 # Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
 # deny-all.
 seccompiler = { version = "0.5.0", default-features = false }

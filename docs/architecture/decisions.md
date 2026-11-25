@@ -43,7 +43,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- **Decision:** Monty 1.4 (`monty`, `monty-type-checking`; MIT) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
+- **Decision:** Monty 1.5 (`monty`, `monty-type-checking`; MIT; 1.4 until #228) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
 - **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
 - **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
 
