@@ -183,6 +183,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "cargo-deny: the type checker's dependency allowlist",
+            minutes(10),
+            "cargo",
+            &["xtask", "typecheck-deps"],
+            None,
+            &[],
+        ),
     ];
     if bench {
         steps.push(command(
@@ -198,6 +206,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "callgate",
                 "--bin",
                 "callgate-worker",
+                "--bin",
+                "callgate-typecheck",
             ],
             None,
             &[],

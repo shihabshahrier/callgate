@@ -15,6 +15,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// crate has `publish = false`.
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
+    "callgate-confine",
     "callgate-policy",
     "callgate-gate",
     "callgate-journal",
@@ -23,13 +24,15 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-mcp",
     "callgate-secrets",
     "callgate-worker",
+    "callgate-typecheck",
     "callgate",
     "callgate-cli",
 ];
 
-/// The binaries `callgate-cli` ships, side by side (decision on #112): every
-/// package holds both, and `callgate serve` finds the worker next to itself.
-pub const BINARIES: &[&str] = &["callgate", "callgate-worker"];
+/// The binaries `callgate-cli` ships, side by side (decision on #112; the
+/// rulings on #228): every package holds all three, and `callgate serve`
+/// finds the worker and the type checker next to itself.
+pub const BINARIES: &[&str] = &["callgate", "callgate-worker", "callgate-typecheck"];
 
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
@@ -48,6 +51,8 @@ pub struct NpmPlatform {
     pub exe: &'static str,
     /// The worker binary's file name, beside `exe`.
     pub worker: &'static str,
+    /// The type checker binary's file name, beside `exe` (EXE-005).
+    pub typecheck: &'static str,
     pub label: &'static str,
 }
 
@@ -61,6 +66,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        typecheck: "callgate-typecheck",
         label: "macOS arm64",
     },
     NpmPlatform {
@@ -70,6 +76,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        typecheck: "callgate-typecheck",
         label: "macOS x64",
     },
     NpmPlatform {
@@ -79,6 +86,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        typecheck: "callgate-typecheck",
         label: "Linux arm64, static",
     },
     NpmPlatform {
@@ -88,6 +96,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        typecheck: "callgate-typecheck",
         label: "Linux x64, static",
     },
     NpmPlatform {
@@ -97,6 +106,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate.exe",
         worker: "callgate-worker.exe",
+        typecheck: "callgate-typecheck.exe",
         label: "Windows x64",
     },
 ];
@@ -112,7 +122,8 @@ impl NpmPlatform {
             "name": self.package(),
             "version": VERSION,
             "description": format!(
-                "The callgate binaries (callgate and callgate-worker) for {}. Installed by the \
+                "The callgate binaries (callgate, callgate-worker and callgate-typecheck) for {}. \
+                 Installed by the \
                  `callgate` package.",
                 self.label
             ),
@@ -208,26 +219,33 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
 }
 
 /// Writes `platform`'s package into `out`: `binary` as its `callgate`, and
-/// the `callgate-worker` beside `binary` as its worker, both in `bin/`.
+/// the `callgate-worker` and `callgate-typecheck` beside `binary`, all in
+/// `bin/`.
 fn write_platform_package(
     platform: &NpmPlatform,
     binary: &Path,
     out: &Path,
 ) -> std::io::Result<()> {
     let worker = binary.with_file_name(platform.worker);
-    if !worker.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "{} is not beside {}: build callgate-cli, which builds both",
-                platform.worker,
-                binary.display()
-            ),
-        ));
+    let typecheck = binary.with_file_name(platform.typecheck);
+    for (beside, name) in [(&worker, platform.worker), (&typecheck, platform.typecheck)] {
+        if !beside.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{name} is not beside {}: build callgate-cli, which builds all three",
+                    binary.display()
+                ),
+            ));
+        }
     }
     let bin = out.join("bin");
     fs::create_dir_all(&bin)?;
-    for (source, name) in [(binary, platform.exe), (worker.as_path(), platform.worker)] {
+    for (source, name) in [
+        (binary, platform.exe),
+        (worker.as_path(), platform.worker),
+        (typecheck.as_path(), platform.typecheck),
+    ] {
         let target = bin.join(name);
         fs::copy(source, &target)?;
         #[cfg(unix)]
@@ -296,7 +314,7 @@ pub fn check(root: &Path) -> ExitCode {
         .arg(&wheels));
     step("maturin build (wheel)", wheel_built);
     step(
-        "the wheel holds callgate and callgate-worker",
+        "the wheel holds callgate, callgate-worker and callgate-typecheck",
         wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
@@ -326,7 +344,7 @@ pub fn check(root: &Path) -> ExitCode {
             // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
             // in builds with the `test-hooks` feature, which a release never has.
             let mut clean = built;
-            for name in [platform.exe, platform.worker] {
+            for name in [platform.exe, platform.worker, platform.typecheck] {
                 let path = root.join("target/release").join(name);
                 match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
                     Ok(true) => {

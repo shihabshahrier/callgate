@@ -183,6 +183,8 @@ jobs:
       - run: cargo deny --locked check
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+      # EXE-005: the type checker depends only on its own (the rulings on #228).
+      - run: cargo xtask typecheck-deps
 
   bench:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
@@ -209,7 +211,7 @@ jobs:
       # without CALLGATE_BIN instead of skipping.
       - name: Build callgate for the real-run tests
         if: hashFiles('bench/uv.lock') != ''
-        run: cargo build --locked -p callgate-cli --bin callgate --bin callgate-worker
+        run: cargo build --locked -p callgate-cli --bin callgate --bin callgate-worker --bin callgate-typecheck
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         if: hashFiles('bench/uv.lock') != ''
         with:

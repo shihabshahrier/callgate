@@ -63,6 +63,8 @@ commands:
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
+  typecheck-deps                         check that callgate-typecheck depends only on the
+                                         allowlist in xtask/data/typecheck-dependencies.txt
   install-check                          cargo install callgate-cli into a temporary root,
                                          check both binaries are there and execute_code runs";
 
@@ -88,6 +90,7 @@ fn main() -> ExitCode {
         ["package", "--check"] => package::check(&workspace_root()),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
+        ["typecheck-deps"] => worker::closure_deps(&workspace_root(), &worker::TYPECHECK),
         ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);
