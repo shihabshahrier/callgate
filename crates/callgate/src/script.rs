@@ -1290,12 +1290,30 @@ impl ToolHost for Host<'_> {
         // A resumed run's calls are served from what they recorded, and
         // never recorded again (forward note 2 of the review of #242;
         // APP-006): only the rest are decided and sent.
+        // A replay stopped at one of them (diverged, or a result that does
+        // not open) serves nothing after it, and decides and sends none of
+        // the batch: each call with no answer ends the run, at the first.
         let mut sent = Vec::with_capacity(calls.len());
+        let mut halted = false;
         for call in calls {
-            match self.served(&call).await {
-                Some(outcome) => self.settled_served(call.seq, outcome, &done),
+            let served = if halted {
+                Some(ToolOutcome::Halt)
+            } else {
+                self.served(&call).await
+            };
+            match served {
+                Some(outcome) => {
+                    halted |= matches!(outcome, ToolOutcome::Halt);
+                    self.settled_served(call.seq, outcome, &done);
+                }
                 None => sent.push(call),
             }
+        }
+        if halted {
+            for call in sent {
+                self.settled_served(call.seq, ToolOutcome::Halt, &done);
+            }
+            return;
         }
         let calls = sent;
         // Each call's tool, looked up first: what a call is decided with
@@ -1334,7 +1352,7 @@ impl ToolHost for Host<'_> {
         let asked =
             async {
                 if asking.is_empty() {
-                    return;
+                    return None;
                 }
                 // One asking call asks on its own, as a single call does: its
                 // run can be stored and suspended while it waits (APP-006),
@@ -1343,8 +1361,14 @@ impl ToolHost for Host<'_> {
                 if asking.len() == 1 {
                     let (call, started) = asking.into_iter().next().expect("one asking call");
                     let outcome = self.complete(call, started, None).await;
+                    // The run stops at this call only once the batch's other
+                    // calls are back and recorded: a resume serves each of
+                    // them, and never finds one sent with no result.
+                    if matches!(outcome, ToolOutcome::Halt) {
+                        return Some((call.seq, outcome));
+                    }
                     self.settled_outcome(call.seq, outcome, &done).await;
-                    return;
+                    return None;
                 }
                 let answers = match self.calls.approver() {
                     Some(approver) => {
@@ -1368,8 +1392,12 @@ impl ToolHost for Host<'_> {
                 })
                 .collect();
                 join_all(finishing).await;
+                None
             };
-        tokio::join!(join_all(allowed), asked);
+        let (_, halted) = tokio::join!(join_all(allowed), asked);
+        if let Some((seq, outcome)) = halted {
+            self.settled_outcome(seq, outcome, &done).await;
+        }
     }
 
     fn output(&self, _stream: Stream, _chunk: &str) {
@@ -1484,7 +1512,10 @@ impl Host<'_> {
         }
     }
 
-    /// A served call's outcome: settled and sent, never recorded again.
+    /// A served call's outcome: settled ([`settle_unless_ending`]) and
+    /// sent, never recorded again.
+    ///
+    /// [`settle_unless_ending`]: Self::settle_unless_ending
     fn settled_served(
         &self,
         seq: u64,
@@ -1495,13 +1526,25 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&seq);
-        self.settle(seq);
+        self.settle_unless_ending(seq, &outcome);
         let _ = done.send((seq, outcome));
+    }
+
+    /// Settles call `seq`, unless its `outcome` ends the run: a halt
+    /// (APP-006) or a stop (DAT-002) is no result a later call may be
+    /// decided against, and the run ends at its turn, so a later call is
+    /// never decided, journaled or sent.
+    fn settle_unless_ending(&self, seq: u64, outcome: &ToolOutcome) {
+        if !matches!(outcome, ToolOutcome::Halt | ToolOutcome::Stop(_)) {
+            self.settle(seq);
+        }
     }
 
     /// Call `seq`'s outcome: recorded (JRN-004) before it leaves
     /// `in_flight`, so a call dropped while its outcome is queued was never
-    /// answered and is abandoned; then settled, and sent to the executor.
+    /// answered and is abandoned; then settled, unless it ends the run
+    /// ([`settle_unless_ending`](Self::settle_unless_ending)), and sent to
+    /// the executor.
     async fn settled_outcome(
         &self,
         seq: u64,
@@ -1519,7 +1562,7 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&seq);
-        self.settle(seq);
+        self.settle_unless_ending(seq, &outcome);
         let _ = done.send((seq, outcome));
     }
 
