@@ -271,6 +271,7 @@ impl Calls {
     /// Adds `labels` to conversation `conversation`'s taint now, as a run's
     /// answer would: for the bench, which times a call whose conversation
     /// has a row to read (F4 of the review of #281).
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) async fn seed_conversation(
         &self,
         conversation: &Conversation,
@@ -303,7 +304,20 @@ impl Calls {
     ///   binding) gets one minted for its run, which reads and writes the
     ///   store like any other (F4); without randomness, the principal's.
     async fn join_conversation(&self, run_id: &str, from: &CallContext) -> String {
-        let (keys, returned) = match from.conversation() {
+        self.join_conversations(run_id, from, None).await
+    }
+
+    /// [`join_conversation`](Self::join_conversation), also joining the
+    /// conversation keyed `also` (a resumed run's own, as its stored run
+    /// names it): the run decides with the union of their taint and its
+    /// answer taints each of them.
+    async fn join_conversations(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+        also: Option<&str>,
+    ) -> String {
+        let (mut keys, returned) = match from.conversation() {
             Some(conversation) if conversation.source() == ConversationSource::Request => {
                 if !self
                     .principal_logged
@@ -331,6 +345,11 @@ impl Calls {
                 (vec![key], None)
             }
         };
+        if let Some(also) = also
+            && !keys.iter().any(|key| key == also)
+        {
+            keys.push(also.to_owned());
+        }
         // The floor: a store that cannot be read now leaves it empty, and
         // every call reads again, failing closed while it cannot.
         let floor = match self.read_taint(&keys).await {
@@ -1289,7 +1308,18 @@ impl Calls {
     /// Continues script run `run_id`, suspended for approval, as `from`
     /// resumed it (APP-006): the resume is the `run_state` that leaves
     /// `suspended`.
-    pub(crate) async fn resume_script(&self, run_id: &str, from: &CallContext) {
+    pub(crate) async fn resume_script(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+        started_in: Option<&str>,
+    ) {
+        // GAT-005 x APP-006 (the ruling on #281): the resumed run belongs to
+        // the conversation it started in (`started_in`, its key as the
+        // stored run names it) and to the one that resumes it, which may be
+        // another (another session, a restart). It decides with the union
+        // of their taint, and its answer taints both.
+        self.join_conversations(run_id, from, started_in).await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry
             .run_started(run_id, "code", Some(0), from.trace());
@@ -1297,14 +1327,17 @@ impl Calls {
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
     /// and when it stopped at call `seq`, that sequence and why (`cause`,
-    /// such as `replay_diverged`).
+    /// such as `replay_diverged`). What the model receives: its taint joins
+    /// its conversation first, as for any run that ends (GAT-005).
     pub(crate) async fn stop_script(
         &self,
         run_id: &str,
         answer: &CallToolResult,
         code: &str,
         at: Option<(u64, Option<String>)>,
-    ) {
+    ) -> CallToolResult {
+        let answer = &self.conclude(run_id, answer).await;
+        self.forget_taint(run_id);
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
         if let Some((seq, cause)) = at {
             record = record.sequence(seq);
@@ -1314,6 +1347,23 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
+        answer.clone()
+    }
+
+    /// What the model receives when run `run_id` is stored to wait for a
+    /// person (APP-006): `answer` (`approval_pending`), once the run's taint
+    /// so far has joined its conversation (GAT-005). What the run read has
+    /// reached the model through what it printed, so a later call in the
+    /// conversation is decided with it before the run resumes. A resume
+    /// rebuilds the run's own taint from its journal.
+    pub(crate) async fn suspend_script(
+        &self,
+        run_id: &str,
+        answer: &CallToolResult,
+    ) -> CallToolResult {
+        let answer = self.conclude(run_id, answer).await;
+        self.forget_taint(run_id);
+        answer
     }
 
     /// Ends a script's run: its answer, what the script printed as the

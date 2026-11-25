@@ -519,7 +519,7 @@ impl Scripts {
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run does not open; it is not resumed");
                 let answer = error_result(&state_unreadable(run_id));
-                calls
+                let answer = calls
                     .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
                     .await;
                 suspensions.keep_answer(run_id, &row.user, &answer).await;
@@ -537,7 +537,9 @@ impl Scripts {
                 return answer;
             }
         };
-        calls.resume_script(run_id, from).await;
+        calls
+            .resume_script(run_id, from, stored.snapshot.conversation.as_deref())
+            .await;
         // The run's taint, as it was when it asked (GAT-004): from its
         // journal, each label named as the request it waits on names it.
         // Served calls are not decided, so this is what the pending call and
@@ -663,7 +665,7 @@ impl Scripts {
         if let Some((seq, error)) = ended_early {
             tracing::warn!(run_id = %run_id, seq, "a resumed run ended before the call that asked");
             let answer = error_result(&error);
-            calls
+            let answer = calls
                 .stop_script(
                     &run_id,
                     &answer,
@@ -785,10 +787,12 @@ impl Scripts {
                         .journal()
                         .run_state(&run_id, RunStateKind::Suspended)
                         .await;
-                    // Its taint is in its journal, and a resume rebuilds it
+                    // Its taint joins its conversation now (GAT-005); the
+                    // run's own is in its journal, and a resume rebuilds it
                     // from there, on whichever `serve` resumes it.
-                    calls.forget_taint(&run_id);
-                    return waiting(&run_id, &approval_id, expires_at_ms);
+                    return calls
+                        .suspend_script(&run_id, &waiting(&run_id, &approval_id, expires_at_ms))
+                        .await;
                 }
                 Some(Stop::Failed(error)) => {
                     let answer = error_result(&error);
@@ -796,7 +800,7 @@ impl Scripts {
                         .details_value()
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
-                    calls
+                    let answer = calls
                         .stop_script(&run_id, &answer, error.code().as_str(), Some((seq, cause)))
                         .await;
                     if let Some(suspend) = suspend {
