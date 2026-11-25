@@ -23,8 +23,17 @@
 //!   has had the result, or when no call is kept here, a decided or expired
 //!   request is `approval_decided`, saying how it was decided. Nothing goes
 //!   downstream again either way.
+//! - **A stored run's `requestState`** (APP-006, Q3 on #280) also names
+//!   the run and its user, and is signed under the resume key ring,
+//!   `callgate.resume-key`, for its own purpose. A retry with it, when the
+//!   call no longer runs in this process (it was suspended after the short
+//!   wait, or callgate restarted), decides the request with its answer and
+//!   resumes the run by replay, on any `serve` of the store. The run is
+//!   claimed once (`take_suspended`), so a second retry with the same state
+//!   replays nothing: it is `approval_decided`.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +64,10 @@ const KEY: &str = "approval";
 /// What a `requestState` is signed for.
 const PURPOSE: &str = "mcp_request_state";
 
+/// What a stored run's `requestState` is signed for, under the resume key
+/// ring (Q3 on #280).
+const RESUME_PURPOSE: &str = "resume";
+
 /// The longest constraint key the flat form offers: a plain word of at
 /// most this many characters (the other channels offer every one).
 const MAX_FORM_KEY_CHARS: usize = 64;
@@ -76,6 +89,11 @@ pub(crate) struct Waiting {
 }
 
 impl Waiting {
+    /// Whether the call still runs.
+    fn running(&self) -> bool {
+        self.ended_ms.load(Ordering::SeqCst) == 0
+    }
+
     /// Whether a retry can still use this call at `now_ms`: it runs, or it
     /// ended and is kept, for `keep_ended` after it ended at least
     /// (ruling (a)).
@@ -148,16 +166,35 @@ impl McpChannel {
 struct State {
     approval_id: String,
     expires_at_ms: u64,
+    /// The run that asked, for a stored run's state, signed under the
+    /// resume key ring: a retry resumes it (Q3 on #280).
+    run_id: Option<String>,
+}
+
+/// What a retry replays: a run stored while it asked, claimed for it.
+pub(crate) type Replay =
+    Box<dyn FnOnce(CallContext) -> Pin<Box<dyn Future<Output = CallToolResult> + Send>> + Send>;
+
+/// Claims runs stored while they asked, for the retries that resume them
+/// (Q3 on #280): code mode, whose scripts are stored.
+#[async_trait::async_trait]
+pub(crate) trait Resume: Send + Sync {
+    /// Claims run `run_id`, stored waiting for request `approval_id`: what
+    /// replays it, or `None` when the run is not the caller's, waits for
+    /// another request, was claimed already or cannot run here.
+    async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay>;
 }
 
 impl Approver {
     /// The answer to a `tools/call` from `from`, made by `call`: a retry
-    /// with a `requestState` answers its waiting call; a 2026-07-28 client
-    /// that can be asked runs the call as a task, which returns
-    /// `input_required` when it asks; any other call is made as it is.
+    /// with a `requestState` answers its waiting call, or resumes its stored
+    /// run through `resume`; a 2026-07-28 client that can be asked runs the
+    /// call as a task, which returns `input_required` when it asks; any
+    /// other call is made as it is.
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,
         from: &CallContext,
+        resume: Option<&dyn Resume>,
         call: F,
     ) -> Result<CallToolResponse, ErrorData>
     where
@@ -168,11 +205,22 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         };
         if let Some(retry) = from.retry() {
-            return self.retry(mcp, retry).await;
+            return self.retry(mcp, retry, from, resume).await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
         }
+        let waiting = self.start(from, call);
+        self.drive(mcp, waiting).await
+    }
+
+    /// Runs `call` for `from` as a task that hands its input requests to
+    /// [`drive`](Self::drive).
+    fn start<F, Fut>(self: &Arc<Self>, from: &CallContext, call: F) -> Waiting
+    where
+        F: FnOnce(CallContext) -> Fut,
+        Fut: Future<Output = Result<CallToolResult, ErrorData>> + Send + 'static,
+    {
         let (sender, input) = watch::channel(None);
         let ended_ms = Arc::new(AtomicU64::new(0));
         let ended = ended_ms.clone();
@@ -188,13 +236,12 @@ impl Approver {
             }
             result
         });
-        let waiting = Waiting {
+        Waiting {
             task,
             input,
             ended_ms,
             expires_at_ms: 0,
-        };
-        self.drive(mcp, waiting).await
+        }
     }
 
     /// The retry of a call that returned `input_required`.
@@ -202,13 +249,26 @@ impl Approver {
         self: &Arc<Self>,
         mcp: &McpChannel,
         retry: &Retry,
+        from: &CallContext,
+        resume: Option<&dyn Resume>,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(state) = self.verified(&retry.state) else {
             return Ok(refusal("the requestState does not verify").into());
         };
-        let id = state.approval_id;
+        let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        // A stored run whose call no longer runs here (it was suspended
+        // after the short wait, or callgate restarted): the retry's answer
+        // decides the request, and the retry resumes the run (Q3 on #280).
+        let running = waiting.as_ref().is_some_and(Waiting::running);
+        if let (Some(run_id), Some(resume), false) = (state.run_id.as_deref(), resume, running)
+            && state.expires_at_ms > now
+        {
+            return self
+                .resume(mcp, retry, from, resume, &state, run_id, waiting)
+                .await;
+        }
         if state.expires_at_ms <= now {
             // Too late to answer: the call's result while it is kept, and
             // how its request ended otherwise (ruling (a)).
@@ -233,6 +293,50 @@ impl Approver {
             return Ok(refused.into());
         }
         self.drive(mcp, waiting).await
+    }
+
+    /// The retry of stored run `run_id`'s call, with `state`, when the call
+    /// no longer runs here: the answer decides the request, and the run is
+    /// claimed once and replayed. A run claimed already (a second retry
+    /// with the same state, or a `resume_run`) gives the call's result
+    /// while it is kept here, and how the request was decided otherwise:
+    /// nothing is replayed or sent again.
+    #[allow(clippy::too_many_arguments)]
+    async fn resume(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        retry: &Retry,
+        from: &CallContext,
+        resume: &dyn Resume,
+        state: &State,
+        run_id: &str,
+        waiting: Option<Waiting>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let id = state.approval_id.as_str();
+        match self.take(id, retry.responses.get(KEY)).await {
+            Err(refused) => {
+                if let Some(waiting) = waiting {
+                    lock(&mcp.waiting).insert(id.to_owned(), waiting);
+                }
+                return Ok(refused.into());
+            }
+            // Left to the other channels: the run stays stored, waiting.
+            Ok(Took::Left) => {
+                return match waiting {
+                    Some(waiting) => self.drive(mcp, waiting).await,
+                    None => Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into()),
+                };
+            }
+            Ok(Took::Stored | Took::Decided) => {}
+        }
+        if let Some(replay) = resume.claim(run_id, id).await {
+            let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
+            return self.drive(mcp, replaying).await;
+        }
+        match waiting {
+            Some(waiting) => self.drive(mcp, waiting).await,
+            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
+        }
     }
 
     /// How request `id` ended, for a retry no call is kept for at `now_ms`:
@@ -264,20 +368,12 @@ impl Approver {
         let mut asking = true;
         loop {
             tokio::select! {
+                // The input request first: a stored run past a 0 s short
+                // wait ends its call while its request is still pending,
+                // and its client must still be asked (Q3 on #280). A
+                // request decided meanwhile is skipped below, and then the
+                // call's result comes.
                 biased;
-                joined = &mut waiting.task => return match joined {
-                    Ok(result) => result.map(Into::into),
-                    Err(error) => {
-                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
-                        Ok(error_result(&ModelError::new(
-                            ErrorCode::InternalError,
-                            "The call failed inside callgate.",
-                            "This is not caused by the call.",
-                            "Tell the user; callgate's log has the details.",
-                        ))
-                        .into())
-                    }
-                },
                 changed = waiting.input.changed(), if asking => {
                     if changed.is_err() {
                         // The call can ask no more; its result comes.
@@ -308,12 +404,31 @@ impl Approver {
                     mcp.sweep(now);
                     return Ok(CallToolResponse::InputRequired(asked));
                 }
+                joined = &mut waiting.task => return match joined {
+                    Ok(result) => result.map(Into::into),
+                    Err(error) => {
+                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
+                        Ok(error_result(&ModelError::new(
+                            ErrorCode::InternalError,
+                            "The call failed inside callgate.",
+                            "This is not caused by the call.",
+                            "Tell the user; callgate's log has the details.",
+                        ))
+                        .into())
+                    }
+                },
             }
         }
     }
 
-    /// The `input_required` result that asks about `row` (2026-07-28).
-    pub(crate) fn input_required(&self, row: &ApprovalRow) -> Option<InputRequiredResult> {
+    /// The `input_required` result that asks about `row` (2026-07-28),
+    /// whose `requestState` resumes the run that asked when it is
+    /// `resumable`: stored while it asks (Q3 on #280).
+    pub(crate) fn input_required(
+        &self,
+        row: &ApprovalRow,
+        resumable: bool,
+    ) -> Option<InputRequiredResult> {
         let request: InputRequest = serde_json::from_value(json!({
             "method": "elicitation/create",
             "params": elicitation(row),
@@ -322,7 +437,7 @@ impl Approver {
         let requests = [(KEY.to_owned(), request)].into_iter().collect();
         Some(InputRequiredResult::new(
             Some(requests),
-            Some(self.state(row)),
+            Some(self.state(row, resumable)),
         ))
     }
 
@@ -451,33 +566,75 @@ impl Approver {
         }
     }
 
-    /// `row`'s `requestState`: its claims, base64url, a dot, and their token
-    /// under the approval key ring.
-    fn state(&self, row: &ApprovalRow) -> String {
-        let claims = claims(&row.approval_id, row.expires_at_ms);
-        let token = self.engine().sign_for(PURPOSE, &claims);
+    /// `row`'s `requestState`: its claims, base64url, a dot, and their token.
+    /// A `resumable` run's claims name the run and its user, signed under
+    /// the resume key ring for [`RESUME_PURPOSE`] (Q3 on #280); any other's
+    /// are signed under the approval key ring for [`PURPOSE`].
+    fn state(&self, row: &ApprovalRow, resumable: bool) -> String {
+        let (claims, token) = match self.resume_keys() {
+            Some(keys) if resumable => {
+                let claims = resume_claims(
+                    &row.approval_id,
+                    row.expires_at_ms,
+                    &row.run_id,
+                    crate::calls::LOCAL_USER,
+                );
+                let token = callgate_gate::approvals::sign_for(keys, RESUME_PURPOSE, &claims);
+                (claims, token)
+            }
+            _ => {
+                let claims = claims(&row.approval_id, row.expires_at_ms);
+                let token = self.engine().sign_for(PURPOSE, &claims);
+                (claims, token)
+            }
+        };
         format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
     }
 
     /// The claims of `state`, if it is one [`state`](Self::state) made,
     /// expired or not: the caller decides what an expired one gets
-    /// (ruling (a)).
+    /// (ruling (a)). A stored run's state verifies only under the resume
+    /// key ring, and only for the caller's own run.
     fn verified(&self, state: &str) -> Option<State> {
         let (claims, token) = state.split_once('.')?;
         let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
         let parsed: Value = serde_json::from_str(&claims).ok()?;
         let approval_id = parsed["approval_id"].as_str()?.to_owned();
         let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
+        let now = self.engine().now_ms();
+        if parsed.get("run_id").is_some() {
+            let run_id = parsed["run_id"].as_str()?.to_owned();
+            let user = parsed["user"].as_str()?;
+            // Only what this code writes, for the caller: the one principal
+            // until team mode.
+            if user != crate::calls::LOCAL_USER
+                || claims != resume_claims(&approval_id, expires_at_ms, &run_id, user)
+            {
+                return None;
+            }
+            callgate_gate::approvals::check_for(
+                self.resume_keys()?,
+                RESUME_PURPOSE,
+                token,
+                &claims,
+                now,
+            )
+            .ok()?;
+            return Some(State {
+                approval_id,
+                expires_at_ms,
+                run_id: Some(run_id),
+            });
+        }
         // Only what this code writes: the same claims, in the same form.
         if claims != self::claims(&approval_id, expires_at_ms) {
             return None;
         }
-        self.engine()
-            .check_for(PURPOSE, token, &claims, self.engine().now_ms())
-            .ok()?;
+        self.engine().check_for(PURPOSE, token, &claims, now).ok()?;
         Some(State {
             approval_id,
             expires_at_ms,
+            run_id: None,
         })
     }
 }
@@ -494,6 +651,18 @@ enum Took {
 
 fn claims(approval_id: &str, expires_at_ms: u64) -> String {
     json!({"approval_id": approval_id, "expires_at_ms": expires_at_ms}).to_string()
+}
+
+/// A stored run's claims: the request's, and the run and its user, which
+/// bind the state to them (Q3 on #280).
+fn resume_claims(approval_id: &str, expires_at_ms: u64, run_id: &str, user: &str) -> String {
+    json!({
+        "approval_id": approval_id,
+        "expires_at_ms": expires_at_ms,
+        "run_id": run_id,
+        "user": user,
+    })
+    .to_string()
 }
 
 /// The `elicitation/create` params that ask about `row`: APP-003's text,
@@ -796,11 +965,13 @@ mod tests {
         use callgate_journal::ApprovalStore as _;
 
         store.insert_approval(row).await.expect("stored");
-        let asked = approver.input_required(row).expect("an input request");
+        let asked = approver
+            .input_required(row, false)
+            .expect("an input request");
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
-            .respond(&from, move |context| async move {
+            .respond(&from, None, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
                 input.send_replace(Some(asked));
                 let _ = released.await;
@@ -893,7 +1064,7 @@ mod tests {
                 expires_at_ms,
                 ..row()
             };
-            let state = approver.state(&gone);
+            let state = approver.state(&gone, false);
             let retry = Retry {
                 state,
                 responses: [(
@@ -907,7 +1078,7 @@ mod tests {
                 .with_ask(ClientAsk::InputRequired)
                 .with_retry(retry);
             let response = approver
-                .respond(&from, |_| async { panic!("no call is made") })
+                .respond(&from, None, |_| async { panic!("no call is made") })
                 .await
                 .expect("a response");
             let CallToolResponse::Complete(result) = response else {
@@ -922,6 +1093,68 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    /// Q3 on #280: a stored run's `requestState` names the run and its user,
+    /// and verifies only under the resume key ring for its own purpose; a
+    /// request's state without a run verifies only under the approval key
+    /// ring. Neither ring's token stands in for the other's, and a state
+    /// for another user, or with its claims changed, verifies under none.
+    #[tokio::test]
+    async fn app_006_a_stored_runs_request_state_is_bound_to_its_run_user_and_key() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let (unkeyed, _store) = approver(KEEP_ENDED);
+        // Without a resume ring, a stored run's state is the request's.
+        let plain = unkeyed.state(&row(), true);
+        assert_eq!(unkeyed.verified(&plain).expect("verifies").run_id, None);
+
+        let resume = Arc::new(
+            crate::approvals::parse_key_ring(&STANDARD.encode([9u8; 32])).expect("a ring"),
+        );
+        let (approver, _store) = approver(KEEP_ENDED);
+        let approver = Arc::new(
+            Arc::into_inner(approver)
+                .expect("one owner")
+                .resuming(resume.clone()),
+        );
+        let stored = approver.state(&row(), true);
+        let state = approver.verified(&stored).expect("verifies");
+        assert_eq!(
+            (state.approval_id.as_str(), state.run_id.as_deref()),
+            ("apr_1", Some("run_1"))
+        );
+        let plain = approver.state(&row(), false);
+        assert_eq!(approver.verified(&plain).expect("verifies").run_id, None);
+
+        let token = |state: &str| state.split_once('.').expect("a token").1.to_owned();
+        let with =
+            |claims: &str, token: &str| format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims));
+        let run_claims = resume_claims("apr_1", u64::MAX, "run_1", "local");
+        // The request's token on the run's claims, and the run's on the
+        // request's: neither verifies.
+        assert_eq!(approver.verified(&with(&run_claims, &token(&plain))), None);
+        let request_claims = claims("apr_1", u64::MAX);
+        assert_eq!(
+            approver.verified(&with(&request_claims, &token(&stored))),
+            None
+        );
+        // Another run, or another user, with the stored run's token.
+        for changed in [
+            resume_claims("apr_1", u64::MAX, "run_2", "local"),
+            resume_claims("apr_1", u64::MAX, "run_1", "someone"),
+            resume_claims("apr_2", u64::MAX, "run_1", "local"),
+        ] {
+            assert_eq!(approver.verified(&with(&changed, &token(&stored))), None);
+        }
+        // Another user's state, even signed under the ring, is refused.
+        let theirs = resume_claims("apr_1", u64::MAX, "run_1", "someone");
+        let signed = callgate_gate::approvals::sign_for(&resume, RESUME_PURPOSE, &theirs);
+        assert_eq!(approver.verified(&with(&theirs, &signed)), None);
+        // The same claims in another form are not what this code writes.
+        let spaced = run_claims.replace(',', ", ");
+        let signed = callgate_gate::approvals::sign_for(&resume, RESUME_PURPOSE, &spaced);
+        assert_eq!(approver.verified(&with(&spaced, &signed)), None);
     }
 
     /// A grant is never broader than the person could see. The flat form
