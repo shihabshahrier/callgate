@@ -649,3 +649,177 @@ fn bounded(mut text: String) -> String {
     }
     text
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STUBS: &str = "# server: repo · 2 tools\n\
+                         \"\"\"Server `repo` is `repo` in scripts.\"\"\"\n\
+                         from typing import Any\n\n\
+                         def list_issues(*, owner: str, repo: str) -> Any: ...\n\
+                         def count(*, limit: int) -> Any: ...\n\
+                         # server: alpha · 1 tool\n\
+                         \"\"\"Server `alpha` is `alpha` in scripts.\"\"\"\n\
+                         from typing import Any\n\n\
+                         def lookup(*, key: str) -> Any: ...\n";
+
+    fn request(script: &str, stubs: &str) -> CheckRequest {
+        CheckRequest {
+            script: script.to_owned(),
+            stubs: stubs.to_owned(),
+            callable: vec![
+                "repo.list_issues".into(),
+                "repo.count".into(),
+                "alpha.lookup".into(),
+            ],
+        }
+    }
+
+    fn findings(message: &CheckerMessage) -> Vec<(u32, FindingKind, String, Option<String>)> {
+        match message {
+            CheckerMessage::Checked { findings, .. } => findings
+                .iter()
+                .map(|f| (f.line, f.kind, f.tool.clone(), f.argument.clone()))
+                .collect(),
+            other => panic!("not checked: {other:?}"),
+        }
+    }
+
+    /// Each kind of mistake at a tool call site, under every name the
+    /// worker binds; nothing else.
+    #[test]
+    fn exe_005_each_mistake_at_a_tool_call_site_is_found() {
+        let mut checker = Checker::default();
+        let script = "repo.list_issues(owner='a', repository='d')\n\
+                      repo.count(limit='7')\n\
+                      repo.list_isues(owner='a', repo='d')\n\
+                      tools.repo.list_issues('a', 'd')\n\
+                      lookup(key='k')\n\
+                      import alpha as a\n\
+                      a.lookup()\n\
+                      n: int = 'not an int'\n";
+        let found = findings(&checker.check(&request(script, STUBS)));
+        let kinds: Vec<(u32, FindingKind)> = found.iter().map(|(l, k, _, _)| (*l, *k)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (1, FindingKind::UnknownArgument),
+                (1, FindingKind::MissingArgument),
+                (2, FindingKind::ArgumentType),
+                (3, FindingKind::UnknownTool),
+                (4, FindingKind::PositionalArgument),
+                (4, FindingKind::MissingArgument),
+                (4, FindingKind::MissingArgument),
+                (5, FindingKind::BareName),
+                (7, FindingKind::MissingArgument),
+            ],
+            "{found:#?}"
+        );
+        assert_eq!(found[0].3.as_deref(), Some("repository"));
+        assert_eq!(found[3].2, "repo.list_isues");
+        assert_eq!(found[8].2, "alpha.lookup");
+    }
+
+    /// Condition 4 of the ruling on the spike: one script in the database
+    /// at a time. Script A defines a name and runs; script B then uses A's
+    /// module name and A's symbols. B's answer is a fresh checker's, and
+    /// none of A's text is in it.
+    #[test]
+    fn exe_005_an_earlier_script_is_never_seen_by_a_later_one() {
+        let a = "def list_issues(**kw):\n    return 'from script A, marker_a'\n\
+                 marker_a = repo.count(limit=1)\n";
+        let b = "import callgate_script\n\
+                 x = callgate_script.marker_a\n\
+                 list_issues(owner='a', repo='d')\n\
+                 print(marker_a)\n";
+        let mut reused = Checker::default();
+        let first = reused.check(&request(a, STUBS));
+        assert_eq!(findings(&first), []);
+        let after_a = reused.check(&request(b, STUBS));
+        let fresh = Checker::default().check(&request(b, STUBS));
+        assert_eq!(after_a, fresh);
+        // B's bare name is found: A's `list_issues` is not visible to it.
+        assert_eq!(
+            findings(&after_a)
+                .iter()
+                .map(|(_, kind, _, _)| *kind)
+                .collect::<Vec<_>>(),
+            [FindingKind::BareName]
+        );
+        let text = format!("{after_a:?}");
+        assert!(
+            !text.contains("marker_a") && !text.contains("from script A"),
+            "{text}"
+        );
+    }
+
+    /// New stubs, a new database: a server the new stubs do not have is
+    /// gone, as for a fresh checker.
+    #[test]
+    fn exe_005_new_stubs_leave_nothing_of_the_old_ones() {
+        let without_alpha = STUBS.split("# server: alpha").next().unwrap_or(STUBS);
+        let script = "alpha.lookup()\n";
+        let mut reused = Checker::default();
+        let with = reused.check(&request(script, STUBS));
+        assert_eq!(findings(&with).len(), 1, "{with:?}");
+        let after = reused.check(&request(script, without_alpha));
+        let fresh = Checker::default().check(&request(script, without_alpha));
+        assert_eq!(after, fresh);
+    }
+
+    /// A script past the pre-scan's bounds is not checked; one the parser
+    /// refuses is the worker's to report; a clean one has no finding.
+    #[test]
+    fn exe_005_bounds_syntax_and_clean_scripts() {
+        let mut checker = Checker::default();
+        let long = format!("x = 1{}\n", " + 1".repeat(1001));
+        assert_eq!(
+            checker.check(&request(&long, STUBS)),
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds
+            }
+        );
+        for script in [
+            "repo.list_issues(owner='a'\n",
+            "print(repo.list_issues(owner='a', repo='d'))\n",
+        ] {
+            assert_eq!(
+                checker.check(&request(script, STUBS)),
+                CheckerMessage::Checked {
+                    findings: Vec::new(),
+                    findings_total: 0
+                },
+                "{script}"
+            );
+        }
+    }
+
+    /// Past [`MAX_FINDINGS`], the answer holds that many and counts all.
+    #[test]
+    fn exe_005_findings_past_the_bound_are_counted() {
+        let script: String = (0..MAX_FINDINGS + 5)
+            .map(|i| format!("repo.count(limit=1, wrong_{i}=1)\n"))
+            .collect();
+        match Checker::default().check(&request(&script, STUBS)) {
+            CheckerMessage::Checked {
+                findings,
+                findings_total,
+            } => {
+                assert_eq!(findings.len(), MAX_FINDINGS);
+                assert_eq!(findings_total as usize, MAX_FINDINGS + 5);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The bare-name hint names only the callable tools it is given.
+    #[test]
+    fn exe_005_a_bare_name_suggests_only_callable_tools() {
+        let mut only_repo = request("lookup(key='k')\nlist_issues(owner='a', repo='d')\n", STUBS);
+        only_repo.callable = vec!["repo.list_issues".into()];
+        let found = findings(&Checker::default().check(&only_repo));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].2, "list_issues");
+    }
+}

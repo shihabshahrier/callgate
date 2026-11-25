@@ -466,3 +466,141 @@ fn shown(name: &str, secrets: &LoadedSecrets) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(line: u32, kind: FindingKind, argument: Option<&str>) -> Finding {
+        Finding {
+            line,
+            column: 1,
+            kind,
+            tool: "repo.create_pull_request".into(),
+            argument: argument.map(str::to_owned),
+            expected: ["owner", "repo", "title", "head", "base", "body"]
+                .map(str::to_owned)
+                .to_vec(),
+            expected_type: None,
+            candidates: Vec::new(),
+        }
+    }
+
+    /// Criterion 7's golden text: interface.md's example, which errors.md
+    /// shows for `type_error`, is exactly what a refused script gets.
+    #[test]
+    fn exe_005_the_type_error_is_errors_md_example() {
+        let error = type_error(
+            "run_1",
+            &[finding(4, FindingKind::UnknownArgument, Some("repository"))],
+            1,
+            &LoadedSecrets::default(),
+        );
+        let catalog = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/reference/errors.md"
+        ))
+        .expect("errors.md");
+        let section = catalog
+            .split("### type_error")
+            .nth(1)
+            .and_then(|rest| rest.split("```text\n").nth(1))
+            .and_then(|rest| rest.split("\n```").next())
+            .expect("the type_error example");
+        assert_eq!(error.text(), section);
+        assert_eq!(error.code(), ErrorCode::TypeError);
+    }
+
+    /// Ruling 5 of the testability review: as many errors as fit in 4,096
+    /// bytes of details, in order, with the total; the details stay JSON.
+    #[test]
+    fn exe_005_the_details_hold_what_fits_and_count_the_rest() {
+        let findings: Vec<Finding> = (1..=150)
+            .map(|line| finding(line, FindingKind::UnknownArgument, Some("wrong")))
+            .collect();
+        let error = type_error("run_1", &findings, 150, &LoadedSecrets::default());
+        let details = error.structured()["details"].clone();
+        assert!(details.is_object(), "{details}");
+        assert!(details.to_string().len() <= MAX_DETAILS_BYTES, "{details}");
+        assert_eq!(details["errors_total"], 150);
+        let shown = details["errors"].as_array().expect("errors").len();
+        assert!((1..150).contains(&shown), "{shown}");
+        assert_eq!(details["errors"][0]["line"], 1);
+        assert!(error.text().starts_with("type_error: Line 1: "));
+    }
+
+    /// Each kind of finding in words, a bare name's servers in order.
+    #[test]
+    fn exe_005_each_finding_reads_as_words() {
+        let secrets = LoadedSecrets::default();
+        let mut bare = finding(2, FindingKind::BareName, None);
+        bare.tool = "lookup".into();
+        bare.candidates = vec!["alpha.lookup".into(), "beta.lookup".into()];
+        let mut unknown = finding(3, FindingKind::UnknownTool, None);
+        unknown.tool = "repo.list_isues".into();
+        let mut typed = finding(4, FindingKind::ArgumentType, Some("limit"));
+        typed.expected_type = Some("int".into());
+        for (finding, said) in [
+            (
+                bare,
+                "`lookup` is not defined; call it as one of `alpha.lookup(...)`, `beta.lookup(...)`",
+            ),
+            (
+                unknown,
+                "repo.list_isues is no tool: server `repo` has no tool `list_isues`",
+            ),
+            (
+                typed,
+                "repo.create_pull_request() got the wrong type for argument \"limit\"; it takes int",
+            ),
+            (
+                finding(5, FindingKind::MissingArgument, Some("repo")),
+                "repo.create_pull_request() is missing its required argument \"repo\"; expected \
+                 owner, repo, title, head, base, body",
+            ),
+            (
+                finding(6, FindingKind::PositionalArgument, None),
+                "repo.create_pull_request() takes keyword arguments only; expected owner, repo, \
+                 title, head, base, body",
+            ),
+        ] {
+            assert_eq!(describe(&finding, &secrets), said);
+        }
+    }
+
+    /// A checker that is ready, then never answers, or answers nothing
+    /// before it exits: the script is unchecked, for a timeout or a crash,
+    /// and the next check starts a new checker.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_slow_or_dead_checker_leaves_the_script_unchecked() {
+        let dir = tempfile::tempdir().expect("dir");
+        // `ready` as a frame: its 4-byte length (29), then the JSON.
+        let ready = r#"printf '\000\000\000\035{"type":"ready","protocol":1}'"#;
+        let fake = |name: &str, then: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{ready}\n{then}\n")).expect("script");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        };
+        let request = CheckRequest {
+            script: "x = 1\n".into(),
+            stubs: String::new(),
+            callable: Vec::new(),
+        };
+        let slow = TypeChecks::with_wall(fake("slow", "sleep 30"), 1, Duration::from_millis(300));
+        assert_eq!(
+            slow.check(&request).await,
+            Checked::Unchecked(Cause::Timeout)
+        );
+        assert!(lock(&slow.idle).is_empty(), "a timed-out checker was kept");
+        let dead = TypeChecks::new(fake("dead", "exit 0"), 1);
+        assert_eq!(dead.check(&request).await, Checked::Unchecked(Cause::Crash));
+        let missing = TypeChecks::new(dir.path().join("none"), 1);
+        assert_eq!(
+            missing.check(&request).await,
+            Checked::Unchecked(Cause::Crash)
+        );
+    }
+}

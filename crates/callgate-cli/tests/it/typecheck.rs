@@ -629,3 +629,44 @@ async fn exe_005_bare_name_in_passthrough_names_the_server_tool_form() {
         "passthrough has no call_tool: {next}"
     );
 }
+
+// --- the rulings on #228: unchecked scripts run, and their run says why ------------------------
+
+/// A script past the type check's bounds (a chain of 260 attributes and
+/// calls, over 250) is not checked, and goes to the worker unchecked:
+/// `runs show` says so, and why (`type_check`). Nothing past the bounds is
+/// shallow enough for Monty's own parser either (200 levels; 30 in a debug
+/// build), so the worker answers `script_error`, not the checker.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_an_unchecked_script_runs_and_its_run_says_why() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = format!(
+        "x = \"a\"{}\nprint(repo.list_issues(owner=\"acme\", repo=\"docs\"))\n",
+        ".upper()".repeat(130)
+    );
+    let result = run(&client, &script).await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("script_error"),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains("too deeply nested"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(project.calls_received(), 0);
+    let shown = project.newest_run();
+    assert_eq!(
+        shown["run"]["type_check"]["state"],
+        json!("unchecked"),
+        "{shown:#}"
+    );
+    assert_eq!(
+        shown["run"]["type_check"]["cause"],
+        json!("bounds"),
+        "{shown:#}"
+    );
+}
