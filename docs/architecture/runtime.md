@@ -81,7 +81,18 @@ Monty does not support class inheritance, metaclasses, `@property`/`@classmethod
 
 ## Type checking (EXE-005)
 
-Before running, the script is checked with `monty-type-checking` (which embeds Astral's `ty`) against the generated `.pyi` stubs for the tools in the catalog. Errors return to the model with line numbers and the expected signature, and no tool call is made. The checker is not `Sync`, so each run-manager task keeps its own instance. Observed (inferred) types never cause a type error; they only add hints.
+Before a worker runs a script, `serve` checks it against the stubs that worker gets (TYP-001/002), so what the check accepts binds in the worker. A mistake at a tool call site refuses the script with `type_error` before any tool call: the first mistake's line and what the tool expects, and in `details.errors` every mistake that fits in 4,096 bytes, with `errors_total` counting them all (errors.md). Observed (inferred) types never cause a type error; they only add hints.
+
+What refuses a script (the rulings on #228): an unknown tool of a server (`repo.list_isues`), an argument the tool does not take, a required argument left out, a literal of the wrong type for its parameter, a positional argument, and a tool called by its bare name (`list_issues(...)`), which names the servers that offer it (at most 5, only where the script may call it). Anything else the checker reports, in the script's own code, is not a call site and refuses nothing: the interpreter reports it when the script runs. Line numbers count from line 1 of the script as sent.
+
+**The checker process.** The checker is `monty-type-checking` (Astral's `ty` and `ruff`'s parser), a large parser and type engine that reads the model's text, so it runs in a process of its own, `callgate-typecheck`, installed beside `callgate` and `callgate-worker`. `serve` finds it next to its own executable, or at `CALLGATE_TYPECHECK`.
+- **Confined as a worker.** It starts in the worker's sandbox (`callgate_exec::Sandbox`: no network, an empty environment, a scratch directory) and confines itself with `callgate-confine`, the confinement the worker uses: 2 GiB of address space and 600 s of CPU time (`RLIMIT_CPU`) over its life. It runs on one thread, opens no file (its typeshed is built in), then says `ready`. A bug in the checker lands in a process that holds nothing.
+- **Its own allowlist.** Its dependencies are held to `xtask/data/typecheck-dependencies.txt` and the worker's forbidden list (no network, TLS, database, secret store or callgate host crate), checked in CI by `cargo xtask typecheck-deps`.
+- **Protocol.** The worker protocol's frames (`callgate_proto::typecheck`): the host sends one `CheckRequest` (`script`, `stubs`, `callable`), the checker answers `checked` (findings, at most 200, and `findings_total`) or `unchecked` (`bounds` or `error`). The host reads every answer as untrusted, checks the bounds the types cannot say, and writes every word of `type_error` itself, redacted. Both directions are fuzzed (`typecheck_request`, `typecheck_answer`).
+- **Pre-scan.** Before parsing, the checker scans the script's tokens: nesting past 200 brackets, or past 1,000 binary operators or 250 postfix operations (calls, attributes, subscripts) within one bracket, leaves the script unchecked (`bounds`), since the parser and the type engine recurse on them. Monty's own parser refuses scripts nested that deep anyway.
+- **One script at a time.** A checker keeps one database and one script in it (`callgate-script.py`), replaced on each check; a check under new stubs starts a new database. So no script, and no part of a script, can be seen by another.
+- **Pool.** At most one check per worker of the pool runs at a time. An idle checker is reused; one is replaced after 500 checks, past 512 MiB of resident memory (Linux), or after a timeout, a crash, a failure of its own or an answer the host refuses, as workers are. `serve` starts one at start-up, so the first script does not wait for it.
+- **Fail open.** A script past the pre-scan's bounds, a check past its 10 s wall-time limit (the checker is killed), a checker that crashes or cannot start, or one that fails for a reason of its own leaves the script unchecked: it runs, and its run's journal has a `type_check` record with the cause (`bounds`, `timeout`, `crash` or `error`), shown by `callgate runs show`. The gate still decides every call, so a skipped check loses a convenience, not a control. A session's third unchecked script logs one warning.
 
 ## Executor interface (EXE-001)
 
@@ -132,7 +143,7 @@ created → analyzing → (awaiting_plan_approval) → running ⇄ (awaiting_cal
 
 | State | Meaning |
 |---|---|
-| `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in a worker (#228) |
+| `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in the confined checker ("Type checking (EXE-005)"; a `type_error` refuses the script here too) |
 | `awaiting_plan_approval` | One approval request for the whole plan |
 | `running` | A worker is executing the script |
 | `awaiting_call_approval` | A runtime call needs a decision |

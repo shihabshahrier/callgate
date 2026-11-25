@@ -1,0 +1,20 @@
+### Added
+
+- Scripts are type-checked before they run (EXE-005): `callgate-typecheck` checks each
+  script's calls to tools against the tools' stubs, and a script with an unknown tool, an
+  argument the tool does not take, a missing required argument, a literal of the wrong type,
+  a positional argument or a tool called by its bare name is refused with `type_error` before
+  any call. The error names the first mistake's line and what the tool expects; `details.errors`
+  lists the rest.
+- `callgate-typecheck` ships with `callgate-cli` beside `callgate` and `callgate-worker`, and is
+  found next to `callgate` or at `CALLGATE_TYPECHECK`.
+- `callgate runs show` shows `type_check` for a script that ran unchecked, and why.
+- A tool called by its bare name through `call_tool` or as a direct call is `unknown_tool`, and
+  its next step names the servers that offer it.
+
+### Security
+
+- The type checker parses the model's script in a process of its own, confined as a worker is
+  (sandbox, 2 GiB of memory, 600 s of CPU), one script at a time, with its own dependency
+  allowlist. A script past its bounds, a check over 10 s or a crash leaves the script
+  unchecked: it runs, the gate still decides every call, and the journal records why.
