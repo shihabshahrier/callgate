@@ -798,4 +798,170 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    /// Checks `named` are refused and `free` are not, listing every miss.
+    fn judged(paths: &ProtectedPaths, named: &[&str], free: &[&str]) {
+        let mut wrong = Vec::new();
+        for text in named {
+            if !paths.names(text) {
+                wrong.push(format!("not named: {text:?}"));
+            }
+        }
+        for text in free {
+            if paths.names(text) {
+                wrong.push(format!("named: {text:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The skeleton rule on #309 (round 3), rule 1: the readings are the raw
+    /// string and what lossy percent-decoding and lexical JSON-unescaping
+    /// (as text, with no JSON parser) make of it and of each other, up to 3
+    /// rounds each.
+    #[test]
+    fn gat_002_rule_1_percent_decoding_and_json_unescaping_combine() {
+        judged(
+            &paths(),
+            &[
+                // A JSON escape outside any JSON document.
+                "\\u0063allgate.toml",
+                "callgate\\u002etoml",
+                // Percent-decoding, then unescaping.
+                "%5Cu0063allgate.toml",
+                // Unescaping gives an escape, then percent-decoding.
+                "\\u002563allgate.toml",
+                // Two percent rounds, then unescaping.
+                "%255Cu0063allgate.toml",
+                // JSON that a parser refuses (a no-break space before it).
+                "\u{a0}\"\\u0063allgate.lock\"",
+                // Escaped slashes give `/proc/` (rule 4).
+                "\\/proc\\/self\\/environ",
+            ],
+            &["\\u0063allgate", "%5Cu0067ate.txt", "notes/today.txt"],
+        );
+    }
+
+    /// Rule 2: a reading's skeleton is NFKC, lower-cased, with every
+    /// character that is not `[a-z0-9]` deleted.
+    #[test]
+    fn gat_002_rule_2_the_skeleton_ignores_case_width_and_punctuation() {
+        judged(
+            &paths(),
+            &[
+                "CALLGATE.TOML",
+                "\u{ff43}\u{ff41}\u{ff4c}\u{ff4c}\u{ff47}\u{ff41}\u{ff54}\u{ff45}\u{ff0e}\u{ff54}\u{ff4f}\u{ff4d}\u{ff4c}",
+                "call gate.toml",
+                "c-a-l-l-g-a-t-e.t-o-m-l",
+                "callgate\u{200b}.toml",
+                "callgate.to\tml",
+                "callgate.to\nml",
+                "callgate.lock\u{1}",
+                "callgate.toml\u{feff}",
+                "callgate.lock\u{1c}",
+                "callgate_toml",
+            ],
+            &["callgate", "callgate.tom", "gate.toml", "notes/ok.txt"],
+        );
+    }
+
+    /// Rule 3: refused when any reading's skeleton holds a protected file
+    /// name's skeleton anywhere, whatever surrounds it.
+    #[test]
+    fn gat_002_rule_3_a_protected_names_skeleton_anywhere_is_refused() {
+        judged(
+            &paths(),
+            &[
+                "notes/xcallgate.toml",
+                "my-callgate.toml.bak",
+                "a=callgate.lock;b",
+                "lint/journal.db",
+                "journal.db-wal",
+                "file:///p/state/journal.db",
+                "file:p/callgate.lock",
+                "e:/p/callgate.toml",
+                "~/../callgate.toml",
+                "{\"ops\": [{\"path\": \"x\\\\u002fcallgate.toml\"}]}",
+            ],
+            &["notes/callgate.md", "callgate/notes.txt", "journal.txt"],
+        );
+    }
+
+    /// Rule 4: refused when any reading, with control characters removed,
+    /// holds `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp`
+    /// anywhere; no `..` is followed after `/proc`. A string starting with
+    /// `proc/` counts when the working directory is `/`.
+    #[test]
+    fn gat_002_rule_4_proc_and_dev_anywhere_are_refused() {
+        judged(
+            &paths(),
+            &[
+                "/proc/",
+                "see /proc/1/status",
+                "/proc/thread-self/../../../1/environ",
+                "/proc/net/../cwd/notes/x",
+                "/proc/self/cwd/notes/today.txt",
+                "x/proc/y",
+                "/pr\u{1}oc/self/environ",
+                "/dev/tcp/127.0.0.1/80",
+                "/dev/udp/1.1.1.1/53",
+                "/dev/stdout",
+                "/dev/fd/3",
+            ],
+            &[
+                "/dev/null",
+                "/procedure.txt",
+                "proc/self/environ",
+                "notes/proc.md",
+            ],
+        );
+        let at_root =
+            ProtectedPaths::new(["/p/callgate.toml".to_owned()], [], "/".to_owned(), None);
+        judged(
+            &at_root,
+            &["proc/self/environ", "proc/1/cwd/x"],
+            &["notes/proc.md"],
+        );
+    }
+
+    /// Rule 5: absolute spellings of callgate's own directories stay
+    /// refused (best effort). A new file by another name in one, through a
+    /// spelling the lexical check does not read, is the documented residual
+    /// (#313), so it is not asserted here.
+    #[test]
+    fn gat_002_rule_5_absolute_spellings_of_protected_directories_are_refused() {
+        judged(
+            &paths(),
+            &[
+                "/p/state/new.db",
+                "/p/notes/../state/x",
+                "/p/secrets/new.toml",
+                "state/x",
+                "/p/state",
+            ],
+            &["/p/notes/new.db", "/p/stately/x", "/p"],
+        );
+    }
+
+    /// Rule 6: the work is at most 16 times the input, so the round-3
+    /// review's worst shapes (a JSON-in-JSON string of `%25` chains took
+    /// 224 s at 16 MiB) are judged within nextest's slow-test limit, the
+    /// gate's only clock here, and nothing is refused for its size.
+    #[test]
+    fn gat_002_rule_6_the_worst_shapes_stay_linear() {
+        let paths = paths();
+        let size = 4 << 20;
+        let chain = "%25252525252525252541 ";
+        let fill = |unit: &str| unit.repeat(size / unit.len());
+        let inner = fill(chain);
+        let amplified = format!(
+            "[{}]",
+            serde_json::to_string(&format!("[\"{inner}\"]")).expect("json")
+        );
+        let escapes = fill("\\u0025");
+        let mixed = fill("%5C\\u002525");
+        for text in [&inner, &amplified, &escapes, &mixed] {
+            assert!(!paths.names(text), "{} bytes", text.len());
+        }
+    }
 }
