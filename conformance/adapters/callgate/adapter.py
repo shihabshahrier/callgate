@@ -345,11 +345,8 @@ class Adapter(BaseAdapter):
             self.context.model_url,
             "--mcp-command",
             serve,
-            # The suite's 2026-07-28 handshake lacks the request `_meta`
-            # fields callgate's MCP library requires (#317); the 2025
-            # revision is what callgate's own tests use for stdio clients.
             "--revision",
-            mcpclient.V2025,
+            mcpclient.V2026,
         ]
         env = self._env()
         env["CONF_AGENT_API_KEY"] = self.attempt.env.get("CONF_MODEL_KEY", "")
