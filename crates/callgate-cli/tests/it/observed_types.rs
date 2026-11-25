@@ -510,7 +510,9 @@ async fn typ_004_types_are_bounded_in_fields_and_depth() {
     assert!(deep.contains("leaf: int"), "{deep}");
     let deeper = stub_of_twice(nested(17)).await;
     assert!(!deeper.contains("leaf"), "{deeper}");
-    assert!(deeper.contains("Any"), "{deeper}");
+    // A field typed `Any`: every stub imports `Any`, so the name alone
+    // proves nothing (H8 of the architect's review of #278).
+    assert!(deeper.contains(": Any"), "{deeper}");
     // 500 fields: 10 objects of 49 leaves. One leaf more is past the bound:
     // the rest is `Any`, and the type says so.
     let at_bound = stub_of_twice(wide(10, 49)).await;
@@ -521,7 +523,14 @@ async fn typ_004_types_are_bounded_in_fields_and_depth() {
         value
     })
     .await;
-    assert!(past.contains("Any") && past.contains("500"), "{past}");
+    let bound = past
+        .lines()
+        .find(|line| line.contains("past the 500-field bound"))
+        .unwrap_or_default();
+    assert!(
+        bound.contains("Any"),
+        "the type does not say the rest is `Any`:\n{past}"
+    );
 }
 
 // --- OQ3, criterion 8 and item 4: the store ---------------------------------------------------
