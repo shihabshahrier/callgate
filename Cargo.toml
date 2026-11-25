@@ -115,8 +115,8 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 # checker, `monty-type-checking` 1.7.0, pins `monty-types =1.7.0`, and the
 # checker and the runtime must agree on semantics. 1.5.0's checker built
 # only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
-# 1.7.0's takes 0.28.6. A Monty upgrade moves monty, monty-types,
-# monty-alloc and the ruff pins below together (ADR-013).
+# 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
+# monty, monty-types, monty-alloc and the ruff pins below together (ADR-013).
 monty = { version = "=1.7.0", default-features = false }
 monty-types = { version = "=1.7.0", default-features = false }
 # Integers of any size between JSON and the interpreter (the worker).
