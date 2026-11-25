@@ -846,7 +846,7 @@ impl Calls {
             && result_bytes <= MAX_SAMPLE_BYTES
             && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
         {
-            observations.sample(&namespaced, &pinned.pin, result);
+            observations.sample(&namespaced, &pinned.pin, result, result_bytes);
         }
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
         // Sizes only, never values (data.md, "Telemetry").

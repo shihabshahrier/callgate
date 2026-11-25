@@ -3,13 +3,17 @@
 //! - **Samples.** Every successful result of a tool without an
 //!   `outputSchema` is a sample, whether a script, `call_tool` or a
 //!   passthrough call made the call (item 3). The call queues it and goes
-//!   on. One writer normalizes it (TYP-003) and redacts it (CRD-003), as a
-//!   script gets it, then merges it into the tool's stored type in one
-//!   store transaction (`callgate_catalog::Observed`). A full queue, or a
-//!   result over [`MAX_SAMPLE_BYTES`], is not sampled. So no run ever waits
-//!   for a type (criterion 4), and the type says it may be incomplete.
+//!   on. One writer gathers samples for up to [`WINDOW`], then normalizes
+//!   each (TYP-003) and redacts it (CRD-003), as a script gets it, and
+//!   merges each tool's samples into its stored type in one store
+//!   transaction (`callgate_catalog::Observed`). So a script of many calls
+//!   costs a few store writes, not one per call, and leaves the journal's
+//!   writes room (H5 in the review of #278). A full queue, or a result over
+//!   [`MAX_SAMPLE_BYTES`], is not sampled. So no run ever waits for a type
+//!   (criterion 4), and the type says it may be incomplete.
 //! - **Reads.** `get_tool` and `search_tools` first wait for the samples
-//!   already queued, so a stub after a result shows it. The type is the
+//!   already queued, which ends the writer's window at once, so a stub
+//!   after a result shows it. The type is the
 //!   store's, keyed by the tool's pin, so it is the same for every process
 //!   on the store, and a change of pin starts it again (criterion 8).
 //! - **What a run starts with.** A script's own stubs keep the declared
@@ -18,13 +22,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use callgate_catalog::observed::Salt;
 use callgate_catalog::{Normalized, Observed, ObservedType, normalize};
 use callgate_journal::ObservedTypes;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
-use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::sync::{Notify, OnceCell, mpsc, watch};
 
 use crate::redaction::LoadedSecrets;
 use callgate_journal::SecretValues as _;
@@ -36,21 +41,37 @@ pub(crate) const MAX_SAMPLE_BYTES: usize = 1024 * 1024;
 /// Samples waiting for the writer; past it, a sample is dropped.
 const QUEUE: usize = 32;
 
+/// How long the writer gathers samples before it merges them, unless a
+/// read asks for them first (H5 in the review of #278).
+const WINDOW: Duration = Duration::from_millis(150);
+
+/// Most samples one window gathers before it is merged early.
+const BATCH: usize = 512;
+
+/// Most bytes of results one window gathers before it is merged early, so
+/// a window holds at most this much beside the queue.
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+
 /// One result to learn from.
 struct Sample {
     tool: String,
     pin: String,
     result: CallToolResult,
+    /// Its size, as the journal measures it.
+    bytes: usize,
 }
 
 /// Observed types: their samples, and the store that keeps them.
 pub(crate) struct Observations {
     store: Arc<dyn ObservedTypes>,
     queue: mpsc::Sender<Sample>,
-    /// Samples queued or dropped so far.
+    /// Samples queued so far; a dropped one is not counted.
     queued: AtomicU64,
-    /// Samples the writer has finished (merged, failed or dropped).
+    /// Samples the writer has finished (merged or failed); never a dropped
+    /// one, which was never queued (H6 in the review of #278).
     done: watch::Sender<u64>,
+    /// A read waits: the writer ends its window and merges at once.
+    flush: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Observations {
@@ -67,50 +88,85 @@ impl Observations {
     pub(crate) fn start(store: Arc<dyn ObservedTypes>, secrets: Arc<LoadedSecrets>) -> Arc<Self> {
         let (queue, mut samples) = mpsc::channel::<Sample>(QUEUE);
         let (done, _) = watch::channel(0u64);
+        let flush = Arc::new(Notify::new());
         let observations = Arc::new(Self {
             store: store.clone(),
             queue,
             queued: AtomicU64::new(0),
             done: done.clone(),
+            flush: flush.clone(),
         });
         tokio::spawn(async move {
             // The store's salt, read once (or made, by the first process).
             let salt = OnceCell::new();
             let mut batch = Vec::with_capacity(QUEUE);
-            // Every sample waiting is taken at once, and each tool's merged
-            // in one transaction: a burst of calls costs a few store writes,
-            // not one each.
+            // A window opens with its first sample and gathers more until
+            // `WINDOW` ends, a read asks, or the batch is full; then each
+            // tool's samples are merged in one transaction.
             while samples.recv_many(&mut batch, QUEUE).await > 0 {
+                let deadline = tokio::time::Instant::now() + WINDOW;
+                let mut bytes: usize = batch.iter().map(|sample| sample.bytes).sum();
+                let mut open = true;
+                while open && batch.len() < BATCH && bytes < BATCH_BYTES {
+                    let before = batch.len();
+                    tokio::select! {
+                        biased;
+                        () = flush.notified() => {
+                            // Every sample queued before the read is here
+                            // or in the channel: take those too.
+                            while let Ok(sample) = samples.try_recv() {
+                                batch.push(sample);
+                            }
+                            break;
+                        }
+                        got = samples.recv_many(&mut batch, QUEUE) => {
+                            open = got > 0;
+                            bytes = batch[before..]
+                                .iter()
+                                .fold(bytes, |sum, sample| sum.saturating_add(sample.bytes));
+                        }
+                        () = tokio::time::sleep_until(deadline) => break,
+                    }
+                }
                 let taken = u64::try_from(batch.len()).unwrap_or(u64::MAX);
                 merge(store.as_ref(), &salt, &secrets, std::mem::take(&mut batch)).await;
                 done.send_modify(|count| *count += taken);
+                if !open {
+                    break;
+                }
             }
         });
         observations
     }
 
     /// Queues `result`, a successful result of `tool` (`server.tool`) pinned
-    /// at `pin`, as a sample. It never waits.
-    pub(crate) fn sample(&self, tool: &str, pin: &str, result: &CallToolResult) {
-        self.queued.fetch_add(1, Ordering::SeqCst);
+    /// at `pin`, `bytes` long, as a sample. It never waits.
+    pub(crate) fn sample(&self, tool: &str, pin: &str, result: &CallToolResult, bytes: usize) {
         let sample = Sample {
             tool: tool.to_owned(),
             pin: pin.to_owned(),
             result: result.clone(),
+            bytes,
         };
-        if self.queue.try_send(sample).is_err() {
+        if self.queue.try_send(sample).is_ok() {
+            self.queued.fetch_add(1, Ordering::SeqCst);
+        } else {
             tracing::debug!(
                 tool,
                 "the observed types' queue is full; a sample is dropped"
             );
-            self.done.send_modify(|count| *count += 1);
         }
     }
 
-    /// Waits until every sample queued before this call is merged.
+    /// Waits until every sample queued before this call is merged, asking
+    /// the writer to merge at once.
     pub(crate) async fn settle(&self) {
         let target = self.queued.load(Ordering::SeqCst);
         let mut done = self.done.subscribe();
+        if *done.borrow() >= target {
+            return;
+        }
+        self.flush.notify_one();
         // The writer stops only with the last handle, and this is one.
         let _ = done.wait_for(|count| *count >= target).await;
     }
@@ -206,7 +262,7 @@ mod tests {
         let store = Arc::new(MemoryStore::new());
         let observations = Observations::start(store, LoadedSecrets::shared());
         for n in 0..3 {
-            observations.sample("svc.t", "pin", &result(json!({"n": n, "s": "x"})));
+            observations.sample("svc.t", "pin", &result(json!({"n": n, "s": "x"})), 20);
         }
         let observed = observations.observed("svc.t", "pin").await.expect("a type");
         assert_eq!(observed.results, 3);
@@ -222,6 +278,7 @@ mod tests {
             "svc.t",
             "pin",
             &CallToolResult::error(vec![ContentBlock::text("nope")]),
+            4,
         );
         observations.settle().await;
         assert!(observations.observed("svc.t", "pin").await.is_none());
