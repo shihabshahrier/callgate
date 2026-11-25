@@ -283,4 +283,81 @@ mod tests {
         observations.settle().await;
         assert!(observations.observed("svc.t", "pin").await.is_none());
     }
+
+    /// A store whose merges wait for a permit.
+    struct Gated {
+        inner: MemoryStore,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObservedTypes for Gated {
+        async fn observed_salt(
+            &self,
+            fresh: callgate_journal::ObservedSalt,
+        ) -> Result<callgate_journal::ObservedSalt, callgate_journal::StoreError> {
+            self.inner.observed_salt(fresh).await
+        }
+
+        async fn update_observed(
+            &self,
+            tool: &str,
+            pin: &str,
+            update: callgate_journal::ObservedUpdate<'_>,
+        ) -> Result<(), callgate_journal::StoreError> {
+            let _permit = self.gate.acquire().await.expect("permit");
+            self.inner.update_observed(tool, pin, update).await
+        }
+
+        async fn observed(
+            &self,
+            tool: &str,
+            pin: &str,
+        ) -> Result<Option<String>, callgate_journal::StoreError> {
+            self.inner.observed(tool, pin).await
+        }
+    }
+
+    /// H6 of the architect's review of #278: `settle` waits for every
+    /// sample queued before it, however many are dropped meanwhile. The
+    /// writer holds one sample in a store that blocks; 32 more fill the
+    /// queue; `settle` starts; a burst of 33 is dropped. `settle` must not
+    /// return until the samples queued before it are merged.
+    #[tokio::test]
+    async fn typ_004_settle_waits_for_every_sample_queued_before_it() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let store = Arc::new(Gated {
+            inner: MemoryStore::new(),
+            gate: gate.clone(),
+        });
+        let observations = Observations::start(store, LoadedSecrets::shared());
+        observations.sample("svc.t", "pin", &result(json!({"n": 0})), 8);
+        // Past the writer's window: it now waits in the store.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        for n in 1..=32 {
+            observations.sample("svc.t", "pin", &result(json!({"n": n})), 8);
+        }
+        let settled = {
+            let observations = observations.clone();
+            tokio::spawn(async move { observations.settle().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!settled.is_finished(), "33 samples are waiting");
+        // A burst after `settle` began: the queue is full, so every one is
+        // dropped.
+        for n in 0..33 {
+            observations.sample("svc.t", "pin", &result(json!({"n": n})), 8);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let early = settled.is_finished();
+        gate.add_permits(1000);
+        tokio::time::timeout(std::time::Duration::from_secs(10), settled)
+            .await
+            .expect("settle ends once the samples are merged")
+            .expect("joined");
+        assert!(
+            !early,
+            "settle returned while the samples queued before it were unmerged"
+        );
+    }
 }

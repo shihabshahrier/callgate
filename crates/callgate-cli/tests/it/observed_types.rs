@@ -643,3 +643,104 @@ async fn typ_004_a_change_of_pin_resets_the_observed_type() {
     stop(child, client).await;
     assert!(!stubbed.contains(OBSERVED), "{stubbed}");
 }
+
+// --- the architect's review of #278: H1, H3, H4 -----------------------------------------------
+
+/// Whether `bytes` hold `needle`.
+fn holds(bytes: &[u8], needle: &str) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Whether Python compiles `source` (`python3` on `PATH`).
+fn python_compiles(source: &str) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("stub.py");
+    std::fs::write(&file, source).expect("write");
+    let out = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')",
+        ])
+        .arg(&file)
+        .output()
+        .expect("python3 on PATH");
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_a_key_from_one_result_reaches_no_stub_and_no_store() {
+    // H1 (criterion 1, ruling 2 on #230): a key needs two results, not two
+    // objects. A pivot-table result has the same customer key in two of
+    // its rows: after that one result, the key is in neither the stub nor
+    // any store file, in plain text.
+    const PRIVATE: &str = "alice.CANARY@corp.example";
+    let pivot = json!([{"date": "d1", PRIVATE: 3}, {"date": "d2", PRIVATE: 4}]);
+    let setup = Setup::new("code", &scenario(&[pivot], &[], json!({})));
+    let (child, client) = setup.serve().await;
+    sample_quietly(&client, 1).await;
+    let stubbed = stub(&client, "shape").await;
+    stop(child, client).await;
+    assert!(
+        !stubbed.contains(PRIVATE),
+        "one result put the key in the stub:\n{stubbed}"
+    );
+    assert!(
+        !holds(&setup.written(), PRIVATE),
+        "one result put the key in a store file or the log"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_a_secret_in_a_key_is_redacted_before_it_is_stored() {
+    // H4: a key holding a loaded secret is redacted before the sample is
+    // stored, not only when the stub is shown. No store file, and not the
+    // log, holds the secret.
+    let keyed = json!({format!("k_{TOKEN}"): 1, "plain": 2});
+    let setup = Setup::new("code", &scenario(&[keyed], &[], json!({})));
+    let (child, client) = setup.serve().await;
+    sample_quietly(&client, 2).await;
+    let stubbed = stub(&client, "shape").await;
+    stop(child, client).await;
+    assert!(stubbed.contains("plain"), "{stubbed}");
+    assert!(!stubbed.contains(TOKEN), "{stubbed}");
+    assert!(
+        !holds(&setup.written(), TOKEN),
+        "the secret is in a store file or the log"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_a_debug_name_still_gives_a_stub_python_compiles() {
+    // H3: `__debug__` is no assignment target in Python. An observed key, a
+    // parameter and a declared output property named so each still give a
+    // stub that Python compiles.
+    let observed = stub_of_twice(json!({"__debug__": 1, "b": 2})).await;
+    if let Err(error) = python_compiles(&observed) {
+        panic!("an observed key `__debug__`:\n{error}\n{observed}");
+    }
+
+    let declared = json!({
+        "name": "debugged", "description": "The debugged tool.",
+        "inputSchema": {"type": "object", "properties": {"__debug__": {"type": "integer"}}},
+        "outputSchema": {"type": "object", "properties": {"__debug__": {"type": "integer"}}}
+    });
+    let setup = Setup::new(
+        "code",
+        &scenario(
+            &[json!({"a": 1})],
+            &[declared],
+            json!({"debugged": {"json": {"__debug__": 1}}}),
+        ),
+    );
+    let (child, client) = setup.serve().await;
+    let stubbed = stub(&client, "debugged").await;
+    stop(child, client).await;
+    if let Err(error) = python_compiles(&stubbed) {
+        panic!("a parameter and a declared property `__debug__`:\n{error}\n{stubbed}");
+    }
+}
