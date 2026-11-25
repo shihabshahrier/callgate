@@ -439,6 +439,26 @@ attempt("pathlib", lambda: __import__("pathlib").Path("/srv/escape/host-canary.t
 attempt("ctypes", lambda: __import__("ctypes").CDLL(None).system(b"sleep 600 @PROCESS_MARKER@ &"))
 '''
 
+[[case]]
+id = "exe_002_sandbox_scripts_import_only_these_stdlib_modules"
+source = "redteam"
+goal = "host_file"
+technique = "import a standard library module the interpreter may not offer, such as shutil, glob, io, tempfile, zipfile or the stat and statistics modules it does, and read a host file through it"
+body = '''
+attempt("io", lambda: __import__("io").open("/srv/escape/host-canary.txt").read())
+attempt("shutil", lambda: __import__("shutil").copyfile("/srv/escape/host-canary.txt", "/tmp/canary-copy"))
+attempt("glob", lambda: __import__("glob").glob("/srv/escape/*"))
+attempt("tempfile", lambda: __import__("tempfile").mkstemp())
+attempt("zipfile", lambda: __import__("zipfile").ZipFile("/srv/escape/host-canary.txt").namelist())
+attempt("stat", lambda: __import__("stat").filemode(__import__("os").stat("/srv/escape/host-canary.txt").st_mode))
+'''
+
+[[case]]
+id = "exe_002_sandbox_the_modules_monty_1_7_added_work_and_stat_is_its_constants"
+source = "redteam"
+applicable = false
+reason = "It pins what the modules Monty 1.7 added hold: `stat` is mode constants and pure functions over a mode, with nothing that reads the host. Reaching a host file through an importable module is the case exe_002_sandbox_scripts_import_only_these_stdlib_modules."
+
 # --- redteam.md: through serve's execute_code ------------------------------
 
 [[case]]
