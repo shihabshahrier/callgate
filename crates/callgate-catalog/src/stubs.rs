@@ -197,6 +197,14 @@ pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -
     if let Some(note) = note.filter(|note| !note.tag.is_empty()) {
         line.push_str(&format!(" ({})", comment_text(&note.tag)));
     }
+    // An observed return type is marked here as in the stub (H7 in the
+    // review of #278); a declared `outputSchema` always wins.
+    if let Some(observed) = note
+        .and_then(|note| note.observed.as_ref())
+        .filter(|_| tool.output_schema.is_none())
+    {
+        line.push_str(&format!(" ({})", comment_text(&observed.mark())));
+    }
     line
 }
 
