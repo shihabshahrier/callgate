@@ -18,7 +18,7 @@ mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
-pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted};
+pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted, parse_structure};
 pub use plan::Plan;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
