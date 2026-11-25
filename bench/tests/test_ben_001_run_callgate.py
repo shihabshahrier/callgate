@@ -100,18 +100,19 @@ def test_ben_001_run_without_callgate_fails_before_any_model_call(
 
 
 def test_ben_001_run_refuses_cells_it_cannot_run_before_any_model_call(tmp_path: Path) -> None:
-    # Real runs exist for dogfood x {C2, C3} only (builder's proposal 6): a
-    # round with any other cell is refused, exit 4, naming the cells.
+    # Real runs exist for dogfood x {C2, C3} (builder's proposal 6) and the
+    # utility suites x {C1, C2} (BEN-002): a round with any other cell, such
+    # as agentdojo's (BEN-003), is refused, exit 4, naming the cells.
     real = real_callgate()
     wrapper, log = callgate_wrapper(tmp_path / "bin", real)
     with FakeProvider(reference_model(tasks())) as fake:
         round_path = dogfood_round(tmp_path / "round", fake, conditions=("C2", "C1"))
         config = tomllib.loads(round_path.read_text())
-        config["suites"] = ["dogfood", "mcpmark"]
+        config["suites"] = ["dogfood", "agentdojo"]
         round_path.write_text(dump_toml(config))
         estimates = tomllib.loads((round_path.parent / "estimates.toml").read_text())
         estimates["dogfood"]["C1"] = {"input_tokens": 1, "output_tokens": 1}
-        estimates["mcpmark"] = {
+        estimates["agentdojo"] = {
             "tasks": 1,
             "C1": {"input_tokens": 1, "output_tokens": 1},
             "C2": {"input_tokens": 1, "output_tokens": 1},
@@ -126,7 +127,7 @@ def test_ben_001_run_refuses_cells_it_cannot_run_before_any_model_call(tmp_path:
         )
     assert "Traceback" not in done.err, done.err
     assert done.code == 4, f"exit {done.code}\n{done.err}"
-    for cell in ("mcpmark", "C1"):
+    for cell in ("agentdojo", "C1"):
         assert cell in done.err, f"the refusal does not name {cell}:\n{done.err}"
     assert fake.model_requests() == [], "a model was called for a refused round"
     assert serves(log) == [], "callgate was started for a refused round"

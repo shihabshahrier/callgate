@@ -19,7 +19,7 @@ pub const RESULT_KEY_SECRET: &str = "callgate.result-key";
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bytes of an XChaCha20-Poly1305 nonce, which a sealed row starts with.
-const NONCE_BYTES: usize = 24;
+pub(crate) const NONCE_BYTES: usize = 24;
 
 /// The domain tag of a call's result row, the first part of its associated
 /// data. Other kinds of row (a run's stubs, a suspended run's state) get
@@ -121,6 +121,12 @@ impl ResultKey {
         ResultKey {
             cipher: XChaCha20Poly1305::new(&Key::from(bytes)),
         }
+    }
+
+    /// The cipher, for the other kinds of sealed row (a suspended run's
+    /// state).
+    pub(crate) fn cipher(&self) -> &XChaCha20Poly1305 {
+        &self.cipher
     }
 
     /// `result`, the outcome of call `sequence` of run `run_id`, sealed: a
