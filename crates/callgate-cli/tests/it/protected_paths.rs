@@ -551,44 +551,73 @@ async fn two_runs(path: &Path) -> [&'static str; 2] {
             .run_finished(RunFinished::new(id, RunEnd::Done))
             .await;
     }
-    journal.flush().await.expect("flush");
+    // Checkpointed and closed: nothing changes the file after this.
+    journal.close().await.expect("close");
     ids
 }
 
-/// Ruling (a) on #309: the default journal is `callgate/callgate-journal.db`.
-/// One from before the rename (`callgate/journal.db`) is moved by the first
-/// command that opens it, `runs` too, with its runs intact; `check` gives no
-/// short-name warning for the default.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gat_002_the_default_journal_from_before_the_rename_is_moved() {
-    let home = tempfile::tempdir().expect("home");
-    let elsewhere = tempfile::tempdir().expect("dir");
-    let data = home.path().join(".local/share/callgate");
+/// Ruling (a) on #309, with ruling Q6 on #280: the default journal is
+/// `callgate/callgate-journal.db`. After an upgrade, `runs list` reads one
+/// from before the rename (`callgate/journal.db`) where it is, with a note,
+/// and leaves the file and its mtime alone; then `serve`, which writes,
+/// moves it, with its runs intact. `check` gives no short-name warning for
+/// the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_the_default_journal_from_before_the_rename_is_read_then_moved() {
+    let setup = Setup::new("code", "allow", None);
+    let p = setup.path();
+    let configured = format!(
+        "[journal]\nstore = {:?}\n\n",
+        format!("sqlite:{}", p.join("state/journal.db").display())
+    );
+    let config = std::fs::read_to_string(p.join("callgate.toml")).expect("config");
+    assert!(config.contains(&configured), "{config}");
+    callgate_testkit::home::write_config(
+        &p.join("callgate.toml"),
+        &config.replace(&configured, ""),
+    );
+    let data = p.join(".local/share/callgate");
     let (old, new) = (data.join("journal.db"), data.join("callgate-journal.db"));
     let ids = two_runs(&old).await;
+    let mtime = || {
+        std::fs::metadata(&old)
+            .and_then(|m| m.modified())
+            .expect("mtime")
+    };
+    let before = mtime();
 
-    let run = callgate_with_env(
-        elsewhere.path(),
-        home.path(),
-        &[],
-        &["runs", "list", "--json"],
-    );
+    let run = setup.callgate(&["runs", "list", "--json"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     for id in ids {
         assert!(run.stdout.contains(id), "{id} not listed: {}", run.stdout);
     }
-    assert!(!old.exists(), "the old journal is left");
-    assert!(new.exists(), "the journal was not moved");
+    assert!(
+        run.stderr.contains("note:") && run.stderr.contains("callgate serve"),
+        "no note that serve moves it: {}",
+        run.stderr
+    );
+    assert!(old.exists() && !new.exists(), "runs moved the journal");
+    assert_eq!(mtime(), before, "runs changed the old journal");
 
-    std::fs::write(
-        elsewhere.path().join("callgate.toml"),
-        "version = 1\n\n[server.echo]\ncommand = \"echo-mcp-server\"\n",
-    )
-    .expect("config");
-    let check = callgate_with_env(elsewhere.path(), home.path(), &[], &["check"]);
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    assert!(!old.exists(), "serve left the old journal");
+    assert!(new.exists(), "serve did not move the journal");
+    let run = setup.callgate(&["runs", "list", "--json"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for id in ids {
+        assert!(
+            run.stdout.contains(id),
+            "{id} lost in the move: {}",
+            run.stdout
+        );
+    }
+    assert!(!run.stderr.contains("note:"), "{}", run.stderr);
+
+    let check = setup.callgate(&["check"]);
     assert_eq!(check.code, Some(0), "{}", check.stderr);
     assert!(
-        !check.stderr.contains("has a short name"),
+        !check.stderr.contains("journaldb`"),
         "the default journal is warned about: {}",
         check.stderr
     );

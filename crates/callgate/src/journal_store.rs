@@ -7,12 +7,17 @@
 //! mentioned a journal DB, and `callgate check` warn on every default
 //! config. A journal the config names keeps its name.
 //!
-//! Every opener of the journal (`serve`, the pending tools, the terminal's
-//! approvals, `callgate runs`) calls [`migrate`] first. When the journal is
-//! the default one and only the old file exists, it is moved to the new
-//! name with its SQLite side files, under the lock `<journal>.lock`. When
-//! both exist, the opener refuses to start, naming both: neither is merged
-//! nor picked.
+//! - **Commands that write the journal** (`serve`, `callgate tools`, which
+//!   records pending tools, and the terminal's `approvals approve` and
+//!   `deny`) call [`migrate`] first. When the journal is the default one and
+//!   only the old file exists, it is moved to the new name with its SQLite
+//!   side files, under the lock `<journal>.lock`, and logged as
+//!   `store_migrated` (ruling (b) on #309: the log line is the note).
+//! - **Commands that only read it** (`runs`, `tools diff` and `accept`,
+//!   `approvals list`) call [`for_reading`]: they read the old file where it
+//!   is, never move it (ruling Q6 on #280), and say that `serve` will.
+//! - Either way, when the journal or a side file exists under both names,
+//!   the command refuses, naming both: neither is merged nor picked.
 
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
@@ -38,6 +43,71 @@ pub struct Migration {
     /// The files moved, by their old names: side files first, the journal
     /// last.
     pub moved: Vec<String>,
+}
+
+/// The journal a command that only reads opens, instead of `path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// The file to read: `path`, or the default journal's old name when
+    /// only that exists.
+    pub path: PathBuf,
+    /// When it is the old name: a note that `serve` will move it.
+    pub note: Option<String>,
+}
+
+/// The journal a command that only reads opens, instead of `path` (ruling
+/// Q6 on #280, on #309): when `path` is the default journal and only the
+/// old one exists, the old one, with a note; nothing is moved. An error,
+/// naming both, when a file exists under both names or a move stopped
+/// halfway.
+pub fn for_reading(path: &Path) -> Result<Reading, String> {
+    match crate::config::default_journal_path() {
+        Some(default) if default == path => reading_from(&path.with_file_name(OLD_NAME), path),
+        _ => Ok(Reading {
+            path: path.to_owned(),
+            note: None,
+        }),
+    }
+}
+
+/// [`for_reading`]'s choice between `old` and `new`.
+pub(crate) fn reading_from(old: &Path, new: &Path) -> Result<Reading, String> {
+    let as_is = Reading {
+        path: new.to_owned(),
+        note: None,
+    };
+    if !exists(old)? {
+        return Ok(as_is);
+    }
+    if exists(new)? {
+        return Err(both(old, new));
+    }
+    for side in SIDE_FILES {
+        let (from, to) = (with_suffix(old, side), with_suffix(new, side));
+        if exists(&to)? {
+            // A side file moved by a start that stopped before it moved
+            // the journal: the old journal alone is not the whole journal.
+            if exists(&from)? {
+                return Err(both(&from, &to));
+            }
+            return Err(format!(
+                "a move of the default journal from {} to {} stopped halfway ({} is moved,                  {} is not); `callgate serve` finishes it",
+                old.display(),
+                new.display(),
+                to.display(),
+                old.display()
+            ));
+        }
+    }
+    Ok(Reading {
+        path: old.to_owned(),
+        note: Some(format!(
+            "the default journal is still at {}, its name before it was renamed; `callgate \
+             serve` moves it to {}",
+            old.display(),
+            new.display()
+        )),
+    })
 }
 
 /// Moves the journal from before the rename to `path` when `path` is the
@@ -296,5 +366,68 @@ mod tests {
                 Some("callgate".as_ref())
             );
         }
+    }
+
+    /// Ruling Q6 on #280 (on #309): a command that only reads reads the
+    /// old default journal where it is, with a note, and moves nothing.
+    #[test]
+    fn gat_002_a_reading_command_reads_the_old_journal_where_it_is() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (old, new) = (dir.path().join(OLD_NAME), dir.path().join(DEFAULT_NAME));
+        assert_eq!(
+            reading_from(&old, &new).expect("nothing there"),
+            Reading {
+                path: new.clone(),
+                note: None
+            }
+        );
+        touch(&old);
+        touch(&with_suffix(&old, "-wal"));
+        let reading = reading_from(&old, &new).expect("the old journal");
+        assert_eq!(reading.path, old);
+        let note = reading.note.expect("a note");
+        for path in [&old, &new] {
+            assert!(note.contains(&path.display().to_string()), "{note}");
+        }
+        assert!(old.exists() && with_suffix(&old, "-wal").exists());
+        assert!(!new.exists() && !with_suffix(&new, ".lock").exists());
+
+        let elsewhere = dir.path().join("mine.db");
+        assert_eq!(
+            for_reading(&elsewhere).expect("as configured"),
+            Reading {
+                path: elsewhere,
+                note: None
+            }
+        );
+    }
+
+    /// A command that only reads refuses, as a writer does, when a file is
+    /// under both names, and when a move stopped halfway (the old journal
+    /// without its moved WAL is not the whole journal).
+    #[test]
+    fn gat_002_a_reading_command_refuses_both_names_and_a_halfway_move() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (old, new) = (dir.path().join(OLD_NAME), dir.path().join(DEFAULT_NAME));
+        touch(&old);
+        touch(&new);
+        let error = reading_from(&old, &new).expect_err("both");
+        assert!(
+            error.contains(&old.display().to_string())
+                && error.contains(&new.display().to_string())
+        );
+
+        std::fs::remove_file(&new).expect("remove");
+        touch(&with_suffix(&new, "-wal"));
+        let error = reading_from(&old, &new).expect_err("halfway");
+        assert!(error.contains("stopped halfway"), "{error}");
+
+        touch(&with_suffix(&old, "-wal"));
+        let error = reading_from(&old, &new).expect_err("both WALs");
+        assert!(
+            error.contains(&with_suffix(&old, "-wal").display().to_string()),
+            "{error}"
+        );
+        assert!(old.exists() && !new.exists());
     }
 }
