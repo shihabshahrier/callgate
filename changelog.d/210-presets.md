@@ -8,7 +8,10 @@
 
 ### Changed
 
-- `callgate check` and `callgate doctor` no longer warn that presets have no effect.
+- `callgate check` and `callgate doctor` no longer warn that presets have no effect. They
+  warn instead when a preset that can ask (`ask-on-write`, `no-trifecta`, `strict`) is
+  loaded and `[approvals] channels` names no channel, as for an `ask` rule of your own: at
+  your first `ask` rule if you have one, else at the preset's name.
   `doctor`'s broad-allow lint skips preset rules: `no-trifecta/base` allows every tool by
   design, with the preset's asks beside it.
 - `callgate check` refuses a preset named twice, at its second occurrence, and `/` in a

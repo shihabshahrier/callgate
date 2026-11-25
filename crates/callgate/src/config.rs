@@ -1559,6 +1559,9 @@ struct Checker {
     warnings: Vec<(usize, Diagnostic)>,
     /// The first rule whose verdict is `ask`, in file order.
     first_ask: Option<FirstAsk>,
+    /// The first loaded preset that can ask, for the same warning when no
+    /// rule of the config asks (ruling on #213).
+    first_preset_ask: Option<FirstAsk>,
     /// Whether `[approvals] channels` names a channel.
     channels_listed: bool,
 }
@@ -1594,6 +1597,7 @@ impl Checker {
             compiled_labels: None,
             warnings: Vec::new(),
             first_ask: None,
+            first_preset_ask: None,
             channels_listed: false,
         }
     }
@@ -2579,12 +2583,17 @@ impl Checker {
 
     /// The warning when the policy can ask and `[approvals] channels`
     /// names no channel (gate.md, "Channels"): every ask is then
-    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    /// `approval_unavailable` at once. At the first asking rule's verdict,
+    /// else at the first asking preset's name (ruling on #213).
     fn ask_without_channel(&mut self) {
         if self.channels_listed {
             return;
         }
-        let Some(ask) = self.first_ask.take() else {
+        let Some(ask) = self
+            .first_ask
+            .take()
+            .or_else(|| self.first_preset_ask.take())
+        else {
             return;
         };
         let diagnostic = Diagnostic {
@@ -3180,6 +3189,22 @@ impl Checker {
             }
             first.push((known, self.location(&item.span())));
             self.presets.push(known);
+            // The ruling on #213: a preset that can ask warns, as an operator's
+            // `ask` rule does, when no channel is listed. Once: at the
+            // config's own first `ask` rule when it has one, else at the first
+            // asking preset's name. `read-only` never asks.
+            let asks = presets::rules(known)
+                .unwrap_or_default()
+                .iter()
+                .any(|rule| rule.verdict == Verdict::Ask);
+            if asks && self.first_preset_ask.is_none() {
+                self.first_preset_ask = Some(FirstAsk {
+                    order: self.order,
+                    file: self.file.clone(),
+                    position: position(self.source.as_bytes(), item.span().start),
+                    ctx: format!("preset `{known}` in [policy]"),
+                });
+            }
         }
     }
 

@@ -206,7 +206,7 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask. `callgate init` writes `["mcp", "terminal"]`. |
+| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask, or, when no rule of yours asks, at the first preset that can (`ask-on-write`, `no-trifecta` or `strict`; ruling on #213). `callgate init` writes `["mcp", "terminal"]`. |
 | `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer. A run waits live meanwhile, its wall time paused; then the call is denied with `approval_expired`. |
 | `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 

@@ -452,3 +452,44 @@ fn gat_006_check_refuses_a_slash_in_an_operator_rule_id() {
     );
     assert_eq!(run.code, Some(0), "{}", run.stderr);
 }
+
+#[test]
+fn gat_006_check_warns_of_a_preset_that_asks_with_no_channel() {
+    // The ruling on #213: a preset that can ask warns as an operator's `ask`
+    // rule does when `[approvals] channels` names no channel, at the
+    // preset's name, once. `read-only` never asks, so it never warns.
+    for preset in ["ask-on-write", "no-trifecta", "strict"] {
+        let (run, document) = check(&format!(
+            "version = 1\n\n[policy]\npresets = [\"read-only\", {preset:?}]\n"
+        ));
+        assert_eq!(run.code, Some(0), "{preset}: {}", run.stderr);
+        let warnings: Vec<Value> = document["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| {
+                w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("names no channel"))
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{preset}: {document}");
+        let message = warnings[0]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("preset `{preset}`")),
+            "{preset}: {message}"
+        );
+        let column = "presets = [\"read-only\", ".len() + 1;
+        assert!(
+            run.stderr.contains(&format!("callgate.toml:4:{column}")),
+            "{preset}: not at the preset's name: {}",
+            run.stderr
+        );
+    }
+    let (_, document) = check("version = 1\n\n[policy]\npresets = [\"read-only\"]\n");
+    assert!(
+        !document.to_string().contains("names no channel"),
+        "read-only asks nothing: {document}"
+    );
+}
