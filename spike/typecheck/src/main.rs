@@ -45,6 +45,15 @@ fn run() {
             }
         }
     }
+    // `tools`, a package whose submodules are the servers, so `tools.X`
+    // resolves with or without `import tools`.
+    let package: String = modules
+        .keys()
+        .map(|module| format!("from . import {module} as {module}\n"))
+        .collect();
+    if let Ok(stub) = ModuleStub::new("tools", package) {
+        stubs.push(stub);
+    }
     // `callgate`, as the worker binds it.
     if let Ok(stub) = ModuleStub::new(
         "callgate",

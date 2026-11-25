@@ -5,7 +5,8 @@ part of the workspace and not for merging; the findings are on #228.
 
 - `src/main.rs`: reads `{"scripts": [...], "modules": {"server": ["tool"]}}`
   on stdin and runs `monty-type-checking` 1.5.0 over each script, with
-  module stubs for each server (`X` and `tools.X`), `callgate`, and a bound
+  module stubs for each server (`X` and `tools.X`), a `tools` package stub
+  that imports each server (`from . import X as X`), `callgate`, and a bound
   stubs file that re-exports them (`import X as X`). One JSON line per
   script, then a summary line.
   - `--confine`: the worker's Landlock and seccomp confinement
