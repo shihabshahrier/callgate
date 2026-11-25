@@ -366,8 +366,12 @@ fn check(config: &str) -> (Run, Value) {
 
 #[test]
 fn gat_006_check_takes_presets_without_a_warning() {
+    // With a channel listed: a preset that asks with no channel warns, as an
+    // operator's `ask` rule does (ruling on #213), which
+    // `gat_006_check_warns_of_a_preset_that_asks_with_no_channel` pins.
     let (run, document) = check(
-        "version = 1\n\n[policy]\npresets = [\"read-only\", \"ask-on-write\", \"no-trifecta\", \"strict\"]\n",
+        "version = 1\n\n[policy]\npresets = [\"read-only\", \"ask-on-write\", \"no-trifecta\", \"strict\"]\n\n\
+         [approvals]\nchannels = [\"terminal\"]\n",
     );
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(document["valid"], json!(true), "{document}");
