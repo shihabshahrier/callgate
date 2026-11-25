@@ -38,7 +38,7 @@ use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
 use crate::suspend::Suspend;
-use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
+use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
 use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
@@ -508,7 +508,7 @@ impl Calls {
         };
         let shape = |result| answer(&run_id, result);
         let (shown, end) = match self.call_shaped(call, arguments, shape).await {
-            CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
@@ -882,7 +882,7 @@ impl Calls {
                     status,
                     recorded,
                     code,
-                    CallEnd::Answered(shaped.result),
+                    CallEnd::Answered(shaped.result, 0),
                     shaped.truncated,
                 )
             }
@@ -898,16 +898,23 @@ impl Calls {
                 )
             }
         };
-        let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
-        // The size the journal records: of the result's canonical JSON. It
-        // is computed once, and only when the span records: the journal
-        // takes it, and computes it itself otherwise (finding 3 of the
-        // review of #252).
-        let canonical = recorded_canonical(&span, &recorded);
+        // The size the journal records: of the result's canonical JSON,
+        // computed once and handed to the journal (finding 3 of the review
+        // of #252). A script's run adds it up (DAT-002), and a replay counts
+        // the same size again from the record (#311).
+        let canonical = callgate_gate::canonical_json(&recorded);
+        let result_bytes = canonical.len();
+        let end = match end {
+            CallEnd::Answered(result, _) => {
+                CallEnd::Answered(result, u64::try_from(result_bytes).unwrap_or(u64::MAX))
+            }
+            other => other,
+        };
+        let recording = span.recording();
         span.end(SpanEnd {
             verdict: Some("allow"),
             rules: rules.clone(),
-            result_bytes: canonical.as_ref().map(String::len),
+            result_bytes: recording.then_some(result_bytes),
             error_code: code.map(ErrorCode::as_str),
         });
         let mut record = ResultRecord::new(run_id, seq, status, recorded)
@@ -916,9 +923,7 @@ impl Calls {
         if let Some(code) = code {
             record = record.error_code(code.as_str());
         }
-        if let Some(canonical) = canonical {
-            record = record.canonical(canonical);
-        }
+        record = record.canonical(canonical);
         if let Some(truncated) = truncated {
             record = record.truncated(truncated);
         }
@@ -1024,11 +1029,6 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
 /// records: the one serialization of it the call makes, for the span's
 /// size and the journal's record. `None` with telemetry off, and the
 /// journal makes its own (finding 3 of the review of #252).
-fn recorded_canonical(span: &OpenCall, recorded: &Value) -> Option<String> {
-    span.recording()
-        .then(|| callgate_gate::canonical_json(recorded))
-}
-
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
@@ -1090,8 +1090,11 @@ pub(crate) struct Dispatch<'a> {
 /// How one call ended.
 #[derive(Debug)]
 pub(crate) enum CallEnd {
-    /// The tool answered (perhaps with `isError`).
-    Answered(CallToolResult),
+    /// The tool answered (perhaps with `isError`), with the size its result
+    /// record holds: the bytes of the server's result as canonical JSON,
+    /// which a script's run adds up (DAT-002, `run_results_mb`) and a
+    /// replay counts again from the record (#311).
+    Answered(CallToolResult, u64),
     /// Refused before the gate: its arguments do not match its tool's
     /// input schema, or the schema does not compile.
     Rejected(ModelError),

@@ -57,7 +57,6 @@ use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
-use crate::sizes::json_len;
 use crate::suspend::{
     Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
     waiting,
@@ -1091,9 +1090,8 @@ impl Results {
 
     /// Counts a result of `bytes`; `Err` with what the run ends with once
     /// the results pass the limit.
-    fn count(&self, bytes: usize, seq: u64, tool: &str) -> Result<(), String> {
+    fn count(&self, bytes: u64, seq: u64, tool: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let total = self
             .bytes
             .fetch_add(bytes, Ordering::SeqCst)
@@ -1218,6 +1216,15 @@ impl ToolHost for Host<'_> {
                 .await
             {
                 Served::Answer(outcome) => {
+                    // DAT-002 across a suspension (#311): a served result
+                    // counts toward `run_results_mb` as it did live, so the
+                    // run stops where it would have without the suspension.
+                    if let Some(size) = replay.recorded.result_size(seq)
+                        && let Err(stop) = self.results.count(size, seq, tool)
+                    {
+                        self.record(seq, tool, "ok", None);
+                        return ToolOutcome::Stop(stop);
+                    }
                     self.record_served(seq, tool, &outcome);
                     return outcome;
                 }
@@ -1396,9 +1403,9 @@ impl Host<'_> {
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
-            CallEnd::Answered(result) => {
+            CallEnd::Answered(result, size) => {
                 // DAT-002: past `run_results_mb`, the script never gets it.
-                if let Err(stop) = self.results.count(json_len(&result), seq, tool) {
+                if let Err(stop) = self.results.count(size, seq, tool) {
                     self.record(seq, tool, "ok", None);
                     return ToolOutcome::Stop(stop);
                 }
