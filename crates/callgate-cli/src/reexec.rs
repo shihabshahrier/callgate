@@ -43,7 +43,8 @@ pub(crate) enum Scrub {
     /// No `CALLGATE_SECRET_*` was set: nothing to keep out.
     NoneSet,
     /// This many variables crossed a re-exec, and the exec-time
-    /// environment holds none of them.
+    /// environment holds no `CALLGATE_SECRET_*`. A prefixed variable the
+    /// backend could not read (not UTF-8) is left out, and not counted.
     HandedOver(usize),
 }
 
@@ -76,10 +77,13 @@ pub(crate) fn without_env_secrets() -> Result<Scrub, String> {
         }
         return Ok(Scrub::HandedOver(count));
     }
-    let (secrets, rest) = split(std::env::vars_os());
-    if secrets.is_empty() {
+    // Any prefixed variable, UTF-8 or not, means a re-exec (#314 review,
+    // G1): none may stay in the exec-time environment, though only the
+    // UTF-8 ones are handed over.
+    if !std::env::vars_os().any(|(name, _)| prefixed(&name)) {
         return Ok(Scrub::NoneSet);
     }
+    let (secrets, rest) = split(std::env::vars_os());
     let read = send(&secrets)?;
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot find callgate's own executable to re-exec: {error}"))?;
@@ -120,20 +124,29 @@ type Secrets = Vec<(String, String)>;
 /// Variables as the process has them.
 type Environment = Vec<(OsString, OsString)>;
 
+/// Whether `name` starts with `CALLGATE_SECRET_`, by its bytes, so a name
+/// that is not UTF-8 counts too (#314 review, G1).
+fn prefixed(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    name.as_bytes().starts_with(ENV_PREFIX.as_bytes())
+}
+
 /// The `CALLGATE_SECRET_*` variables (UTF-8 only, as the `env` backend
-/// reads them), and every other variable.
+/// reads them), and every variable whose name does not start with the
+/// prefix. A prefixed variable whose name or value is not UTF-8 is left out
+/// of both: the backend could not read it, and it must not stay in the
+/// environment.
 fn split(vars: impl IntoIterator<Item = (OsString, OsString)>) -> (Secrets, Environment) {
     let mut secrets = Vec::new();
     let mut rest = Vec::new();
     for (key, value) in vars {
-        let secret = key.to_str().is_some_and(|key| key.starts_with(ENV_PREFIX));
-        match (secret, key.to_str(), value.to_str()) {
-            (true, Some(key), Some(value)) => secrets.push((key.to_owned(), value.to_owned())),
-            // A secret variable that is not UTF-8 is left out of both: the
-            // backend could not read it, and it must not stay in the
-            // environment.
-            (true, ..) => {}
-            (false, ..) => rest.push((key, value)),
+        if !prefixed(&key) {
+            rest.push((key, value));
+            continue;
+        }
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
+            secrets.push((key.to_owned(), value.to_owned()));
         }
     }
     (secrets, rest)
@@ -232,6 +245,29 @@ mod tests {
         );
         let names: Vec<&OsStr> = rest.iter().map(|(k, _)| k.as_os_str()).collect();
         assert_eq!(names, ["PATH", "CALLGATE_CONFIG"]);
+    }
+
+    #[test]
+    fn crd_002_a_secret_variable_that_is_not_utf8_is_left_out_of_the_environment() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        // #314 review, G1: a prefixed name or value that is not UTF-8 is
+        // neither handed over nor kept, and counts as a secret variable.
+        let latin = OsString::from_vec(b"CALLGATE_SECRET_\xff".to_vec());
+        assert!(prefixed(&latin));
+        assert!(!prefixed(OsStr::new("CALLGATE_SECRETS")));
+        let vars = [
+            (
+                OsString::from("CALLGATE_SECRET_LATIN"),
+                OsString::from_vec(b"caf\xe9-CANARY".to_vec()),
+            ),
+            (latin, OsString::from("tok-CANARY-b")),
+            (OsString::from("PATH"), OsString::from("/bin")),
+        ];
+        let (secrets, rest) = split(vars);
+        assert!(secrets.is_empty());
+        let names: Vec<&OsStr> = rest.iter().map(|(k, _)| k.as_os_str()).collect();
+        assert_eq!(names, ["PATH"]);
     }
 
     #[test]
