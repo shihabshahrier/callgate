@@ -68,12 +68,10 @@ mod init;
 mod logs;
 mod output;
 mod panic;
+#[cfg(unix)]
+mod reexec;
 mod runs;
 mod tools;
-// Called on macOS only; the rest of unix builds and tests it.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod reexec;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -563,8 +561,9 @@ fn serve(
 ) -> ExitCode {
     let error = output.label("error");
     // Before anything starts: no env-backend secret stays in serve's
-    // exec-time environment, where another process could read it (#111).
-    #[cfg(target_os = "macos")]
+    // exec-time environment, where another process of the same user could
+    // read it (#111 on macOS, #312 on Linux).
+    #[cfg(unix)]
     if let Err(message) = reexec::without_env_secrets() {
         errln!("callgate serve: {error}: {message}");
         return ExitCode::FAILURE;
