@@ -2139,3 +2139,89 @@ async fn app_006_a_replayed_read_with_another_limit_is_diverged() {
         "a read with another limit at a recorded sequence was served: {resumed}"
     );
 }
+
+// --- #311: APP-006 x DAT-002, replayed results count toward run_results_mb -------------------
+
+/// `svc` whose `fetch` answers 0.8 MiB; `ping` and `refund` as usual.
+fn heavy_fetch() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("ping"), tool("refund"), tool("fetch")],
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                          "fetch": {"huge": 838_860}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// Two 0.8 MiB reads around an approved refund: past `run_results_mb = 1`
+/// at the second read.
+const HEAVY: &str =
+    "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch()\nprint(len(a), len(b))\n";
+
+/// `heavy_fetch` with `run_results_mb = 1` and `short_wait`.
+fn heavy(short_wait: &str) -> Setup {
+    let setup = Setup::with_scenario(&heavy_fetch(), short_wait);
+    setup.write_config(short_wait, false, "[limits]\nrun_results_mb = 1\n", "ask");
+    setup
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_replayed_results_count_toward_run_results_mb() {
+    // #311, criteria 1 to 3: a run that read 0.8 MiB before it suspended
+    // gets that result again from its records on resume, and it counts:
+    // the second 0.8 MiB read passes `run_results_mb = 1` and the run stops
+    // with `limit_exceeded`, as the same run approved live does. The
+    // server gets the same calls either way.
+    let live = heavy("5m");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let run = tokio::spawn(async move { peer.call_tool(execute(HEAVY)).await });
+    let mut approved = false;
+    while !run.is_finished() {
+        if !approved && let [one] = live.pending().as_slice() {
+            live.approve(one["id"].as_str().expect("id"));
+            approved = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uninterrupted =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    assert_eq!(
+        uninterrupted["structuredContent"]["code"], "limit_exceeded",
+        "the run approved live did not stop at the limit: {uninterrupted}"
+    );
+    assert!(
+        uninterrupted.to_string().contains("run_results_mb"),
+        "{uninterrupted}"
+    );
+
+    let resumed_setup = heavy("0s");
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": HEAVY})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = resumed_setup.one_pending().await;
+    stop(child, client).await;
+    resumed_setup.approve(&approval);
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    assert_eq!(
+        resumed["structuredContent"]["code"], uninterrupted["structuredContent"]["code"],
+        "the resumed run did not stop where the live one did: {resumed}"
+    );
+    assert!(resumed.to_string().contains("run_results_mb"), "{resumed}");
+    assert_eq!(
+        resumed_setup.calls(),
+        live.calls(),
+        "the server got other calls"
+    );
+}
