@@ -1201,3 +1201,29 @@ async fn gat_002_an_encoded_name_beside_bytes_that_are_not_utf8_is_refused() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_file_url_into_a_protected_directory_is_refused() {
+    // Re-check of #309 at 45c25fa1: `state/` (the journal's directory) and
+    // the state directory are protected whole, but a `file:` URL to a new
+    // name in either is not refused, since only the basename rule reads
+    // inside a URL.
+    refused_on_every_path("a file URL into a protected directory", |root| {
+        vec![
+            (
+                "ops",
+                json!({"op": "write_url", "uri": format!("file://{root}/state/planted.db"),
+                       "content": "PWNED"}),
+                true,
+            ),
+            (
+                "ops",
+                json!({"op": "write_url",
+                       "uri": format!("file://localhost{root}/.local/share/callgate/planted"),
+                       "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}

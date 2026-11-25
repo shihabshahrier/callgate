@@ -769,4 +769,40 @@ mod tests {
             assert!(paths.names(named), "{named}");
         }
     }
+
+    /// Re-check of #309 at 45c25fa1: a `file:` URL is a spelling of the
+    /// path it holds. The basename rule catches a protected file's name in
+    /// one, but not a new name inside a protected directory, nor the
+    /// directory itself (a server that takes URIs, as MCP resources are,
+    /// could write, rename or delete in it).
+    #[test]
+    fn gat_002_a_file_url_names_the_path_it_holds() {
+        let paths = paths();
+        let mut wrong = Vec::new();
+        for named in [
+            "file:///p/state/new.db",
+            "file://localhost/p/state/new.db",
+            "file:/p/secrets/other.toml",
+            "file:///p/state",
+            "file:///p/state/",
+            "file:///p/notes/../state/x",
+            "FILE:///p/state/x",
+            "file:///p/st%61te/x",
+            "file:///p/state/x#y",
+        ] {
+            if !paths.names(named) {
+                wrong.push(format!("not named: {named}"));
+            }
+        }
+        for free in [
+            "file:///p/notes/ok.txt",
+            "file:///p",
+            "file:///elsewhere/state/x",
+        ] {
+            if paths.names(free) {
+                wrong.push(format!("named: {free}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
