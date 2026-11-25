@@ -431,3 +431,169 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
         );
     }
 }
+
+/// The top-level modules of CPython's standard library (3.12's
+/// `sys.stdlib_module_names`, without private ones, plus 3.14's
+/// `annotationlib`): what a script might try to import.
+const STDLIB_MODULES: &str = "\
+     abc aifc annotationlib antigravity argparse array ast asyncio atexit audioop base64 bdb \
+     binascii bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs \
+     codeop collections colorsys compileall concurrent configparser contextlib contextvars \
+     copy copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis \
+     doctest email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput \
+     fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib \
+     grp gzip hashlib heapq hmac html http idlelib imaplib imghdr importlib inspect io \
+     ipaddress itertools json keyword lib2to3 linecache locale logging lzma mailbox mailcap \
+     marshal math mimetypes mmap modulefinder msilib msvcrt multiprocessing netrc nis nntplib \
+     nt ntpath nturl2path numbers opcode operator optparse os ossaudiodev pathlib pdb pickle \
+     pickletools pipes pkgutil platform plistlib poplib posix posixpath pprint profile pstats \
+     pty pwd py_compile pyclbr pydoc pydoc_data pyexpat queue quopri random re readline \
+     reprlib resource rlcompleter runpy sched secrets select selectors shelve shlex shutil \
+     signal site smtplib sndhdr socket socketserver spwd sqlite3 sre_compile sre_constants \
+     sre_parse ssl stat statistics string stringprep struct subprocess sunau symtable sys \
+     sysconfig syslog tabnanny tarfile telnetlib tempfile termios textwrap this threading \
+     time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle \
+     turtledemo types typing unicodedata unittest urllib uu uuid venv warnings wave weakref \
+     webbrowser winreg winsound wsgiref xdrlib xml xmlrpc zipapp zipfile zipimport zlib \
+     zoneinfo";
+
+/// Runs `code` in a fresh worker; what it printed.
+async fn printed(code: &str) -> String {
+    use callgate_exec::{Executor, RunOutcome, RunRequest, WorkerPool};
+
+    use crate::pool::RecordingHost;
+
+    let root = tempfile::tempdir().expect("scratch root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(LIMIT, WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    let host = RecordingHost::default();
+    let request = RunRequest::new("run-stdlib", Language::Python, code);
+    let outcome = tokio::time::timeout(LIMIT, pool.run(request, &host))
+        .await
+        .expect("the run ended in time")
+        .expect("the run");
+    assert!(host.calls().is_empty(), "calls: {:?}", host.calls());
+    match outcome {
+        RunOutcome::Done { output, .. } => output,
+        other => panic!("{code:?} did not run: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn exe_002_sandbox_scripts_import_only_these_stdlib_modules() {
+    // Monty 1.7 (#228) added `statistics` and three modules it embeds from
+    // CPython's standard library: `colorsys`, `keyword` and `stat`. This is
+    // the whole set a script can import, so a later Monty cannot widen it
+    // without this test failing (ruling on #228). Each of them reaches the
+    // OS only through the worker's `os_call`, which refuses it.
+    let mut code = String::from("found = []\n");
+    for module in STDLIB_MODULES.split_whitespace() {
+        code.push_str(&format!(
+            "try:\n    import {module}\n    found.append('{module}')\nexcept ImportError:\n    pass\n"
+        ));
+    }
+    code.push_str("print(' '.join(found))\n");
+    let found = printed(&code).await;
+    assert_eq!(
+        found.trim(),
+        "annotationlib asyncio base64 binascii bisect collections colorsys copy csv dataclasses \
+         datetime decimal fnmatch functools hashlib itertools json keyword math os pathlib \
+         posixpath random re stat statistics sys time tomllib typing unicodedata",
+        "the stdlib modules a script can import changed"
+    );
+}
+
+#[tokio::test]
+async fn exe_002_sandbox_the_modules_monty_1_7_added_work_and_stat_is_its_constants() {
+    // The four modules Monty 1.7 added import and work. `stat` holds its
+    // mode constants, as ints, and the pure functions over a mode, and not
+    // the `_stat` accelerator Monty removes. Monty has no `dir()` or
+    // `vars()`, so the names are checked one by one.
+    let functions = [
+        "S_IFMT", "S_IMODE", "S_ISBLK", "S_ISCHR", "S_ISDIR", "S_ISDOOR", "S_ISFIFO", "S_ISLNK",
+        "S_ISPORT", "S_ISREG", "S_ISSOCK", "S_ISWHT",
+    ];
+    let constants = [
+        "ST_MODE",
+        "ST_INO",
+        "ST_DEV",
+        "ST_NLINK",
+        "ST_UID",
+        "ST_GID",
+        "ST_SIZE",
+        "ST_ATIME",
+        "ST_MTIME",
+        "ST_CTIME",
+        "S_IFDIR",
+        "S_IFCHR",
+        "S_IFBLK",
+        "S_IFREG",
+        "S_IFIFO",
+        "S_IFLNK",
+        "S_IFSOCK",
+        "S_IFDOOR",
+        "S_IFPORT",
+        "S_IFWHT",
+        "S_ISUID",
+        "S_ISGID",
+        "S_ENFMT",
+        "S_ISVTX",
+        "S_IREAD",
+        "S_IWRITE",
+        "S_IEXEC",
+        "S_IRWXU",
+        "S_IRUSR",
+        "S_IWUSR",
+        "S_IXUSR",
+        "S_IRWXG",
+        "S_IRGRP",
+        "S_IWGRP",
+        "S_IXGRP",
+        "S_IRWXO",
+        "S_IROTH",
+        "S_IWOTH",
+        "S_IXOTH",
+        "UF_NODUMP",
+        "UF_IMMUTABLE",
+        "UF_APPEND",
+        "UF_OPAQUE",
+        "UF_NOUNLINK",
+        "UF_COMPRESSED",
+        "UF_HIDDEN",
+        "SF_ARCHIVED",
+        "SF_IMMUTABLE",
+        "SF_APPEND",
+        "SF_NOUNLINK",
+        "SF_SNAPSHOT",
+    ];
+    let mut code = String::from(
+        "import colorsys\nimport keyword\nimport stat\nimport statistics\n\
+         print(colorsys.rgb_to_hsv(1.0, 0.0, 0.0))\n\
+         print(keyword.iskeyword('for'), keyword.iskeyword('tool'))\n\
+         print(statistics.mean([1, 2, 3, 4]))\n\
+         print(stat.filemode(0o100644), stat.S_ISDIR(0o040755), stat.S_IMODE(0o100644))\n\
+         print(hasattr(stat, '_stat'), hasattr(stat, 'os'), hasattr(stat, 'lstat'))\n",
+    );
+    code.push_str(&format!(
+        "print(all(isinstance(getattr(stat, name), int) for name in {constants:?}))\n"
+    ));
+    code.push_str(&format!(
+        "print(all(isinstance(getattr(stat, name)(0o100644), int) for name in {functions:?}))\n"
+    ));
+    let lines: Vec<String> = printed(&code).await.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [
+            "(0.0, 1.0, 1.0)",
+            "True False",
+            "2.5",
+            "-rw-r--r-- True 420",
+            "False False False",
+            "True",
+            "True"
+        ]
+    );
+}
