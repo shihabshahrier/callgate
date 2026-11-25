@@ -500,15 +500,20 @@ fn gat_008_explain_shows_everything_that_decided_the_call() {
 
 #[test]
 fn gat_008_policy_test_and_explain_decide_as_the_gate_does() {
-    // 120 generated calls (tool, labels and `run.calls`, from a fixed seed):
-    // `Gate::check` decides each in this test, and `policy test` must agree
-    // with all of them; `explain` with every tenth. (Run taint joins once
-    // `RunState` takes it, GAT-004.)
+    // 120 generated calls (tool, labels, run taint and `run.calls`, from a
+    // fixed seed): `Gate::check` decides each in this test, and `policy
+    // test` must agree with all of them on the verdict, the code, the
+    // deciding rule and every matching rule; `explain` with every tenth.
+    // The deciding rule is often not the first sorted match (`sinks` sorts
+    // after `base`). Annotations and `[[label]]` are compared with the gate
+    // as `serve` builds it in the `callgate` crate's
+    // `gat_008_the_decider_agrees_with_the_gate_as_serve_builds_it`.
     let rules = vec![
         Rule::new("base", Verdict::Allow).tools(["svc.*"]),
         Rule::new("sinks", Verdict::Ask).when("tool.sinks.size() > 0"),
         Rule::new("destroy", Verdict::Deny).when(r#""destructive" in tool.sinks"#),
         Rule::new("many", Verdict::Deny).when("run.calls > 5"),
+        Rule::new("leak", Verdict::Deny).when(r#"run.seen("private") && "egress" in tool.sinks"#),
     ];
     let config = r#"version = 1
 
@@ -530,6 +535,11 @@ verdict = "deny"
 [[rule]]
 id      = "many"
 when    = 'run.calls > 5'
+verdict = "deny"
+
+[[rule]]
+id      = "leak"
+when    = 'run.seen("private") && "egress" in tool.sinks'
 verdict = "deny"
 "#;
     let gate = Gate::new(
@@ -562,6 +572,10 @@ verdict = "deny"
             .filter(|_| next(3) == 0)
             .collect();
         let run_calls = next(8);
+        let run_taint: Vec<&str> = ["untrusted", "private"]
+            .into_iter()
+            .filter(|_| next(2) == 0)
+            .collect();
         let uses = labels
             .iter()
             .map(|label| LabelUse {
@@ -575,23 +589,50 @@ verdict = "deny"
                 entry: None,
             })
             .collect();
-        let outcome = runtime.block_on(gate.check(
-            &Call::new(tool, json!({})).labels(uses),
-            &RunState::new(format!("run_{i}")).calls(run_calls),
-        ));
-        let decided = match outcome {
-            callgate_gate::Outcome::Allowed(_) => "allow".to_owned(),
-            callgate_gate::Outcome::Denied(decision) => decision.verdict.as_str().to_owned(),
-            callgate_gate::Outcome::NeedsApproval(_) => "ask".to_owned(),
+        let outcome = runtime.block_on(
+            gate.check(
+                &Call::new(tool, json!({})).labels(uses),
+                &RunState::new(format!("run_{i}"))
+                    .calls(run_calls)
+                    .taint(run_taint.iter().map(|t| (*t).to_owned())),
+            ),
+        );
+        let (verdict, code, rule, matched) = match outcome {
+            callgate_gate::Outcome::Allowed(permit) => {
+                ("allow".to_owned(), None, None, permit.rules().to_vec())
+            }
+            callgate_gate::Outcome::Denied(decision) => (
+                decision.verdict.as_str().to_owned(),
+                decision.code,
+                decision.rule,
+                decision.rules,
+            ),
+            callgate_gate::Outcome::NeedsApproval(ticket) => {
+                let decision = ticket.decision();
+                (
+                    "ask".to_owned(),
+                    decision.code.clone(),
+                    decision.rule.clone(),
+                    decision.rules.clone(),
+                )
+            }
         };
+        let mut expect = format!("verdict = {verdict:?}\nrules = {matched:?}\n");
+        if let Some(code) = &code {
+            expect.push_str(&format!("code = {code:?}\n"));
+        }
+        if let Some(rule) = &rule {
+            expect.push_str(&format!("rule = {rule:?}\n"));
+        }
         fixtures.push_str(&format!(
             "[[fixture]]\nname = \"case {i}\"\ntool = {tool:?}\narguments = {{}}\n\
-             labels = {labels:?}\nrun_calls = {run_calls}\n\
-             [fixture.expect]\nverdict = {decided:?}\n\n"
+             labels = {labels:?}\nrun_taint = {run_taint:?}\nrun_calls = {run_calls}\n\
+             [fixture.expect]\n{expect}\n"
         ));
         calls.push((
-            json!({"tool": tool, "arguments": {}, "labels": labels, "run_calls": run_calls}),
-            decided,
+            json!({"tool": tool, "arguments": {}, "labels": labels, "run_taint": run_taint,
+                   "run_calls": run_calls}),
+            json!({"verdict": verdict, "code": code, "rule": rule, "rules": matched}),
         ));
     }
     let dir = tempfile::tempdir().expect("dir");
@@ -599,11 +640,30 @@ verdict = "deny"
     std::fs::write(dir.path().join("fixtures.toml"), &fixtures).expect("fixtures");
     let result = run(dir.path(), &["policy", "test", "fixtures.toml"]);
     assert_eq!(result.code, Some(0), "{}\n{}", result.stdout, result.stderr);
+    let mut kinds = std::collections::BTreeSet::new();
     for (call, decided) in calls.iter().step_by(10) {
         std::fs::write(dir.path().join("call.json"), call.to_string()).expect("call");
         let explained = run(dir.path(), &["policy", "explain", "call.json", "--json"]);
         assert_eq!(explained.code, Some(0), "{}", explained.stderr);
-        assert_eq!(json_of(&explained)["verdict"], json!(decided), "{call}");
+        let document = json_of(&explained);
+        let shown = json!({"verdict": document["verdict"], "code": document["code"],
+                           "rule": document["rule"], "rules": document["rules"]});
+        assert_eq!(&shown, decided, "{call}");
+    }
+    // The generated calls reach each verdict, a deciding rule that is not
+    // the first sorted match, and a deny that run taint decides.
+    for (_, decided) in &calls {
+        kinds.insert(decided["verdict"].as_str().unwrap_or("?").to_owned());
+        let first = decided["rules"].get(0).cloned().unwrap_or(Value::Null);
+        if !decided["rule"].is_null() && decided["rule"] != first {
+            kinds.insert("not first".to_owned());
+        }
+        if decided["rule"] == "leak" {
+            kinds.insert("taint".to_owned());
+        }
+    }
+    for kind in ["allow", "ask", "deny", "not first", "taint"] {
+        assert!(kinds.contains(kind), "no {kind} case: {kinds:?}");
     }
 }
 
