@@ -55,7 +55,7 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
-            fields.insert("why".into(), why_text(&detail["why"], &row.run_id));
+            fields.insert("why".into(), why_text(&detail["why"], &row.run_id, plan));
             fields.insert(
                 "offer".into(),
                 shown_arguments(&Value::Object(offer(detail))),
@@ -85,8 +85,8 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
 }
 
 /// `why` as one line: the call that first added each label, as the text
-/// says it.
-fn why_text(why: &Value, run_id: &str) -> Value {
+/// says it; for a plan's item, what the script may read (APP-001).
+fn why_text(why: &Value, run_id: &str, plan: bool) -> Value {
     let taints: Vec<Taint> = why
         .as_array()
         .map(|why| {
@@ -103,6 +103,8 @@ fn why_text(why: &Value, run_id: &str) -> Value {
         .unwrap_or_default();
     if taints.is_empty() {
         Value::Null
+    } else if plan {
+        Value::String(callgate_gate::approvals::plan_why_text(&taints, run_id))
     } else {
         Value::String(callgate_gate::approvals::why_text(&taints, run_id))
     }

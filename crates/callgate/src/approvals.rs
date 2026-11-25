@@ -749,7 +749,7 @@ impl Approvals {
     /// does a `requestState` retry on another `serve`: only one of them
     /// journals the answer and goes on.
     pub(crate) async fn claim_plan(&self, approval_id: &str) -> Result<bool, StoreError> {
-        self.store.spend_approval(approval_id, PLAN_CLAIM).await
+        self.store.claim_approval(approval_id, PLAN_CLAIM).await
     }
 
     /// Whether plan request `row` was made for `script` at `now_ms`: its
@@ -1164,6 +1164,9 @@ mod tests {
         }
         async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.spend_approval(id, item).await
+        }
+        async fn claim_approval(&self, id: &str, claim: u32) -> Result<bool, StoreError> {
+            self.inner.claim_approval(id, claim).await
         }
         async fn expire_approval(
             &self,
@@ -2235,6 +2238,47 @@ mod tests {
             assert_eq!(item(2)["args_hash"], Value::Null, "{name}");
             assert_eq!(item(2)["arguments"]["order"], "dynamic(order)", "{name}");
             assert_eq!(item(2)["offer"], json!({"amount": 5}), "{name}");
+        }
+    }
+
+    /// The ruling on #288: a plan's run goes on once, where its script
+    /// waits or for a retry on another `serve`, whatever the answer. A
+    /// pending plan cannot be claimed; a decided one, approved or denied,
+    /// is claimed once, and the claim spends none of its sites.
+    #[tokio::test]
+    async fn app_001_a_decided_plan_is_claimed_once() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            for answer in [Answer::Approve, Answer::Deny] {
+                let literal = json!({"order": "o-1", "amount": 5});
+                let id = engine
+                    .request_plan(
+                        "run_1",
+                        vec![plan_item(1, literal.clone(), "once", true, &[])],
+                        SUMMARY,
+                        "shop.refund(order='o-1', amount=5)\n",
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested")
+                    .approval_id;
+                assert_eq!(engine.claim_plan(&id).await, Ok(false), "{name}: pending");
+                engine
+                    .answer(&id, answer, "local", "terminal", NOW_MS + 1_000)
+                    .await
+                    .expect("answered");
+                assert_eq!(engine.claim_plan(&id).await, Ok(true), "{name}: {answer:?}");
+                assert_eq!(
+                    engine.claim_plan(&id).await,
+                    Ok(false),
+                    "{name}: {answer:?}"
+                );
+                let permitted = engine
+                    .permit_plan(&id, &refund(&literal), NOW_MS + 2_000)
+                    .await
+                    .is_some();
+                assert_eq!(permitted, answer == Answer::Approve, "{name}: {answer:?}");
+            }
         }
     }
 }

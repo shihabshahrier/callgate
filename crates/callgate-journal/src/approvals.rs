@@ -209,6 +209,14 @@ pub trait ApprovalStore: Send + Sync {
     /// request is not approved.
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
 
+    /// Claims decided request `approval_id` once, as `claim`, by
+    /// compare-and-set, whatever its answer: `true` for the first claim, and
+    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// run goes on once, where its script waits or for a retry on another
+    /// `serve`). A claim is kept beside the spends, under a number no item
+    /// has.
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError>;
+
     /// Request `approval_id`, if it is still pending at its expiry, `now_ms`
     /// or before, made expired by compare-and-set and returned as stored
     /// now. A decided request, or one not due yet, is left as it is: `None`.
@@ -273,6 +281,15 @@ impl ApprovalStore for MemoryStore {
             .get(approval_id)
             .is_some_and(|row| row.state == ApprovalState::Approved);
         Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        let decided = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        Ok(decided && approvals.spent.insert((approval_id.to_owned(), claim)))
     }
 
     async fn expire_approval(
@@ -380,6 +397,23 @@ impl ApprovalStore for SqliteStore {
         )
         .bind(approval_id)
         .bind(i64::from(item))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        // As a spend, in one statement, for a request in any state but
+        // pending.
+        let done = sqlx::query(
+            "INSERT INTO approval_spends (approval_id, item)
+             SELECT ?1, ?2 WHERE EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(approval_id)
+        .bind(i64::from(claim))
         .execute(self.pool())
         .await
         .map_err(sql)?;

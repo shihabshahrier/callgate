@@ -769,7 +769,11 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
             .as_deref()
             .map_or_else(|| "-".to_owned(), line_text);
         let _ = writeln!(out, "     reason: {reason}");
-        let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
+        let why = match plan {
+            Some(_) => plan_why_text(&item.why, &request.run_id),
+            None => why_text(&item.why, &request.run_id),
+        };
+        let _ = writeln!(out, "     why: {why}");
         if let Some(site) = plan.and_then(|plan| plan.sites.get(index)) {
             let depends = if site.depends {
                 " · depends on runtime value"
@@ -853,6 +857,18 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 /// run's in the order they appear, joined by "; ". The channels that show a
 /// request's items say it the same way (APP-005).
 pub fn why_text(why: &[Taint], run_id: &str) -> String {
+    phrased(why, run_id, false)
+}
+
+/// A plan item's `why` (APP-001): the script has not run yet, so each label
+/// of its own is one the preview counts it may read, as `the script may
+/// read untrusted content (github.get_issue)`. A label another run of the
+/// conversation added reads as [`why_text`] says it.
+pub fn plan_why_text(why: &[Taint], run_id: &str) -> String {
+    phrased(why, run_id, true)
+}
+
+fn phrased(why: &[Taint], run_id: &str, plan: bool) -> String {
     let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     for taint in why {
         let run = taint.run_id.as_deref().filter(|run| *run != run_id);
@@ -867,12 +883,17 @@ pub fn why_text(why: &[Taint], run_id: &str) -> String {
         }
     }
     if runs.is_empty() {
-        return "the policy asks for this call".to_owned();
+        return if plan {
+            "nothing the script may read adds a label".to_owned()
+        } else {
+            "the policy asks for this call".to_owned()
+        };
     }
     runs.sort_by_key(|(run, _)| run.is_some());
     runs.iter()
         .map(|(run, parts)| {
             let who = match run {
+                None if plan => "the script may".to_owned(),
                 None => "this run".to_owned(),
                 Some(run) => format!("run {} in this conversation", line_text(run)),
             };
