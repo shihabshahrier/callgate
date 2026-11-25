@@ -432,7 +432,8 @@ pub(crate) async fn open(
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
-        .protecting(protected);
+        .protecting(protected)
+        .offloading(Arc::new(crate::protected::BlockingThreads));
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(

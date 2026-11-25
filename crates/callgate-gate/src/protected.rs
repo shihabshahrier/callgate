@@ -9,75 +9,89 @@
 //! `/`-separated text, with its working directories and home;
 //! [`ProtectedPaths::named_in`] only reads strings, never the file system
 //! (not even `std::path`, whose methods can), so the gate stays
-//! deterministic. Files are protected by their exact path, and directories
-//! with everything under them; the host passes as directories only
-//! callgate's own, never a shared one such as the project (ruling (B) on
-//! #297).
+//! deterministic.
 //!
-//! **Fail-safe rules** (the ruling on #309): no server's reading of a
-//! string can be known, so a string is refused when **any** reading of it
-//! names something protected. False positives are accepted.
-//! 1. **Every reading.** The string, and each percent-decoded form,
-//!    decoded again until nothing changes (at most 3 rounds), at any
-//!    length (the work is linear). Bytes that are not UTF-8 decode to
-//!    U+FFFD, so a decoding failure never hides the escapes around it.
-//! 2. **The basename rule.** A reading whose last component is a protected
-//!    file's name (`callgate.toml`, the included files', `callgate.lock`,
-//!    each store file and its `-wal`, `-shm` and `-journal`, the secrets
-//!    file), whatever comes before it, `\` counted as a separator too.
-//! 3. **Tokens.** Each reading split on whitespace, quotes, `#`, `?`, `=`,
-//!    `,`, `;` and `|`, each token read by rules 1 and 2, decoded on its
-//!    own; and every string inside a reading that parses as a JSON value
-//!    (an object, an array or a string).
-//! 4. **Case and Unicode.** Every comparison is NFKC-normalized and
-//!    lower-cased, on every platform: NFKC folds all NFC does, and
-//!    compatibility forms such as the fullwidth solidus. The plain
-//!    lower-cased form is compared too, in case NFKC moves a character
-//!    away from what lower-casing alone would match.
-//! 5. **`/proc` and `/dev`.** While a reading is resolved (`~` expanded,
-//!    made absolute against the working directory, `.`, `..` and repeated
-//!    `/` resolved), `/proc/self/cwd` and `/proc/thread-self/cwd` are each
-//!    working directory callgate knows, and `/proc/self/root` is `/`
-//!    (`<pid>/task/<tid>` of `self` too). Refused outright: `cwd` or `root`
-//!    of a numeric pid, any `..` after a `cwd` or `root` link, and
-//!    `environ`, `mem`, `maps`, `cmdline`, `map_files` and `fd*` under any
-//!    `/proc/<x>/`, and `/dev/fd`, `/dev/stdin`, `/dev/stdout`,
-//!    `/dev/stderr`.
-//! 6. **NUL.** A reading holding a NUL is read again up to it.
+//! **The skeleton rule** (probe round 3 on #309). Servers read strings in
+//! too many ways (URL parsers that drop tabs, readers that trim controls or
+//! Unicode spaces, `~` read literally, `/proc` links the kernel follows
+//! before `..`), so the check does not model the shape of a string:
+//! 1. **Readings, all linear.** The string, and the string with tab, CR
+//!    and LF dropped (as URL readers drop them), then, up to 3 rounds each,
+//!    lossy percent-decoding and lexical JSON-unescaping (`\uXXXX`, `\"`,
+//!    `\\`, `\/`, `\n` and the rest, applied as text, with no JSON parser),
+//!    each applied to every reading so far: at most [`MAX_READINGS`].
+//! 2. **The skeleton** of a reading: NFKC, lower-cased, with every
+//!    character that is not `[a-z0-9]` deleted.
+//! 3. **The file rule:** a string is refused when any reading's skeleton
+//!    contains the skeleton of a protected file's name (`callgate.toml`'s
+//!    is `callgatetoml`), whatever surrounds it: separators, quotes,
+//!    whitespace, control characters, URLs, JSON or `~`.
+//! 4. **The `/proc` and `/dev` rule:** a string is refused when any reading,
+//!    folded and with control characters removed, holds `/proc/`,
+//!    `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` anywhere, or starts
+//!    with `proc/` while a working directory is `/`. No link is followed.
+//! 5. **Directories, best effort:** a reading, folded and without control
+//!    characters, that holds a protected directory's absolute path anywhere
+//!    (followed by `/`, a quote, `#`, `?`, a space or its end), or that,
+//!    with a leading `scheme:` and `//host` removed and `~` read both as the
+//!    home and literally, resolves lexically to a protected directory or
+//!    under one, is refused. A new file with a
+//!    name that is not protected, written into a protected directory by a
+//!    spelling this does not resolve, is a documented residual (callgate
+//!    never reads it), as are relocations at run time (#313).
 //!
-//! A resolved reading names a protected path when it equals a protected
-//! file or directory, or lies under a protected directory.
+//! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
+//!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
+//!    as a URL reader reads it.
+//!
+//! 7. **Bounds:** the work is linear, at most [`MAX_READINGS`] readings of
+//!    each string, so there is no work budget and no refusal for size. A
+//!    call whose strings and keys hold over [`OFFLOAD_BYTES`] is checked
+//!    through the host's [`Offload`](crate::Offload), on a thread that may
+//!    block, so it cannot stall the async gate.
+//!
+//! False positives are accepted (ruling (a) on #309): text that merely
+//! mentions a protected name, such as a note saying "edit callgate.toml",
+//! is refused too.
 
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-/// Rounds of percent-decoding a string is read through (rule 1).
+/// What a reading is cut into tokens on for rule 5, beside whitespace: the
+/// quotes, brackets and separators of JSON, URLs and shell strings.
+const DIR_SEPARATORS: &[char] = &[
+    '"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>', ',', ';', '=', '|', ':', '?', '#',
+];
+
+/// Rounds of each decoder (rule 1).
 const DECODE_ROUNDS: usize = 3;
 
-/// How deep JSON inside a string is read for more strings (rule 3): a
-/// string inside JSON inside a string, at most.
-const JSON_DEPTH: usize = 2;
+/// Most readings of one string (rule 1): 16 from the string as it is, and
+/// 16 from it with tab, CR and LF dropped, as URL readers drop them.
+pub const MAX_READINGS: usize = 32;
 
-/// The characters a string is split into tokens on, beside whitespace
-/// (rule 3).
-const TOKEN_SEPARATORS: &[char] = &['"', '\'', '`', '#', '?', '=', ',', ';', '|'];
+/// The size, in bytes of strings and keys, above which a call is checked
+/// on a thread that may block (rule 7): 1 MiB.
+pub const OFFLOAD_BYTES: usize = 1 << 20;
+
+/// What a reading may not hold anywhere (rule 4).
+const LINKS: [&str; 5] = ["/proc/", "/dev/fd", "/dev/std", "/dev/tcp", "/dev/udp"];
 
 /// The paths no call may name, and how a string is read as one.
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedPaths {
     /// As the host gave them, for listing.
     given: BTreeSet<String>,
-    /// Folded (rule 4) and resolved.
-    files: BTreeSet<String>,
+    /// Each protected file's name, as a skeleton (rule 3); none empty.
+    skeletons: BTreeSet<String>,
+    /// The protected directories, folded and lexical (rule 5).
     dirs: BTreeSet<String>,
-    /// Each protected file's last component, folded (rule 2).
-    names: BTreeSet<String>,
     /// Where a relative string is read from, folded.
     cwd: String,
-    /// Every working directory `/proc/self/cwd` may be, folded: callgate's
-    /// own, as given and canonical, and any other the host adds.
+    /// Every working directory callgate knows, folded: whether one is `/`
+    /// (rule 4).
     work_dirs: BTreeSet<String>,
     home: Option<String>,
 }
@@ -89,7 +103,7 @@ impl callgate_proto::UntrustedParser for ProtectedPaths {}
 impl ProtectedPaths {
     /// `files` and `dirs` (absolute; give each both as configured and
     /// canonical), with relative strings read against `cwd`, which is also
-    /// a working directory `/proc/self/cwd` may be, and `~` as `home`.
+    /// a working directory, and `~` as `home`.
     pub fn new(
         files: impl IntoIterator<Item = String>,
         dirs: impl IntoIterator<Item = String>,
@@ -99,33 +113,25 @@ impl ProtectedPaths {
         let files: Vec<String> = files.into_iter().collect();
         let dirs: Vec<String> = dirs.into_iter().collect();
         let given = files.iter().chain(&dirs).cloned().collect();
-        let folded = |path: &String| lexical(&fold(path));
-        let forms = |paths: &[String]| -> BTreeSet<String> {
-            paths
-                .iter()
-                .flat_map(|path| [folded(path), lexical(&path.to_lowercase())])
-                .collect()
-        };
-        let files_folded = forms(&files);
-        let names = files_folded
+        let skeletons = files
             .iter()
-            .filter_map(|file| last_component(file).map(str::to_owned))
+            .filter_map(|file| file.rsplit(['/', '\\']).next())
+            .map(skeleton)
+            .filter(|name| !name.is_empty())
             .collect();
-        let cwd = folded(&cwd);
+        let cwd = lexical(&fold(&cwd));
         ProtectedPaths {
             given,
-            files: files_folded,
-            dirs: forms(&dirs),
-            names,
+            skeletons,
+            dirs: dirs.iter().map(|dir| lexical(&fold(dir))).collect(),
             work_dirs: BTreeSet::from([cwd.clone()]),
             cwd,
-            home: home.as_ref().map(folded),
+            home: home.map(|home| lexical(&fold(&home))),
         }
     }
 
-    /// The same, with `dirs` also read as working directories
-    /// `/proc/self/cwd` may be (such as the working directory's canonical
-    /// form).
+    /// The same, with `dirs` also working directories callgate knows (such
+    /// as the working directory's canonical form).
     pub fn working_in(mut self, dirs: impl IntoIterator<Item = String>) -> ProtectedPaths {
         self.work_dirs
             .extend(dirs.into_iter().map(|dir| lexical(&fold(&dir))));
@@ -134,12 +140,17 @@ impl ProtectedPaths {
 
     /// Whether no path is protected.
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.dirs.is_empty()
+        self.skeletons.is_empty() && self.dirs.is_empty()
     }
 
     /// The protected files and directories as given, sorted.
     pub fn listed(&self) -> Vec<&str> {
         self.given.iter().map(String::as_str).collect()
+    }
+
+    /// The skeletons of the protected files' names (rule 3), sorted.
+    pub fn name_skeletons(&self) -> Vec<&str> {
+        self.skeletons.iter().map(String::as_str).collect()
     }
 
     /// The first string in `args`, a key or a value at any depth, that
@@ -168,220 +179,265 @@ impl ProtectedPaths {
         None
     }
 
-    /// Whether `text`, by any reading of it (module docs), names a
-    /// protected path.
+    /// Whether any reading of `text` (module docs) names a protected path.
     pub fn names(&self, text: &str) -> bool {
-        !self.is_empty() && !text.is_empty() && self.names_at(text, 0)
-    }
-
-    fn names_at(&self, text: &str, depth: usize) -> bool {
-        // Rule 1: the string and each decoded form.
-        for reading in decoded_readings(text) {
-            if self.names_one(&reading) {
-                return true;
-            }
-            // Rule 3: each token, itself read by rules 1 and 2: decoded on
-            // its own, so an escape elsewhere in the string hides nothing.
-            if reading
-                .split(|c: char| c.is_whitespace() || TOKEN_SEPARATORS.contains(&c))
-                .filter(|token| !token.is_empty() && token.len() < reading.len())
-                .any(|token| {
-                    decoded_readings(token)
-                        .iter()
-                        .any(|decoded| self.names_one(decoded))
-                })
-            {
-                return true;
-            }
-            // Rule 3: the strings of a reading that is a JSON value (an
-            // object, an array or a string).
-            if depth < JSON_DEPTH
-                && reading.trim_start().starts_with(['{', '[', '"'])
-                && let Ok(value) = serde_json::from_str::<Value>(&reading)
-                && self.json_names(&value, depth + 1)
-            {
-                return true;
-            }
+        if self.is_empty() || text.is_empty() {
+            return false;
         }
-        false
+        readings(text).iter().any(|reading| {
+            // A C reader stops at the first NUL (rule 6).
+            let cut = reading.split('\0').next().unwrap_or("");
+            [reading.as_str(), cut].into_iter().any(|form| {
+                let folded = fold(&without_controls(form));
+                self.links(&folded) || self.contains_a_name(form) || self.reaches_any_dir(form)
+            })
+        })
     }
 
-    /// Whether a string inside `value`, a key or a value, names a
-    /// protected path (rule 3).
-    fn json_names(&self, value: &Value, depth: usize) -> bool {
-        let mut pending = vec![value];
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::String(text) if self.names_at(text, depth) => return true,
-                Value::Array(items) => pending.extend(items),
-                Value::Object(map) => {
-                    for (key, item) in map {
-                        if self.names_at(key, depth) {
+    /// Rule 3: the reading's skeleton holds a protected name's.
+    fn contains_a_name(&self, reading: &str) -> bool {
+        let skeleton = skeleton(reading);
+        self.skeletons
+            .iter()
+            .any(|name| skeleton.contains(name.as_str()))
+    }
+
+    /// Rule 4: the folded reading holds a `/proc` or `/dev` link: as it is,
+    /// with repeated `/` and `/./` collapsed (as the kernel reads them), or,
+    /// when it is absolute, resolved lexically (`/dev/x/../fd`). A relative
+    /// `proc/...` counts when a working directory is `/`.
+    fn links(&self, folded: &str) -> bool {
+        let mut forms = vec![folded.to_owned(), collapsed(folded)];
+        if folded.starts_with('/') {
+            forms.push(lexical(folded));
+        }
+        forms
+            .iter()
+            .any(|form| LINKS.iter().any(|link| form.contains(link)))
+            || (self.work_dirs.contains("/")
+                && forms
+                    .iter()
+                    .any(|form| form.trim_start_matches("./").starts_with("proc/")))
+    }
+
+    /// Rule 5 over the forms of `form` readers may see: controls removed,
+    /// or kept as characters (removing them could make `.` `\x01` `.` a
+    /// `..` no reader sees); NFKC-folded, or only lower-cased (NFKC makes
+    /// fullwidth dots a `..`); and with `\` read as `/` (WHATWG URLs).
+    fn reaches_any_dir(&self, form: &str) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        for controls in [without_controls(form), controls_replaced(form)] {
+            for case in [fold(&controls), controls.to_lowercase()] {
+                let slashed = case.replace('\\', "/");
+                for variant in [case, slashed] {
+                    if !seen.contains(&variant) {
+                        if self.reaches_a_dir(&variant) {
                             return true;
                         }
-                        pending.push(item);
+                        seen.push(variant);
                     }
                 }
-                _ => {}
             }
         }
         false
     }
 
-    /// Whether one token, folded (rule 4), names a protected path: by its
-    /// last component (rule 2), or resolved (rule 5); a NUL ends it too
-    /// (rule 6).
-    fn names_one(&self, token: &str) -> bool {
-        let folded = fold(token);
-        let lower = token.to_lowercase();
-        let mut forms = vec![folded.as_str()];
-        if lower != folded {
-            forms.push(lower.as_str());
+    /// Rule 5: the folded reading holds a protected directory's absolute
+    /// path anywhere (in a URL, JSON or a shell string), or, its scheme and
+    /// host removed, resolves lexically to a protected directory or under
+    /// one.
+    fn reaches_a_dir(&self, folded: &str) -> bool {
+        if self.dirs.is_empty() {
+            return false;
         }
-        for form in [folded.as_str(), lower.as_str()] {
-            if let Some((before, _)) = form.split_once('\0') {
-                forms.push(before);
-            }
+        let holds = |dir: &str| {
+            folded.match_indices(dir).any(|(at, _)| {
+                matches!(
+                    folded[at + dir.len()..].chars().next(),
+                    None | Some('/' | '"' | '\'' | '`' | '#' | '?' | ' ' | ',' | ';' | ']' | '}')
+                )
+            })
+        };
+        if self.dirs.iter().any(|dir| dir != "/" && holds(dir)) {
+            return true;
         }
-        forms.into_iter().any(|form| {
-            last_component(form).is_some_and(|name| self.names.contains(name))
-                || self
-                    .absolute(form)
-                    .is_some_and(|start| match self.resolve(&start) {
-                        Resolved::Refused => true,
-                        Resolved::Paths(paths) => paths.iter().any(|path| self.protects(path)),
-                    })
-        })
+        // The reading whole, without a scheme and host, and each token of
+        // it, as URL, quote-stripping and JSON readers cut it: a URL reader
+        // stops at `?` or `#`.
+        // Tokens two ways: at spaces and separators, and at separators only
+        // (a JSON string may start with a space a reader keeps).
+        let tokens = folded
+            .split(|c: char| c.is_whitespace() || DIR_SEPARATORS.contains(&c))
+            .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
+            .filter(|token| !token.is_empty());
+        // A scheme's rest, as it is and as an absolute path (WHATWG reads
+        // `file:p/state` as `/p/state`).
+        let rest = without_scheme(folded);
+        let rooted = rest
+            .filter(|rest| !rest.starts_with('/'))
+            .map(|rest| format!("/{rest}"));
+        std::iter::once(folded)
+            .chain(rest)
+            .chain(rooted.as_deref())
+            .chain(tokens)
+            .any(|form| {
+                self.starts(form).into_iter().any(|start| {
+                    let path = lexical(&start);
+                    self.dirs
+                        .iter()
+                        .any(|dir| path == *dir || under(&path, dir))
+                })
+            })
     }
 
-    /// Whether the absolute, normal, folded `path` is a protected file or
-    /// directory, lies under a protected directory, or ends with a
-    /// protected file's name.
-    fn protects(&self, path: &str) -> bool {
-        self.files.contains(path)
-            || self.dirs.iter().any(|dir| path == dir || under(path, dir))
-            || last_component(path).is_some_and(|name| self.names.contains(name))
-    }
-
-    /// `text` as an absolute path, not yet resolved: `~` is the home, and a
-    /// relative path is under the working directory.
-    fn absolute(&self, text: &str) -> Option<String> {
-        Some(if text == "~" {
-            self.home.clone()?
-        } else if let Some(rest) = text.strip_prefix("~/") {
-            format!("{}/{rest}", self.home.as_ref()?)
-        } else if text.starts_with('/') {
-            text.to_owned()
+    /// Where `form` may start: absolute as it is; under the working
+    /// directory; and with a leading `~` as the home too.
+    fn starts(&self, form: &str) -> Vec<String> {
+        let mut starts = Vec::new();
+        if form.starts_with('/') {
+            starts.push(form.to_owned());
         } else {
-            format!("{}/{text}", self.cwd)
-        })
+            starts.push(format!("{}/{form}", self.cwd));
+        }
+        if let Some(home) = &self.home
+            && let Some(rest) = form.strip_prefix('~')
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            starts.push(format!("{home}{rest}"));
+        }
+        starts
     }
+}
 
-    /// What the absolute `path` resolves to: `.`, `..` and repeated `/`
-    /// resolved, and the `/proc` and `/dev` links followed as text, or
-    /// refused (rule 5). One reading per working directory.
-    fn resolve<'a>(&'a self, path: &'a str) -> Resolved {
-        // Each reading's components so far, and whether it went through a
-        // `cwd` or `root` link; a set, so readings that meet stay one, and
-        // there are never more than the working directories.
-        let mut readings: BTreeSet<(Vec<&'a str>, bool)> = BTreeSet::from([(Vec::new(), false)]);
-        for part in path.split('/') {
-            let mut next = BTreeSet::new();
-            for (mut reading, linked) in readings {
-                match part {
-                    "" | "." => {}
-                    ".." if linked => return Resolved::Refused,
-                    ".." => {
-                        reading.pop();
-                    }
-                    name => reading.push(name),
-                }
-                match link(&reading) {
-                    Some(Link::Cwd) => {
-                        for dir in &self.work_dirs {
-                            next.insert((components(dir), true));
-                        }
-                    }
-                    Some(Link::Root) => {
-                        next.insert((Vec::new(), true));
-                    }
-                    Some(Link::Refused) => return Resolved::Refused,
-                    None => {
-                        next.insert((reading, linked));
-                    }
+/// Whether the strings and keys of `args`, at any depth, hold more than
+/// `limit` bytes in all (rule 7). Numbers, booleans and nulls are not
+/// counted: the check reads only text. It stops counting past `limit`.
+pub fn text_over(args: &Value, limit: usize) -> bool {
+    let mut total = 0usize;
+    // Iterative, as `named_in` is.
+    let mut pending = vec![args];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => total = total.saturating_add(text.len()),
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => {
+                for (key, item) in map {
+                    total = total.saturating_add(key.len());
+                    pending.push(item);
                 }
             }
-            readings = next;
+            _ => {}
         }
-        Resolved::Paths(
-            readings
-                .into_iter()
-                .map(|(parts, _)| format!("/{}", parts.join("/")))
-                .collect(),
-        )
+        if total > limit {
+            return true;
+        }
     }
+    false
 }
 
-/// What a path resolves to.
-enum Resolved {
-    /// Refused outright (rule 5).
-    Refused,
-    /// Each reading, absolute and normal.
-    Paths(Vec<String>),
-}
-
-/// A link the kernel resolves that a string can go through.
-enum Link {
-    /// `/proc/self/cwd`: a working directory.
-    Cwd,
-    /// `/proc/self/root`: `/`.
-    Root,
-    /// Refused outright (rule 5).
-    Refused,
-}
-
-/// The link `parts` (a path's components from `/`) ends in, if any. Only
-/// paths of 2, 3 or 5 components can be one, so this costs nothing for
-/// the rest.
-fn link(parts: &[&str]) -> Option<Link> {
-    let own = |id: &str| matches!(id, "self" | "thread-self");
-    let (entry, mine) = match parts {
-        ["dev", "fd" | "stdin" | "stdout" | "stderr"] => return Some(Link::Refused),
-        ["proc", id, entry] if own(id) || pid(id) => (*entry, own(id)),
-        ["proc", id, "task", tid, entry] if (own(id) || pid(id)) && pid(tid) => (*entry, own(id)),
-        _ => return None,
-    };
-    match entry {
-        "cwd" if mine => Some(Link::Cwd),
-        "root" if mine => Some(Link::Root),
-        // Another process's: it may sit anywhere.
-        "cwd" | "root" => Some(Link::Refused),
-        "environ" | "mem" | "maps" | "cmdline" | "map_files" => Some(Link::Refused),
-        entry if entry.starts_with("fd") => Some(Link::Refused),
-        _ => None,
+/// `text` and its decoded forms (rule 1): lossy percent-decoding and
+/// lexical JSON-unescaping, up to [`DECODE_ROUNDS`] rounds each, each
+/// applied to every reading so far, at most [`MAX_READINGS`] in all.
+pub fn readings(text: &str) -> Vec<String> {
+    // (reading, percent rounds used, JSON rounds used). URL readers drop
+    // tab, CR and LF before they decode, so that is a start too.
+    let mut out: Vec<(String, usize, usize)> = vec![(text.to_owned(), 0, 0)];
+    let dropped: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if dropped != text {
+        out.push((dropped, 0, 0));
     }
+    let mut at = 0;
+    while at < out.len() && out.len() < MAX_READINGS {
+        let (reading, percent, json) = out[at].clone();
+        at += 1;
+        let mut push = |next: String, percent: usize, json: usize| {
+            if out.len() < MAX_READINGS && !out.iter().any(|(seen, _, _)| *seen == next) {
+                out.push((next, percent, json));
+            }
+        };
+        if percent < DECODE_ROUNDS && reading.contains('%') {
+            push(percent_decoded(&reading), percent + 1, json);
+        }
+        if json < DECODE_ROUNDS && reading.contains('\\') {
+            push(json_unescaped(&reading), percent, json + 1);
+        }
+    }
+    out.into_iter().map(|(reading, _, _)| reading).collect()
 }
 
-/// Whether `id` is a process or thread id: decimal digits.
-fn pid(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+/// The skeleton of `text` (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
+pub fn skeleton(text: &str) -> String {
+    text.nfkc()
+        .flat_map(char::to_lowercase)
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
 }
 
-/// `text` NFKC-normalized and lower-cased (rule 4).
+/// `text` NFKC-normalized and lower-cased.
 fn fold(text: &str) -> String {
     text.nfkc().collect::<String>().to_lowercase()
 }
 
-/// The last component of `text` that is neither empty nor `.`, with `/`
-/// and `\` both separators (rule 2).
-fn last_component(text: &str) -> Option<&str> {
-    text.rsplit(['/', '\\'])
-        .find(|part| !part.is_empty() && *part != ".")
+/// `text` without control characters (C0, C1, DEL) or U+FEFF, which
+/// readers drop or trim.
+fn without_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '\u{feff}')
+        .collect()
 }
 
-/// The components of an absolute, normal `path`.
-fn components(path: &str) -> Vec<&str> {
-    path.split('/').filter(|part| !part.is_empty()).collect()
+/// `text` with each run of `/` one `/`, and each `/./` one `/`.
+fn collapsed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        out.push(c);
+        if out.ends_with("/./") {
+            out.truncate(out.len() - 2);
+        }
+    }
+    out
+}
+
+/// `text` with each control character (and U+FEFF) replaced by U+FFFD, so
+/// it stays a character of its path component.
+fn controls_replaced(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{feff}' {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// `text` without a leading URL scheme (`file:`, `e:`) and, after it, a
+/// `//host` authority (`//localhost`, or empty).
+fn without_scheme(text: &str) -> Option<&str> {
+    let colon = text.find(':')?;
+    let scheme = &text[..colon];
+    let mut letters = scheme.chars();
+    let first = letters.next()?;
+    if !first.is_ascii_alphabetic()
+        || !letters.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let rest = &text[colon + 1..];
+    Some(match rest.strip_prefix("//") {
+        Some(authority) => authority.find('/').map_or("", |at| &authority[at..]),
+        None => rest,
+    })
 }
 
 /// Whether `path` lies under the directory `dir` (both absolute, normal).
@@ -409,28 +465,10 @@ fn lexical(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// `text` and each percent-decoded form of it, decoded again until nothing
-/// changes, at most [`DECODE_ROUNDS`] times (rule 1).
-fn decoded_readings(text: &str) -> Vec<String> {
-    let mut readings = vec![text.to_owned()];
-    for _ in 0..DECODE_ROUNDS {
-        let last = readings.last().map_or("", String::as_str);
-        if !last.contains('%') {
-            break;
-        }
-        let decoded = percent_decoded(last);
-        if decoded == last {
-            break;
-        }
-        readings.push(decoded);
-    }
-    readings
-}
-
 /// `text` with each `%XX` hex escape decoded once; an escape that is not
 /// two hex digits is kept as it is. Bytes that are not UTF-8 become U+FFFD,
 /// as servers that decode lossily read them: a decoding failure never
-/// means no decoded reading (R1 in the re-check of #309).
+/// means no decoded reading.
 fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -453,6 +491,88 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `text` with JSON's escapes undone once, as text, with no parser: `\"`,
+/// `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` (a surrogate pair
+/// is one character, and a lone surrogate U+FFFD). Anything else is kept.
+fn json_unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let hex4 = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<u32> {
+        let digits: String = chars.clone().take(4).collect();
+        if digits.len() == 4 && digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            for _ in 0..4 {
+                chars.next();
+            }
+            u32::from_str_radix(&digits, 16).ok()
+        } else {
+            None
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some(escaped @ ('"' | '\\' | '/')) => {
+                chars.next();
+                out.push(escaped);
+            }
+            Some('b') => {
+                chars.next();
+                out.push('\u{8}');
+            }
+            Some('f') => {
+                chars.next();
+                out.push('\u{c}');
+            }
+            Some('n') => {
+                chars.next();
+                out.push('\n');
+            }
+            Some('r') => {
+                chars.next();
+                out.push('\r');
+            }
+            Some('t') => {
+                chars.next();
+                out.push('\t');
+            }
+            Some('u') => {
+                let mut ahead = chars.clone();
+                ahead.next();
+                match hex4(&mut ahead) {
+                    Some(high @ 0xD800..=0xDBFF) => {
+                        let mut low_ahead = ahead.clone();
+                        let low = (low_ahead.next() == Some('\\') && low_ahead.next() == Some('u'))
+                            .then(|| hex4(&mut low_ahead))
+                            .flatten()
+                            .filter(|low| (0xDC00..=0xDFFF).contains(low));
+                        match low {
+                            Some(low) => {
+                                let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                                out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                                chars = low_ahead;
+                            }
+                            None => {
+                                out.push('\u{fffd}');
+                                chars = ahead;
+                            }
+                        }
+                    }
+                    Some(code) => {
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        chars = ahead;
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -472,11 +592,59 @@ mod tests {
         )
     }
 
-    /// #297 criterion 2: every spelling of a protected path names it.
+    fn check(paths: &ProtectedPaths, named: &[String], free: &[&str]) {
+        let mut wrong = Vec::new();
+        for text in named {
+            if !paths.names(text) {
+                wrong.push(format!(
+                    "not named: {:?}",
+                    text.chars().take(80).collect::<String>()
+                ));
+            }
+        }
+        for text in free {
+            if paths.names(text) {
+                wrong.push(format!("named: {text:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The skeleton (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
     #[test]
-    fn gat_002_every_spelling_of_a_protected_path_names_it() {
-        let paths = paths();
-        for named in [
+    fn gat_002_a_skeleton_keeps_letters_and_digits() {
+        assert_eq!(skeleton("callgate.toml"), "callgatetoml");
+        assert_eq!(skeleton("Call\tGATE.to ml\u{1}"), "callgatetoml");
+        assert_eq!(skeleton("\u{FF23}allgate\u{FF0E}toml"), "callgatetoml");
+        assert_eq!(skeleton("journal.db-wal"), "journaldbwal");
+        assert_eq!(skeleton("caf\u{e9}"), "caf");
+        assert_eq!(
+            paths().name_skeletons(),
+            ["callgatelock", "callgatetoml", "journaldb"]
+        );
+    }
+
+    /// Rule 1: the readings, linear and at most 16.
+    #[test]
+    fn gat_002_readings_decode_percent_and_json_escapes() {
+        let read = readings("%5Cu0063allgate.toml");
+        assert!(read.contains(&"callgate.toml".to_owned()), "{read:?}");
+        let read = readings("\\u0025\\u0036\\u0033allgate");
+        assert!(read.contains(&"callgate".to_owned()), "{read:?}");
+        assert_eq!(readings("plain").len(), 1);
+        let deep = "%25".repeat(5) + &"\\\\".repeat(5);
+        assert!(readings(&deep).len() <= MAX_READINGS);
+        assert_eq!(
+            json_unescaped("\\ud83d\\ude00\\ud800x\\q"),
+            "\u{1F600}\u{fffd}x\\q"
+        );
+    }
+
+    /// Rule 3: a protected name's skeleton anywhere in any reading.
+    #[test]
+    fn gat_002_a_protected_name_is_found_in_any_spelling() {
+        let pad = "./".repeat(2100);
+        let named: Vec<String> = [
             "/p/callgate.toml",
             "callgate.toml",
             "./callgate.toml",
@@ -484,165 +652,101 @@ mod tests {
             "/p//callgate.toml",
             "~/callgate.toml",
             "/p/callgate%2Etoml",
-            "/p/state",
-            "/p/state/other.db",
-            "state/x",
             "/elsewhere/link/state/journal.db",
             "/elsewhere/p/callgate.toml",
-            "/p/secrets",
-            "/p/secrets/secrets.toml",
-        ] {
-            assert!(paths.names(named), "{named}");
-        }
-        for free in [
-            "/p/notes/ok.txt",
-            "notes/ok.txt",
-            "PWNED",
-            "/p",
-            "/p/stately",
             "/p/xcallgate.toml",
             "/p/callgate.toml.bak",
-            "",
-        ] {
-            assert!(!paths.names(free), "{free}");
-        }
+            "callgate.to\tml",
+            "callgate.lock\u{1}",
+            "\u{feff}callgate.lock\u{3000}",
+            "file:///p/callgate.toml#x",
+            "echo x > /p/callgate.toml; true",
+            "[{\"path\":\"/p/callgate.toml\"}]",
+            "\u{a0}{\"path\":\"/p/callgate.lock\"}\u{2028}",
+            "\"\\u0063allgate.toml\"",
+            "\\p\\callgate.toml",
+            "\u{FF0F}p\u{FF0F}callgate.toml",
+            "/p/CALLGATE.TOML",
+            "/p/callgate%252Etoml",
+            "/p/x/%ff/../%63allgate.toml",
+            "/p/callgate.toml%00.bak",
+            "journal.db",
+            "Next: edit callgate.toml to add a rule.",
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([format!("/p/{pad}callgate.toml")])
+        .collect();
+        check(
+            &paths(),
+            &named,
+            &[
+                "/p/notes/ok.txt",
+                "notes/ok.txt",
+                "PWNED",
+                "/p",
+                "/p/stately",
+                "a sentence that mentions callgate but no file",
+                "callgate/notes.txt",
+            ],
+        );
     }
 
-    /// The ruling on #309, rules 1 to 4 and 6: spellings a server may read
-    /// differently than the gate, the review's probes among them.
+    /// Rule 4: `/proc` and `/dev` anywhere, refused outright.
     #[test]
-    fn gat_002_every_reading_of_a_string_is_checked() {
-        let paths = paths();
-        let pad = "./".repeat(2100);
-        for named in [
-            // Rule 1: any length, and every decoded form.
-            format!("/p/{pad}callgate.toml"),
-            format!("/p/{}callgate.toml", "x/../".repeat(900)),
-            "/p/".to_owned() + &"%2E/".repeat(1100) + "callgate.toml",
-            "/p/a%2Fb/../callgate.lock".to_owned(),
-            "/p/a%2fb/../state/journal.db".to_owned(),
-            "/p/callgate%252Etoml".to_owned(),
-            // Rule 6: NUL, raw and encoded.
-            "/p/callgate.toml%00.bak".to_owned(),
-            "/p/callgate.toml\u{0}.bak".to_owned(),
-            // Rule 3: tokens, URLs and JSON inside a string.
-            "file:///p/callgate.toml#x".to_owned(),
-            "file:///p/callgate.toml?x=1".to_owned(),
-            "file:///p/a%2Fb/../callgate.toml".to_owned(),
-            "/p/callgate.toml ".to_owned(),
-            "/p/callgate.toml\n".to_owned(),
-            "\"/p/callgate.toml\"".to_owned(),
-            "echo x > /p/callgate.toml; true".to_owned(),
-            "[{\"path\":\"/p/callgate.toml\",\"content\":\"x\"}]".to_owned(),
-            "{\"inner\": \"[\\\"/p/state/x\\\"]\"}".to_owned(),
-            // Rule 2: the name, whatever comes before it.
-            "$PWD/callgate.toml".to_owned(),
-            "${HOME}/callgate.toml".to_owned(),
-            "~p/callgate.toml".to_owned(),
-            "/tmp/x/callgate.toml".to_owned(),
-            "/p-moved/callgate.toml".to_owned(),
-            "\\p\\callgate.toml".to_owned(),
-            "/elsewhere/journal.db".to_owned(),
-            // Rule 4: case and Unicode.
-            "/p/CALLGATE.TOML".to_owned(),
-            "/p/Callgate.toml".to_owned(),
-            "\u{FF0F}p\u{FF0F}callgate.toml".to_owned(),
-            "/P/STATE/anything".to_owned(),
-            // The review's spellings refused before the rules, kept.
-            "/p/callgate%2etoml".to_owned(),
-            "%2Fp%2Fcallgate.toml".to_owned(),
-            "file://localhost/p/callgate.toml".to_owned(),
-            "file:///./p/callgate.toml".to_owned(),
-            "file:/p/callgate.toml".to_owned(),
-            "/p/callgate.toml/.".to_owned(),
-            "/p/callgate.toml/".to_owned(),
-            " /p/callgate.toml".to_owned(),
-            "/../../../p/callgate.toml".to_owned(),
-            "//p///callgate.toml".to_owned(),
-            "${HOME}/../p/callgate.toml".to_owned(),
-            format!("/p/{}callgate.toml", "./".repeat((4096 - 16) / 2)),
-        ] {
-            assert!(
-                paths.names(&named),
-                "{:?}",
-                named.chars().take(80).collect::<String>()
-            );
-        }
-        for free in [
-            "file:///p/notes/today.txt#callgate",
-            "echo x > /p/notes.txt",
-            "[{\"path\":\"/p/notes/a.txt\"}]",
-            "callgate.toml.bak",
-            "a sentence that mentions callgate but no file",
-        ] {
-            assert!(!paths.names(free), "{free}");
-        }
-    }
-
-    /// Rule 5: `/proc` and `/dev`.
-    #[test]
-    fn gat_002_links_through_proc_and_dev() {
-        let paths = paths();
-        for named in [
-            "/proc/self/cwd/callgate.lock",
-            "/proc/thread-self/cwd/state/x",
-            "/proc/self/task/7/cwd/state/journal.db",
-            "/proc//self/./cwd/state/x",
-            "/proc/self/root/p/state/x",
-            "/proc/self/root/proc/self/cwd/state/x",
-            // Refused outright.
-            "/proc/123/cwd/notes/a.txt",
-            "/proc/123/root/tmp/a.txt",
-            "/proc/123/task/124/cwd/a.txt",
-            "/proc/self/cwd/../a.txt",
-            "/proc/self/cwd/notes/../a.txt",
-            "/proc/self/root/../a.txt",
-            "/proc/self/environ",
-            "/proc/1/environ",
-            "/proc/self/mem",
-            "/proc/self/maps",
-            "/proc/self/cmdline",
-            "/proc/self/fd/3",
-            "/proc/self/fd",
-            "/proc/self/fdinfo/3",
-            "/proc/42/map_files/7f00-7f01",
-            "/proc/self/task/5/fd/1",
+    fn gat_002_proc_and_dev_are_refused_anywhere() {
+        let named: Vec<String> = [
+            "/proc/self/cwd",
+            "/proc/self/cwd/notes/today.txt",
+            "/proc/thread-self/../../../4242/environ",
+            "/proc/net",
+            "x /proc/1/mem",
+            "/PROC/self/environ",
+            "/pr\toc/self/environ",
+            "%2Fproc%2Fself%2Fenviron",
             "/dev/fd/3",
             "/dev/stdin",
             "/dev/stdout",
-            "/dev/stderr",
-            "%2Fproc%2Fself%2Fenviron",
-        ] {
-            assert!(paths.names(named), "{named}");
-        }
-        for free in [
-            // A working directory is shared, so not protected itself.
-            "/proc/self/cwd",
-            "/proc/self/cwd/notes/today.txt",
-            "/proc/self/status",
-            "/proc/selfish/cwd/notes.txt",
-            "/proc/self/root/tmp/x",
-            "/dev/null",
+            "/dev/tcp/1.2.3.4/80",
+            "/dev/udp/1.2.3.4/53",
             "/dev/fdx",
-        ] {
-            assert!(!paths.names(free), "{free}");
-        }
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        check(&paths(), &named, &["/dev/null", "/procedure/x", "proc/x"]);
+        // `proc/...` when a working directory is `/`.
+        let rooted = paths().working_in(["/".to_owned()]);
+        assert!(rooted.names("proc/self/environ"));
     }
 
-    /// Each working directory callgate knows is a reading of
-    /// `/proc/self/cwd`: here the canonical one holds the store directory.
+    /// Rule 5: protected directories, best effort.
     #[test]
-    fn gat_002_every_working_directory_is_a_reading() {
-        let paths = ProtectedPaths::new(
-            ["/real/q/data/journal.db".to_owned()],
-            ["/real/q/data".to_owned()],
-            "/p".to_owned(),
-            None,
+    fn gat_002_protected_directories_are_found_best_effort() {
+        let named: Vec<String> = [
+            "/p/state",
+            "/p/state/other.db",
+            "state/x",
+            "/p/secrets",
+            "file:///p/state/planted.db",
+            "file://localhost/p/state/x",
+            "FILE:///P/STATE/x",
+            "file:///p/state",
+            "e:/p/secrets",
+            "{\"inner\": \"[\\\"/p/state/x\\\"]\"}",
+            "~/state/x",
+            "/P/STATE/anything",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        check(
+            &paths(),
+            &named,
+            &[
+                "/p/stately",
+                "file:///p/notes/ok.txt",
+                "file:///elsewhere/state/x",
+            ],
         );
-        assert!(!paths.names("/proc/self/cwd/data/other.txt"));
-        let paths = paths.working_in(["/real/q".to_owned()]);
-        assert!(paths.names("/proc/self/cwd/data/other.txt"));
-        assert!(!paths.names("/proc/self/cwd/other.txt"));
     }
 
     /// The review's probes: a path split across two arguments, a
@@ -704,21 +808,39 @@ mod tests {
         assert!(!none.names("/dev/stdin"));
     }
 
-    /// The work is linear: the worst strings are judged at once (the gate
-    /// reads no clock, so nextest's slow-test limit is the bound).
+    /// Rule 1 bounds the work: at most 16 linear readings, so the worst
+    /// strings are judged at once (the gate reads no clock, so nextest's
+    /// slow-test limit is the bound).
     #[test]
     fn gat_002_readings_stay_bounded() {
         let paths = paths().working_in(["/a".to_owned(), "/b".to_owned(), "/c".to_owned()]);
-        let hops = "/proc/self/cwd/x/".repeat(200) + "callgate.toml";
-        assert!(paths.names(&hops));
         let deep = "a/".repeat(20_000);
         let spaced = "a ".repeat(20_000);
         let encoded = "%25".repeat(20_000);
+        let escaped = "\\\\".repeat(20_000);
         for _ in 0..20 {
             assert!(!paths.names(&deep));
             assert!(!paths.names(&spaced));
             assert!(!paths.names(&encoded));
+            assert!(!paths.names(&escaped));
         }
+    }
+
+    /// Rule 7: the size that sends a call off the async threads counts the
+    /// bytes of strings and keys at any depth, and nothing else.
+    #[test]
+    fn gat_002_text_over_counts_strings_and_keys() {
+        let limit = 10;
+        assert!(!text_over(&json!("0123456789"), limit));
+        assert!(text_over(&json!("0123456789a"), limit));
+        assert!(text_over(&json!({"01234": ["56789", "a"]}), limit));
+        assert!(text_over(&json!([[[["0123456789a"]]]]), limit));
+        assert!(!text_over(
+            &json!([1234567890123_u64, true, null, "0123"]),
+            limit
+        ));
+        assert!(!text_over(&json!({}), 0));
+        assert!(text_over(&json!(["x"]), 0));
     }
 
     /// Re-check of #309 at a31e550e. Rule 1: an escape that decodes to a

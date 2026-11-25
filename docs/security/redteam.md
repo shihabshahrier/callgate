@@ -74,7 +74,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
-| `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as a path through `~`, `..`, percent-encoding and the `/proc` and `/dev` links, against callgate's own files |
+| `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 
 ## Planned cases
 

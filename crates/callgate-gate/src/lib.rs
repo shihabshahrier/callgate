@@ -507,7 +507,21 @@ pub struct Gate {
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
     /// The paths no call may name (#297; I4); none by default.
-    protected: ProtectedPaths,
+    protected: Arc<ProtectedPaths>,
+    /// Where a large call's protected-path check runs (#297, rule 7 in
+    /// [`protected`]); on the caller's thread without one.
+    offload: Option<Arc<dyn Offload>>,
+}
+
+/// Runs CPU-bound work on a thread that may block: the host's
+/// `spawn_blocking` (#297, rule 7 in [`protected`]). The gate has no
+/// runtime of its own, as it has no clock or I/O.
+#[async_trait]
+pub trait Offload: Send + Sync {
+    /// The answer of `work`, or `None` when it could not run or did not
+    /// finish. The gate then refuses the call: an unchecked call is never
+    /// let through.
+    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool>;
 }
 
 impl fmt::Debug for Gate {
@@ -529,7 +543,8 @@ impl Gate {
             ledger: None,
             next_id: AtomicU64::new(1),
             approvals: false,
-            protected: ProtectedPaths::default(),
+            protected: Arc::new(ProtectedPaths::default()),
+            offload: None,
         }
     }
 
@@ -633,8 +648,37 @@ impl Gate {
     /// The gate, refusing with `protected_path`, before its policy, every
     /// call whose arguments name one of `paths` (#297; invariant I4).
     pub fn protecting(mut self, paths: ProtectedPaths) -> Gate {
-        self.protected = paths;
+        self.protected = Arc::new(paths);
         self
+    }
+
+    /// The gate, checking a call whose strings and keys hold over
+    /// [`protected::OFFLOAD_BYTES`] for protected paths through `offload`,
+    /// so a large argument cannot stall the async threads (#297, rule 7 in
+    /// [`protected`]).
+    pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
+        self.offload = Some(offload);
+        self
+    }
+
+    /// Whether `args` name a protected path (#297; I4). A large call is
+    /// read through the [`Offload`], when there is one; if that fails, the
+    /// call counts as naming one.
+    async fn names_protected(&self, args: &Value) -> bool {
+        if self.protected.is_empty() {
+            return false;
+        }
+        match &self.offload {
+            Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
+                let paths = Arc::clone(&self.protected);
+                let args = args.clone();
+                offload
+                    .run(Box::new(move || paths.named_in(&args).is_some()))
+                    .await
+                    .unwrap_or(true)
+            }
+            _ => self.protected.named_in(args).is_some(),
+        }
     }
 
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
@@ -658,7 +702,7 @@ impl Gate {
             .run_taint(run.taint.iter().cloned());
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
-        let refused = self.protected.named_in(&call.args).is_some();
+        let refused = self.names_protected(&call.args).await;
         let evaluation = if refused {
             Evaluation {
                 verdict: Verdict::Deny,
@@ -803,6 +847,80 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
+    /// is checked for protected paths through the host's offload, a small
+    /// one is not, and a large call whose check could not run is refused.
+    #[tokio::test]
+    async fn gat_002_a_large_call_is_checked_through_the_offload() {
+        struct Counting {
+            runs: AtomicU64,
+            fails: bool,
+        }
+
+        #[async_trait]
+        impl Offload for Counting {
+            async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                (!self.fails).then(work)
+            }
+        }
+
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow)
+                .tools(["svc.write"])
+                .reason("writing is allowed"),
+        ])
+        .expect("policy");
+        let paths = || {
+            ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                ["/p/state".to_owned()],
+                "/p".to_owned(),
+                None,
+            )
+        };
+        let large = "x".repeat(protected::OFFLOAD_BYTES);
+        let calls = [
+            (json!({"path": "/p/notes.txt"}), false, false),
+            (json!({"path": "/p/callgate.toml"}), false, true),
+            (json!({"path": "/p/notes.txt", "body": large}), true, false),
+            (
+                json!({"path": "/p/callgate.toml", "body": large}),
+                true,
+                true,
+            ),
+        ];
+        for fails in [false, true] {
+            let offload = Arc::new(Counting {
+                runs: AtomicU64::new(0),
+                fails,
+            });
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(policy.clone(), log.clone())
+                .protecting(paths())
+                .offloading(offload.clone());
+            for (args, offloaded, named) in &calls {
+                let before = offload.runs.load(Ordering::Relaxed);
+                let outcome = gate
+                    .check(
+                        &Call::new("svc.write", args.clone()),
+                        &RunState::new("run_1"),
+                    )
+                    .await;
+                let ran = offload.runs.load(Ordering::Relaxed) - before;
+                assert_eq!(ran, u64::from(*offloaded), "offloaded: {offloaded}");
+                let refused = *named || (*offloaded && fails);
+                assert_eq!(
+                    matches!(outcome, Outcome::Denied(_)),
+                    refused,
+                    "named {named}, offloaded {offloaded}, failing offload {fails}"
+                );
+                let code = log.records().last().and_then(|record| record.code.clone());
+                assert_eq!(code.as_deref(), refused.then_some("protected_path"));
+            }
+        }
+    }
 
     /// GAT-007 (#260, the tester's Low finding): when the budget counters
     /// cannot be read, the deny says so. It keeps neither the matching

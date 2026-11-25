@@ -224,6 +224,12 @@ jobs:
       - name: Lint the harness
         if: hashFiles('bench/uv.lock') != ''
         run: uvx ruff@0.14.0 check bench
+      # GAT-002 (the ruling on #309): the protected-path differential against
+      # real Node and Python readers, the corpus of earlier misses and
+      # 100,000 new cases at seed 309; any miss fails.
+      - name: Protected-path differential
+        if: hashFiles('bench/uv.lock') != ''
+        run: cargo xtask protected-diff
 
   conformance:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)

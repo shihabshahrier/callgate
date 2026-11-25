@@ -219,6 +219,11 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ));
+        // The protected-path differential (GAT-002, the ruling on #309).
+        let mut differential =
+            xtask_step("bench: protected-path differential", &["protected-diff"]);
+        differential.timeout = minutes(30);
+        steps.push(differential);
     }
     // The harness conformance suite (BEN-005, #236).
     steps.push(command(

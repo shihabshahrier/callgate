@@ -26,6 +26,8 @@ callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
+# The protected-path oracle's readers normalize as servers do (#309).
+unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }

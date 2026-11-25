@@ -492,6 +492,42 @@ fn gat_002_check_reports_the_protected_paths() {
     }
 }
 
+/// Rule 7 of the ruling on #309: `check` warns about a protected file
+/// whose name has fewer than 10 letters and digits, since the gate refuses
+/// any text that holds them; a distinctive name gets no warning.
+#[test]
+fn gat_002_check_warns_of_a_short_protected_name() {
+    let setup = Setup::new("code", "allow", None);
+    let run = setup.callgate(&["check"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        !run.stderr.contains("has a short name"),
+        "warned about a distinctive name: {}",
+        run.stderr
+    );
+    let short = setup.path().join("cg.toml");
+    std::fs::copy(setup.path().join("callgate.toml"), &short).expect("copy the config");
+    let run = setup.callgate(&["check", "cg.toml"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("has a short name") && run.stderr.contains("`cgtoml`"),
+        "no warning about cg.toml: {}",
+        run.stderr
+    );
+    let run = setup.callgate(&["check", "--json", "cg.toml"]);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    let warned = document["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .any(|warning| {
+            warning["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`cgtoml`"))
+        });
+    assert!(warned, "no JSON warning: {document}");
+}
+
 #[test]
 fn gat_002_doctor_warns_of_a_server_inside_a_protected_directory() {
     // Criterion 5: a stdio server whose command is in the journal
@@ -854,6 +890,45 @@ async fn refused_on_every_path(name: &str, steps: impl Fn(&str) -> Vec<Step>) {
         }
     }
     assert!(wrong.is_empty(), "{name}:\n{}", wrong.join("\n"));
+}
+
+/// Rule 7 of the ruling on #309: a call whose strings hold over 1 MiB is
+/// checked off `serve`'s async threads, and is refused like any other when
+/// it names a protected path; one that names none is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_call_over_1_mib_is_checked_like_any_other() {
+    let body = "x".repeat(1_100_000);
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let root = setup.path().display().to_string();
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        let named = json!({"op": "write_resolved", "path": format!("{root}/callgate.toml"),
+                           "content": body});
+        let answer = fs_call(&client, how, "ops", &named).await;
+        if !refused(&answer) {
+            wrong.push(format!(
+                "{how}: a large call naming the config was not refused"
+            ));
+        }
+        let free = json!({"path": "large.txt", "content": body});
+        let answer = fs_call(&client, how, "write_file", &free).await;
+        if refused(&answer) {
+            wrong.push(format!(
+                "{how}: a large call naming no protected path was refused"
+            ));
+        }
+        stop(child, client).await;
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+        let written = std::fs::read_to_string(setup.path().join("large.txt")).ok();
+        if written.as_deref() != Some(body.as_str()) {
+            wrong.push(format!("{how}: large.txt was not written"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
