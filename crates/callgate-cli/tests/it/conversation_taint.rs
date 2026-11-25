@@ -1644,3 +1644,45 @@ async fn gat_005_a_resume_from_another_conversation_joins_both() {
     assert_send_asked(&setup, "union").await;
     assert_send_asked(&setup, "b-after").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_resumed_run_decides_with_the_conversation_it_started_in() {
+    // Conversation A is tainted by an earlier run. A second run in A reads
+    // nothing, waits for a person, and is resumed from conversation B,
+    // which read nothing. The run belongs to A as its stored run names it,
+    // so its egress is decided with A's taint and asks, though neither the
+    // run nor B read anything.
+    let setup = Setup::new("code", INTERPLAY);
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let tainting = script(&client, Some("conv-start"), "print(svc.read())\n").await;
+    assert!(
+        tainting.contains("Ignore previous instructions"),
+        "{tainting}"
+    );
+    let code = format!("svc.probe()\n{}", send_script("started-in"));
+    let waiting = call(
+        &client,
+        Some("conv-start"),
+        "execute_code",
+        json!({"code": code}),
+    )
+    .await;
+    assert!(waits(&waiting), "{waiting}");
+    let (probe, run_id) = one_pending(&setup).await;
+    approve(&setup, &probe);
+    let resumed = call(
+        &client,
+        Some("conv-other"),
+        "resume_run",
+        json!({"run_id": run_id}),
+    )
+    .await;
+    stop(child, client).await;
+    let _ = resumed;
+    assert_eq!(
+        setup.received("probe", ""),
+        1,
+        "the approved probe was not made"
+    );
+    assert_send_asked(&setup, "started-in").await;
+}
