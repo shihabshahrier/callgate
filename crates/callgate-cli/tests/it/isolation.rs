@@ -774,3 +774,153 @@ async fn crd_002_macos_serve_environment_holds_no_secret() {
     assert!(found.is_empty(), "serve's procargs hold {found:?}");
     session.stop().await;
 }
+
+// --- callgate's own environment on Linux (#312) -------------------------------------------
+
+/// A secret the store holds that no server is given: no process may have it
+/// in its environment or arguments.
+#[cfg(target_os = "linux")]
+const CANARY: &str = "rv312-CANARY-unused/9f3a+x=";
+
+/// Every process below `root` (its servers and workers, and theirs).
+#[cfg(target_os = "linux")]
+fn descendants(root: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid="])
+        .output()
+        .expect("run ps");
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(Ok(pid)), Some(Ok(ppid))) = (
+            parts.next().map(str::parse::<u32>),
+            parts.next().map(str::parse::<u32>),
+        ) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        for child in children.get(&pid).into_iter().flatten() {
+            pending.push(*child);
+            found.push(*child);
+        }
+    }
+    found
+}
+
+/// `/proc/<pid>/<file>` (`environ` or `cmdline`) as text, one entry per
+/// line, or `None` when the process is gone. May hold secrets: only ever
+/// passed to [`leaks`] or [`secret_names`].
+#[cfg(target_os = "linux")]
+fn proc_text(pid: u32, file: &str) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/{file}")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).replace('\0', "\n"))
+}
+
+/// The `CALLGATE_SECRET_*` names in an environment from [`proc_text`]; never
+/// their values.
+#[cfg(target_os = "linux")]
+fn secret_names(environ: &str) -> Vec<String> {
+    environ
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+        .filter(|name| name.starts_with("CALLGATE_SECRET_"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_linux_serve_environment_holds_no_secret() {
+    // #312, criteria 1 to 3: `/proc/<pid>/environ` shows a process's
+    // environment as it was at exec, and any process of the same user can
+    // read it, a downstream stdio server included (its parent pid is in its
+    // own `/proc/self/stat`). So on Linux too `serve` re-execs once without
+    // its `env`-backend secrets (#111), and the secret still reaches the
+    // server it is given to. Neither `serve` nor any process below it has
+    // a `CALLGATE_SECRET_*` or a secret's value in its environment or
+    // arguments; the echo server has its own `ECHO_SECRET` by design.
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami", "echo.ping", "echo.slow"],
+        &[("echo-token", TOKEN), ("canary", CANARY)],
+    );
+    let session = setup.serve(&[]).await;
+    let seen = session.ok("print(echo.whoami())\n").await;
+    assert!(seen.contains("[REDACTED:echo-token]"), "{seen}");
+    assert_eq!(
+        server_env(&echo).get("ECHO_SECRET"),
+        Some(&env_digest(TOKEN)),
+        "the secret no longer reaches its server"
+    );
+    let secrets = &setup.hidden()[..setup.secrets.len()];
+
+    let environ = proc_text(session.pid, "environ").expect("serve's /proc/<pid>/environ");
+    let names = secret_names(&environ);
+    assert!(
+        names.is_empty(),
+        "serve's /proc/<pid>/environ still names {names:?}"
+    );
+    let found = leaks(&environ, secrets);
+    assert!(
+        found.is_empty(),
+        "serve's /proc/<pid>/environ holds {found:?}"
+    );
+    let cmdline = proc_text(session.pid, "cmdline").expect("serve's /proc/<pid>/cmdline");
+    let found = leaks(&cmdline, secrets);
+    assert!(
+        found.is_empty(),
+        "serve's /proc/<pid>/cmdline holds {found:?}"
+    );
+
+    // Its echo server and its workers.
+    let others: Vec<(&str, &str)> = secrets
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name != "echo-token")
+        .collect();
+    let mut checked = 0;
+    for pid in descendants(session.pid) {
+        let (Some(environ), Some(cmdline)) = (proc_text(pid, "environ"), proc_text(pid, "cmdline"))
+        else {
+            continue;
+        };
+        checked += 1;
+        let names = secret_names(&environ);
+        assert!(names.is_empty(), "process {pid}'s environ names {names:?}");
+        let found = leaks(&environ, &others);
+        assert!(found.is_empty(), "process {pid}'s environ holds {found:?}");
+        let found = leaks(&cmdline, secrets);
+        assert!(found.is_empty(), "process {pid}'s cmdline holds {found:?}");
+    }
+    assert!(
+        checked >= 2,
+        "the echo server and a worker were not found below serve ({checked} checked)"
+    );
+    session.stop().await;
+}
+
+#[test]
+fn crd_002_threat_model_names_the_linux_environ_residual_and_its_fix() {
+    // #312, criterion 5: the threat model no longer says Linux is not
+    // affected (a downstream server is not sandboxed and can read
+    // `/proc/<serve pid>/environ`), and names the fix.
+    let threat = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/security/threat-model.md"),
+    )
+    .expect("threat-model.md");
+    assert!(
+        !threat.contains("Linux is not affected"),
+        "threat-model.md still says Linux is not affected"
+    );
+    assert!(
+        threat.contains("/proc/<pid>/environ") && threat.contains("#312"),
+        "threat-model.md does not name `/proc/<pid>/environ` and #312"
+    );
+}
