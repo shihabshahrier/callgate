@@ -1327,3 +1327,33 @@ code    = "approval_unavailable"
         text.stdout
     );
 }
+
+#[test]
+fn gat_008_explain_names_the_approval_that_allowed_an_ask() {
+    // The architect's ruling on #276 (I4): an approved allow is the gate's
+    // own answer to the fixture's approval, and `explain` names it, in
+    // `--json` (`approval_id`) and as an `approval:` row of the text. No
+    // other call has the row, nor an `approval_id`.
+    let approved = json!({"tool": "svc.send", "arguments": {}, "labels": [], "approved": true});
+    let dir = budgeted("");
+    std::fs::write(dir.path().join("call.json"), approved.to_string()).expect("call");
+    let text = run(dir.path(), &["policy", "explain", "call.json"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    insta::assert_snapshot!("gat_008_explain_approved", text.stdout);
+    let (_, document) = explain_budgeted(&approved);
+    assert_eq!(document["approval_id"], "apr_fixture", "{document}");
+
+    for call in [
+        json!({"tool": "svc.send", "arguments": {}, "labels": []}),
+        json!({"tool": "svc.read", "arguments": {}, "labels": [], "approved": true}),
+        json!({"tool": "svc.send", "arguments": {}, "labels": [], "approved": true,
+               "over_budget": ["hourly"]}),
+    ] {
+        let (text, document) = explain_budgeted(&call);
+        assert!(
+            !text.lines().any(|line| line.starts_with("approval:")),
+            "{call}: {text}"
+        );
+        assert_eq!(document["approval_id"], Value::Null, "{call}: {document}");
+    }
+}
