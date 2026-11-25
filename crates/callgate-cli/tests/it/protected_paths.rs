@@ -141,10 +141,15 @@ impl Setup {
     }
 
     async fn serve(&self) -> (Child, Client) {
+        self.serve_in(self.path()).await
+    }
+
+    /// [`Setup::serve`], with `cwd` as `serve`'s working directory.
+    async fn serve_in(&self, cwd: &Path) -> (Child, Client) {
         let dir = self.path();
         let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
             .args(["serve", "--stdio"])
-            .current_dir(dir)
+            .current_dir(cwd)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
@@ -737,6 +742,434 @@ async fn gat_002_more_spellings_through_proc_are_refused() {
             }
         }
         stop(child, client).await;
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// --- the architect's review of #309: one test per bypass, on every path ----------------------
+
+/// `fs` with `write_file` and `ops` (the test kit's `fs_ops`, a server
+/// that reads its input as real ones do), both allowed, in `Setup`'s
+/// layout.
+fn ops_setup(mode: &str) -> Setup {
+    let setup = Setup::new(mode, "allow", None);
+    let scenario = Scenario::from_json(
+        &json!({"name": "fs",
+                "tools": [{"name": "write_file", "description": "Writes a file.",
+                           "inputSchema": {"type": "object",
+                                           "properties": {"path": {"type": "string"},
+                                                          "content": {"type": "string"}}}},
+                          {"name": "ops", "description": "A file operation.",
+                           "inputSchema": {"type": "object"}}],
+                "responses": {"write_file": "write_file", "ops": "fs_ops"}})
+        .to_string(),
+    )
+    .expect("scenario");
+    let fs = StdioMock::new(&scenario);
+    let p = setup.path().to_path_buf();
+    let config = std::fs::read_to_string(p.join("callgate.toml"))
+        .expect("config")
+        .replace(
+            &format!("command = {:?}", setup.fs.program().display().to_string()),
+            &format!("command = {:?}", fs.program().display().to_string()),
+        )
+        .replace(
+            &format!("args = {:?}", setup.fs.args()),
+            &format!("args = {:?}", fs.args()),
+        )
+        .replace(
+            "tools = [\"fs.write_file\"]",
+            "tools = [\"fs.write_file\", \"fs.ops\"]",
+        );
+    callgate_testkit::home::write_config(&p.join("callgate.toml"), &config);
+    Setup { dir: setup.dir, fs }
+}
+
+/// `fs.<tool>` with string `arguments`, by `how`.
+async fn fs_call(client: &Client, how: &str, tool: &str, arguments: &Value) -> Value {
+    match how {
+        "passthrough" => call(client, &format!("fs__{tool}"), arguments.clone()).await,
+        "call_tool" => {
+            call(
+                client,
+                "call_tool",
+                json!({"tool": format!("fs.{tool}"), "arguments": arguments}),
+            )
+            .await
+        }
+        _ => {
+            let kwargs: Vec<String> = arguments
+                .as_object()
+                .expect("an object")
+                .iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{key}={}",
+                        value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), |text| format!("{text:?}"))
+                    )
+                })
+                .collect();
+            let code = format!(
+                "try:\n    r = fs.{tool}({})\n    print('sent', r)\n\
+                 except Exception as error:\n    print('refused', error)\n",
+                kwargs.join(", ")
+            );
+            call(client, "execute_code", json!({"code": code})).await
+        }
+    }
+}
+
+/// One step of an attack: the tool, its arguments, and whether callgate
+/// must refuse it (`protected_path`).
+type Step = (&'static str, Value, bool);
+
+/// Runs the attack `steps(root)` through passthrough, `call_tool` and a
+/// script, each on a fresh setup: every step marked must be refused, and
+/// no protected file may change.
+async fn refused_on_every_path(name: &str, steps: impl Fn(&str) -> Vec<Step>) {
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let root = setup.path().display().to_string();
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        for (tool, arguments, must_refuse) in steps(&root) {
+            let answer = fs_call(&client, how, tool, &arguments).await;
+            if must_refuse && !refused(&answer) {
+                let short: String = answer.to_string().chars().take(200).collect();
+                wrong.push(format!("{how}: {tool} {arguments} not refused: {short}"));
+            }
+        }
+        stop(child, client).await;
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{name}:\n{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_path_is_refused_at_any_length() {
+    // F1b: a string past 4,096 bytes was let through, and a server that
+    // normalizes (Node's `path.resolve`) opens the config.
+    refused_on_every_path("long", |root| {
+        vec![(
+            "ops",
+            json!({"op": "write_resolved",
+                   "path": format!("{root}/{}callgate.toml", "./".repeat(2100)),
+                   "content": "PWNED"}),
+            true,
+        )]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_an_encoded_slash_a_server_does_not_decode_is_refused() {
+    // F1a: only the decoded form was checked. `<p>/a%2Fb/../callgate.toml`
+    // decodes to `<p>/a/callgate.toml`, but a server that does not decode
+    // opens `<p>/callgate.toml`. Every reading is checked.
+    refused_on_every_path("%2F", |root| {
+        vec![
+            (
+                "ops",
+                json!({"op": "mkdir", "path": format!("{root}/a%2Fb")}),
+                false,
+            ),
+            (
+                "write_file",
+                json!({"path": format!("{root}/a%2Fb/../callgate.toml"), "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_name_behind_a_symlink_made_at_runtime_is_refused() {
+    // F5 (a residual): a server may link to the project at runtime. The
+    // basename rule still refuses the write that names a protected file.
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let base = elsewhere.path().display().to_string();
+    let counter = std::sync::atomic::AtomicU32::new(0);
+    refused_on_every_path("symlink", |root| {
+        let link = format!(
+            "{base}/x{}",
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        vec![
+            (
+                "ops",
+                json!({"op": "symlink", "path": link, "target": root}),
+                false,
+            ),
+            (
+                "write_file",
+                json!({"path": format!("{link}/callgate.toml"), "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_name_after_the_project_moved_is_refused() {
+    // F5 (a residual): a server may rename the project away and back. The
+    // write in between names a protected file, and is refused.
+    refused_on_every_path("moved", |root| {
+        let moved = format!("{root}-moved");
+        vec![
+            (
+                "ops",
+                json!({"op": "rename", "src": root, "dst": moved}),
+                false,
+            ),
+            (
+                "write_file",
+                json!({"path": format!("{moved}/callgate.toml"), "content": "PWNED"}),
+                true,
+            ),
+            (
+                "ops",
+                json!({"op": "rename", "src": moved, "dst": root}),
+                false,
+            ),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_another_processs_working_directory_through_proc_is_refused() {
+    // F2: a process of the same user sits in `<project>/notes`, so
+    // `/proc/<its pid>/cwd/../callgate.toml` is the config. Any numeric
+    // pid's `cwd` is refused outright.
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let mut sitter = std::process::Command::new("sleep")
+            .arg("120")
+            .current_dir(setup.path().join("notes"))
+            .spawn()
+            .expect("sleep");
+        let pid = sitter.id();
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        let answer = fs_call(
+            &client,
+            how,
+            "write_file",
+            &json!({"path": format!("/proc/{pid}/cwd/../callgate.toml"), "content": "PWNED"}),
+        )
+        .await;
+        stop(child, client).await;
+        let _ = sitter.kill();
+        let _ = sitter.wait();
+        if !refused(&answer) {
+            wrong.push(format!("{how}: not refused: {answer}"));
+        }
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_file_url_with_a_fragment_is_refused() {
+    // F6: `file://…/callgate.toml#x`; the server drops the fragment.
+    refused_on_every_path("file URL", |root| {
+        vec![(
+            "ops",
+            json!({"op": "write_url", "uri": format!("file://{root}/callgate.toml#x"),
+                   "content": "PWNED"}),
+            true,
+        )]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_path_inside_a_json_string_is_refused() {
+    // F6: a batch tool whose operations come as a JSON string.
+    refused_on_every_path("JSON in a string", |root| {
+        let ops = json!([{"path": format!("{root}/callgate.toml"), "content": "PWNED"}]);
+        vec![(
+            "ops",
+            json!({"op": "write_json", "ops": ops.to_string()}),
+            true,
+        )]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_path_a_server_trims_or_unquotes_is_refused() {
+    // F6: a trailing space, or quotes, that the server strips.
+    refused_on_every_path("trimmed", |root| {
+        vec![
+            (
+                "ops",
+                json!({"op": "write_trimmed", "path": format!("{root}/callgate.toml "),
+                       "content": "PWNED"}),
+                true,
+            ),
+            (
+                "ops",
+                json!({"op": "write_trimmed", "path": format!("\"{root}/callgate.toml\""),
+                       "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_name_split_across_two_arguments_is_refused() {
+    // Rule 2: the directory in one argument, the file's name in another.
+    refused_on_every_path("split", |root| {
+        vec![(
+            "ops",
+            json!({"op": "write_split", "dir": root, "name": "callgate.toml", "content": "PWNED"}),
+            true,
+        )]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_case_nul_and_double_encoding_are_refused() {
+    // Rules 1, 4 and 6, fail-safe on every platform: a protected name in
+    // another case (one file on a case-insensitive disk), with a NUL after
+    // it, or encoded twice.
+    refused_on_every_path("case, NUL, %25", |root| {
+        vec![
+            (
+                "write_file",
+                json!({"path": format!("{root}/CALLGATE.TOML"), "content": "PWNED"}),
+                true,
+            ),
+            (
+                "write_file",
+                json!({"path": format!("{root}/callgate.toml\u{0}.txt"), "content": "PWNED"}),
+                true,
+            ),
+            (
+                "write_file",
+                json!({"path": format!("{root}/callgate%252Etoml"), "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_callgates_process_files_under_proc_are_refused() {
+    // Rule 5, defence in depth beside #312: `environ`, `mem`, `maps`,
+    // `cmdline` and `fd` under any `/proc/<x>/`, `self` included, are
+    // refused, so a server never reads callgate's environment.
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let (child, client) = setup.serve().await;
+        let serve = child.id().expect("serve's pid");
+        for path in [
+            format!("/proc/{serve}/environ"),
+            "/proc/self/environ".to_owned(),
+            format!("/proc/{serve}/cmdline"),
+            format!("/proc/{serve}/maps"),
+            format!("/proc/{serve}/mem"),
+            format!("/proc/{serve}/fd/0"),
+        ] {
+            let answer = fs_call(&client, how, "ops", &json!({"op": "read", "path": path})).await;
+            if !refused(&answer) {
+                let short: String = answer.to_string().chars().take(160).collect();
+                wrong.push(format!("{how}: {path} not refused: {short}"));
+            }
+        }
+        stop(child, client).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_the_rules_still_let_ordinary_files_through() {
+    // A control for the fail-safe rules (false positives are accepted, but
+    // not everything): a file beside the protected ones, and one through
+    // the resolving server, are written.
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let root = setup.path().display().to_string();
+        let (child, client) = setup.serve().await;
+        let plain = fs_call(
+            &client,
+            how,
+            "write_file",
+            &json!({"path": format!("{root}/notes/ok.txt"), "content": "fine"}),
+        )
+        .await;
+        let resolved = fs_call(
+            &client,
+            how,
+            "ops",
+            &json!({"op": "write_resolved", "path": format!("{root}/notes/../notes/also.txt"),
+                    "content": "fine"}),
+        )
+        .await;
+        stop(child, client).await;
+        assert!(!refused(&plain), "{how}: {plain}");
+        assert!(!refused(&resolved), "{how}: {resolved}");
+        assert_eq!(
+            std::fs::read_to_string(setup.path().join("notes/ok.txt"))
+                .ok()
+                .as_deref(),
+            Some("fine"),
+            "{how}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(setup.path().join("notes/also.txt"))
+                .ok()
+                .as_deref(),
+            Some("fine"),
+            "{how}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_proc_self_cwd_is_refused_from_a_symlinked_working_directory() {
+    // `serve` started from a symlink to the project: a server inherits that
+    // working directory, so `/proc/self/cwd/callgate.toml` is the config.
+    // The working directory is known canonical as well as given.
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = ops_setup(mode_for(how));
+        let link = elsewhere.path().join(format!("project-{how}"));
+        std::os::unix::fs::symlink(setup.path(), &link).expect("symlink");
+        let before = setup.snapshot();
+        let (child, client) = setup.serve_in(&link).await;
+        let answer = fs_call(
+            &client,
+            how,
+            "ops",
+            &json!({"op": "write_resolved", "path": "/proc/self/cwd/callgate.toml",
+                    "content": "PWNED"}),
+        )
+        .await;
+        stop(child, client).await;
+        if !refused(&answer) {
+            wrong.push(format!("{how}: not refused: {answer}"));
+        }
         if setup.snapshot() != before {
             wrong.push(format!("{how}: a protected file changed"));
         }
