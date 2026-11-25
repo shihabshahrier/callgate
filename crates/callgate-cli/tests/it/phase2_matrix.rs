@@ -94,8 +94,13 @@ impl Matrix {
     /// `svc` (and `others`) in `mode`, with `rest` (policy, labels,
     /// budgets, sections) after the servers.
     fn new(mode: Mode, others: &[&str], rest: &str) -> Matrix {
+        Matrix::with_svc(mode, &svc(""), others, rest)
+    }
+
+    /// [`Matrix::new`], with `scenario` behind `svc`.
+    fn with_svc(mode: Mode, scenario: &Scenario, others: &[&str], rest: &str) -> Matrix {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&svc(""));
+        let svc = StdioMock::new(scenario);
         let others = others
             .iter()
             .map(|name| {
@@ -888,4 +893,94 @@ async fn gat_004_matrix_a_tainted_run_cannot_send(
     );
     assert_eq!(clean, "ok\n", "a clean run could not send");
     assert_eq!(matrix.received("send"), 1);
+}
+
+// --- DAT-002: size controls on tool results ---------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_matrix_a_result_past_result_kb_is_cut_but_not_for_a_script(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // `svc.big` answers 200,000 bytes and `result_kb` is 16: a direct call
+    // gets at most 16 KiB, with EXE-004's `truncated` object (a handle in
+    // code mode, none in passthrough, which has no `read_output`). A
+    // script's result is never cut.
+    let mut scenario = svc("");
+    scenario
+        .tools
+        .push(json!({"name": "big", "description": "A big answer.",
+                               "inputSchema": {"type": "object"}}));
+    let big = format!("{}BIG-END-200000", "b".repeat(200_000 - 14));
+    scenario.responses.insert(
+        "big".into(),
+        callgate_testkit::stdio::ResponseSpec::Text(big),
+    );
+    let matrix = Matrix::with_svc(
+        mode,
+        &scenario,
+        &[],
+        "[limits]\nresult_kb = 16\n\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let direct_answer = direct(&client, mode, "svc.big").await;
+    let in_script = match mode {
+        Mode::Code => {
+            let code = "r = svc.big()\nprint(len(r), r[-14:])\n";
+            match raw_call(&client, "execute_code", json!({"code": code})).await {
+                Answer::Result(value) => Some(
+                    value["structuredContent"]["output"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("the script did not run: {value}"))
+                        .to_owned(),
+                ),
+                Answer::Rpc(message) => panic!("execute_code: {message}"),
+            }
+        }
+        Mode::Passthrough => None, // no scripts in passthrough
+    };
+    stop(child, client).await;
+
+    let Answer::Result(result) = &direct_answer else {
+        panic!("svc.big: {}", direct_answer.text())
+    };
+    assert_eq!(direct_answer.code(), None, "{}", direct_answer.text());
+    let truncated = &result["_meta"]["io.callgate/truncated"];
+    // Code mode counts the text; passthrough the serialized result (the
+    // rulings on #231).
+    let total = truncated["total_bytes"].as_u64().unwrap_or(0);
+    match mode {
+        Mode::Code => assert_eq!(total, 200_000, "{truncated}"),
+        Mode::Passthrough => assert!((200_000..200_200).contains(&total), "{truncated}"),
+    }
+    let returned = truncated["returned_bytes"].as_u64().unwrap_or(u64::MAX);
+    assert!(returned <= 16 * 1024, "{truncated}");
+    match mode {
+        Mode::Code => assert!(
+            truncated["handle"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("out_")),
+            "{truncated}"
+        ),
+        Mode::Passthrough => assert_eq!(truncated["handle"], Value::Null, "{truncated}"),
+    }
+    let shown: usize = result["content"]
+        .as_array()
+        .expect("content")
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .map(str::len)
+        .sum();
+    assert!(shown < 17 * 1024, "{shown} bytes of text shown");
+    assert!(!result.to_string().contains("BIG-END"), "the end came back");
+    if let Some(printed) = in_script {
+        assert_eq!(printed, "200000 BIG-END-200000\n", "a script's result");
+    }
+    assert_eq!(
+        matrix.received("big"),
+        if mode == Mode::Code { 2 } else { 1 }
+    );
 }
