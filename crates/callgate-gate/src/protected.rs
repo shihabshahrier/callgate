@@ -186,11 +186,19 @@ impl ProtectedPaths {
             return false;
         }
         readings(text).iter().any(|reading| {
-            // A C reader stops at the first NUL (rule 6).
+            // A C reader stops at the first NUL (rule 6); without one, the
+            // cut is the reading itself.
             let cut = reading.split('\0').next().unwrap_or("");
-            [reading.as_str(), cut].into_iter().any(|form| {
+            let forms = if cut.len() == reading.len() {
+                vec![cut]
+            } else {
+                vec![reading.as_str(), cut]
+            };
+            forms.into_iter().any(|form| {
                 let folded = fold(&without_controls(form));
-                self.links(&folded) || self.contains_a_name(form) || self.reaches_any_dir(form)
+                self.links(&folded)
+                    || self.contains_a_name(form)
+                    || self.reaches_any_dir(form, &folded)
             })
         })
     }
@@ -225,13 +233,18 @@ impl ProtectedPaths {
     /// or kept as characters (removing them could make `.` `\x01` `.` a
     /// `..` no reader sees); NFKC-folded, or only lower-cased (NFKC makes
     /// fullwidth dots a `..`); and with `\` read as `/` (WHATWG URLs).
-    fn reaches_any_dir(&self, form: &str) -> bool {
+    /// `folded` is `form` without controls, NFKC-folded, as `names` made it.
+    fn reaches_any_dir(&self, form: &str, folded: &str) -> bool {
         if self.dirs.is_empty() {
             return false;
         }
         let mut seen: Vec<String> = Vec::new();
-        for controls in [without_controls(form), controls_replaced(form)] {
-            for case in [fold(&controls), controls.to_lowercase()] {
+        let replaced = controls_replaced(form);
+        for (controls, folded) in [
+            (without_controls(form), folded.to_owned()),
+            (replaced.clone(), fold(&replaced)),
+        ] {
+            for case in [folded, controls.to_lowercase()] {
                 let slashed = case.replace('\\', "/");
                 for variant in [case, slashed] {
                     if !seen.contains(&variant) {
@@ -270,10 +283,13 @@ impl ProtectedPaths {
         // stops at `?` or `#`.
         // Tokens two ways: at spaces and separators, and at separators only
         // (a JSON string may start with a space a reader keeps).
+        // Each distinct token once: a long string of one repeated token
+        // costs one check.
+        let mut distinct = BTreeSet::new();
         let tokens = folded
             .split(|c: char| c.is_whitespace() || DIR_SEPARATORS.contains(&c))
             .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
-            .filter(|token| !token.is_empty());
+            .filter(move |token| !token.is_empty() && distinct.insert(*token));
         // A scheme's rest, as it is and as an absolute path (WHATWG reads
         // `file:p/state` as `/p/state`).
         let rest = without_scheme(folded);
@@ -375,6 +391,14 @@ pub fn readings(text: &str) -> Vec<String> {
 
 /// The skeleton of `text` (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
 pub fn skeleton(text: &str) -> String {
+    // NFKC leaves ASCII as it is.
+    if text.is_ascii() {
+        return text
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|byte| char::from(byte.to_ascii_lowercase()))
+            .collect();
+    }
     text.nfkc()
         .flat_map(char::to_lowercase)
         .filter(char::is_ascii_alphanumeric)
@@ -383,6 +407,9 @@ pub fn skeleton(text: &str) -> String {
 
 /// `text` NFKC-normalized and lower-cased.
 fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.nfkc().collect::<String>().to_lowercase()
 }
 
