@@ -105,6 +105,8 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 | `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
 | `traceparent` | `callgate_proto::SpanContext` | What parses is exactly 55 characters of version `00`, with neither id all zeros, and writes back to text that parses to the same context (JRN-006) |
+| `typecheck_request` | `callgate_proto::CheckRequest` | EXE-005: any frames, and any text checked as a script against a server's stubs, give the type checker an answer, with no panic and no hang past the pre-scan's bounds |
+| `typecheck_answer` | `callgate_proto::CheckerMessage` | EXE-005: what the type checker writes decodes to messages within every bound (findings, names, candidates, lines from 1) or an error, allocating at most 16 times its size plus 64 KiB |
 
 ## Box nightly
 

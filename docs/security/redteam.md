@@ -74,6 +74,8 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
+| `typecheck_request` | A3 (the model writes scripts), "Resource exhaustion": any script the type checker parses before a run, against a server's stubs (EXE-005) |
+| `typecheck_answer` | A3, B1/B2: what a type checker that a script took over writes back to `serve`, including a length prefix claiming 4 GiB (EXE-005) |
 
 ## Planned cases
 
