@@ -206,9 +206,12 @@ impl Service {
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
+                    // A direct tool's cut result is kept with the scripts'
+                    // outputs, for a script to read (DAT-002).
+                    let outputs = scripts.outputs().clone();
                     Arc::new(Hybrid::new(
                         CodeMode::new(calls.clone(), scripts),
-                        Passthrough::hybrid(calls),
+                        Passthrough::hybrid(calls, outputs),
                     ))
                 } else {
                     Arc::new(CodeMode::new(calls, scripts))
@@ -445,6 +448,7 @@ pub(crate) async fn open(
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
+    .sizes(resolved.sizes)
     .excluding(excluded);
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),

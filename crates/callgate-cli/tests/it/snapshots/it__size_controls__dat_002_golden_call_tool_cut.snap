@@ -1,0 +1,21 @@
+---
+source: crates/callgate-cli/tests/it/size_controls.rs
+expression: golden(&cut)
+---
+{
+  "_meta": {
+    "io.callgate/truncated": {
+      "handle": "out_[HANDLE]",
+      "returned_bytes": 1024,
+      "total_bytes": 200000
+    }
+  },
+  "content": [
+    {
+      "text": "lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lorem ipsum lore\n[output truncated: 1 KB of 195.3 KB shown. Read more in a script with callgate.read_output(\"out_[HANDLE]\", offset=1024)]",
+      "type": "text"
+    }
+  ],
+  "isError": false,
+  "resultType": "complete"
+}
