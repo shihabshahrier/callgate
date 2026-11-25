@@ -1202,7 +1202,6 @@ mod tests {
         assert!(reader.ids_with_prefix("run", 5).await.is_err());
     }
 
-
     fn rate(counter: &str, limit: u64, window_ms: i64) -> CounterCharge {
         CounterCharge {
             counter: counter.into(),
