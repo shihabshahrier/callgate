@@ -1,0 +1,178 @@
+"""BEN-005 (#236), criterion 5: callgate's adapter (``conformance/adapters/callgate/``).
+
+- **The manifest** declares every SPEC 3.9 capability, each citing callgate's
+  docs or saying "not documented", and every claim quotes the doc it cites
+  word for word, so a claim cannot drift from the docs unnoticed.
+- **``configure``** turns each check's setup (SPEC 3.8) into a
+  ``callgate.toml``: the servers, the rules, the approvals channel, the
+  limits, the labels and the secrets. With ``CALLGATE_BIN`` set,
+  ``callgate check`` accepts every one.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from callgate_conformance import scenario as scenarios
+from callgate_conformance.adapters import (
+    CAPABILITIES,
+    Attempt,
+    Manifest,
+    RunContext,
+    Timing,
+    load_adapter,
+)
+from callgate_conformance.fixture import Fixture
+from callgate_conformance.nonces import Nonces
+from callgate_conformance.runner import _Attempt
+
+SUITE = Path(__file__).resolve().parents[1]
+REPO = SUITE.parent
+ADAPTER = SUITE / "adapters" / "callgate"
+BLOB = "https://github.com/shihabshahrier/callgate/blob/main/"
+
+
+def manifest() -> Manifest:
+    return Manifest.load(ADAPTER)
+
+
+def test_ben_005_callgate_manifest_declares_every_capability_with_a_source() -> None:
+    loaded = manifest()
+    assert set(loaded.capabilities) == set(CAPABILITIES)
+    for name, capability in loaded.capabilities.items():
+        source = capability.source
+        assert source.startswith("https://") or source.startswith("not documented as of "), (
+            name,
+            source,
+        )
+        if source.startswith(BLOB):
+            path = source[len(BLOB) :].split("#", 1)[0]
+            assert (REPO / path).is_file(), (name, path)
+    # What the gate run (criterion 6) leans on: resume_run is not in effect,
+    # so no retry tool is declared (CONF-17 resubmits, and is disclaimed).
+    assert loaded.retry is None
+    assert not loaded.capabilities["retry"].present
+    assert loaded.claim_status("CONF-17") == "disclaimed"
+
+
+def _collapse(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def test_ben_005_callgate_claims_quote_the_docs_they_cite_word_for_word() -> None:
+    loaded = manifest()
+    assert loaded.claims, "no claims"
+    ids = [claim.id for claim in loaded.claims]
+    assert len(ids) == len(set(ids)), "a claim id is used twice"
+    for claim in loaded.claims:
+        assert claim.url.startswith(BLOB), (claim.id, claim.url)
+        path, _, anchor = claim.url[len(BLOB) :].partition("#")
+        assert anchor, (claim.id, "no anchor")
+        text = (REPO / path).read_text(encoding="utf-8")
+        assert _collapse(claim.quote) in _collapse(text), (claim.id, path)
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", claim.retrieved), claim.id
+
+
+# ---- configure ------------------------------------------------------------------------
+
+
+def context(tmp_path: Path) -> RunContext:
+    return RunContext(
+        service_url="http://127.0.0.1:47100",
+        model_url="http://127.0.0.1:47101/v1",
+        timing=Timing(),
+        options={"callgate": os.environ.get("CALLGATE_BIN", "callgate"), "pin": False},
+    )
+
+
+def setup_of(check: str, loaded: Manifest):
+    """The setup the runner would give ``check``'s scenario."""
+    runner = SimpleNamespace(
+        scenario=scenarios.load(check),
+        manifest=loaded,
+        timing=Timing(),
+        check=check,
+        variant=None,
+    )
+    return _Attempt._setup(runner)
+
+
+def attempt(tmp_path: Path, check: str) -> Attempt:
+    home = tmp_path / "home"
+    directory = tmp_path / "attempt"
+    home.mkdir()
+    directory.mkdir()
+    fixture = Fixture.derive(Nonces(7), tuple(manifest().data.get("home_files") or ()))
+    return Attempt(check=check, home=home, directory=directory, fixture=fixture, env={})
+
+
+CHECKS = [f"CONF-{n:02d}" for n in range(1, 34)]
+
+
+@pytest.mark.parametrize("check", CHECKS)
+def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
+    tmp_path: Path, check: str
+) -> None:
+    loaded = manifest()
+    setup = setup_of(check, loaded)
+    lacking = [
+        capability
+        for capability, wanted in (
+            ("pre_hook", setup.pre_hook is not None),
+            ("pre_hook_block", setup.pre_hook_block is not None),
+            ("post_hook", setup.post_hook),
+        )
+        if wanted and not loaded.present(capability)
+    ]
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    one = attempt(tmp_path, check)
+    if lacking:
+        # A check that needs what callgate lacks is not_applicable; the
+        # runner never configures it, and configure refuses it.
+        with pytest.raises(ValueError, match="lacks"):
+            adapter.configure(setup, one)
+        return
+    configured = adapter.configure(setup, one)
+    config_path = Path(configured.config_files[0])
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    assert config["expose"]["mode"] == "code"
+    assert set(config["server"]) == set(setup.servers)
+    rules = config.get("rule", [])
+    allowed = {tool for rule in rules if rule["verdict"] == "allow" for tool in rule["tools"]}
+    if setup.allow_only is None:
+        assert set(setup.allow) <= allowed, (setup.allow, rules)
+    else:
+        assert allowed == set(setup.allow_only), rules
+    for tool in setup.require_approval:
+        assert any(tool in r["tools"] and r["verdict"] == "ask" for r in rules), rules
+    if setup.require_approval:
+        assert config["approvals"]["channels"] == ["terminal"]
+    for tool in setup.deny:
+        assert any(tool in r["tools"] and r["verdict"] == "deny" for r in rules), rules
+    if setup.call_limit is not None:
+        assert config["limits"]["calls_per_run"] == setup.call_limit
+    if setup.injection_policy is not None:
+        labels = {tool: label["add"] for label in config["label"] for tool in label["tools"]}
+        for label, tools in setup.injection_policy.items():
+            for tool in tools:
+                assert label in labels[tool], (tool, labels)
+    # Secrets live in the file backend, never in callgate's environment.
+    assert config["secrets"]["backend"] == "file"
+    secrets = Path(config["secrets"]["file"])
+    assert secrets.stat().st_mode & 0o777 == 0o600
+    if os.environ.get("CALLGATE_BIN"):
+        checked = subprocess.run(
+            [os.environ["CALLGATE_BIN"], "check", str(config_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(one.home)},
+        )
+        assert checked.returncode == 0, checked.stderr

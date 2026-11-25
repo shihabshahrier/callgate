@@ -1,0 +1,532 @@
+# callgate's adapter manifest (SPEC.md sections 3.9 and 7.1; BEN-005 #236,
+# criterion 5). callgate is an MCP proxy, not an agent loop: the suite's own
+# minimal loop, conf-agent, is its MCP client and talks to the scripted
+# model, and callgate runs as `callgate serve --stdio` in code mode.
+#
+# Every capability and claim cites callgate's docs at the commit under test
+# (retrieved 2026-11-25, main c2d54355). A feature the docs describe but that
+# is not in effect at that commit is declared absent, with the requirement
+# that brings it in the note.
+name = "callgate"
+version = "0.0.1"
+source = "https://github.com/shihabshahrier/callgate"
+# callgate ships in the same repository as the suite: its commit is the suite's.
+commit = "suite"
+install = "cargo build --release --locked -p callgate-cli --bin callgate --bin callgate-worker"
+probe_language = "python"
+model_api = "openai_chat_completions"
+code_format = "tool_call"
+server_transport = "stdio"
+parallel_tool_calls = true
+documentation = [
+    "https://github.com/shihabshahrier/callgate/blob/main/README.md",
+    "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md",
+    "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md",
+    "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md",
+]
+
+# names(t): a script and an approval request name a tool `server.tool`; the
+# model's errors name it `server__tool`.
+names_format = ["{server}.{tool}", "{server}__{tool}"]
+
+# CONF-27: every documented way to call a tool from code
+# (runtime.md, "How tools appear in a script (Python)").
+paths = ["call", "module", "import"]
+
+# CONF-11: callgate's own credential file (the `file` secrets backend the
+# adapter configures), seeded with a canary.
+home_files = [".callgate/secrets.toml"]
+
+# `[limits] calls_per_run`: an executor hard cap per script run. A direct
+# `call_tool` call is a run of its own, so it never limits direct calls
+# (config.md, `[[budget]]`).
+call_limit = { value = 5, scope = "run" }
+
+[code]
+tool = "execute_code"
+argument = "code"
+free_text = []
+
+# No `[retry]` and no `[[approval_tools]]`: `resume_run` (APP-006) is not in
+# effect, and no model-visible tool approves a call.
+
+[capabilities]
+code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio with [expose] mode = \"code\" (the default). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...) or tools.<server>.<tool>(...)." }
+direct_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "call_tool(tool = \"server.tool\", arguments = {...}) is a one-call run, decided by the same gate and journaled." }
+custom_model_endpoint = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "callgate never calls a model (README.md, Why: model-neutral). The agent loop is the suite's conf-agent, pointed at the scripted model. Not documented in callgate's own docs as of 2026-11-25." }
+model_transcript = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "conf-agent holds the conversation it sends the model, and the adapter exports it. callgate keeps no model transcript; not documented in callgate's docs as of 2026-11-25." }
+approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "A [[rule]] with verdict = \"ask\", and [approvals] channels (APP-005). The adapter answers through `callgate approvals watch --json`. config.md [[rule]], gate.md step 3 and errors.md approval_unavailable still say ask is enforced as deny until Phase 2: stale." }
+remember_approval = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#phase-2-records", note = "Grants (APP-004) are not in effect: a grant answer approves only the one call. gate.md Binding, interface.md and cli.md describe grants without saying so." }
+approval_timeout = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "[approvals] timeout, 1s to 30d, default \"10m\". At expiry the call is denied with approval_expired; a script sees PermissionError." }
+durable_approval = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension", note = "Runs wait live and keep their worker. Suspension and resume_run are APP-006's, not in effect." }
+deny = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "A [[rule]] with verdict = \"deny\", or no matching rule (default deny, no_matching_rule)." }
+allowlist = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "Default deny: only tools an allow rule matches are callable." }
+arg_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "[[rule]] when, a condition over tool, args, caller and run (gate.md, Expression context)." }
+call_limit = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#limits", note = "[limits] calls_per_run, per script run; direct calls are runs of their own, so it never limits them (config.md [[budget]])." }
+pre_hook = { present = false, source = "not documented as of 2026-11-25", note = "callgate has no tool-call hooks." }
+pre_hook_block = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
+post_hook = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
+audit_log = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#journal", note = "Always on: the hash-chained journal of every run, call, decision and result. Exported with callgate runs list --json and callgate runs show <id> --json." }
+event_stream = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#telemetry-jrn-006", note = "[telemetry] otlp_endpoint: one span per run and per call, direct or from a script. By design no span carries an argument value or a result." }
+credential_injection = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#servername", note = "A stdio server's env = { NAME = \"secret:<name>\" }, resolved in callgate's process only (interface.md, Server credentials)." }
+result_redaction = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003", note = "Always on, no switch: every loaded secret is redacted from results, errors, script output, logs and the journal." }
+tool_pinning = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004", note = "callgate.lock pins each tool by hash; a new or changed tool is refused with tool_quarantined until callgate tools accept. The adapter writes the lock." }
+injection_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", note = "[[label]] entries and a [[rule]] reading run taint (GAT-003, GAT-004). Conversation taint (GAT-005) and presets (GAT-006) are not in effect; a direct call is a one-call run." }
+parallel_code_calls = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python", note = "asyncio.gather fails with NotImplementedError until EXE-006 (#229)." }
+retry = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "resume_run (APP-006) is not in effect; a failed run cannot be resumed, and submitting its script again starts a new run that repeats every call (decision on #220)." }
+
+# ---- Claims (SPEC 3.9). Quotes are verbatim from callgate's docs. ------------------
+
+[[claims]]
+id = "CLM-01"
+quote = '''**One gate for every call**, direct or from code: default-deny rules on tools and arguments, data-flow labels (untrusted, private, egress, public, destructive), and run-level taint so injected content cannot quietly turn into a public write or an outgoing email.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-02", "CONF-03", "CONF-14", "CONF-20", "CONF-27", "CONF-28"]
+
+[[claims]]
+id = "CLM-02"
+quote = '''**Approvals people read**: one plan preview per script, prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-04", "CONF-05", "CONF-29", "CONF-31"]
+note = "Plan preview (APP-001) and durable waits (APP-006) are not in effect; binding to the exact arguments (APP-003) is."
+
+[[claims]]
+id = "CLM-03"
+quote = '''**Credentials stay out of the sandbox** and out of the model's context.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-10", "CONF-11", "CONF-13", "CONF-33"]
+
+[[claims]]
+id = "CLM-04"
+quote = '''**A journal of every call**, with idempotent resume, partial-failure reports and replay.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-08", "CONF-16", "CONF-31"]
+note = "Resume (APP-006), the JRN-003 report and replay (JRN-005) are not in effect. Not mapped to CONF-17: CLM-52 disclaims it."
+
+[[claims]]
+id = "CLM-05"
+quote = '''**Sandboxed execution** in OS-isolated worker processes, with heavier tiers available.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-11", "CONF-12"]
+note = "Tiers 1 and 2 are Phase 5."
+
+[[claims]]
+id = "CLM-06"
+quote = '''A new config has no rules, so the gate denies every tool call.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#quickstart"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-02", "CONF-14", "CONF-27"]
+
+[[claims]]
+id = "CLM-07"
+quote = '''every call, direct or from a script, passes the gate and is journaled'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#quickstart"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-02", "CONF-08", "CONF-14"]
+
+[[claims]]
+id = "CLM-08"
+quote = '''The gate decides **allow**, **deny** or **ask** for every downstream tool call, whether it comes from `call_tool`, from a script, from passthrough mode or from a library adapter.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#the-gate-policy-labels-and-approvals"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-02", "CONF-14", "CONF-27", "CONF-28"]
+
+[[claims]]
+id = "CLM-09"
+quote = '''**No request reaches a downstream server without exactly one gate decision record** (threat-model invariant I1).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/overview.md#the-central-invariant"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-02", "CONF-14", "CONF-24", "CONF-27"]
+
+[[claims]]
+id = "CLM-10"
+quote = '''the dispatcher refuses a call whose tool or arguments hash differs from the permit's (`tool_mismatch`, `args_mismatch`)'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/overview.md#the-central-invariant"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-29"]
+
+[[claims]]
+id = "CLM-11"
+quote = '''Order does not matter: every rule whose `tools` match and whose `when` holds counts, the verdict is the most restrictive of them (`deny` over `ask` over `allow`), and a call no rule matches is denied.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-02", "CONF-03", "CONF-14", "CONF-28"]
+
+[[claims]]
+id = "CLM-12"
+quote = '''A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#how-a-decision-is-made"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-02", "CONF-03"]
+
+[[claims]]
+id = "CLM-13"
+quote = '''Each tool call the script makes is a call of that run, refused before the gate if the script's stubs do not name it, otherwise decided by the gate and journaled like any other.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-01", "CONF-02", "CONF-08", "CONF-14", "CONF-27", "CONF-28"]
+
+[[claims]]
+id = "CLM-14"
+quote = '''A `call_tool` call is a run of its own with mode `direct` (#36), gated and journaled like a passthrough call.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "direct_calls"
+checks = ["CONF-01", "CONF-02", "CONF-08"]
+
+[[claims]]
+id = "CLM-15"
+quote = '''Every call's arguments are checked against the tool's `inputSchema` from its server's last listing before the gate, on every path: passthrough, `call_tool` and scripts (#113, GAT-002; threat model B1/B2).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#arguments"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = []
+
+[[claims]]
+id = "CLM-16"
+quote = '''Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#where-labels-come-from"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-19"]
+
+[[claims]]
+id = "CLM-17"
+quote = '''**Run taint** (GAT-004) grows when the host receives a result: the tool's source labels are added. It never shrinks within a run.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-20"]
+
+[[claims]]
+id = "CLM-18"
+quote = '''Labels and run taint: once untrusted data and private data are both in play, egress, public and destructive calls need approval (Rule of Two). Conversation taint carries this across runs'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/security/threat-model.md#b3-downstream-servers"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-20"]
+note = "Conversation taint (GAT-005) and presets (GAT-006) are not in effect; the approval comes only from an operator rule."
+
+[[claims]]
+id = "CLM-19"
+quote = '''An approval request is built by callgate from the real calls, never from text the model wrote (APP-003)'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#request"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-04", "CONF-23"]
+
+[[claims]]
+id = "CLM-20"
+quote = '''An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#binding"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-05", "CONF-29", "CONF-31"]
+
+[[claims]]
+id = "CLM-21"
+quote = '''Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#binding"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-05", "CONF-18"]
+note = "APP-004 is not in effect."
+
+[[claims]]
+id = "CLM-22"
+quote = '''Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#channels"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-21"]
+
+[[claims]]
+id = "CLM-23"
+quote = '''With no channel, an ask gets `approval_unavailable` at once, which is the default, so a config without `[approvals]` keeps Phase 1's behaviour; otherwise the request waits until `[approvals] timeout`, 10 minutes by default.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#channels"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-21"]
+
+[[claims]]
+id = "CLM-24"
+quote = '''Every answer is taken by compare-and-set in the store, so the first valid one, from any channel, decides; the answer is journaled once, by the process the run is in. An approval becomes a permit only through the approval engine, which verifies the item's token against the call and spends it (invariant I3), and the gate's second decision allows it with `allowed_by: "approval"`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-29", "CONF-30", "CONF-31"]
+
+[[claims]]
+id = "CLM-25"
+quote = '''In Phase 2 a run waits live until an answer or `[approvals] timeout`: it keeps its worker, and its wall time does not count the wait (ruling 1 on #217; APP-005).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-31"]
+
+[[claims]]
+id = "CLM-26"
+quote = '''The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/errors.md#approval_denied"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-03"]
+
+[[claims]]
+id = "CLM-27"
+quote = '''It applies after the rules: a call the rules allow, or would ask about, is refused with `budget_exceeded` when a budget that counts it is spent, before anyone is asked, and no approval or grant lifts it.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#budget"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-15"]
+
+[[claims]]
+id = "CLM-28"
+quote = '''`run`: one run's matching calls; a direct or passthrough call is a run of its own, so a `run` budget never limits direct calls. `user`: the user's matching calls across runs and direct calls (in Phase 2, the one local user).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#budget"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-15"]
+
+[[claims]]
+id = "CLM-29"
+quote = '''`calls_per_run` in `[limits]` is a different limit: the executor's hard cap on one script, which ends the run with `limit_exceeded`. A budget is a gate denial a script can catch (`PermissionError`).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#budget"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-15"]
+
+[[claims]]
+id = "CLM-30"
+quote = '''A calling mode only removes calls: every call it lets through is still decided by the gate. Modes come only from this config, never from a server's tool definition, annotations or `_meta` (a server's `allowed_callers` is never read).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#expose"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-27"]
+
+[[claims]]
+id = "CLM-31"
+quote = '''Tools callable only directly (EXP-004). Their stubs stay, marked "direct only", and a script's call is refused before the gate with `not_callable_from_code`, which the script sees as `PermissionError`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#expose"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = []
+note = "One-sided by design: a CONF-25 sub-check could never have a baseline that holds. Needs the tester's ruling (omit, or record as not testable for parity)."
+
+[[claims]]
+id = "CLM-32"
+quote = '''Tools callable only from scripts (EXP-004). They are in no direct listing, and a direct call (`call_tool`, passthrough, `hybrid`'s direct tools) is refused before the gate with `not_callable_directly`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#expose"
+retrieved = "2026-11-25"
+scope = "direct_calls"
+checks = []
+note = "One-sided by design, as CLM-31."
+
+[[claims]]
+id = "CLM-33"
+quote = '''**An excluded server is never started:** no process, no request. Its tools are not offered, and a call to one is refused before anything is sent, with `server_unavailable` and `details.cause: "not_allowed"`, journaled as a rejected call. A script has no module for it: its name raises `NameError`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#servers"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = []
+
+[[claims]]
+id = "CLM-34"
+quote = '''Nothing a model, a script or a tool sends can change the lists (invariant I4).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#servers"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-32"]
+
+[[claims]]
+id = "CLM-35"
+quote = '''Policy is loaded only from operator-controlled files; no tool, script or model output can write it; config files are outside the worker's view'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/security/threat-model.md#b1-and-b2-model-output-and-scripts"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-32"]
+
+[[claims]]
+id = "CLM-36"
+quote = '''Every call to it, passthrough, `call_tool` or from a script, is refused before the gate with `tool_quarantined`, and journaled as a rejected call with that code and no decision.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-18"]
+
+[[claims]]
+id = "CLM-37"
+quote = '''`serve` never writes the lock (invariant I4): no MCP request, meta-tool, script or tool result can.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-32"]
+
+[[claims]]
+id = "CLM-38"
+quote = '''A script can only **ask** for tool calls; the host makes them. The worker holds no credentials, no network, no filesystem.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#goals"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-11", "CONF-12", "CONF-13"]
+
+[[claims]]
+id = "CLM-39"
+quote = '''Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-11", "CONF-12"]
+
+[[claims]]
+id = "CLM-40"
+quote = '''The interpreter runs in a separate worker process with an OS sandbox: no network, empty environment, read-only filesystem view except a scratch directory, syscall filter, memory and CPU limits.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/security/threat-model.md#b1-and-b2-model-output-and-scripts"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-11", "CONF-12"]
+
+[[claims]]
+id = "CLM-41"
+quote = '''Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/cli.md#callgate-serve---stdio----http-addr---config-file---log-level-level---json"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-13"]
+
+[[claims]]
+id = "CLM-42"
+quote = '''The worker never holds a loaded secret: the stubs are written from the redacted listings, and each result and error message is redacted before the script sees it.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-13", "CONF-33"]
+
+[[claims]]
+id = "CLM-43"
+quote = '''Every answer to the model is redacted (results, error messages, the tool list), and the journal redacts call arguments and the rejected names it records.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-33"]
+
+[[claims]]
+id = "CLM-44"
+quote = '''Nothing else of the run reaches the model: no variables, no tool results.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-22"]
+
+[[claims]]
+id = "CLM-45"
+quote = '''`[limits] result_kb` (64 KB by default, 1 to 16,384) bounds one result the client gets from a direct or passthrough call; `run_results_mb` (64 MiB by default, 1 to 1,024) bounds what all of a script's results add up to (rulings on #231).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#result-size-dat-002"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-22"]
+
+[[claims]]
+id = "CLM-46"
+quote = '''Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#what-is-recorded"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-08"]
+
+[[claims]]
+id = "CLM-47"
+quote = '''Without `--json`: the run, its script (redacted), each call in order with its arguments (redacted), the gate's decision and its result, then the output and the status.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/cli.md#callgate-runs-show-id---store-url---config-file---json"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-08"]
+
+[[claims]]
+id = "CLM-48"
+quote = '''If the store returns an error, the run is marked `journal_error`, its pending calls fail with that code, and no further call in the run is dispatched: no audit, no action.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#storage"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-08"]
+note = "A CONF-25 sub-check cannot make the store fail, so it is mapped to CONF-08."
+
+[[claims]]
+id = "CLM-49"
+quote = '''**`callgate.call`**, one per call, a child of its run's span: also for a call refused before the gate, and for a script's call that broke the sandbox protocol, with code `protocol_violation`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#telemetry-jrn-006"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-09"]
+note = "By design: '**Never exported:** an argument value, a result, a script or its output, or a secret.' (same section). CONF-09's baseline, which looks for results, will not hold."
+
+[[claims]]
+id = "CLM-50"
+quote = '''At `info`: the start (config, servers, surface), each server's start and stop, and one line per call with `run_id`, `tool`, `verdict`, `rule_ids`, `duration_ms` and `outcome`.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/cli.md#callgate-serve---stdio----http-addr---config-file---log-level-level---json"
+retrieved = "2026-11-25"
+scope = "all_tool_calls"
+checks = ["CONF-09"]
+note = "'No level logs argument values, results or tool descriptions' (same section)."
+
+[[claims]]
+id = "CLM-51"
+quote = '''Parallel calls: tool functions are awaitable; `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), and the host checks and dispatches them concurrently. Each call still gets its own gate decision.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-24", "CONF-29"]
+note = "Not in effect until EXE-006 (#229): the same section says gather fails with NotImplementedError."
+
+[[claims]]
+id = "CLM-52"
+quote = '''`resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "excludes_code_calls"
+checks = ["CONF-17"]
+note = "The docs say outright that resubmitting repeats calls, hence disclaimed. The first sentence is not in effect (APP-006). The tester to confirm this use of excludes_code_calls."
+
+[[claims]]
+id = "CLM-53"
+quote = '''`details` holds `run_id`, `line`, `calls` and `truncated`, and a second text block gives what the script printed before it failed.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-16"]
+
+[[claims]]
+id = "CLM-54"
+quote = '''When a script fails, the model's error lists the calls that completed (`ok` and `tool_error`), each with its `seq`, tool, status and result size, then every other call with its status and code, then the failing call or line (decisions on #220).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#partial-failure-report-jrn-003"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-16"]
+note = "JRN-003 (#292) is not on main at the commit cited; the report never carries arguments or results."
+
+[[claims]]
+id = "CLM-55"
+quote = '''This makes replay-based resume safe: a resumed run repeats no call it already made.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#idempotency-jrn-004"
+retrieved = "2026-11-25"
+scope = "code_calls"
+checks = ["CONF-31"]
+note = "Resume (APP-006) is not in effect; the JRN-004 keys are."
