@@ -774,3 +774,132 @@ async fn crd_002_macos_serve_environment_holds_no_secret() {
     assert!(found.is_empty(), "serve's procargs hold {found:?}");
     session.stop().await;
 }
+
+// --- callgate's own environment on Linux (#312) -------------------------------------------
+
+/// `pid`'s environment as `/proc/<pid>/environ` shows it to any process of
+/// the same user: as it was at exec. `None` when it cannot be read (a
+/// worker that made itself undumpable).
+#[cfg(target_os = "linux")]
+fn proc_environ(pid: u32) -> Option<Vec<(String, String)>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(
+        bytes
+            .split(|b| *b == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let entry = String::from_utf8_lossy(entry);
+                match entry.split_once('=') {
+                    Some((name, value)) => (name.to_owned(), value.to_owned()),
+                    None => (entry.into_owned(), String::new()),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Every process descended from `pid`, by each process's parent in
+/// `/proc/<n>/stat`.
+#[cfg(target_os = "linux")]
+fn descendants(pid: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| {
+            let child: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).ok()?;
+            // `pid (comm) state ppid ...`: the name may hold spaces and
+            // parentheses, so the fields after it are read from the last `)`.
+            let after = &stat[stat.rfind(')')? + 1..];
+            let parent = after.split_whitespace().nth(1)?.parse().ok()?;
+            Some((child, parent))
+        })
+        .collect();
+    let mut found = vec![pid];
+    let mut index = 0;
+    while index < found.len() {
+        let parent = found[index];
+        found.extend(
+            parents
+                .iter()
+                .filter(|(_, p)| *p == parent)
+                .map(|(child, _)| *child),
+        );
+        index += 1;
+    }
+    found.remove(0);
+    found
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_linux_serve_and_its_children_hold_no_secret_in_proc_environ() {
+    // #312: any process of the same user, a downstream server among them,
+    // reads another's exec-time environment from `/proc/<pid>/environ`,
+    // whatever the process changed since. serve re-execs once without its
+    // `env`-backend secrets, as on macOS, and every secret still reaches
+    // only the server that names it.
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami", "echo.ping", "echo.slow"],
+        &[("echo-token", TOKEN)],
+    );
+    let session = setup.serve(&[]).await;
+    // The server is up and a worker has run while serve is read.
+    let seen = session.ok("print(echo.whoami())\n").await;
+    assert!(seen.contains("[REDACTED:echo-token]"), "{seen}");
+    assert_eq!(
+        server_env(&echo).get("ECHO_SECRET"),
+        Some(&env_digest(TOKEN)),
+        "the secret no longer reaches its server"
+    );
+    let secrets: Vec<(&str, &str)> = setup
+        .secrets
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+
+    let environ = proc_environ(session.pid).expect("serve's /proc/<pid>/environ");
+    let named: Vec<&String> = environ
+        .iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("CALLGATE_SECRET_"))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "serve's exec-time environment still names {named:?}"
+    );
+    let text: String = environ
+        .iter()
+        .map(|(name, value)| format!("{name}={value}\n"))
+        .collect();
+    let found = leaks(&text, &secrets);
+    assert!(found.is_empty(), "serve's /proc/<pid>/environ holds {found:?}");
+
+    // Every process serve started: no `CALLGATE_SECRET_*`, and a secret
+    // only where its server names it (`ECHO_SECRET` in echo's).
+    let children = descendants(session.pid);
+    assert!(!children.is_empty(), "serve has no child to check");
+    let mut read = 0;
+    for child in children {
+        let Some(environ) = proc_environ(child) else {
+            continue;
+        };
+        read += 1;
+        for (name, value) in &environ {
+            assert!(
+                !name.starts_with("CALLGATE_SECRET_"),
+                "process {child} has {name} in its environment"
+            );
+            let found = leaks(&format!("{name}={value}"), &secrets);
+            let own = name == "ECHO_SECRET" && found.iter().all(|f| f.starts_with("echo-token"));
+            assert!(
+                found.is_empty() || own,
+                "process {child} holds {found:?} in `{name}`"
+            );
+        }
+    }
+    assert!(read > 0, "no child's environment could be read");
+    session.stop().await;
+}
