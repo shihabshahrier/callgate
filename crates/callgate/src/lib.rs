@@ -59,6 +59,7 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod sizes;
 mod telemetry;
 mod tool_labels;
 

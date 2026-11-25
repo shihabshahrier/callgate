@@ -37,6 +37,7 @@ use crate::listing::{Listings, Lookup};
 use crate::observed::{MAX_SAMPLE_BYTES, Observations};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
+use crate::sizes::{Shaped, SizeLimits};
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
@@ -80,6 +81,8 @@ pub(crate) struct Calls {
     /// Where results of tools without an `outputSchema` are learned from
     /// (TYP-004); none, and no type is observed.
     observations: Option<Arc<Observations>>,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    sizes: SizeLimits,
     /// Each running run's taint (GAT-004; ruling 3 on #208): the source
     /// labels of the results it has received, kept in memory until the run
     /// ends. The gate decides each call with its run's taint, and never
@@ -123,6 +126,7 @@ impl Calls {
             approver: None,
             recording: false,
             observations: None,
+            sizes: SizeLimits::default(),
             taints: Mutex::default(),
         }
     }
@@ -148,6 +152,17 @@ impl Calls {
         observed.schema =
             callgate_journal::SecretValues::redact(self.secrets.as_ref(), &observed.schema);
         Some(observed)
+    }
+
+    /// The calls, their results bounded by `sizes` (DAT-002).
+    pub(crate) fn sizes(mut self, sizes: SizeLimits) -> Self {
+        self.sizes = sizes;
+        self
+    }
+
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) fn size_limits(&self) -> SizeLimits {
+        self.sizes
     }
 
     /// The calls, their runs and calls exported as spans by `telemetry`
@@ -488,7 +503,8 @@ impl Calls {
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
     /// model named it, for messages; the server's progress for it goes to
     /// `progress`, if any; `answer` turns the tool's result into what the
-    /// model gets.
+    /// model gets, given the run's id, and says how it cut it (DAT-002),
+    /// before the result is journaled.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run(
         &self,
@@ -499,7 +515,7 @@ impl Calls {
         arguments: Value,
         from: &CallContext,
         progress: Option<&dyn ProgressSink>,
-        answer: impl FnOnce(CallToolResult) -> CallToolResult,
+        answer: impl FnOnce(&str, CallToolResult) -> Shaped + Send,
     ) -> CallToolResult {
         let run_id = self
             .start(mode, from, self.dispatcher.timeout(server))
@@ -515,8 +531,9 @@ impl Calls {
             pause: None,
             client: Some(from),
         };
-        let (shown, end) = match self.call(call, arguments).await {
-            CallEnd::Answered(result) => (answer(result), RunEnd::Done),
+        let shape = |result| answer(&run_id, result);
+        let (shown, end) = match self.call_shaped(call, arguments, shape).await {
+            CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
@@ -577,6 +594,19 @@ impl Calls {
     /// schema refuses, or a schema that does not compile, end it before the
     /// gate: a rejected call with reason `schema` (#113).
     pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
+        self.call_shaped(call, arguments, Shaped::whole).await
+    }
+
+    /// [`call`](Self::call), with `shape` turning the tool's result into
+    /// what the caller gets before the result is journaled, so the record
+    /// says how it was cut (DAT-002). The record's size and hash are of the
+    /// server's own result.
+    pub(crate) async fn call_shaped(
+        &self,
+        call: Dispatch<'_>,
+        arguments: Value,
+        shape: impl FnOnce(CallToolResult) -> Shaped + Send,
+    ) -> CallEnd {
         let Dispatch {
             run_id,
             seq,
@@ -795,7 +825,7 @@ impl Calls {
                 run_id: None,
             }),
         );
-        let (status, recorded, code, end) = match outcome {
+        let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
                     (CallStatus::ToolError, Some(ErrorCode::ToolError))
@@ -803,7 +833,14 @@ impl Calls {
                     (CallStatus::Ok, None)
                 };
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                (status, recorded, code, CallEnd::Answered(result))
+                let shaped = shape(result);
+                (
+                    status,
+                    recorded,
+                    code,
+                    CallEnd::Answered(shaped.result),
+                    shaped.truncated,
+                )
             }
             Err(error) => {
                 tracing::warn!(tool = %namespaced, error = %error, "a call failed");
@@ -813,6 +850,7 @@ impl Calls {
                     error.structured(),
                     Some(error.code()),
                     CallEnd::Failed(error),
+                    None,
                 )
             }
         };
@@ -836,6 +874,9 @@ impl Calls {
         }
         if let Some(canonical) = canonical {
             record = record.canonical(canonical);
+        }
+        if let Some(truncated) = truncated {
+            record = record.truncated(truncated);
         }
         self.journal.result(record).await;
         // TYP-004: a successful result of a tool without an `outputSchema`
