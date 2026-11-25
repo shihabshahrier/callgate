@@ -139,7 +139,30 @@ fn url_path(text: &str) -> String {
         rest = authority.find('/').map_or("/", |at| &authority[at..]);
     }
     let end = rest.find(['?', '#']).unwrap_or(rest.len());
-    lossy(&rest[..end])
+    let path = &rest[..end];
+    let joined = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("{CWD}/{path}")
+    };
+    lossy(&url_dots(&joined))
+}
+
+/// WHATWG's path resolution, before decoding: empty segments kept, `.` and
+/// `..` also spelled with `%2e`, and `..` taking off the segment before
+/// it, an empty one too.
+fn url_dots(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(segment),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }
 
 /// Every string inside `value`, keys included.

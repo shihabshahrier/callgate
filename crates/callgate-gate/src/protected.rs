@@ -35,7 +35,8 @@
 //!    (followed by `/`, a quote, `#`, `?`, a space or its end), or that,
 //!    with a leading `scheme:` and `//host` removed and `~` read both as the
 //!    home and literally, resolves lexically to a protected directory or
-//!    under one, is refused. A new file with a
+//!    under one (as the kernel resolves `..`, and as a URL reader does
+//!    before it decodes), is refused. A new file with a
 //!    name that is not protected, written into a protected directory by a
 //!    spelling this does not resolve, is a documented residual (callgate
 //!    never reads it), as are relocations at run time (#313).
@@ -285,10 +286,11 @@ impl ProtectedPaths {
             .chain(tokens)
             .any(|form| {
                 self.starts(form).into_iter().any(|start| {
-                    let path = lexical(&start);
-                    self.dirs
+                    // As the kernel resolves it, and as a URL reader does
+                    // before it decodes.
+                    [lexical(&start), lexical(&url_lexical(&start))]
                         .iter()
-                        .any(|dir| path == *dir || under(&path, dir))
+                        .any(|path| self.dirs.iter().any(|dir| path == dir || under(path, dir)))
                 })
             })
     }
@@ -463,6 +465,25 @@ fn lexical(path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// `path` as a WHATWG URL reader resolves it before it decodes (rule 5):
+/// split on `/` only, empty segments kept, `.` and `..` also spelled with
+/// `%2e` in any case, and `..` taking off the segment before it, an empty
+/// one too (`/p//%2e%2e/state` is `/p/state`); then percent-decoded, so a
+/// `%2f` inside a segment becomes a `/` only after `..` is resolved.
+fn url_lexical(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(segment),
+        }
+    }
+    percent_decoded(&format!("/{}", parts.join("/")))
 }
 
 /// `text` with each `%XX` hex escape decoded once; an escape that is not
@@ -735,6 +756,12 @@ mod tests {
             "{\"inner\": \"[\\\"/p/state/x\\\"]\"}",
             "~/state/x",
             "/P/STATE/anything",
+            // A URL reader keeps an empty segment for `..` to take off, and
+            // reads `%2e` as a dot and `%2f` as no separator until after
+            // `..` is resolved (the corpus of round 3 on #309).
+            "file://localhost/p//%2e%2e/state",
+            "file://localhost/p//\n%2e%2e/state\t/x",
+            "/p/%2e%2e%2f/.%2e/state/x",
         ]
         .map(str::to_owned)
         .to_vec();
