@@ -40,9 +40,10 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
-pub(crate) use ask::{Approver, Ask, PauseClock};
+pub(crate) use ask::{Approver, Ask, PauseClock, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
+pub(crate) use mcp::{Replay, Resume};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -346,8 +347,33 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
-    /// it pending.
+    /// it pending: [`prepare`](Self::prepare), then [`insert`](Self::insert),
+    /// as an ask does with nothing to store between them.
+    #[cfg(test)]
     pub(crate) async fn request(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let pending = self.prepare(run_id, kind, items, now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// now on it can be answered.
+    pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
+        self.store.insert_approval(&pending.row).await?;
+        Ok(())
+    }
+
+    /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
+    /// pending, without storing it: a suspendable run is stored first, under
+    /// the request's id (APP-006, ruling 4 on #218), and only then the
+    /// request ([`insert`](Self::insert)).
+    pub(crate) fn prepare(
         &self,
         run_id: &str,
         kind: Kind,
@@ -421,7 +447,6 @@ impl Approvals {
             );
             row.items.push(stored);
         }
-        self.store.insert_approval(&row).await?;
         Ok(Pending {
             approval_id,
             text,
@@ -634,6 +659,26 @@ impl Approvals {
 /// at `now_ms`: "it expired" for an expired request, and for a pending one
 /// past its expiry that no process has marked yet (finding 8 of the
 /// architect's review of #273); otherwise how, and through which channel.
+/// The `why` an item's `detail` holds: each label of the asking run's
+/// taint with the call that first added it, in the order the run read them
+/// (ruling 5 on #215).
+pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
+    detail["why"]
+        .as_array()
+        .map(|why| {
+            why.iter()
+                .filter_map(|taint| {
+                    Some(Taint {
+                        label: taint["label"].as_str()?.to_owned(),
+                        tool: taint["tool"].as_str()?.to_owned(),
+                        run_id: taint["run_id"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
@@ -726,20 +771,7 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
                 args: bound.args,
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
-                why: item.detail["why"]
-                    .as_array()
-                    .map(|why| {
-                        why.iter()
-                            .filter_map(|taint| {
-                                Some(Taint {
-                                    label: taint["label"].as_str()?.to_owned(),
-                                    tool: taint["tool"].as_str()?.to_owned(),
-                                    run_id: taint["run_id"].as_str().map(str::to_owned),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
             })
             .collect(),
