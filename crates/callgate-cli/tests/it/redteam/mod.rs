@@ -16,6 +16,8 @@ mod budgets;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod common;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod conversation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod injection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod leaks;
