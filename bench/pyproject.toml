@@ -9,8 +9,8 @@ dependencies = [
     "mcp==2.3.0",
     # The providers' HTTP client; it comes with mcp, and the harness uses it
     # directly, so it is pinned here too.
-    "httpx2==2.16.0",
-    "yfinance==0.2.61",
+    "httpx2==2.16.2",
+    "yfinance==1.8.0",
     # MCPMark's postgres graders (vendored verify.py) connect with psycopg2,
     # and the harness creates, restores and drops each attempt's database
     # with it (#259).
