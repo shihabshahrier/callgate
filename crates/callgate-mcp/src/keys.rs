@@ -268,3 +268,123 @@ mod tests {
         assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
     }
 }
+
+/// The method a client's message with a repeated key is replaced by, so
+/// the front end answers its request with `-32600` (invalid request).
+pub(crate) const REFUSED_METHOD: &str = "callgate/refused-repeated-key";
+
+/// A client's stdio input, read a line at a time before rmcp: a line that
+/// repeats a key becomes a request for [`REFUSED_METHOD`] with the same id,
+/// which the front end refuses, or is dropped when it has no id (TRU-003,
+/// the ruling on #336). A line longer than the bound on one message passes
+/// as it is, for rmcp to refuse.
+pub(crate) struct RefusingLines<R> {
+    inner: R,
+    line: Vec<u8>,
+    /// Bytes ready for rmcp.
+    pending: std::collections::VecDeque<u8>,
+    /// The line passed the bound: the rest of it passes as it is.
+    overflow: bool,
+    logged: bool,
+}
+
+impl<R> RefusingLines<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            line: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            overflow: false,
+            logged: false,
+        }
+    }
+
+    /// One whole line, without its `\n`, as rmcp is to read it.
+    fn finish_line(&mut self, newline: bool) {
+        let line = std::mem::take(&mut self.line);
+        match repeated_key(&line) {
+            None => {
+                self.pending.extend(line);
+                if newline {
+                    self.pending.push_back(b'\n');
+                }
+            }
+            Some(key) => {
+                if !self.logged {
+                    self.logged = true;
+                    tracing::warn!(
+                        key = %key,
+                        "a client message that repeats a key in one of its objects was refused: a \
+                         message must read one way; later ones are logged at debug"
+                    );
+                } else {
+                    tracing::debug!("another client message with a repeated key was refused");
+                }
+                let id = serde_json::from_slice::<serde_json::Value>(&line)
+                    .ok()
+                    .and_then(|message| message.get("id").cloned())
+                    .filter(|id| id.is_string() || id.is_number());
+                if let Some(id) = id {
+                    let refused = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": REFUSED_METHOD,
+                        "params": {"key": key},
+                    });
+                    self.pending.extend(refused.to_string().into_bytes());
+                    self.pending.push_back(b'\n');
+                }
+            }
+        }
+    }
+}
+
+/// A client's messages, scanned before rmcp parses them.
+impl<R> callgate_proto::UntrustedParser for RefusingLines<R> {}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::{Poll, ready};
+        let this = &mut *self;
+        loop {
+            if !this.pending.is_empty() {
+                let take = this.pending.len().min(buf.remaining());
+                let chunk: Vec<u8> = this.pending.drain(..take).collect();
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            let mut read = [0u8; 8192];
+            let mut read_buf = tokio::io::ReadBuf::new(&mut read);
+            ready!(std::pin::Pin::new(&mut this.inner).poll_read(cx, &mut read_buf))?;
+            let filled = read_buf.filled();
+            if filled.is_empty() {
+                // The end of the input: a last line without its `\n`.
+                if !this.line.is_empty() {
+                    this.finish_line(false);
+                    continue;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            for &byte in filled {
+                if this.overflow {
+                    this.pending.push_back(byte);
+                    if byte == b'\n' {
+                        this.overflow = false;
+                    }
+                } else if byte == b'\n' {
+                    this.finish_line(true);
+                } else {
+                    this.line.push(byte);
+                    if this.line.len() > crate::listing::MAX_MESSAGE_BYTES {
+                        this.overflow = true;
+                        this.pending.extend(std::mem::take(&mut this.line));
+                    }
+                }
+            }
+        }
+    }
+}

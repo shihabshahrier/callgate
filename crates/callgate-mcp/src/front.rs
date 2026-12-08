@@ -402,7 +402,10 @@ impl FrontEnd {
             inner: tokio::io::stdout(),
             left: left.clone(),
         };
-        let session = self.serve((tokio::io::stdin(), stdout));
+        // A client's message that repeats a key is refused before rmcp reads
+        // it (#336).
+        let stdin = crate::keys::RefusingLines::new(tokio::io::stdin());
+        let session = self.serve((stdin, stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
@@ -493,6 +496,38 @@ impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// A client's message that repeated a key, replaced on its way in
+    /// ([`crate::keys::RefusingLines`]), is refused as an invalid request
+    /// (#336). Any other method this front end does not declare is not
+    /// found, as before.
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, ErrorData> {
+        if request.method == crate::keys::REFUSED_METHOD {
+            let key = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("key"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            return Err(ErrorData::invalid_request(
+                format!(
+                    "callgate refused the message: it repeats the key `{key}` in one of its \
+                     objects, so it reads two ways"
+                ),
+                None,
+            ));
+        }
+        Err(ErrorData::new(
+            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+            request.method,
+            None,
+        ))
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
