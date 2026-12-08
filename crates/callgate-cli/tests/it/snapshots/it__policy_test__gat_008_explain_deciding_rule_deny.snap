@@ -1,0 +1,16 @@
+---
+source: crates/callgate-cli/tests/it/policy_test.rs
+expression: text.stdout
+---
+call:               mail.send (direct)
+verdict:            deny (denied_by_rule)
+rule:               z-no-mail-after-finance
+reason:             No mail after finance.
+matching rules:     a-mail, m-busy, z-no-mail-after-finance
+labels:
+  egress  sink    from fixture
+run calls:          5
+run taint:          finance
+conversation taint: - (not read until GAT-005)
+policy:             ./callgate.toml
+policy hash:        dba046b62902ea2f5cd1eca7590e90c834d03d3688013350137810b8ce9f52dd

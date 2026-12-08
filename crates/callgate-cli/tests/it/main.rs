@@ -23,6 +23,7 @@ mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod durable_resume;
+mod failure_report;
 mod headers;
 mod idempotency;
 mod init;
@@ -39,6 +40,7 @@ mod numeric_secrets;
 mod output;
 mod passthrough;
 mod pinning;
+mod policy_test;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]

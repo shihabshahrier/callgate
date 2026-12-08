@@ -1591,7 +1591,7 @@ fn decode(bytes: &[u8]) -> Result<&str, Diagnostic> {
 }
 
 /// The position of byte `offset`; `bytes[..offset]` must be valid UTF-8.
-fn position(bytes: &[u8], offset: usize) -> Position {
+pub(crate) fn position(bytes: &[u8], offset: usize) -> Position {
     let before = std::str::from_utf8(&bytes[..offset]).unwrap_or_default();
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     Position {
