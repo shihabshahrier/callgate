@@ -60,6 +60,9 @@ nix = { workspace = true, features = ["fs"] }
 assert_cmd.workspace = true
 # The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
 callgate-gate.workspace = true
+# GAT-008: `policy test` and `explain` decide as `Gate::check` over the same
+# policy, built in the test.
+callgate-policy.workspace = true
 # The encodings a CRD-002 leak check looks for.
 base64.workspace = true
 # Path only, no version: cargo strips such dev-dependencies when publishing,
