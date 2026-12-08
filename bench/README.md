@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../docs/assets/logo/callgate-mark-dark.svg">
+    <img src="../docs/assets/logo/callgate-mark.svg" alt="callgate" width="72">
+  </picture>
+</p>
+
 # callgate-bench
 
 The benchmark harness for callgate (requirement BEN-001; design in [docs/benchmark/plan.md](../docs/benchmark/plan.md#harness-design)). It reads a round config, prints the run matrix and an estimated cost, runs the dogfood routing suite for real through callgate (EXP-008, #142), and reports the results.
