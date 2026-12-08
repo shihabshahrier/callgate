@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../docs/assets/logo/callgate-mark-dark.svg">
+    <img src="../docs/assets/logo/callgate-mark.svg" alt="callgate" width="72">
+  </picture>
+</p>
+
 # callgate-conformance
 
 The harness conformance suite (requirement BEN-005; specification in
