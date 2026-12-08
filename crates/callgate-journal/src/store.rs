@@ -179,14 +179,15 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries, approval requests, recorded results and suspended runs, in
-/// memory, for tests.
+/// Entries, approval requests, recorded results, observed types and
+/// suspended runs, in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     counters: Mutex<HashMap<String, CounterRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
+    observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
 }
 
@@ -219,6 +220,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn observed_rows(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::observed::MemoryObserved> {
+        self.observed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn suspended_rows(
@@ -321,6 +328,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::approvals::SCHEMA)
         .chain(crate::results::SCHEMA)
         .chain(crate::suspended::SCHEMA)
+        .chain(crate::observed::SCHEMA)
         .copied()
 }
 
@@ -1172,6 +1180,8 @@ mod tests {
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
             "DROP TABLE results",
+            "DROP TABLE observed_types",
+            "DROP TABLE observed_salt",
         ] {
             sqlx::query(statement)
                 .execute(&store.pool)
