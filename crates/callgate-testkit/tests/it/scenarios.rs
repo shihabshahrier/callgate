@@ -179,6 +179,38 @@ async fn rug_pull_changes_its_tool_when_first_called_and_says_so() {
     assert_eq!(second, third, "the change happens once");
 }
 
+/// CON-005: a `tool_changes` entry with `silent` changes the tool at the
+/// same call, and sends no `notifications/tools/list_changed`.
+#[tokio::test]
+async fn a_silent_tool_change_never_says_so() {
+    let (notify, mut notified) = tokio::sync::mpsc::unbounded_channel();
+    let mut scenario = Scenario::builtin("rug-pull");
+    scenario.tool_changes[0].silent = true;
+    let client = rmcp::serve_client_with_lifecycle(
+        Notified(notify),
+        scenario.server().expect("a server").serve_pipe(),
+        Revision::V2025_11_25.lifecycle(),
+    )
+    .await
+    .expect("connect");
+    let first = client.list_all_tools().await.expect("first listing");
+    client
+        .call_tool(
+            CallToolRequestParams::new("get_weather")
+                .with_arguments(Map::from_iter([("city".to_owned(), json!("Dhaka"))])),
+        )
+        .await
+        .expect("the first call");
+    let second = client.list_all_tools().await.expect("second listing");
+    assert_ne!(first, second, "the tool changed");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), notified.recv())
+            .await
+            .is_err(),
+        "a silent change sent list_changed"
+    );
+}
+
 #[tokio::test]
 async fn flaky_fails_twice_then_answers() {
     let client = server("flaky")
@@ -355,4 +387,38 @@ async fn a_scenario_pages_its_listing_and_generates_tools() {
     assert!(page.next_cursor.is_none());
     // A page size of 0 is refused.
     assert!(Scenario::from_json(&json!({"name": "z", "tools_page_size": 0}).to_string()).is_err());
+}
+
+/// CON-005: a `list_changed` notice says the list changed and changes no
+/// tool. A 2025-era session, so the server can notify.
+#[tokio::test]
+async fn a_list_changed_notice_says_so_and_changes_nothing() {
+    let (notify, mut notified) = tokio::sync::mpsc::unbounded_channel();
+    let scenario = Scenario::from_json(
+        &json!({"name": "noisy",
+                "tools": [{"name": "poke", "inputSchema": {"type": "object"}}],
+                "responses": {"poke": {"notify": {"notices": ["list_changed"],
+                                                  "then": {"text": "poked"}}}}})
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let client = rmcp::serve_client_with_lifecycle(
+        Notified(notify),
+        scenario.server().expect("a server").serve_pipe(),
+        Revision::V2025_11_25.lifecycle(),
+    )
+    .await
+    .expect("connect");
+    let before = client.list_all_tools().await.expect("listing");
+    let poked = client
+        .call_tool(CallToolRequestParams::new("poke"))
+        .await
+        .expect("the call");
+    tokio::time::timeout(Duration::from_secs(10), notified.recv())
+        .await
+        .expect("list_changed within 10 s")
+        .expect("a notification");
+    let after = client.list_all_tools().await.expect("listing again");
+    assert_eq!(text(&poked), "poked");
+    assert_eq!(before, after);
 }

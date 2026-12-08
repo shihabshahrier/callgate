@@ -57,7 +57,7 @@ use crate::calls::{
     quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::Lookup;
+use crate::listing::{Lookup, RunListing};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
@@ -228,7 +228,7 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
-        let (stubs, names) = calls.script_tools().await;
+        let (stubs, names, listing) = calls.script_tools().await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
@@ -255,6 +255,7 @@ impl Scripts {
             client: from,
             settled: Mutex::new(std::collections::BTreeSet::new()),
             settling: tokio::sync::Notify::new(),
+            listing,
             suspend: self.suspend(snapshot.as_ref(), &stored),
             replay: None,
             stop: Mutex::new(None),
@@ -640,9 +641,15 @@ impl Scripts {
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
         let scope = Scope::of(from);
+        // The listing the resumed run looks its tools up in (Q2 on #275): the
+        // one a run starting now would get, since the listing it started
+        // with went with the process that suspended it. Its stubs are the
+        // snapshot's own.
+        let (_, _, listing) = calls.script_tools().await;
         let host = Host {
             calls,
             run_id,
+            listing,
             summary: Mutex::new(Vec::new()),
             in_flight: Mutex::new(BTreeMap::new()),
             outputs: &self.outputs,
@@ -1300,6 +1307,9 @@ struct Host<'a> {
     /// (EXE-006, ruling 2 on #229).
     settled: Mutex<std::collections::BTreeSet<u64>>,
     settling: tokio::sync::Notify,
+    /// The listing the run started with, which its calls look tools up in
+    /// (Q2 on #275).
+    listing: RunListing,
     /// How the run is stored while it asks, when runs can be (APP-006).
     suspend: Option<Suspend<'a>>,
     /// The run being resumed, when it is: its calls are served from what it
@@ -1604,7 +1614,7 @@ impl ToolHost for Host<'_> {
         let mut begun = Vec::new();
         for (call, looked) in calls.iter().zip(&looked) {
             let prepared = match looked {
-                Ok((server, found)) => self.begin(call, server, found).await,
+                Ok((server, found, listed_at)) => self.begin(call, server, found, *listed_at).await,
                 Err(outcome) => Prepared::Ended(outcome.clone()),
             };
             match prepared {
@@ -1916,6 +1926,7 @@ impl Host<'_> {
         call: &'c BatchCall,
         server: &'c str,
         found: &'c Tool,
+        listed_at: u64,
     ) -> Prepared<'c> {
         let (seq, tool) = (call.seq, call.tool.as_str());
         let arguments = Value::Object(call.arguments.clone());
@@ -1929,6 +1940,7 @@ impl Host<'_> {
             name: tool,
             server,
             tool: found,
+            listed_at: Some(listed_at),
             caller: Caller::Code,
             // A script's calls are not the client's: no progress for them
             // (decision on #19).
@@ -1974,11 +1986,12 @@ impl Host<'_> {
         seq: u64,
         tool: &'t str,
         arguments: &Value,
-    ) -> Result<(&'t str, Tool), ToolOutcome> {
+    ) -> Result<(&'t str, Tool, u64), ToolOutcome> {
         let calls = self.calls;
+        // In the listing the run started with (Q2 on #275).
         let known = match tool.split_once('.') {
             Some((server, name)) if calls.servers().iter().any(|s| s == server) => calls
-                .lookup(server, name)
+                .lookup_in(&self.listing, server, name)
                 .await
                 .map(|found| (server, found)),
             _ => Ok(("", Lookup::NotListed)),
@@ -1986,7 +1999,9 @@ impl Host<'_> {
         let error = match known {
             // EXP-004: `Calls::call` refuses a direct-only tool before the
             // gate; the script sees `PermissionError`.
-            Ok((server, Lookup::Offered(found))) => return Ok((server, found)),
+            Ok((server, Lookup::Offered(found, listed_at))) => {
+                return Ok((server, found, listed_at));
+            }
             Ok((server, Lookup::Quarantined(changed))) => {
                 let name = tool.split_once('.').map_or(tool, |(_, name)| name);
                 quarantined_tool(server, name, &changed)

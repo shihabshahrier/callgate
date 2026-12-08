@@ -12,6 +12,7 @@ mod approval_taint;
 mod approval_wall_time;
 mod budgets;
 mod calling_modes;
+mod catalog_cache;
 mod check;
 mod closed_output;
 mod config_defaults;
