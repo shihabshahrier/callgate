@@ -171,9 +171,9 @@ add   = ["private"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_a_batched_ask_names_the_read_that_tainted_the_run() {
     // EXE-006 with GAT-004 (builder 2's point on #285): a gather of two
-    // refunds after an untrusted read is one batched request, and each of
-    // its items says why it asks, naming the read (ruling 5 on #215), as a
-    // single ask does.
+    // refunds after an untrusted read asks a request for each refund (K4 of
+    // the review of #285), and each says why it asks, naming the read
+    // (ruling 5 on #215), as a single ask does.
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
     let mut watch = setup.watch(&["--json"]);
@@ -184,23 +184,26 @@ async fn exe_006_a_batched_ask_names_the_read_that_tainted_the_run() {
          \x20   print(await asyncio.gather(svc.refund(order='o-1'), svc.refund(order='o-2')))\n\
          except PermissionError:\n    print('denied')\n",
     );
-    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .expect("a request in time")
-        .expect("read")
-        .expect("watch printed a line");
-    let request: Value = serde_json::from_str(&line).expect("a JSON request");
-    let items = request["items"].as_array().cloned().unwrap_or_default();
-    assert_eq!(items.len(), 2, "one request for the batch: {request}");
-    for item in &items {
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        let request: Value = serde_json::from_str(&line).expect("a JSON request");
+        let items = request["items"].as_array().cloned().unwrap_or_default();
+        assert_eq!(items.len(), 1, "a request for each refund: {request}");
         assert_eq!(
-            item["why"],
+            items[0]["why"],
             "this run read private content (svc.ping) and untrusted content (svc.ping)",
             "{request}"
         );
+        ids.push(request["id"].as_str().expect("id").to_owned());
     }
-    let id = request["id"].as_str().expect("id").to_owned();
-    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    for id in &ids {
+        assert_eq!(setup.callgate(&["approvals", "deny", id]).code, Some(0));
+    }
     let _ = script.await;
     let _ = watch.start_kill();
     let _ = watch.wait().await;

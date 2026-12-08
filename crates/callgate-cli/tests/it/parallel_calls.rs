@@ -947,14 +947,15 @@ async fn exe_006_results_go_back_in_seq_order() {
     assert_eq!(order, [1, 2, 3], "{printed}");
 }
 
-// --- criterion 10, ruling 6: asks in a batch ------------------------------------------------
+// --- criterion 10, ruling 6 as K4 of the review of #285 changes it: asks in a batch -----------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_006_a_batch_asks_once_for_its_asking_calls() {
-    // APP-005's `svc`: `refund` asks, `ping` is allowed. One request lists
-    // the batch's two refunds, each item bound on its own; the ping goes
-    // out at once while the refunds wait, and approving the request makes
-    // both refunds.
+async fn exe_006_a_batch_asks_each_of_its_asking_calls_on_its_own() {
+    // APP-005's `svc`: `refund` asks, `ping` is allowed. A run that can be
+    // stored asks each of the batch's two refunds in its own request (K4 of
+    // the review of #285), each bound to its own call; the ping goes out at
+    // once while the refunds wait, and approving both requests makes both
+    // refunds.
     use tokio::io::AsyncBufReadExt as _;
 
     use crate::approval_flows::{Setup as Approvals, script_in_background, text};
@@ -969,30 +970,41 @@ async fn exe_006_a_batch_asks_once_for_its_asking_calls() {
          r = await asyncio.gather(svc.refund(order='a'), svc.ping(), svc.refund(order='b'))\n\
          print(r)\n",
     );
-    let line = tokio::time::timeout(LIMIT, lines.next_line())
-        .await
-        .expect("a request in time")
-        .expect("read")
-        .expect("watch printed a line");
-    let request: Value = serde_json::from_str(&line).expect("a JSON request");
-    let items = request["items"].as_array().cloned().unwrap_or_default();
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        requests.push(serde_json::from_str::<Value>(&line).expect("a JSON request"));
+    }
+    let items: Vec<Value> = requests
+        .iter()
+        .flat_map(|request| request["items"].as_array().cloned().unwrap_or_default())
+        .collect();
     let mut orders: Vec<&str> = items
         .iter()
         .filter_map(|item| item["arguments"]["order"].as_str())
         .collect();
     orders.sort_unstable();
     let hashes: Vec<&Value> = items.iter().map(|item| &item["args_hash"]).collect();
-    // Checked before the answer, so a run that asks one call at a time
-    // fails here and does not wait out its second request.
-    assert_eq!(items.len(), 2, "one request for both refunds: {request}");
+    // Checked before the answers, so a run that shares one request fails
+    // here and does not wait out its wait.
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["items"].as_array().map(Vec::len) == Some(1)),
+        "a request for each refund: {requests:?}"
+    );
     assert!(
         items.iter().all(|item| item["tool"] == "svc.refund"),
-        "{request}"
+        "{requests:?}"
     );
-    assert_eq!(orders, ["a", "b"], "{request}");
+    assert_eq!(orders, ["a", "b"], "{requests:?}");
     assert_ne!(
         hashes[0], hashes[1],
-        "each item bound on its own: {request}"
+        "each request bound to its own call: {requests:?}"
     );
     assert_eq!(
         setup.received("ping"),
@@ -1001,15 +1013,22 @@ async fn exe_006_a_batch_asks_once_for_its_asking_calls() {
     );
     assert_eq!(setup.received("refund"), 0, "a refund went out unapproved");
 
-    let id = request["id"].as_str().expect("id").to_owned();
-    let approved = setup.callgate(&["approvals", "approve", &id]);
+    let approved: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let id = request["id"].as_str().expect("id");
+            setup.callgate(&["approvals", "approve", id])
+        })
+        .collect();
     let answer = script.await.expect("the script's task");
     let _ = watch.start_kill();
     let _ = watch.wait().await;
     let later = setup.pending();
     crate::approval_flows::stop(child, client).await;
 
-    assert_eq!(approved.code, Some(0), "approve: {}", approved.stderr);
+    for approved in &approved {
+        assert_eq!(approved.code, Some(0), "approve: {}", approved.stderr);
+    }
     assert!(!answer.failed(), "{}", text(&answer));
     assert_eq!(setup.received("refund"), 2);
     assert!(later.is_empty(), "{later:?}");
