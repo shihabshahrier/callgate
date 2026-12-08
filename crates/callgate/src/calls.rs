@@ -40,7 +40,7 @@ use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
-use crate::suspend::Suspend;
+use crate::suspend::{Kept, Suspend};
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
@@ -108,7 +108,7 @@ pub(crate) struct Calls {
 }
 
 /// The conversation a run belongs to (GAT-005).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RunConversation {
     /// Every conversation the run belongs to, as the store keys them: its
     /// own (the client's id, `mac:<hex>` when redaction changes it, or a
@@ -123,6 +123,16 @@ struct RunConversation {
     /// the conversation's taint never shrinks within a run, even when
     /// `conversation_ttl` passes while it runs (F1 of the review of #281).
     floor: Vec<String>,
+}
+
+/// The labels of `a` and of `b`, each once, in order.
+fn union(a: &[String], b: &[String]) -> Vec<String> {
+    a.iter()
+        .chain(b)
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// The conversation of a principal's stateless requests that name none
@@ -304,20 +314,54 @@ impl Calls {
     ///   binding) gets one minted for its run, which reads and writes the
     ///   store like any other (F4); without randomness, the principal's.
     async fn join_conversation(&self, run_id: &str, from: &CallContext) -> String {
-        self.join_conversations(run_id, from, None).await
+        self.join_conversations(run_id, from, None, &[]).await
     }
 
     /// [`join_conversation`](Self::join_conversation), also joining the
     /// conversation keyed `also` (a resumed run's own, as its stored run
     /// names it): the run decides with the union of their taint and its
-    /// answer taints each of them.
+    /// answer taints each of them. Its floor starts from `floor` as well,
+    /// the one its stored run kept (J2 of the delta re-review of #281).
     async fn join_conversations(
         &self,
         run_id: &str,
         from: &CallContext,
         also: Option<&str>,
+        floor: &[String],
     ) -> String {
-        let (mut keys, returned) = match from.conversation() {
+        let (mut keys, returned) = self.conversations_of(from);
+        if let Some(also) = also
+            && !keys.iter().any(|key| key == also)
+        {
+            keys.push(also.to_owned());
+        }
+        // The floor: a store that cannot be read now leaves it as `floor`,
+        // and every call reads again, failing closed while it cannot.
+        let read = match self.read_taint(&keys).await {
+            Ok(labels) => labels,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "a conversation's taint could not be read at the run's start");
+                Vec::new()
+            }
+        };
+        let floor = union(floor, &read);
+        let key = keys[0].clone();
+        lock(&self.run_conversations).insert(
+            run_id.to_owned(),
+            RunConversation {
+                keys,
+                returned,
+                floor,
+            },
+        );
+        key
+    }
+
+    /// The conversations a request from `from` belongs to, as the store
+    /// keys them, and the id minted for a stateless request that named
+    /// none, which its answer returns (F2 and F4 of the review of #281).
+    fn conversations_of(&self, from: &CallContext) -> (Vec<String>, Option<String>) {
+        match from.conversation() {
             Some(conversation) if conversation.source() == ConversationSource::Request => {
                 if !self
                     .principal_logged
@@ -344,31 +388,7 @@ impl Calls {
                     .map_or_else(|| principal_conversation(LOCAL_USER), |c| c.id().to_owned());
                 (vec![key], None)
             }
-        };
-        if let Some(also) = also
-            && !keys.iter().any(|key| key == also)
-        {
-            keys.push(also.to_owned());
         }
-        // The floor: a store that cannot be read now leaves it empty, and
-        // every call reads again, failing closed while it cannot.
-        let floor = match self.read_taint(&keys).await {
-            Ok(labels) => labels,
-            Err(error) => {
-                tracing::warn!(run_id = %run_id, error = %error, "a conversation's taint could not be read at the run's start");
-                Vec::new()
-            }
-        };
-        let key = keys[0].clone();
-        lock(&self.run_conversations).insert(
-            run_id.to_owned(),
-            RunConversation {
-                keys,
-                returned,
-                floor,
-            },
-        );
-        key
     }
 
     /// The key of the conversation run `run_id` joined, as its
@@ -410,25 +430,70 @@ impl Calls {
     }
 
     /// What the model receives when run `run_id` ends with `answer`
-    /// (GAT-005): the run's taint joins its conversation first, since its
-    /// answer is how the data reaches the model. When the store cannot take
-    /// it, the answer is withheld (`taint_unavailable`): nothing reaches
-    /// the model that its conversation does not record. A server's own
-    /// `_meta["io.callgate/conversation"]` never reaches the client, and a
-    /// run started by a stateless request returns its minted id there.
-    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> CallToolResult {
-        let conversation = lock(&self.run_conversations).remove(run_id);
-        let taint = self.run_taint(run_id);
+    /// (GAT-005), with the taint the answer carries: the run's taint and
+    /// its floor. That taint joins each of the run's conversations first,
+    /// since the answer is how the data reaches the model. The floor joins
+    /// too (J3 of the delta re-review of #281): the script was written by a
+    /// model that had seen it, so even a run that read nothing carries it
+    /// into a conversation that resumes it. For a run never resumed, the
+    /// floor came from those same conversations.
+    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> Kept {
+        let conversation = lock(&self.run_conversations)
+            .remove(run_id)
+            .unwrap_or_default();
+        let taint = union(&self.run_taint(run_id), &conversation.floor);
+        let answer = self
+            .deliver(
+                run_id,
+                &conversation.keys,
+                conversation.returned,
+                answer,
+                &taint,
+            )
+            .await;
+        Kept { answer, taint }
+    }
+
+    /// A suspended run's kept answer, as a later `resume_run` from `from`
+    /// receives it (J1 of the delta re-review of #281): the answer carries
+    /// the run's output, so the taint kept with it joins `from`'s
+    /// conversations first, as it joined the conversations of the resume
+    /// that ran it. A conversation that cannot take it gets
+    /// `taint_unavailable`, never the answer.
+    pub(crate) async fn deliver_kept(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+        kept: &Kept,
+    ) -> CallToolResult {
+        let (keys, returned) = self.conversations_of(from);
+        self.deliver(run_id, &keys, returned, &kept.answer, &kept.taint)
+            .await
+    }
+
+    /// `answer`, from run `run_id`, as conversations `keys` receive it once
+    /// `taint` joined each of them. When the store cannot take it, the
+    /// answer is withheld (`taint_unavailable`): nothing reaches the model
+    /// that its conversation does not record. A server's own
+    /// `_meta["io.callgate/conversation"]` never reaches the client, and an
+    /// answer to a stateless request returns the id minted for it there
+    /// (`returned`).
+    async fn deliver(
+        &self,
+        run_id: &str,
+        keys: &[String],
+        returned: Option<String>,
+        answer: &CallToolResult,
+        taint: &[String],
+    ) -> CallToolResult {
         let mut answer = answer.clone();
-        if let Some(conversation) = &conversation
-            && !taint.is_empty()
-        {
-            for key in &conversation.keys {
+        if !taint.is_empty() {
+            for key in keys {
                 if let Err(error) = self
                     .conversations
                     .add_conversation_taint(
                         key,
-                        &taint,
+                        taint,
                         self.conversation_now(),
                         self.conversation_ttl_ms,
                     )
@@ -451,7 +516,7 @@ impl Calls {
                 answer.meta = None;
             }
         }
-        if let Some(id) = conversation.and_then(|c| c.returned) {
+        if let Some(id) = returned {
             answer
                 .meta
                 .get_or_insert_with(Default::default)
@@ -1040,10 +1105,11 @@ impl Calls {
             .taint(self.run_taint(run_id));
         // GAT-005: the conversation's taint, read now, so a run decides
         // each call with what other runs of the conversation added since it
-        // began; one the store cannot return fails the call closed.
-        let state = match self.conversation_taint(run_id).await {
-            Ok(labels) => state.conversation_taint(labels),
-            Err(()) => state.conversation_taint_unavailable(),
+        // began; one the store cannot return fails the call closed. It is
+        // the run's floor, which a run stored at this call keeps (J2).
+        let (state, floor) = match self.conversation_taint(run_id).await {
+            Ok(labels) => (state.conversation_taint(labels.clone()), labels),
+            Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
@@ -1081,7 +1147,7 @@ impl Calls {
                                 why: self.run_why(run_id),
                                 pause,
                                 client,
-                                suspend,
+                                suspend: suspend.map(|suspend| suspend.with_floor(&floor)),
                                 resume,
                             })
                             .await
@@ -1291,7 +1357,7 @@ impl Calls {
         end: RunEnd,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        let answer = self.conclude(run_id, answer).await;
+        let answer = self.conclude(run_id, answer).await.answer;
         self.forget_taint(run_id);
         self.journal
             .run_finished(finished(run_id, end, &answer))
@@ -1313,13 +1379,17 @@ impl Calls {
         run_id: &str,
         from: &CallContext,
         started_in: Option<&str>,
+        floor: &[String],
     ) {
         // GAT-005 x APP-006 (the ruling on #281): the resumed run belongs to
         // the conversation it started in (`started_in`, its key as the
         // stored run names it) and to the one that resumes it, which may be
         // another (another session, a restart). It decides with the union
-        // of their taint, and its answer taints both.
-        self.join_conversations(run_id, from, started_in).await;
+        // of their taint, and its answer taints both. Its floor starts from
+        // the one its stored run kept (`floor`), so a wait longer than
+        // `conversation_ttl` clears none of it (J2 of the delta re-review).
+        self.join_conversations(run_id, from, started_in, floor)
+            .await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry
             .run_started(run_id, "code", Some(0), from.trace());
@@ -1327,16 +1397,18 @@ impl Calls {
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
     /// and when it stopped at call `seq`, that sequence and why (`cause`,
-    /// such as `replay_diverged`). What the model receives: its taint joins
-    /// its conversation first, as for any run that ends (GAT-005).
+    /// such as `replay_diverged`). What the model receives, with the taint
+    /// it carries: that taint joins its conversation first, as for any run
+    /// that ends (GAT-005).
     pub(crate) async fn stop_script(
         &self,
         run_id: &str,
         answer: &CallToolResult,
         code: &str,
         at: Option<(u64, Option<String>)>,
-    ) -> CallToolResult {
-        let answer = &self.conclude(run_id, answer).await;
+    ) -> Kept {
+        let kept = self.conclude(run_id, answer).await;
+        let answer = &kept.answer;
         self.forget_taint(run_id);
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
         if let Some((seq, cause)) = at {
@@ -1347,7 +1419,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        answer.clone()
+        kept
     }
 
     /// What the model receives when run `run_id` is stored to wait for a
@@ -1355,20 +1427,22 @@ impl Calls {
     /// so far has joined its conversation (GAT-005). What the run read has
     /// reached the model through what it printed, so a later call in the
     /// conversation is decided with it before the run resumes. A resume
-    /// rebuilds the run's own taint from its journal.
+    /// rebuilds the run's own taint from its journal, and starts from the
+    /// floor its stored run kept.
     pub(crate) async fn suspend_script(
         &self,
         run_id: &str,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        let answer = self.conclude(run_id, answer).await;
+        let answer = self.conclude(run_id, answer).await.answer;
         self.forget_taint(run_id);
         answer
     }
 
     /// Ends a script's run: its answer, what the script printed as the
     /// client was shown it (`None` when the worker failed), and the limit
-    /// that stopped it (EXE-003).
+    /// that stopped it (EXE-003). What the model receives, with the taint
+    /// it carries, which a suspended run keeps with its answer (J1).
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
@@ -1376,8 +1450,9 @@ impl Calls {
         answer: &CallToolResult,
         output: Option<&str>,
         limit: Option<&str>,
-    ) -> CallToolResult {
-        let answer = &self.conclude(run_id, answer).await;
+    ) -> Kept {
+        let kept = self.conclude(run_id, answer).await;
+        let answer = &kept.answer;
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
@@ -1388,7 +1463,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        answer.clone()
+        kept
     }
 }
 

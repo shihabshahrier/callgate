@@ -17,7 +17,10 @@
   starts it clean.
 - `[taint] conversation_ttl` (default `24h`) is in effect: a conversation's taint expires
   after that long with no MCP request, notification or gate check in it. A run is decided with
-  at least the taint its conversation had when it started.
+  at least the taint its conversation had when it started, and a run that waits for a person
+  keeps that floor through a suspension. A resumed run's answer adds its taint and its floor to
+  both the conversation it started in and the one that resumed it. A later `resume_run` that
+  gets the kept answer adds the same taint to its own conversation first.
 - Each decision records the conversation taint it read (`conversation_taint`, also in
   `runs show --json`), and each run its conversation (`conversation_id`).
 - A new error code, `taint_unavailable`: a call whose conversation's taint the store cannot

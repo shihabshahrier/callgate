@@ -69,6 +69,7 @@ impl Snapshot {
             max_calls: request.max_calls,
             cpu_ms: request.cpu_ms,
             conversation: conversation.map(str::to_owned),
+            floor: Vec::new(),
         }
     }
 
@@ -93,6 +94,19 @@ pub(crate) struct Stored {
     pub(crate) approval_id: String,
     /// The sequence of the call that asked.
     pub(crate) sequence: u64,
+}
+
+/// A resumed run's final answer, kept for every later `resume_run`
+/// (ruling 8 on #218), with the taint its conversations took when it ended
+/// (GAT-005): its run taint and its floor. A later resumer's conversation
+/// takes the same before it gets the answer, since the answer carries the
+/// run's output (J1 of the delta re-review of #281). Both are sealed
+/// together, so a restart keeps the taint with the answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Kept {
+    pub(crate) answer: CallToolResult,
+    pub(crate) taint: Vec<String>,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -203,10 +217,11 @@ impl Suspensions {
         Ok(stored)
     }
 
-    /// Keeps `answer`, the final answer of the run `row` holds, in its row:
-    /// what every later `resume_run` of the run gets (ruling 8).
-    pub(crate) async fn keep_answer(&self, run_id: &str, user: &str, answer: &CallToolResult) {
-        let kept = serde_json::to_vec(answer)
+    /// Keeps `kept`, the final answer of the run `row` holds and the taint
+    /// it carries, in its row: what every later `resume_run` of the run
+    /// gets (ruling 8).
+    pub(crate) async fn keep_answer(&self, run_id: &str, user: &str, kept: &Kept) {
+        let kept = serde_json::to_vec(kept)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
                 self.key
@@ -226,8 +241,9 @@ impl Suspensions {
         }
     }
 
-    /// The final answer `row` keeps, if its run ended and it opens.
-    pub(crate) fn answer_of(&self, row: &SuspendedRow) -> Option<CallToolResult> {
+    /// The final answer `row` keeps, with its taint, if its run ended and
+    /// it opens.
+    pub(crate) fn answer_of(&self, row: &SuspendedRow) -> Option<Kept> {
         let sealed = row.answer.as_deref()?;
         let bytes = self
             .key
@@ -292,15 +308,26 @@ pub(crate) struct Suspend<'a> {
     /// Whether the run has a row: set once it is stored (or, resumed, from
     /// the start), so only such a run keeps its answer.
     pub(crate) stored: &'a AtomicBool,
+    /// The run's floor at the call that asks (GAT-005), stored with the
+    /// run: [`Suspend::with_floor`] sets it for that call.
+    pub(crate) floor: &'a [String],
 }
 
-impl Suspend<'_> {
+impl<'a> Suspend<'a> {
+    /// This way to store the run, with `floor`, the run's floor at the call
+    /// that asks (J2 of the delta re-review of #281).
+    pub(crate) fn with_floor(self, floor: &'a [String]) -> Self {
+        Self { floor, ..self }
+    }
+
     /// Stores the run, waiting for `approval_id` at call `sequence`: done
     /// before the request goes out. A run that cannot be stored stops with
     /// `journal_error`.
     pub(crate) async fn store(&self, approval_id: &str, sequence: u64) -> Result<(), ModelError> {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.floor = self.floor.to_vec();
         self.suspensions
-            .put(self.snapshot, approval_id, sequence)
+            .put(&snapshot, approval_id, sequence)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -310,12 +337,12 @@ impl Suspend<'_> {
         Ok(())
     }
 
-    /// Keeps the run's final `answer` for every later `resume_run`, when the
-    /// run has a row.
-    pub(crate) async fn answered(&self, answer: &CallToolResult) {
+    /// Keeps the run's final answer and the taint it carries for every
+    /// later `resume_run`, when the run has a row.
+    pub(crate) async fn answered(&self, kept: &Kept) {
         if self.stored.load(Ordering::Relaxed) {
             self.suspensions
-                .keep_answer(&self.snapshot.run_id, &self.snapshot.user, answer)
+                .keep_answer(&self.snapshot.run_id, &self.snapshot.user, kept)
                 .await;
         }
     }
