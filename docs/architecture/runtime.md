@@ -80,14 +80,16 @@ What the Tier 0 worker binds (EXE-002):
   - every other call is a value, as before, so a script that never gathers is unchanged;
   - a call made first and gathered later (`t = svc.a(); await asyncio.gather(t)`) is a value, which `gather` refuses with Monty's `TypeError`: write the calls inside `gather(...)`.
   - A future awaited at once with nothing else to run (`allow_eager_await`) goes out as a single `call`. The others wait until every task waits on one, and then all of them go out as one `calls` message.
+  - A future takes its `seq` when the call is made, and the host takes each `seq` in turn. So before any single `call` goes out (a value call inside a gathered coroutine, or an eager await), the futures not sent yet go first, as one `calls` message under the same bound, and the single call then waits for room among the calls out (K1 of the review of #285).
   - A misread call can only raise inside the script. It never passes the gate, since every call, value or future, is decided alike.
 - **Batches.** The worker refuses a gather of more than 64 calls (`MAX_CALLS_IN_FLIGHT`), counting any still out, with a `script_error`, before it sends any of them. The host:
   - decides a batch only once it has the outcome of every earlier call, so a decision never depends on which results the worker had read;
   - decides every call of the batch before it dispatches any;
-  - sends the allowed calls at once, while the asking ones share one approval request, each item bound on its own;
+  - sends the allowed calls at once. The asking ones, in a run that can be stored (APP-006), each ask their own request: the run is stored once, waiting on them all, before any goes out, and is suspended at the batch until every one is answered (K4 of the review of #285; gate.md, "Suspension"). In a run that cannot be stored, they share one request, each item bound on its own, and wait live;
   - gives the worker the results in `seq` order.
   A batch that would pass `calls_per_run` ends the run with `tool_calls`, and none of it is sent. More than 64 calls in flight, a reused `seq` or a gap is a protocol violation (`bad_seq`).
 - **`return_exceptions`** is not supported: Monty's `gather` takes no keyword arguments yet (ruling 1 on #229; an upstream request is drafted on #126). A refused call in a `gather` raises at the `await`, and the other calls' results are lost, though those calls were made.
+- **After a caught gather error**, the gather's other calls are still out. A call the script makes next waits for them, as every call waits for the outcome of each earlier one, so it is decided against their taint (ruling 2 on #229); a sibling that never answers holds it until the run's wall time. A call cut off by the wall time while it waits was never journaled or sent, so it gets no result record (K3 of the review of #285). If the run ends with such results unread, the worker drops exactly those before its next `start` ("Worker pool", K2), so no other run reads them.
 
 Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
 
@@ -105,22 +107,30 @@ pub trait Executor: Send + Sync {
         -> impl Future<Output = Result<RunOutcome, ExecError>> + Send;
 }
 pub trait ToolHost: Send + Sync {
-    // Called concurrently for parallel calls (EXE-006); seq is assigned by the executor in request order.
-    // `tool` is the namespaced `server.tool`, after the executor maps stub identifiers back to server
-    // and tool names (interface.md, "Naming").
+    // One call. `seq` counts the run's calls from 1, in request order. `tool` is the namespaced
+    // `server.tool`, after the executor maps stub identifiers back to server and tool names
+    // (interface.md, "Naming").
     fn call(&self, seq: u64, tool: &str, arguments: Map<String, Value>, position: Position)
         -> impl Future<Output = ToolOutcome> + Send;
+    // Every call of one batch: an `asyncio.gather`'s (EXE-006), or a single call. The host decides
+    // all of them before it dispatches any, and sends each outcome on `done` as `(seq, outcome)`, in
+    // any order; the executor gives them to the worker in `seq` order. The executor polls the
+    // future beside the worker, and dropping it (the run ended) abandons the calls still out. The
+    // default makes each call with `call`, one after another.
+    fn calls(&self, calls: Vec<BatchCall>, done: UnboundedSender<(u64, ToolOutcome)>)
+        -> impl Future<Output = ()> + Send;
     fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
 }
+pub struct BatchCall { pub seq: u64, pub tool: String, pub arguments: Map<String, Value>, pub position: Position }
 #[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed, pub clock_ms, pub max_calls, pub cpu_ms }
-#[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError), Stop }
+#[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError), Stop(String), Halt }
 #[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, limit, stats }, Stopped { seq, stats } }
 pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<u64> } // peak memory only from `done`
 ```
 
 `ToolOutcome` (host side) is distinct from the wire's `callgate_proto::CallOutcome`. The executor maps a `ModelError` to the wire's `CallErrorKind`: codes `denied` and `approval_unavailable` → `denied`; a downstream tool error (`isError`) → `tool_error`; `timeout` → `timeout`; everything else → `tool_error` with the error's rendered message. The worker only ever sees wire kinds.
 
-`ToolOutcome::Stop` is the host's answer to a call that ends the run there: a run suspended for approval, or a resume that may not go on (APP-006). The worker gets nothing, since its interpreter waits mid-call, so it is killed and the pool starts another (metric `killed_stopped`), and the run ends `RunOutcome::Stopped` at that call. The host keeps why.
+`ToolOutcome::Halt` is the host's answer to a call that ends the run there: a run suspended for approval, or a resume that may not go on (APP-006). (`ToolOutcome::Stop` is a limit the host enforces itself, DAT-002's: "Limits".) The worker gets nothing, since its interpreter waits mid-call, so it is killed and the pool starts another (metric `killed_stopped`), and the run ends `RunOutcome::Stopped` at that call. The host keeps why.
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
@@ -132,6 +142,7 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 - Checkout target: p50 under 5 ms.
 - A worker is recycled after 50 runs (a config key for it is planned) and killed and replaced after any limit violation, crash or protocol error.
 - **Nothing outside a run (#135).** A worker sends nothing between its `done` or `failed` for one run and the host's `start` of the next. When a run ends, the host checks the channel before the worker may go back to the pool, and checks it again at checkout, right before `start`. Neither check waits. Anything found, whole message or part of a frame, is a protocol violation (`malformed`, or `oversized`), with `after_end` or `before_start`. The worker is killed and never serves another run. The run keeps its outcome: an `after_end` is journaled in the run that just ended, and a `before_start` in the run being started, which takes another worker. So no message a worker sent for one run is read as another's.
+  - The other way, a run that ends with calls still out (a gather that raised, its error caught) may have had their results sent before the host read its end. The worker drops exactly those, by `seq`, before the next `start`; any other message there is a protocol error, and the worker exits (K2 of the review of #285).
   - Messages carry no run id, so a worker that holds a message back and sends it only after the next `start` cannot be told from that run's own traffic. Such a worker has escaped its interpreter, and it can then act in the next run anyway: it reads that run's `start` and makes its calls, each gated as that run's. What bounds it is the sandbox, the gate, and recycling every 50 runs.
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
 - Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls, but not a call's wait for a person's approval (APP-005): the deadline moves on by the time the run has waited, and is read again when it passes. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails with the `wall_time` limit, with the output the worker had logged.
