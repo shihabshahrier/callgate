@@ -82,6 +82,15 @@ pub(crate) fn warm_up() {
     }
 }
 
+/// How a run ended: its `done` or `failed`, and the calls whose results it
+/// never read.
+pub(crate) struct Ended {
+    pub(crate) message: WorkerMessage,
+    /// The results the host may still send for this run: the worker drops
+    /// exactly these before the next `start` (K2 of the review of #285).
+    pub(crate) unread: BTreeSet<u64>,
+}
+
 /// Runs `code` and returns its `done` or `failed`.
 pub(crate) fn run(
     code: &str,
@@ -89,7 +98,7 @@ pub(crate) fn run(
     limits: Limits,
     seed: u64,
     clock_ms: u64,
-) -> Result<WorkerMessage, Fatal> {
+) -> Result<Ended, Fatal> {
     let started = Instant::now();
     let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     // The allocator's ceiling sits above the interpreter's own limit, so a
@@ -111,9 +120,23 @@ pub(crate) fn run(
         outstanding: BTreeMap::new(),
         buffered: Vec::new(),
     };
+    let message = execute(&mut script, limits, (seed, clock_ms), started)?;
+    Ok(Ended {
+        message,
+        unread: script.unread(),
+    })
+}
 
+/// [`run`]'s script, from its compilation to its end.
+fn execute(
+    script: &mut Script<'_>,
+    limits: Limits,
+    (seed, clock_ms): (u64, u64),
+    started: Instant,
+) -> Result<WorkerMessage, Fatal> {
+    let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     let runner = match MontyRun::new(
-        code.to_owned(),
+        script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
         CompileOptions::default(),
@@ -510,6 +533,13 @@ impl Script<'_> {
         };
         self.buffered.push((call_id, result_of(outcome)));
         Ok(())
+    }
+
+    /// The calls sent whose results the run never read: when it ends with
+    /// some out (a gather that raised, its error caught), the host may
+    /// already have sent them (K2 of the review of #285).
+    pub(crate) fn unread(&self) -> BTreeSet<u64> {
+        self.outstanding.keys().copied().collect()
     }
 }
 
