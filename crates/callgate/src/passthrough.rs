@@ -178,8 +178,8 @@ impl Passthrough {
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
-        let found = match calls.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+        let (found, listed_at) = match calls.lookup(server, tool).await {
+            Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
                 return calls.reject(MODE, name, arguments, &error, from).await;
@@ -214,7 +214,7 @@ impl Passthrough {
                 MODE,
                 name,
                 server,
-                &found,
+                (&found, Some(listed_at)),
                 arguments,
                 from,
                 from.progress(),

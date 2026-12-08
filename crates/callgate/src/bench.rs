@@ -80,7 +80,7 @@ impl Bench {
             .await
             .map_err(|error| error.to_string())?
         {
-            crate::listing::Lookup::Offered(found) => Ok(found),
+            crate::listing::Lookup::Offered(found, _) => Ok(found),
             _ => Err(format!("`{server}` offers no tool `{tool}`")),
         }
     }
@@ -103,6 +103,7 @@ impl Bench {
             name: &name,
             server,
             tool,
+            listed_at: None,
             caller: Caller::Direct,
             progress: None,
             pause: None,
@@ -264,6 +265,7 @@ mod tests {
             name: "svc.ping",
             server: "svc",
             tool: &ping,
+            listed_at: None,
             caller: Caller::Code,
             progress: None,
             pause: None,

@@ -432,6 +432,11 @@ impl Policy {
         Ok(self)
     }
 
+    /// Every budget, sorted by id.
+    pub fn budgets(&self) -> &[budgets::Budget] {
+        &self.budgets
+    }
+
     /// The budgets that count calls to `tool`, sorted by id.
     pub fn budgets_for(&self, tool: &str) -> Vec<&budgets::Budget> {
         self.budgets.iter().filter(|b| b.applies_to(tool)).collect()
