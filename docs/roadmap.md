@@ -6,7 +6,7 @@ Six phases take callgate from an empty repository to 1.0. Each phase ends at a g
 
 Standing rules (owner, 2026-11-01): every feature in a phase is implemented end to end, with no stubs; every gate includes an end-to-end test of the whole system as it stands; when a gate passes, the next phase starts immediately. Owner-only actions (publishing, releases, making the repository public, money) are queued for the owner without stopping other work.
 
-Launch after Phase 3, then build in public (owner, 2026-12-08, D8; replaces D7): the repository goes public at the end of Phase 3, as v0.1, once Phase 2's gate and Phase 3's gate have passed. Phases 4 and 5 are built in public after that. Phases 2 and 3 are not cut short: every feature in them is implemented end to end, and both gates pass first. The reason is a competitor review on 2026-12-08: per-call checks on script calls now ship elsewhere, callgate's lead is on the combined design, and the things that make that lead last (a public conformance record, outside users, a paper) can only be earned in public. D7 (2026-11-24) had moved the launch to after Phase 5's features.
+Launch after Phase 3, then build in public (owner, 2026-12-08, D8; replaces D7): the repository goes public at the end of Phase 3, as v0.1, once Phase 2's gate and the rest of Phase 3's gate have passed. Phases 4 and 5 are built in public after that. Phases 2 and 3 are not cut short: every feature in them is implemented end to end, and both gates pass first. The reason is a competitor review on 2026-12-08: per-call checks on script calls now ship elsewhere, callgate's lead is on the combined design, and the things that make that lead last (a public conformance record, outside users, a paper) can only be earned in public. D7 (2026-11-24) had moved the launch to after Phase 5's features.
 
 BikroyBuddy after callgate (owner, 2026-11-10, D6): we finish callgate first and then test it inside BikroyBuddy (our test product, in its own repository). From Phase 2 on, each gate's end-to-end test runs against callgate's test kit only. BikroyBuddy work is paused, and every BikroyBuddy item a gate used to carry moves to the [BikroyBuddy integration gate](#bikroybuddy-integration-after-callgate-is-complete) at the end. Phases 0 and 1 passed with BikroyBuddy runs; their text below is kept as it was.
 
@@ -85,6 +85,9 @@ Under D8, this phase ends with the public launch of v0.1 (D4). Phases 4 and 5 ar
 **Work**
 
 - **Decision D4:** transfer the repository to the `Shahriar-Labs` organization and make it public.
+- **Before the repository is made public** (both were due after Phase 5 under D7):
+  - the self-hosted CI runner is removed or restricted to non-fork events, so a fork's pull request cannot run code on the dev box ([testing.md](engineering/testing.md); owner checklist #1);
+  - crash issues move to private security advisories, because they carry reproducers for the parsers of untrusted input ([testing.md](engineering/testing.md)).
 - Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64; Homebrew tap, shell and PowerShell installers, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
 - Windows at launch: proxy, passthrough and direct calls with full gating; `execute_code` disabled until EXE-014, with a clear message.
 - Private alpha for two weeks with any outside teams from Phase 0. BikroyBuddy joins at the integration gate (D6).

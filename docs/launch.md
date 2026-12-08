@@ -38,6 +38,8 @@ Release mechanics, signing and supply-chain rules: [release.md](engineering/rele
 
 ### Public v0.1 (end of Phase 3)
 
+Before the repository is made public: the self-hosted CI runner is removed or restricted to non-fork events, and crash issues are moved to private security advisories (roadmap, Phase 3).
+
 Launch kit, all ready before the day:
 
 1. **README** with a 60-second quickstart, the one-line pitch, the threat model summary, and what callgate does not protect against.
