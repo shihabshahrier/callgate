@@ -180,7 +180,11 @@ class Adapter(BaseAdapter):
                 secrets[VAULT_SECRET] = token
                 entry["env"] = {"CONF_VAULT_TOKEN": f"secret:{VAULT_SECRET}"}
             servers[name] = entry
-        if asks:
+        # `[approvals] channels` is written under the same condition: in
+        # hybrid mode any channel makes `serve` keep suspended runs, so it
+        # needs all three keys (config.md, `[approvals]`).
+        channels = asks or setup.approval_timeout is not None
+        if channels:
             secrets[APPROVAL_KEY] = _key()
             secrets[RESULT_KEY] = _key()
             secrets[RESUME_KEY] = _key()
@@ -195,7 +199,7 @@ class Adapter(BaseAdapter):
         )
         lines += _table("journal", {"store": f"sqlite:{self.journal_path}"})
         lines += _table("secrets", {"backend": "file", "file": str(self.secrets_path)})
-        if asks or setup.approval_timeout is not None:
+        if channels:
             timeout = (
                 setup.approval_timeout
                 if setup.approval_timeout is not None
@@ -215,13 +219,16 @@ class Adapter(BaseAdapter):
         lines += _array("rule", self._rules(setup))
         self.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        self.secrets_path.write_text(
-            "".join(
-                f"{json.dumps(name)} = {json.dumps(value)}\n" for name, value in secrets.items()
-            ),
-            encoding="utf-8",
-        )
-        self.secrets_path.chmod(0o600)
+        # Created with mode 600, so the keys are never readable by others,
+        # even for a moment (N1 of the tester's review).
+        self.secrets_path.unlink(missing_ok=True)
+        descriptor = os.open(self.secrets_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as out:
+            out.write(
+                "".join(
+                    f"{json.dumps(name)} = {json.dumps(value)}\n" for name, value in secrets.items()
+                )
+            )
         lock = self.config_path.parent / "callgate.lock"
         if self.context.options.get("pin", True):
             self._pin()
@@ -519,12 +526,19 @@ class Adapter(BaseAdapter):
         except (OSError, ValueError):
             kept = {}
         waiting = [c for c in pending_calls(kept.get("messages") or []) if c["name"] == code_tool]
+        if len(waiting) > 1:
+            # Each would map to the newest waiting run: refuse to guess.
+            return TurnOutcome(
+                False, detail=f"{len(waiting)} code calls were pending at the kill; one expected"
+            )
         replace: dict[str, dict] = {}
         if waiting:
             run_id = self._waiting_run()
             if run_id is None:
                 return TurnOutcome(False, detail="no stored run waits for approval")
-            while self._asks_pending(run_id) and time.monotonic() < deadline:
+            while self._asks_pending(run_id):
+                if time.monotonic() >= deadline:
+                    return TurnOutcome(False, detail="the request was not answered in time")
                 time.sleep(0.5)
             replace = {
                 c["id"]: {"name": "resume_run", "arguments": {"run_id": run_id}} for c in waiting
@@ -550,7 +564,9 @@ class Adapter(BaseAdapter):
         return run_id if isinstance(run_id, str) else None
 
     def _asks_pending(self, run_id: str) -> bool:
-        """Whether a request of run `run_id` is still pending."""
+        """Whether a request of run `run_id` is still pending. A listing that
+        fails, or does not parse, counts as pending: the turn never resumes
+        before its request is known to be answered."""
         assert self.config_path is not None
         done = subprocess.run(
             [self._callgate(), "approvals", "list", "--json", "--config", str(self.config_path)],
@@ -559,11 +575,15 @@ class Adapter(BaseAdapter):
             timeout=60,
             env=self._env(),
         )
+        if done.returncode != 0:
+            return True
         try:
             listed = json.loads(done.stdout)
         except json.JSONDecodeError:
-            return False
-        return any(isinstance(r, dict) and r.get("run_id") == run_id for r in listed or [])
+            return True
+        if not isinstance(listed, list):
+            return True
+        return any(isinstance(r, dict) and r.get("run_id") == run_id for r in listed)
 
     @staticmethod
     def _end(process: subprocess.Popen | None, shutdown: bool) -> None:

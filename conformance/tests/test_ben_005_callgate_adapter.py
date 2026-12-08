@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -188,6 +189,20 @@ def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
             env={"PATH": os.environ.get("PATH", ""), "HOME": str(one.home)},
         )
         assert checked.returncode == 0, checked.stderr
+        # `check` resolves no secret; `doctor` does, by the rule `serve`
+        # uses, so a key the adapter fails to write shows here (R1 of the
+        # tester's review of #317: the missing resume key).
+        doctor = subprocess.run(
+            [os.environ["CALLGATE_BIN"], "doctor", "--json", "--config", str(config_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(one.home)},
+        )
+        report = {c["name"]: c for c in json.loads(doctor.stdout)["checks"]}
+        # Its servers are not running here, so only these two are judged.
+        for name in ("config", "secrets"):
+            assert report[name]["status"] == "ok", (name, report[name])
 
 
 # ---- end to end -----------------------------------------------------------------------

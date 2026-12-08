@@ -342,7 +342,11 @@ class Runner:
             # A disclaimed check's claim: what to do instead (the ruling on #317).
             "instead",
         ]
-        return {k: entry[k] for k in keys if k in entry}
+        ordered = {k: entry[k] for k in keys if k in entry}
+        # A key the list does not name yet is kept after them, never dropped
+        # (R3 of the tester's review of #317).
+        ordered.update({k: entry[k] for k in sorted(entry) if k not in ordered})
+        return ordered
 
     # ---- one attempt ----------------------------------------------------------------
 
