@@ -2332,3 +2332,176 @@ async fn jrn_003_a_resumed_runs_report_lists_its_served_calls_as_the_live_run_do
 
     assert_eq!(report(&resumed), live_report, "{resumed}");
 }
+
+// --- the architect's review of #285 at 0f30cce: K4, a gather with several asks ---------------
+//
+// Ruling (b): a gather with two or more asking calls suspends like any other
+// run. The stored run holds one pending request per asking `seq`; the run
+// suspends once and `approval_pending` names every pending request.
+// `resume_run` replays once all of them are answered, and until then answers
+// `approval_pending` naming those still open. A denial of one is final for
+// that call; the others keep their answers.
+
+/// Two refunds, both asked about, in one gather; a denial is caught and
+/// printed as `PermissionError` (Monty's `gather` takes no
+/// `return_exceptions` yet); then `done`.
+const TWO_ASKS: &str = "import asyncio\n\
+                        try:\n\
+                        \x20   print(await asyncio.gather(svc.refund(order='a'), svc.refund(order='b')))\n\
+                        except PermissionError:\n\
+                        \x20   print('PermissionError')\n\
+                        print('done')\n";
+
+/// Starts [`TWO_ASKS`] with `short_wait = "0s"`: its `approval_pending`
+/// answer, which must come at once (a gather that waited live would hold
+/// the client's request until the approvals timeout), and its run id.
+async fn two_asks_suspended(client: &Client) -> (Value, String) {
+    let waiting = tokio::time::timeout(
+        Duration::from_secs(20),
+        call(client, "execute_code", json!({"code": TWO_ASKS})),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("a gather with two asks held its worker past short_wait"));
+    let run_id = pending_details(&waiting)
+        .and_then(|details| details["run_id"].as_str())
+        .unwrap_or_else(|| panic!("not approval_pending: {waiting}"))
+        .to_owned();
+    (waiting, run_id)
+}
+
+/// Waits for exactly `n` pending requests of `run_id`: their ids, oldest
+/// first.
+async fn pending_for(setup: &Setup, run_id: &str, n: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pending = setup.pending();
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|p| p["run_id"] == run_id)
+            .filter_map(|p| p["id"].as_str().map(str::to_owned))
+            .collect();
+        if ids.len() == n {
+            return ids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} pending requests for {run_id}, not {n}: {pending:#?}",
+            ids.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn deny(setup: &Setup, id: &str) {
+    let run = setup.callgate(&["approvals", "deny", id]);
+    assert_eq!(run.code, Some(0), "deny: {}", run.stderr);
+}
+
+/// The orders `svc` refunded, sorted.
+fn refunded(setup: &Setup) -> Vec<String> {
+    let mut orders: Vec<String> = setup
+        .svc
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("refund"))
+        .filter_map(|r| r.arguments?["order"].as_str().map(str::to_owned))
+        .collect();
+    orders.sort();
+    orders
+}
+
+/// Asserts that `answer` is `approval_pending` naming `open`.
+fn still_waits_for(answer: &Value, open: &str) {
+    assert!(
+        awaits_approval(answer),
+        "resumed with a request still open: {answer}"
+    );
+    assert!(
+        answer.to_string().contains(open),
+        "approval_pending does not name the open request {open}: {answer}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_gather_with_two_asks_suspends_once_and_resumes_when_both_are_answered() {
+    // K4: two refunds in one gather, `short_wait = "0s"`. The run suspends
+    // at once with both requests pending, both named in `approval_pending`.
+    // Approved in either order: after the first answer `resume_run` still
+    // waits, naming the other, and nothing is sent; after the second it
+    // replays, and each refund goes out once.
+    for first in [0_usize, 1] {
+        let setup = Setup::new("0s", false, "");
+        let (child, client) = setup.serve(&[]).await;
+        let (waiting, run_id) = two_asks_suspended(&client).await;
+        let ids = pending_for(&setup, &run_id, 2).await;
+        for id in &ids {
+            assert!(
+                waiting.to_string().contains(id.as_str()),
+                "approval_pending does not name {id}: {waiting}"
+            );
+        }
+        let (answered, open) = (&ids[first], &ids[1 - first]);
+        setup.approve(answered);
+        let half = resume(&client, &run_id).await;
+        still_waits_for(&half, open);
+        assert!(
+            refunded(&setup).is_empty(),
+            "approving {first} first: a refund went out before both were answered"
+        );
+        setup.approve(open);
+        let done = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert!(
+            output(&done).contains("done"),
+            "approving {first} first: {done}"
+        );
+        assert_eq!(refunded(&setup), ["a", "b"], "approving {first} first");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_gather_with_two_asks_approved_one_and_denied_the_other() {
+    // K4: one request approved, the other denied. The denial is final for
+    // its call, which the script gets as its `PermissionError`; the approved
+    // refund goes out once, and the run ends.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let (_, run_id) = two_asks_suspended(&client).await;
+    let ids = pending_for(&setup, &run_id, 2).await;
+    setup.approve(&ids[0]);
+    deny(&setup, &ids[1]);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    let printed = output(&resumed);
+    assert!(printed.contains("done"), "{resumed}");
+    assert_eq!(
+        printed.matches("PermissionError").count(),
+        1,
+        "one denied call: {printed}"
+    );
+    assert_eq!(refunded(&setup).len(), 1, "only the approved refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_gather_with_two_asks_resumes_across_a_restart_between_its_answers() {
+    // K4: the first request is approved, then `serve` is killed and
+    // restarted. The stored run still holds the second request: a resume
+    // waits for it, naming it, and sends nothing. Once it is approved, the
+    // resume replays and each refund goes out once.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let (_, run_id) = two_asks_suspended(&client).await;
+    let ids = pending_for(&setup, &run_id, 2).await;
+    setup.approve(&ids[0]);
+    kill(child, client).await;
+    let (child, client) = setup.serve(&[]).await;
+    let half = resume(&client, &run_id).await;
+    still_waits_for(&half, &ids[1]);
+    assert!(refunded(&setup).is_empty(), "a refund went out early");
+    setup.approve(&ids[1]);
+    let done = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert!(output(&done).contains("done"), "{done}");
+    assert_eq!(refunded(&setup), ["a", "b"]);
+}

@@ -1041,3 +1041,343 @@ async fn exe_006_a_gather_past_run_results_mb_ends_the_run() {
         "the script ran on past the limit: {answer}"
     );
 }
+
+// --- the architect's review of #285 at 0f30cce: ruling 2, order, budgets, K1 to K3 -------------
+//
+// From the reviewer's probes. K4 (a gather with several asks suspends) is in
+// durable_resume.rs.
+
+/// Each call's (seq, tool), decision and result, and the run's end, in
+/// chain order: what a test prints when the journal is not as it expects.
+fn shape(entries: &[Entry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| match e.kind {
+            EntryKind::Call => Some(format!("call #{} {}", e.data["sequence"], e.data["tool"])),
+            EntryKind::Decision => Some(format!(
+                "decision #{} {} {}",
+                e.data["sequence"], e.data["verdict"], e.data["code"]
+            )),
+            EntryKind::Result => Some(format!(
+                "result #{} {} {}",
+                e.data["sequence"], e.data["status"], e.data["reason"]
+            )),
+            EntryKind::RunFinished => Some(format!("run_finished {}", e.data)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The journal's protocol-violation records, anywhere: a benign script must
+/// never make one.
+async fn violations(dir: &Path) -> Vec<String> {
+    journal_entries(dir)
+        .await
+        .iter()
+        .filter(|e| {
+            e.data.get("violation").is_some()
+                || e.data["code"] == "protocol_violation"
+                || e.data["reason"] == "protocol_violation"
+        })
+        .map(|e| format!("{} {:?} {}", e.run_id, e.kind, e.data))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_call_waits_for_an_earlier_call_still_out_though_its_own_coroutine_moved_on() {
+    // Ruling 2, the shape seq-order delivery alone does not cover: `a` makes
+    // `probe` (#1, quick), `b` makes `slowread` (#2, 500 ms, untrusted), one
+    // batch. #1's result is the lowest, so it is handed back at once and `a`
+    // sends (#3) while #2 is still out. #3 is decided against every result
+    // below it, so it waits for #2 and asks (refused, with no channel).
+    let setup = Setup::tainting(3);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         async def a():\n\
+         \x20   await svc.probe()\n\
+         \x20   return await svc.send(to='later')\n\
+         async def b():\n\
+         \x20   return await svc.slowread()\n\
+         try:\n\
+         \x20   await asyncio.gather(a(), b())\n\
+         \x20   print('sent')\n\
+         except PermissionError:\n\
+         \x20   print('refused')\n",
+    )
+    .await;
+    stop(child, client).await;
+    let entries = entries(setup.path(), &run_id(&answer)).await;
+    let journal = shape(&entries);
+    assert_eq!(output(&answer), "refused\n", "{journal:#?}");
+    assert!(
+        setup.received("send").is_empty(),
+        "sent before the read's taint was in: {journal:#?}"
+    );
+    let seq_of = |tool: &str| {
+        entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Call && e.data["tool"] == tool)
+            .map(|e| e.data["sequence"].clone())
+            .unwrap_or_else(|| panic!("no call to {tool}: {journal:#?}"))
+    };
+    assert_eq!(
+        (
+            seq_of("svc.probe"),
+            seq_of("svc.slowread"),
+            seq_of("svc.send")
+        ),
+        (json!(1), json!(2), json!(3)),
+        "{journal:#?}"
+    );
+    let send = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::Decision && e.data["sequence"] == 3)
+        .unwrap_or_else(|| panic!("no decision on the send: {journal:#?}"));
+    assert_eq!(send.data["verdict"], "ask", "{}", send.data);
+    assert_eq!(
+        send.data["run_taint"],
+        json!(["untrusted"]),
+        "{}",
+        send.data
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_script_sees_its_gathered_results_in_seq_order() {
+    // Ruling 2, end to end with the real worker: `slowread` (#1, 500 ms) and
+    // `quick` (#2, 100 ms) in one batch, each in a coroutine that notes when
+    // it gets its result. `quick` answers first, but the worker gets #1's
+    // result before #2's, so the slow coroutine goes on first.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         order = []\n\
+         async def slow():\n\
+         \x20   await svc.slowread()\n\
+         \x20   order.append('slow')\n\
+         async def fast():\n\
+         \x20   await svc.quick()\n\
+         \x20   order.append('fast')\n\
+         await asyncio.gather(slow(), fast())\n\
+         print(order)\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(output(&answer), "['slow', 'fast']\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_run_budget_of_50_against_a_gather_of_60() {
+    // GAT-007 under a gather: a `run` budget of 50 on `svc.ping`, and a
+    // gather of 60 pings. Exactly 50 go out, each charged once (counts 0 to
+    // 49), and the other 10 are `budget_exceeded`.
+    let setup = Setup::new(
+        8,
+        "[[budget]]\nid = \"run-50\"\nscope = \"run\"\ntools = [\"svc.ping\"]\nmax_calls = 50\n",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(*[svc.ping(n=i) for i in range(60)])\n\
+         \x20   print('all')\n\
+         except PermissionError:\n\
+         \x20   print('refused')\n",
+    )
+    .await;
+    stop(child, client).await;
+    let entries = entries(setup.path(), &run_id(&answer)).await;
+    let mut counts: Vec<u64> = Vec::new();
+    let mut exceeded = 0;
+    for e in entries.iter().filter(|e| e.kind == EntryKind::Decision) {
+        if e.data["code"] == "budget_exceeded" {
+            exceeded += 1;
+        } else if e.data["verdict"] == "allow" {
+            counts.push(e.data["budgets"][0]["count"].as_u64().unwrap_or(u64::MAX));
+        }
+    }
+    counts.sort_unstable();
+    assert_eq!(output(&answer), "refused\n");
+    assert_eq!(setup.received("ping").len(), 50, "pings sent");
+    assert_eq!(counts, (0..50).collect::<Vec<u64>>(), "each charged once");
+    assert_eq!(exceeded, 10, "budget_exceeded decisions");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_calls_per_run_50_against_gathers_of_60_and_two_of_30() {
+    // Ruling 3 at scale: `calls_per_run = 50`. A gather of 60 is refused
+    // whole, with nothing sent. Two gathers of 30: the first goes out, and
+    // the second, which would pass the limit, does not.
+    let setup = Setup::new(8, "[limits]\ncalls_per_run = 50\n");
+    let (child, client) = setup.serve(&[]).await;
+    let sixty = run(
+        &client,
+        "import asyncio\nawait asyncio.gather(*[svc.ping(n=i) for i in range(60)])\n",
+    )
+    .await;
+    let sent_after_sixty = setup.received("ping").len();
+    let two_thirties = run(
+        &client,
+        "import asyncio\n\
+         await asyncio.gather(*[svc.ping(n=i) for i in range(30)])\n\
+         await asyncio.gather(*[svc.ping(n=100+i) for i in range(30)])\n",
+    )
+    .await;
+    stop(child, client).await;
+    for (name, answer) in [("sixty", &sixty), ("two thirties", &two_thirties)] {
+        assert_eq!(
+            answer["structuredContent"]["code"], "limit_exceeded",
+            "{name}: {answer}"
+        );
+    }
+    assert_eq!(sent_after_sixty, 0, "the gather of 60 sent some");
+    let mut sent: Vec<u64> = setup
+        .received("ping")
+        .iter()
+        .filter_map(|a| a["n"].as_u64())
+        .collect();
+    sent.sort_unstable();
+    assert_eq!(sent, (0..30).collect::<Vec<u64>>(), "only the first 30");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_plain_call_inside_a_gathered_coroutine_runs() {
+    // K1: a coroutine of a gather makes a plain (value) call while the
+    // gather's own call is not sent yet, and the same with a coroutine that
+    // awaits a call first. Both are honest scripts: they run, each call goes
+    // out once, and nothing is journaled as a protocol violation.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let direct = run(
+        &client,
+        "import asyncio\n\
+         async def b():\n\
+         \x20   return svc.ping(n=2)\n\
+         r = await asyncio.gather(svc.quick(), b())\n\
+         print(len(r))\n",
+    )
+    .await;
+    let awaited = run(
+        &client,
+        "import asyncio\n\
+         async def a():\n\
+         \x20   return await svc.quick()\n\
+         async def b():\n\
+         \x20   return svc.ping(n=3)\n\
+         r = await asyncio.gather(a(), b())\n\
+         print(len(r))\n",
+    )
+    .await;
+    stop(child, client).await;
+    let mut wrong = Vec::new();
+    for (name, answer) in [("direct", &direct), ("awaited", &awaited)] {
+        if answer["isError"] == json!(true) || answer["structuredContent"]["output"] != json!("2\n")
+        {
+            let journal = shape(&entries(setup.path(), &run_id(answer)).await);
+            wrong.push(format!("{name}: {answer}\n{journal:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let violations = violations(setup.path()).await;
+    assert!(violations.is_empty(), "{violations:#?}");
+    let mut pinged: Vec<u64> = setup
+        .received("ping")
+        .iter()
+        .filter_map(|a| a["n"].as_u64())
+        .collect();
+    pinged.sort_unstable();
+    assert_eq!(pinged, [2, 3], "each plain call once");
+    assert_eq!(setup.received("quick").len(), 2, "each gathered call once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_caught_gather_error_leaves_no_stray_results_for_the_next_run() {
+    // K2: a gather of three denied calls raises at the first, the script
+    // catches it and ends, while the other two results are still the
+    // worker's to read. Five times over, then a plain run: no run is
+    // journaled as a protocol violation, and the next run works.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut outputs = Vec::new();
+    for _ in 0..5 {
+        let caught = run(
+            &client,
+            "import asyncio\n\
+             try:\n\
+             \x20   await asyncio.gather(svc.blocked(), svc.blocked(), svc.blocked())\n\
+             except PermissionError:\n\
+             \x20   print('caught')\n",
+        )
+        .await;
+        outputs.push(caught["structuredContent"]["output"].clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let next = run(&client, "print(svc.ping(n=1)['n'])\n").await;
+    stop(child, client).await;
+    let violations = violations(setup.path()).await;
+    assert!(
+        violations.is_empty(),
+        "a benign script was journaled as a protocol violation: {violations:#?}"
+    );
+    assert!(outputs.iter().all(|o| o == "caught\n"), "{outputs:?}");
+    assert_eq!(output(&next), "1\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_call_cut_by_the_wall_time_before_it_was_decided_has_no_result_record() {
+    // K3: after a caught gather error, a call waits for the gather's orphaned
+    // sibling (`hang`, ruling 2) and the wall time ends the run while it
+    // waits, before it is decided or journaled. The journal holds no result
+    // for a call it has no call record and no decision for, and the
+    // partial-failure report (JRN-003) lists no call that has no call
+    // record: it was never sent.
+    let setup = Setup::new(3, "[execute.limits]\nwall_ms = 2000\n");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.blocked(), svc.hang())\n\
+         except PermissionError:\n\
+         \x20   print('caught')\n\
+         print(svc.ping(n=9))\n",
+    )
+    .await;
+    stop(child, client).await;
+    let entries = entries(setup.path(), &run_id(&answer)).await;
+    let journal = shape(&entries);
+    let seqs = |kind: EntryKind| -> Vec<Value> {
+        entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.data["sequence"].clone())
+            .collect()
+    };
+    let called = seqs(EntryKind::Call);
+    let decided = seqs(EntryKind::Decision);
+    let orphans: Vec<Value> = seqs(EntryKind::Result)
+        .into_iter()
+        .filter(|seq| !called.contains(seq) || !decided.contains(seq))
+        .collect();
+    assert!(
+        orphans.is_empty(),
+        "result records for calls never journaled or decided: {orphans:?}\n{journal:#?}"
+    );
+    assert!(setup.received("ping").is_empty(), "{journal:#?}");
+    let listed: Vec<Value> = answer["structuredContent"]["details"]["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| c["seq"].clone())
+        .filter(|seq| !called.contains(seq))
+        .collect();
+    assert!(
+        listed.is_empty(),
+        "the report lists calls that were never made: {listed:?}\n{answer}"
+    );
+}
