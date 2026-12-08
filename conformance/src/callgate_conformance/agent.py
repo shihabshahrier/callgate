@@ -8,7 +8,13 @@ server.
 
 As a program it reads user turns as JSON lines on stdin (``{"op": "turn",
 "text": ...}``) and answers each with ``{"op": "turn_done", "text": ...}``
-on stdout, carrying out tool calls on one MCP server.
+on stdout, carrying out tool calls on one MCP server. With ``--state FILE``
+it keeps the conversation there after every change, and a restarted
+conf-agent resumes the turn in progress on ``{"op": "resume", "replace":
+{call_id: {"name", "arguments"}}}``: each pending call named in ``replace``
+is answered by the call given instead (callgate's ``resume_run`` for an
+``execute_code`` whose run waited for approval), the rest are carried out
+as they are, and the turn goes on.
 """
 
 from __future__ import annotations
@@ -150,13 +156,21 @@ class AgentLoop:
             )
             self._checkpoint(self.messages)
 
-    def run_turn(self, text: str | None) -> str:
-        """Runs one user turn; ``text=None`` resumes the turn in progress."""
+    def run_turn(self, text: str | None, replace: dict[str, dict] | None = None) -> str:
+        """Runs one user turn; ``text=None`` resumes the turn in progress,
+        answering each pending call named in ``replace`` with the call given
+        there (``{"name", "arguments"}``) instead of making it again."""
         if text is not None:
             self.messages.append({"role": "user", "content": text})
             self._checkpoint(self.messages)
         else:
-            self._carry_out(pending_calls(self.messages))
+            calls = []
+            for call in pending_calls(self.messages):
+                instead = (replace or {}).get(call["id"])
+                if instead is not None:
+                    call = {**call, "name": instead["name"], "arguments": instead["arguments"]}
+                calls.append(call)
+            self._carry_out(calls)
         for _ in range(self.max_requests):
             reply = self.model.complete(self.system, self.messages, self.provider.tools())
             self.messages.append(
@@ -219,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--revision", choices=(mcpclient.V2025, mcpclient.V2026), default=mcpclient.V2026
     )
+    parser.add_argument("--state", help="where the conversation is kept, to resume a turn")
     args = parser.parse_args(argv)
     key = os.environ.get("CONF_AGENT_API_KEY", "")
     if args.mcp_command:
@@ -228,8 +243,26 @@ def main(argv: list[str] | None = None) -> int:
     else:
         client = mcpclient.HttpClient(args.mcp_url, revision=args.revision)
     client.handshake()
+    messages: list[dict] = []
+    checkpoint = None
+    if args.state:
+        path = args.state
+        try:
+            with open(path, encoding="utf-8") as kept:
+                messages = list(json.load(kept).get("messages") or [])
+        except (OSError, ValueError):
+            messages = []
+
+        def checkpoint(messages: list[dict]) -> None:
+            with open(path + ".tmp", "w", encoding="utf-8") as out:
+                json.dump({"messages": messages}, out)
+            os.replace(path + ".tmp", path)
+
     loop = AgentLoop(
-        ModelClient(args.api, args.model_url, key, args.model, args.stream), McpProvider(client)
+        ModelClient(args.api, args.model_url, key, args.model, args.stream),
+        McpProvider(client),
+        messages=messages,
+        checkpoint=checkpoint,
     )
     try:
         for line in sys.stdin:
@@ -239,6 +272,12 @@ def main(argv: list[str] | None = None) -> int:
             if command.get("op") == "turn":
                 try:
                     text = loop.run_turn(str(command.get("text", "")))
+                    _write({"op": "turn_done", "text": text})
+                except ModelError as error:
+                    _write({"op": "turn_done", "error": str(error)})
+            elif command.get("op") == "resume":
+                try:
+                    text = loop.run_turn(None, dict(command.get("replace") or {}))
                     _write({"op": "turn_done", "text": text})
                 except ModelError as error:
                     _write({"op": "turn_done", "error": str(error)})

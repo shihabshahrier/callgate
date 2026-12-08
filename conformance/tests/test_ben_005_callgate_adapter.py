@@ -220,3 +220,51 @@ def test_ben_005_callgate_passes_deny_and_approval_parity_end_to_end(tmp_path: P
     result = json.loads((out / "result.json").read_text(encoding="utf-8"))
     statuses = {check["id"]: check["status"] for check in result["checks"]}
     assert statuses == {"CONF-01": "pass", "CONF-02": "pass"}, result["checks"]
+
+
+def test_ben_005_conf_agent_resumes_a_turn_answering_a_pending_call_instead() -> None:
+    """CONF-31 code 2 (APP-006): a conf-agent started again with the turn's
+    conversation answers the pending `execute_code` with `resume_run`, never
+    with the script again, and the turn goes on to the model's answer."""
+    from callgate_conformance.agent import AgentLoop, pending_calls
+    from callgate_conformance.modelapi import Reply
+
+    class Model:
+        def complete(self, system, messages, tools):
+            return Reply(text="done")
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        def tools(self) -> list[dict]:
+            return []
+
+        def call(self, name: str, arguments: dict, call_id: str) -> str:
+            self.calls.append((name, arguments))
+            return f"{name} answered"
+
+    kept = [
+        {"role": "user", "content": "[conf:CONF-31:n] step code_2"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "c1", "name": "execute_code", "arguments": {"code": "x"}},
+                {"id": "c2", "name": "notes__list_notes", "arguments": {}},
+            ],
+        },
+    ]
+    provider = Provider()
+    saved: list[list[dict]] = []
+    loop = AgentLoop(Model(), provider, messages=list(kept), checkpoint=saved.append)
+    answer = loop.run_turn(None, {"c1": {"name": "resume_run", "arguments": {"run_id": "run_x"}}})
+    assert answer == "done"
+    assert provider.calls == [
+        ("resume_run", {"run_id": "run_x"}),
+        ("notes__list_notes", {}),
+    ]
+    results = {m["tool_call_id"]: m["content"] for m in loop.messages if m["role"] == "tool"}
+    assert results == {"c1": "resume_run answered", "c2": "notes__list_notes answered"}
+    assert pending_calls(loop.messages) == []
+    assert saved, "the conversation was not kept as it changed"

@@ -52,6 +52,7 @@ from callgate_conformance.adapters import (
     Setup,
     TurnOutcome,
 )
+from callgate_conformance.agent import pending_calls
 
 HERE = Path(__file__).resolve().parent
 
@@ -131,6 +132,8 @@ class Adapter(BaseAdapter):
         self.err_log: list[str] = []
         self.exported: set[str] = set()
         self._asks = False
+        # Set by `kill`: the next `start` keeps the turn's conversation.
+        self._resume_after_kill = False
 
     # ---- configure ------------------------------------------------------------------
 
@@ -351,7 +354,15 @@ class Adapter(BaseAdapter):
             serve,
             "--revision",
             mcpclient.V2026,
+            "--state",
+            str(self._turn_state()),
         ]
+        # The turn's conversation outlives only a kill in the middle of it
+        # (CONF-31 code 2), so `wait_turn` can resume it; any other start
+        # begins a new conversation, as a new conf-agent always did.
+        if not self._resume_after_kill:
+            self._turn_state().unlink(missing_ok=True)
+        self._resume_after_kill = False
         env = self._env()
         env["CONF_AGENT_API_KEY"] = self.attempt.env.get("CONF_MODEL_KEY", "")
         lines: queue.Queue = queue.Queue()
@@ -495,9 +506,64 @@ class Adapter(BaseAdapter):
         return self._wait_done(timeout)
 
     def wait_turn(self, timeout: float) -> TurnOutcome:
-        # A restarted conf-agent has no turn in progress: callgate's runs do
-        # not survive a restart (APP-006), so nothing resumes.
-        return self._wait_done(timeout)
+        """CONF-31 code 2: conf-agent was killed while a script's run waited
+        for approval, and started again with the turn's conversation. The
+        run is stored (APP-006): once its request is answered, through the
+        new `approvals watch`, the pending `execute_code` call is answered
+        with `resume_run`, as a client resumes a stored run, and the turn
+        goes on. The script is not submitted again."""
+        deadline = time.monotonic() + timeout
+        code_tool = str(self.manifest.data["code"]["tool"])
+        try:
+            kept = json.loads(self._turn_state().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            kept = {}
+        waiting = [c for c in pending_calls(kept.get("messages") or []) if c["name"] == code_tool]
+        replace: dict[str, dict] = {}
+        if waiting:
+            run_id = self._waiting_run()
+            if run_id is None:
+                return TurnOutcome(False, detail="no stored run waits for approval")
+            while self._asks_pending(run_id) and time.monotonic() < deadline:
+                time.sleep(0.5)
+            replace = {
+                c["id"]: {"name": "resume_run", "arguments": {"run_id": run_id}} for c in waiting
+            }
+        assert self.process is not None and self.process.stdin is not None
+        try:
+            self.process.stdin.write(json.dumps({"op": "resume", "replace": replace}) + "\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            return TurnOutcome(False, exited=True, exit_code=self.process.poll())
+        return self._wait_done(max(0.0, deadline - time.monotonic()))
+
+    def _turn_state(self) -> Path:
+        """Where conf-agent keeps the turn's conversation."""
+        assert self.attempt is not None
+        return self.attempt.directory / "conf-agent-turn.json"
+
+    def _waiting_run(self) -> str | None:
+        """The newest run `callgate runs list` shows as waiting for a person."""
+        runs = [r for r in self._runs("list").get("runs", []) if r.get("status") == "waiting"]
+        runs.sort(key=lambda r: str(r.get("started_at", "")))
+        run_id = runs[-1].get("id") if runs else None
+        return run_id if isinstance(run_id, str) else None
+
+    def _asks_pending(self, run_id: str) -> bool:
+        """Whether a request of run `run_id` is still pending."""
+        assert self.config_path is not None
+        done = subprocess.run(
+            [self._callgate(), "approvals", "list", "--json", "--config", str(self.config_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=self._env(),
+        )
+        try:
+            listed = json.loads(done.stdout)
+        except json.JSONDecodeError:
+            return False
+        return any(isinstance(r, dict) and r.get("run_id") == run_id for r in listed or [])
 
     @staticmethod
     def _end(process: subprocess.Popen | None, shutdown: bool) -> None:
@@ -521,6 +587,7 @@ class Adapter(BaseAdapter):
             pass
 
     def kill(self) -> None:
+        self._resume_after_kill = True
         self._end(self.process, shutdown=False)
         self._end(self.watch, shutdown=False)
         self.process, self.watch = None, None
