@@ -17,11 +17,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use callgate_proto::text::{Redact, redact_and_cut_chars};
 
-use crate::normalize::MAX_PATTERN_BYTES;
+use crate::compile::{Formats, MAX_CACHED, compile, key_of};
 
 /// Most characters of a value an error quotes.
 pub const MAX_VALUE_CHARS: usize = 100;
@@ -29,9 +28,6 @@ pub const MAX_VALUE_CHARS: usize = 100;
 /// Longest error message, in characters; an unexpected key's name is the
 /// caller's and could be long.
 const MAX_MESSAGE_CHARS: usize = 400;
-
-/// Most compiled schemas kept; past it the cache starts again.
-const MAX_CACHED: usize = 4096;
 
 /// Why a call's arguments were refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +117,7 @@ impl InputSchemas {
     }
 
     fn compiled(&self, schema: &Value) -> Arc<Compiled> {
-        let key: [u8; 32] = Sha256::digest(schema.to_string().as_bytes()).into();
+        let key = key_of(schema);
         let mut cache = self
             .compiled
             .lock()
@@ -129,18 +125,11 @@ impl InputSchemas {
         if let Some(compiled) = cache.get(&key) {
             return compiled.clone();
         }
-        let compiled = Arc::new(
-            match jsonschema::options()
-                .with_pattern_options(
-                    jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
-                )
-                .should_validate_formats(false)
-                .build(schema)
-            {
-                Ok(validator) => Compiled::Valid(validator),
-                Err(error) => Compiled::Invalid(error.to_string()),
-            },
-        );
+        // Bounded first, then compiled on a stack of its own (#334).
+        let compiled = Arc::new(match compile(schema, Formats::Off) {
+            Ok(validator) => Compiled::Valid(validator),
+            Err(reason) => Compiled::Invalid(reason),
+        });
         if cache.len() >= MAX_CACHED {
             cache.clear();
         }

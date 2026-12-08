@@ -379,7 +379,7 @@ fn tool_json(tool: &Listed) -> Value {
         .iter()
         .map(|entry| json!({"labels": entry.labels, "when": entry.when}))
         .collect();
-    json!({
+    let mut listed = json!({
         "name": tool.name,
         "server": tool.server,
         "description": tool.description,
@@ -387,7 +387,13 @@ fn tool_json(tool: &Listed) -> Value {
         "conditional_labels": conditional,
         "labels_in_effect": tools::LABELS_IN_EFFECT,
         "calling_mode": tool.calling_mode,
-    })
+    });
+    // Only for a refused tool (#334), so a listing within the bounds reads
+    // as before.
+    if let Some(refused) = &tool.schema_refused {
+        listed["schema_refused"] = json!(refused);
+    }
+    listed
 }
 
 async fn list(
@@ -503,12 +509,28 @@ fn list_text(listed: &[Listed]) -> String {
             [
                 escape::line(&tool.name),
                 labels_text(tool),
-                tool.calling_mode.to_owned(),
+                if tool.schema_refused.is_some() {
+                    "refused".to_owned()
+                } else {
+                    tool.calling_mode.to_owned()
+                },
                 one_line(&tool.description),
             ]
         })
         .collect();
-    table(&["TOOL", "LABELS", "MODE", "DESCRIPTION"], &rows)
+    let mut text = table(&["TOOL", "LABELS", "MODE", "DESCRIPTION"], &rows);
+    // Why each refused tool is (#334), under the table.
+    for tool in listed {
+        if let Some(refused) = &tool.schema_refused {
+            let _ = writeln!(
+                text,
+                "{}: {}",
+                escape::line(&tool.name),
+                escape::line(refused)
+            );
+        }
+    }
+    text
 }
 
 /// `rows` under `header`, each column as wide as its widest cell but the
@@ -712,6 +734,9 @@ async fn diff(review: &Review, args: &ArgMatches, output: Output) -> Result<(), 
                 "  not acceptable: its listed definition holds a loaded secret's value"
             );
         }
+        if let Some(refused) = &change.schema_refused {
+            let _ = writeln!(text, "  refused: {}", escape::line(refused));
+        }
         for field in &change.fields {
             let _ = writeln!(text, "  {}", escape::line(&field.key));
             let _ = writeln!(
@@ -737,14 +762,18 @@ fn change_json(change: &Change) -> Value {
         .iter()
         .map(|field| json!({"key": field.key, "pinned": field.pinned, "listed": field.listed}))
         .collect();
-    json!({
+    let mut pending = json!({
         "tool": change.tool,
         "change": change.kind.as_str(),
         "pin": change.pin,
         "pinned_pin": change.pinned_pin,
         "holds_secret": change.holds_secret,
         "fields": fields,
-    })
+    });
+    if let Some(refused) = &change.schema_refused {
+        pending["schema_refused"] = json!(refused);
+    }
+    pending
 }
 
 /// `callgate tools accept <tool> [--hash <pin>] | --all`.
@@ -759,7 +788,13 @@ async fn accept(review: &Review, args: &ArgMatches, output: Output) -> Result<()
     if output.json {
         let tools: Vec<Value> = accepted
             .iter()
-            .map(|accepted| json!({"tool": accepted.tool, "pin": accepted.pin}))
+            .map(|accepted| {
+                let mut tool = json!({"tool": accepted.tool, "pin": accepted.pin});
+                if let Some(refused) = &accepted.schema_refused {
+                    tool["schema_refused"] = json!(refused);
+                }
+                tool
+            })
             .collect();
         outln!("{}", escape::json(&json!({"accepted": tools}).to_string()));
         return Ok(());
@@ -774,6 +809,9 @@ async fn accept(review: &Review, args: &ArgMatches, output: Output) -> Result<()
         match &accepted.pin {
             Some(pin) => outln!("pinned {} at {pin}", escape::line(&accepted.tool)),
             None => outln!("dropped the pin of {}", escape::line(&accepted.tool)),
+        }
+        if let Some(refused) = &accepted.schema_refused {
+            outln!("  refused: {}", escape::line(refused));
         }
     }
     Ok(())

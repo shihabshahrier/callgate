@@ -11,12 +11,16 @@
 //! listed tool against its pin.
 
 mod arguments;
+mod bounds;
+mod compile;
 pub mod lock;
 mod normalize;
 mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
+pub use bounds::{MAX_DEFS, MAX_REF_CHAIN, MAX_REFS, OverBound, check_bounds};
+pub use compile::COMPILE_STACK_BYTES;
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted, parse_structure};
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{

@@ -91,13 +91,11 @@ fn error_message(blocks: &[Value], redact: Option<&dyn Redact>) -> String {
 }
 
 /// Whether `instance` is valid against `schema`, compiled without fetching
-/// any reference and with linear-time patterns. A schema that does not
-/// compile validates nothing.
+/// any reference, with linear-time patterns, within the structural bounds
+/// and on a stack of its own (#334), once per schema. A schema that does
+/// not compile validates nothing.
 fn valid(schema: &Value, instance: &Value) -> bool {
-    jsonschema::options()
-        .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES))
-        .build(schema)
-        .is_ok_and(|validator| validator.is_valid(instance))
+    crate::compile::output_validator(schema).is_some_and(|validator| validator.is_valid(instance))
 }
 
 fn content_value(blocks: &[Value]) -> Value {
