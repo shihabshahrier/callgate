@@ -12,6 +12,7 @@ mod approval_taint;
 mod approval_wall_time;
 mod budgets;
 mod calling_modes;
+mod catalog_cache;
 mod check;
 mod closed_output;
 mod config_defaults;
@@ -21,6 +22,8 @@ mod doctor;
 mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
+mod durable_resume;
+mod failure_report;
 mod headers;
 mod idempotency;
 mod init;
@@ -37,6 +40,7 @@ mod numeric_secrets;
 mod output;
 mod passthrough;
 mod pinning;
+mod policy_test;
 mod progress;
 #[cfg(unix)]
 mod protected_paths;
@@ -44,6 +48,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod resume_key;
 mod run_taint;
 mod runs;
 mod schema;

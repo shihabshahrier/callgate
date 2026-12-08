@@ -539,10 +539,20 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                 if !done.contains(&"call") {
                     // "Restart the client": one call through the entry.
                     let (tools, answer) = call_through_the_client_entry(&mut machine).await;
-                    if tools != ["call_tool", "execute_code", "get_tool", "search_tools"] {
+                    // `init`'s config sends approval requests in code mode,
+                    // so `resume_run` is offered too (Q4 on #280).
+                    if tools
+                        != [
+                            "call_tool",
+                            "execute_code",
+                            "get_tool",
+                            "resume_run",
+                            "search_tools",
+                        ]
+                    {
                         fail(
                             "4. Use it",
-                            "the client does not see callgate's four tools",
+                            "the client does not see callgate's four tools and `resume_run`",
                             &tools.join(", "),
                         );
                     }

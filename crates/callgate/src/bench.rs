@@ -73,7 +73,7 @@ impl Bench {
             .await
             .map_err(|error| error.to_string())?
         {
-            crate::listing::Lookup::Offered(found) => Ok(found),
+            crate::listing::Lookup::Offered(found, _) => Ok(found),
             _ => Err(format!("`{server}` offers no tool `{tool}`")),
         }
     }
@@ -95,10 +95,13 @@ impl Bench {
             name: &name,
             server,
             tool,
+            listed_at: None,
             caller: Caller::Direct,
             progress: None,
             pause: None,
             client: None,
+            suspend: None,
+            resume: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
@@ -107,7 +110,13 @@ impl Bench {
             CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (callgate_mcp::error_result(&error), RunEnd::Failed)
+            }
+            // A direct call waits live: it never suspends.
+            CallEnd::Suspended { approval_id, .. } => {
+                return Err(format!("{name}: suspended waiting for {approval_id}"));
+            }
         };
         self.calls.finish(&run_id, end, &answer).await;
         answered(&name, &answer)?;
@@ -243,10 +252,13 @@ mod tests {
             name: "svc.ping",
             server: "svc",
             tool: &ping,
+            listed_at: None,
             caller: Caller::Code,
             progress: None,
             pause: None,
             client: None,
+            suspend: None,
+            resume: None,
         };
         match bench.calls.call(dispatch, json!({})).await {
             CallEnd::Rejected(error) => {

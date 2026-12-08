@@ -167,6 +167,12 @@ impl Failure {
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
     let what = format!("callgate tools {name}");
+    // It starts the servers: no env-backend secret stays in its exec-time
+    // environment, where they could read it (#312).
+    #[cfg(unix)]
+    if let Err(message) = crate::reexec::without_env_secrets() {
+        return fail(&what, &Failure::new(code::IO_ERROR, message), output);
+    }
     let loaded = match load(args, output) {
         Ok(loaded) => loaded,
         Err(failure) => return fail(&what, &failure, output),

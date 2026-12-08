@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
@@ -93,6 +94,10 @@ pub(crate) struct Server {
     /// One permit per request in flight ([`ServerConfig::concurrency`]).
     slots: Semaphore,
     state: Mutex<State>,
+    /// Moves on each time the server's tool list may have changed (CON-005):
+    /// a new connection, or its `notifications/tools/list_changed`. A
+    /// listing taken at an older epoch is listed again.
+    epoch: Arc<AtomicU64>,
 }
 
 struct State {
@@ -168,6 +173,7 @@ impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
         Self {
             slots: Semaphore::new(config.concurrency),
+            epoch: Arc::new(AtomicU64::new(0)),
             config,
             state: Mutex::new(State {
                 connection: None,
@@ -183,6 +189,11 @@ impl Server {
 
     pub(crate) fn name(&self) -> &str {
         &self.config.name
+    }
+
+    /// The server's listing epoch now (see [`Server::epoch`]'s field).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -246,6 +257,7 @@ impl Server {
             start,
             Arc::clone(&routes),
             Arc::clone(&oversized),
+            Arc::clone(&self.epoch),
         );
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
@@ -259,6 +271,8 @@ impl Server {
             Ok((client, group)) => {
                 let peer = client.peer().clone();
                 state.generation += 1;
+                // A new process, or a new session, may offer other tools.
+                self.epoch.fetch_add(1, Ordering::SeqCst);
                 state.connection = Some(Connection {
                     client,
                     group,
@@ -426,6 +440,7 @@ async fn connect(
     start: Start<'_>,
     routes: Arc<Routes>,
     oversized: Arc<Oversized>,
+    epoch: Arc<AtomicU64>,
 ) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
     let Start {
         secrets,
@@ -499,6 +514,7 @@ async fn connect(
             let transport = Watched {
                 inner: probe,
                 routes,
+                epoch,
             };
             config_for_client
                 .serve_with_lifecycle(transport, lifecycle())
@@ -542,6 +558,7 @@ async fn connect(
             let transport = Watched {
                 inner: Probe::new(transport),
                 routes,
+                epoch,
             };
             let served = client_config()
                 .serve_with_lifecycle(transport, lifecycle())

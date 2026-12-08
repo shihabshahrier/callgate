@@ -27,6 +27,8 @@ pub mod doctor;
 
 pub mod journal_store;
 
+pub mod policy_test;
+
 pub mod protected;
 
 pub mod review;
@@ -63,6 +65,7 @@ mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod suspend;
 mod telemetry;
 mod tool_labels;
 

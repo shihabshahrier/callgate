@@ -25,8 +25,12 @@ The journal is the config's [journal] store (the config is found as for every
 command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
 directory), or --store sqlite:<path>. It is read read-only, and works while
 callgate serve writes it. A run's status is ok, error, denied, waiting (for an
-approval), running (not ended yet) or abandoned (not ended, though its wall-time
-limit and a minute have passed: callgate stopped before it could end it).
+approval), running (not ended yet), abandoned (not ended, though its wall-time
+limit and a minute have passed: callgate stopped before it could end it),
+interrupted (a run that waited for an approval and went on, past its wall-time
+limit and 30 seconds with no end: resume_run continues it) or expired (its
+approval request expired with nobody answering). A run whose request a person
+denied is denied.
 
 Exit status:
   0  done
@@ -74,7 +78,16 @@ pub(crate) fn command() -> Command {
                     Arg::new("status")
                         .long("status")
                         .value_name("STATUS")
-                        .value_parser(["ok", "error", "denied", "waiting", "running", "abandoned"])
+                        .value_parser([
+                            "ok",
+                            "error",
+                            "denied",
+                            "waiting",
+                            "running",
+                            "abandoned",
+                            "interrupted",
+                            "expired",
+                        ])
                         .help("Only runs with this status"),
                 )
                 .arg(
@@ -611,6 +624,26 @@ fn show_text(detail: &Detail) -> String {
                 field(invalid, "reason")
             );
         }
+    }
+    if !detail.states.is_empty() {
+        // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
+        let states: Vec<String> = detail
+            .states
+            .iter()
+            .map(|state| {
+                format!(
+                    "{} at {}",
+                    escape::line(state["state"].as_str().unwrap_or("-")),
+                    escape::line(state["at"].as_str().unwrap_or("-"))
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "
+states: {}",
+            states.join(", ")
+        );
     }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {

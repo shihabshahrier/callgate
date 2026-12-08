@@ -22,7 +22,7 @@ use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord, idempotency_key,
+    RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -30,13 +30,14 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::approvals::{Approver, Ask, PauseClock};
+use crate::approvals::{Approver, Ask, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
-use crate::listing::{Listings, Lookup};
+use crate::listing::{Listings, Lookup, RunListing};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
+use crate::suspend::Suspend;
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
@@ -199,6 +200,17 @@ impl Calls {
         self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
+    /// Tool listings kept until they expire by `clock`, each at most `cap`
+    /// (`[limits] listing_ttl_max`; CON-005).
+    pub(crate) fn listing_cache(
+        mut self,
+        clock: Arc<dyn crate::clock::Clock>,
+        cap: Duration,
+    ) -> Self {
+        self.listings = self.listings.expiring(clock, cap);
+        self
+    }
+
     /// The calls of a surface that offers scripts, or not (passthrough).
     pub(crate) fn offering_scripts(mut self, scripts: bool) -> Self {
         self.scripts = scripts;
@@ -244,10 +256,11 @@ impl Calls {
         self.secrets.clone()
     }
 
-    /// Every server's usable tools, listed now and at once, in config
-    /// order, and kept ([`Listings::list_all`]).
+    /// Every server's usable tools, in config order: from its kept listing
+    /// while that is fresh, else listed now ([`Listings::current`];
+    /// passthrough's `tools/list`, ruling 2 on #225).
     pub(crate) async fn list_all(&self) -> Vec<(String, Result<Vec<Tool>, DispatchError>)> {
-        self.listings.list_all().await
+        self.listings.current().await
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
@@ -266,18 +279,29 @@ impl Calls {
     }
 
     /// What a script may call ([`Listings::script_tools`]).
-    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
+    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
         self.listings.script_tools().await
     }
 
-    /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
-    /// `wall` the longest it may take (its server's timeout), when known.
+    /// `server`'s tool `tool` for a script's call, from `run`, the listing
+    /// its run started with ([`Listings::lookup_in`]; Q2 on #275).
+    pub(crate) async fn lookup_in(
+        &self,
+        run: &RunListing,
+        server: &str,
+        tool: &str,
+    ) -> Result<Lookup, DispatchError> {
+        self.listings.lookup_in(run, server, tool).await
+    }
+
     /// Now on `serve`'s clock, in milliseconds since 1970: what a run's
     /// worker is given as its clock (#266).
     pub(crate) fn now_ms(&self) -> u64 {
         self.run_ids.now_ms()
     }
 
+    /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
+    /// `wall` the longest it may take (its server's timeout), when known.
     pub(crate) async fn start(
         &self,
         mode: &str,
@@ -483,7 +507,7 @@ impl Calls {
         mode: &str,
         name: &str,
         server: &str,
-        tool: &Tool,
+        (tool, listed_at): (&Tool, Option<u64>),
         arguments: Value,
         from: &CallContext,
         progress: Option<&dyn ProgressSink>,
@@ -498,17 +522,26 @@ impl Calls {
             name,
             server,
             tool,
+            listed_at,
             caller: Caller::Direct,
             progress,
             pause: None,
             client: Some(from),
+            suspend: None,
+            resume: None,
         };
         let shape = |result| answer(&run_id, result);
         let (shown, end) = match self.call_shaped(call, arguments, shape).await {
             CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (error_result(&error), RunEnd::Failed)
+            }
+            // A direct call waits live: it has no run to store.
+            CallEnd::Suspended { .. } => {
+                (error_result(&direct_call_suspended(name)), RunEnd::Failed)
+            }
         };
         let rejected = end == RunEnd::Rejected;
         self.finish(&run_id, end, &shown).await;
@@ -555,8 +588,9 @@ impl Calls {
         }
     }
 
-    /// Forgets run `run_id`'s taint: the run has ended.
-    fn forget_taint(&self, run_id: &str) {
+    /// Forgets run `run_id`'s taint: the run has ended, or is suspended and
+    /// its taint is rebuilt from its journal when it resumes (APP-006).
+    pub(crate) fn forget_taint(&self, run_id: &str) {
         lock(&self.taints).remove(run_id);
     }
 
@@ -585,10 +619,13 @@ impl Calls {
             name,
             server,
             tool,
+            listed_at,
             caller,
             progress,
             pause,
             client,
+            suspend,
+            resume,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -628,6 +665,51 @@ impl Calls {
             });
             return CallEnd::Rejected(error);
         }
+        // C2 of the review of #275: the tool was looked up at a listing
+        // epoch. When the server's epoch moved since (a reconnect, a server
+        // updated on restart, or `list_changed`), it is listed again,
+        // through the pin check, before the call is decided: a changed
+        // tool is refused as quarantined, and nothing is sent.
+        let relisted;
+        let mut checked_at = None;
+        let tool = match listed_at {
+            None => tool,
+            Some(listed_at) => match self.listing_now(name, server, &tool.name, listed_at).await {
+                Ok((None, epoch)) => {
+                    checked_at = Some(epoch);
+                    tool
+                }
+                Ok((Some(fresh), epoch)) => {
+                    checked_at = Some(epoch);
+                    relisted = fresh;
+                    &relisted
+                }
+                Err(error) => {
+                    let call = RejectedCall::new(
+                        run_id,
+                        seq,
+                        &namespaced,
+                        arguments,
+                        error.code().as_str(),
+                    )
+                    .caller(caller);
+                    self.journal.rejected(call).await;
+                    log_call(
+                        run_id,
+                        &namespaced,
+                        "rejected",
+                        &[],
+                        begun,
+                        error.code().as_str(),
+                    );
+                    span.end(SpanEnd {
+                        error_code: Some(error.code().as_str()),
+                        ..SpanEnd::default()
+                    });
+                    return CallEnd::Rejected(error);
+                }
+            },
+        };
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -655,10 +737,16 @@ impl Calls {
             return CallEnd::Rejected(error);
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
-        // The call record goes first: it admits the gate's decision.
-        self.journal
-            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
-            .await;
+        // The call record goes first: it admits the gate's decision. A
+        // resumed run's call that asked has its record from before the run
+        // was suspended, checked to be this call (A1 of the review of #280):
+        // it admits this decision too, and no second record is written (A6).
+        let record = CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller);
+        if resume.is_some() {
+            self.journal.readmit(record).await;
+        } else {
+            self.journal.call(record).await;
+        }
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
@@ -675,6 +763,19 @@ impl Calls {
             .idempotency_key(key);
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
+        }
+        // The dispatcher sends it only while the server's listing epoch is
+        // the one it was checked at (C2).
+        if let Some(epoch) = checked_at {
+            call = call.listed_at(epoch);
+        }
+        // A person's refusal of the call before its run was suspended is
+        // final: the policy now can make it stricter, never looser (A3 of
+        // the review of #280).
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
+            && let Some(refused) = approver.refused_before(approval_id).await
+        {
+            call = call.refused_before(refused);
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
@@ -703,7 +804,7 @@ impl Calls {
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                let answered = match &self.approver {
+                let waited = match &self.approver {
                     Some(approver) => {
                         approver
                             .ask(Ask {
@@ -715,10 +816,56 @@ impl Calls {
                                 why: self.run_why(run_id),
                                 pause,
                                 client,
+                                suspend,
+                                resume,
                             })
                             .await
                     }
-                    None => Answered::Unavailable,
+                    None => Waited::Answered(Answered::Unavailable),
+                };
+                let answered = match waited {
+                    Waited::Answered(answered) => answered,
+                    // APP-006: the run is stored and stops here; the call
+                    // is decided again when it resumes.
+                    Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    } => {
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            "ask",
+                            &ticket.decision().rules,
+                            begun,
+                            "suspended",
+                        );
+                        span.end(SpanEnd {
+                            verdict: Some("ask"),
+                            rules: ticket.decision().rules.clone(),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Suspended {
+                            approval_id,
+                            expires_at_ms,
+                        };
+                    }
+                    Waited::Failed(error) => {
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            "ask",
+                            &ticket.decision().rules,
+                            begun,
+                            error.code().as_str(),
+                        );
+                        span.end(SpanEnd {
+                            verdict: Some("ask"),
+                            rules: ticket.decision().rules.clone(),
+                            error_code: Some(error.code().as_str()),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Stopped(error);
+                    }
                 };
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
@@ -871,12 +1018,80 @@ impl Calls {
             .await;
     }
 
+    /// Whether `server`'s listing epoch is still `listed_at`, the one tool
+    /// `tool_name` was looked up at, once connected (C2 of the review of
+    /// #275): the epoch now and `None` when it is; otherwise the tool as
+    /// the server lists it now, through the pin check, and the new
+    /// listing's epoch. A tool the new listing quarantines, or no longer
+    /// lists, is an error, and nothing is sent.
+    async fn listing_now(
+        &self,
+        name: &str,
+        server: &str,
+        tool_name: &str,
+        listed_at: u64,
+    ) -> Result<(Option<Tool>, u64), ModelError> {
+        let now = self
+            .dispatcher
+            .connected_epoch(server)
+            .await
+            .map_err(|error| dispatch_error(name, &error))?;
+        if now == listed_at {
+            return Ok((None, now));
+        }
+        match self.listings.relisted(server, tool_name).await {
+            Ok(Lookup::Offered(tool, epoch)) => Ok((Some(tool), epoch)),
+            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
+            Ok(Lookup::NotListed) => Err(unknown_tool(
+                name,
+                "Its server no longer lists it: the server reconnected or said its tools changed.",
+                "Call a tool its server lists now; `search_tools` finds them.",
+            )),
+            Err(error) => Err(dispatch_error(name, &error)),
+        }
+    }
+
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
         self.forget_taint(run_id);
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
+        self.telemetry.run_finished(run_id, answer_code(answer));
+    }
+
+    /// The journal the calls are recorded in.
+    pub(crate) fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    /// Continues script run `run_id`, suspended for approval, as `from`
+    /// resumed it (APP-006): the resume is the `run_state` that leaves
+    /// `suspended`.
+    pub(crate) async fn resume_script(&self, run_id: &str, from: &CallContext) {
+        self.journal.run_state(run_id, RunStateKind::Running).await;
+        self.telemetry
+            .run_started(run_id, "code", Some(0), from.trace());
+    }
+
+    /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
+    /// and when it stopped at call `seq`, that sequence and why (`cause`,
+    /// such as `replay_diverged`).
+    pub(crate) async fn stop_script(
+        &self,
+        run_id: &str,
+        answer: &CallToolResult,
+        code: &str,
+        at: Option<(u64, Option<String>)>,
+    ) {
+        let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
+        if let Some((seq, cause)) = at {
+            record = record.sequence(seq);
+            if let Some(cause) = cause {
+                record = record.cause(cause);
+            }
+        }
+        self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
     }
 
@@ -960,6 +1175,11 @@ pub(crate) struct Dispatch<'a> {
     pub(crate) name: &'a str,
     pub(crate) server: &'a str,
     pub(crate) tool: &'a Tool,
+    /// The listing epoch `tool` was looked up at: a call whose server's
+    /// epoch moved since (a reconnect, or `list_changed`) is checked again
+    /// before it is decided or sent (C2 of the review of #275). `None`
+    /// takes `tool` as it is.
+    pub(crate) listed_at: Option<u64>,
     pub(crate) caller: Caller,
     /// Where the server's progress for the call goes: the client's, for a
     /// passthrough call that asked for it; `None` otherwise (decision on
@@ -971,6 +1191,13 @@ pub(crate) struct Dispatch<'a> {
     /// The call that brought it, whose client an approval can ask
     /// (APP-005's MCP channel): the direct call's, or the script's.
     pub(crate) client: Option<&'a CallContext>,
+    /// A script's run, stored before an ask's request goes out and
+    /// suspended past the short wait (APP-006); `None` for a call that
+    /// waits live.
+    pub(crate) suspend: Option<Suspend<'a>>,
+    /// The request this call asked before its run was suspended: a resumed
+    /// run's pending call answers from it.
+    pub(crate) resume: Option<&'a str>,
 }
 
 /// How one call ended.
@@ -985,6 +1212,28 @@ pub(crate) enum CallEnd {
     Denied(ModelError),
     /// It could not be made, or failed on the way.
     Failed(ModelError),
+    /// It waits for a person past the short wait (APP-006): its run is
+    /// stored, and stops here until request `approval_id` is answered.
+    Suspended {
+        /// The request the run waits for.
+        approval_id: String,
+        /// When that request expires, in ms since the Unix epoch.
+        expires_at_ms: u64,
+    },
+    /// Its run stops here with this error, the call not made: the run could
+    /// not be stored before its request (`journal_error`).
+    Stopped(ModelError),
+}
+
+/// `internal_error`: a direct call came back suspended, which only a
+/// script's run can be (APP-006).
+fn direct_call_suspended(name: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!("The call to `{name}` failed inside callgate. This is not caused by the call."),
+        "A direct call waits for its approval live; it was stopped as a script's run is.",
+        "Tell the user; callgate's log has the details.",
+    )
 }
 
 /// The model named no tool that is offered: `reason` says why, `next`
@@ -1185,6 +1434,20 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// server's protocol error, which the server wrote for its client, is passed
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
+    if error.code() == "listing_changed" {
+        let server = error.server().unwrap_or("?");
+        return ModelError::new(
+            ErrorCode::ServerUnavailable,
+            format!(
+                "{} was not made: server `{server}`'s tools changed as it was about to be sent.",
+                the_call(name)
+            ),
+            "callgate sends a call only to tools it checked against their pins, and the server \
+             reconnected or said its tools changed.",
+            "Call it again; callgate checks the server's new tools first.",
+        )
+        .details(json!({"server": server, "cause": "listing_changed"}));
+    }
     if error.code() == "not_allowed" {
         // The URL is the server's, so it is not quoted to the model.
         return not_allowed(
