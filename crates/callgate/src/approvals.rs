@@ -41,7 +41,7 @@ pub use answer::{
 };
 
 pub(crate) use answer::NoRepeatedKey;
-pub(crate) use ask::{Approver, Ask, PauseClock, Waited};
+pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Replay, Resume};

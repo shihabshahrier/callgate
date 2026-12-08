@@ -285,6 +285,12 @@ impl Surface for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
+        self.scripts
+            .next_open(&self.calls, run_id, approval_id)
+            .await
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();

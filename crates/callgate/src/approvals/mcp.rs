@@ -183,6 +183,12 @@ pub(crate) trait Resume: Send + Sync {
     /// replays it, or `None` when the run is not the caller's, waits for
     /// another request, was claimed already or cannot run here.
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay>;
+
+    /// The next request run `run_id`, stored waiting on several (a batch's
+    /// asking calls, K4 of the review of #285), still waits on besides
+    /// `approval_id`: what a retry that answered `approval_id` is asked
+    /// next. `None` when there is none.
+    async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String>;
 }
 
 impl Approver {
@@ -328,6 +334,15 @@ impl Approver {
                 };
             }
             Ok(Took::Stored | Took::Decided) => {}
+        }
+        // A run waiting on several requests resumes once all are answered:
+        // until then, the retry is asked the next one (K4 of the review of
+        // #285).
+        if let Some(next) = resume.next_open(run_id, id).await
+            && let Ok(Some(row)) = self.engine().row(&next).await
+            && let Some(asked) = self.input_required(&row, true)
+        {
+            return Ok(CallToolResponse::InputRequired(asked));
         }
         if let Some(replay) = resume.claim(run_id, id).await {
             let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });

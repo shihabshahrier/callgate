@@ -51,7 +51,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::PauseClock;
+use crate::approvals::{Approver, EachWaited, PauseClock, Waited};
 use crate::calls::{
     Begun, CallEnd, Calls, Dispatch, LOCAL_USER, OnRecord, Started, dispatch_error,
     quarantined_tool, unknown_tool,
@@ -63,8 +63,8 @@ use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
-    waiting,
+    Open, Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable,
+    unknown_run, waiting_all,
 };
 
 /// How a script names a tool in messages: `server.tool`.
@@ -328,18 +328,17 @@ impl Scripts {
         if row.taken && (row.answer.is_some() || now < row.lease_until_ms) {
             return claimed(suspensions, &row, now);
         }
-        match approver.engine().row(&row.approval_id).await {
-            Ok(Some(request))
-                if request.state == ApprovalState::Pending && now < request.expires_at_ms =>
-            {
-                return waiting(run_id, &row.approval_id, request.expires_at_ms);
-            }
+        match standing(approver, &row, now).await {
+            // Until every request it waits on is answered (K4 of the review
+            // of #285).
+            Ok(Standing::Open(open)) => return waiting_all(run_id, &open),
             // A person denied its request, or it expired with nobody
             // answering: the run ends with that refusal, unreplayed,
             // whatever the policy says now (A3 and A8 of the review of #280).
-            Ok(Some(request)) if refusal_of(&request, now).is_some() => {
-                let refusal = refusal_of(&request, now).unwrap_or(Refusal::Expired);
-                if let Some(answer) = end_refused(calls, suspensions, &row, refusal).await {
+            Ok(Standing::Refused(approval_id, refusal)) => {
+                if let Some(answer) =
+                    end_refused(calls, suspensions, &row, &approval_id, refusal).await
+                {
                     return answer;
                 }
                 return match suspensions.peek(run_id).await {
@@ -350,7 +349,7 @@ impl Scripts {
                         .unwrap_or_else(refused),
                 };
             }
-            Ok(_) => {}
+            Ok(Standing::Answered) => {}
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "an approval request cannot be read");
                 return error_result(&store_unavailable(run_id));
@@ -399,10 +398,9 @@ impl Scripts {
         };
         let now = suspensions.now_ms();
         for row in rows {
-            if let Ok(Some(request)) = approver.engine().row(&row.approval_id).await
-                && let Some(refusal) = refusal_of(&request, now)
+            if let Ok(Standing::Refused(approval_id, refusal)) = standing(approver, &row, now).await
             {
-                end_refused(calls, suspensions, &row, refusal).await;
+                end_refused(calls, suspensions, &row, &approval_id, refusal).await;
             }
         }
     }
@@ -432,7 +430,30 @@ impl Scripts {
             _ => return None,
         };
         let approval_id = finished.data["approval_id"].as_str().unwrap_or_default();
-        Some(error_result(&run_refused(run_id, approval_id, refusal)))
+        // The calls it waited on: each asked, and has no result.
+        let of = |kind| {
+            entries
+                .iter()
+                .filter(move |entry| entry.kind == kind)
+                .filter_map(|entry| entry.data["sequence"].as_u64())
+        };
+        let answered: std::collections::BTreeSet<u64> =
+            of(callgate_journal::EntryKind::Result).collect();
+        let waited: std::collections::BTreeSet<u64> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == callgate_journal::EntryKind::Decision
+                    && entry.data["verdict"] == "ask"
+            })
+            .filter_map(|entry| entry.data["sequence"].as_u64())
+            .filter(|seq| !answered.contains(seq))
+            .collect();
+        Some(error_result(&run_refused(
+            run_id,
+            approval_id,
+            refusal,
+            waited.len() > 1,
+        )))
     }
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
@@ -459,18 +480,25 @@ impl Scripts {
                 return Some(Err(error_result(&store_unavailable(run_id))));
             }
         };
-        if row.user != LOCAL_USER || row.approval_id != approval_id {
+        if row.user != LOCAL_USER || !waits_of(&row).any(|(id, _)| id == approval_id) {
             return None;
         }
-        // A refused request ends the run, unreplayed (A3 and A8).
         if !row.taken
             && let Some(approver) = calls.approver()
-            && let Ok(Some(request)) = approver.engine().row(approval_id).await
-            && let Some(refusal) = refusal_of(&request, suspensions.now_ms())
         {
-            return end_refused(calls, suspensions, &row, refusal)
-                .await
-                .map(Err);
+            match standing(approver, &row, suspensions.now_ms()).await {
+                // Another request of its batch is still open: the run waits
+                // (K4 of the review of #285).
+                Ok(Standing::Open(open)) => return Some(Err(waiting_all(run_id, &open))),
+                // Every request refused its call: the run ends, unreplayed
+                // (A3 and A8).
+                Ok(Standing::Refused(refused_id, refusal)) => {
+                    return end_refused(calls, suspensions, &row, &refused_id, refusal)
+                        .await
+                        .map(Err);
+                }
+                Ok(Standing::Answered) | Err(_) => {}
+            }
         }
         // Claimed and answered: not here. Under a lease that holds, it is
         // being resumed: retry later. Past the lease with no answer, it is
@@ -489,7 +517,7 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return Some(Err(error_result(&error))),
         };
-        match suspensions.take(run_id, approval_id).await {
+        match suspensions.take(run_id, &row.approval_id).await {
             Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
             // Another claimer took it between the peek and the take: it is
             // being resumed there.
@@ -503,6 +531,41 @@ impl Scripts {
                 tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
                 Some(Err(error_result(&store_unavailable(run_id))))
             }
+        }
+    }
+
+    /// The first request besides `approval_id` that run `run_id`, stored
+    /// waiting on several (a batch's asking calls, K4 of the review of
+    /// #285), still waits on: what a `requestState` retry that answered
+    /// `approval_id` is asked next. `None` when there is none, or the run
+    /// is not the caller's or does not wait on `approval_id`.
+    pub(crate) async fn next_open(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Option<String> {
+        let suspensions = self.suspensions.as_deref()?;
+        if !is_run_id(run_id) {
+            return None;
+        }
+        let row = suspensions.peek(run_id).await.ok()??;
+        if row.user != LOCAL_USER
+            || row.taken
+            || row.also.is_empty()
+            || !waits_of(&row).any(|(id, _)| id == approval_id)
+        {
+            return None;
+        }
+        match standing(calls.approver()?, &row, suspensions.now_ms())
+            .await
+            .ok()?
+        {
+            Standing::Open(open) => open
+                .into_iter()
+                .map(|open| open.approval_id)
+                .find(|id| id != approval_id),
+            Standing::Refused(..) | Standing::Answered => None,
         }
     }
 
@@ -568,6 +631,11 @@ impl Scripts {
             .into_iter()
             .partition(|taint| later.contains(&taint.label));
         calls.taint(run_id, asked);
+        let pending = stored
+            .waits()
+            .into_iter()
+            .map(|waits| (waits.sequence, waits.approval_id))
+            .collect();
         let snapshot = stored.snapshot;
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
@@ -586,8 +654,7 @@ impl Scripts {
             suspend: self.suspend(Some(&snapshot), &resumed),
             replay: Some(Replay {
                 recorded,
-                pending: stored.sequence,
-                approval_id: stored.approval_id,
+                pending,
                 reached: std::sync::atomic::AtomicBool::new(false),
                 later: Mutex::new(later),
             }),
@@ -634,7 +701,7 @@ impl Scripts {
                     })
                 )
             })
-            .map(|replay| (replay.pending, replay.recorded.ended_before(replay.pending)));
+            .map(|replay| (replay.first(), replay.recorded.ended_before(replay.first())));
         // The whole output, redacted, under a handle (EXE-004).
         // With the run's taint at its end, which a read adds (GAT-004).
         let keep = |output: String| {
@@ -784,10 +851,7 @@ impl Scripts {
             // The host stopped the run at a call (APP-006): it waits for a
             // person, stored, or it may not go on.
             Ok(RunOutcome::Stopped { seq, .. }) => match stop {
-                Some(Stop::Suspended {
-                    approval_id,
-                    expires_at_ms,
-                }) => {
+                Some(Stop::Suspended { open }) => {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
@@ -805,7 +869,7 @@ impl Scripts {
                     // Its taint is in its journal, and a resume rebuilds it
                     // from there, on whichever `serve` resumes it.
                     calls.forget_taint(&run_id);
-                    return waiting(&run_id, &approval_id, expires_at_ms);
+                    return waiting_all(&run_id, &open);
                 }
                 Some(Stop::Failed(error)) => {
                     let answer = error_result(&error);
@@ -849,12 +913,13 @@ impl Scripts {
 /// waits with the request it asked.
 struct Replay {
     recorded: Recorded,
-    /// The sequence of the call that asked before the run was suspended.
-    pending: u64,
-    /// The request it asked.
-    approval_id: String,
-    /// Whether the replay made a call or read at `pending` or later: one
-    /// that ends without has diverged (E2 of the re-review of #280).
+    /// The calls that asked before the run was suspended, by sequence, each
+    /// with the request it asked: one, or a batch's asking calls (K4 of the
+    /// review of #285).
+    pending: BTreeMap<u64, String>,
+    /// Whether the replay made a call or read at the first pending call or
+    /// later: one that ends without has diverged (E2 of the re-review of
+    /// #280).
     reached: std::sync::atomic::AtomicBool,
     /// The taint the other calls of `pending`'s batch added after it was
     /// decided (EXE-006): added once that batch is decided again, so the
@@ -864,9 +929,14 @@ struct Replay {
 }
 
 impl Replay {
+    /// The first call that asked.
+    fn first(&self) -> u64 {
+        self.pending.keys().next().copied().unwrap_or(0)
+    }
+
     /// Call or read `seq` came.
     fn came(&self, seq: u64) {
-        if seq >= self.pending {
+        if seq >= self.first() {
             self.reached
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -876,12 +946,10 @@ impl Replay {
 /// Why a run stopped at a call (APP-006).
 #[derive(Debug)]
 enum Stop {
-    /// It is stored and waits for request `approval_id`, which expires at
-    /// `expires_at_ms`.
-    Suspended {
-        approval_id: String,
-        expires_at_ms: u64,
-    },
+    /// It is stored and waits on the requests `open`, by sequence: one
+    /// call's, or those of a batch's asking calls not answered yet (K4 of
+    /// the review of #285).
+    Suspended { open: Vec<Open> },
     /// It may not go on: a resume that diverged, a recorded result that
     /// does not open, a call whose outcome is unknown, or a run that could
     /// not be stored.
@@ -923,16 +991,86 @@ fn refusal_of(request: &callgate_journal::ApprovalRow, now_ms: u64) -> Option<Re
     }
 }
 
-/// Ends stored run `row`, whose request refused its call (A3 and A8 of the
-/// review of #280), unreplayed: claims it, so one process ends it; expires
-/// a request still pending past its expiry, or journals how it was
-/// decided; journals `run_finished` with the refusal as its code and
-/// cause; and removes the row. The answer is what every later `resume_run`
-/// gets, from the journal. `None` when another process claimed it first.
+/// Where stored run `row`'s requests stand at `now_ms`.
+enum Standing {
+    /// Some are still open: the run waits on them, by sequence.
+    Open(Vec<Open>),
+    /// Every one refused its call: the run ends, unreplayed, with request
+    /// `.0`'s refusal, the first denial, else the first expiry (A3 and A8
+    /// of the review of #280; K4 of the review of #285).
+    Refused(String, Refusal),
+    /// None is open and one at least approved its call (or cannot be
+    /// read, which the replay answers as unavailable): it is replayed, each
+    /// call decided with its own request's answer.
+    Answered,
+}
+
+/// The requests stored run `row` waits on, by sequence: its own, then its
+/// batch's others (K4 of the review of #285).
+fn waits_of(row: &SuspendedRow) -> impl Iterator<Item = (&str, u64)> {
+    std::iter::once((row.approval_id.as_str(), row.sequence)).chain(
+        row.also
+            .iter()
+            .map(|also| (also.approval_id.as_str(), also.sequence)),
+    )
+}
+
+/// Where `row`'s requests stand at `now_ms` ([`Standing`]); an error when
+/// one cannot be read.
+async fn standing(
+    approver: &Approver,
+    row: &SuspendedRow,
+    now_ms: u64,
+) -> Result<Standing, callgate_journal::StoreError> {
+    let mut open = Vec::new();
+    let mut denied = None;
+    let mut expired = None;
+    let mut answered = false;
+    for (approval_id, sequence) in waits_of(row) {
+        let Some(request) = approver.engine().row(approval_id).await? else {
+            answered = true;
+            continue;
+        };
+        match refusal_of(&request, now_ms) {
+            Some(Refusal::Denied) => {
+                denied.get_or_insert_with(|| approval_id.to_owned());
+            }
+            Some(Refusal::Expired) => {
+                expired.get_or_insert_with(|| approval_id.to_owned());
+            }
+            None if request.state == ApprovalState::Pending => open.push(Open {
+                approval_id: approval_id.to_owned(),
+                sequence,
+                expires_at_ms: request.expires_at_ms,
+            }),
+            None => answered = true,
+        }
+    }
+    Ok(if !open.is_empty() {
+        Standing::Open(open)
+    } else if answered {
+        Standing::Answered
+    } else if let Some(approval_id) = denied {
+        Standing::Refused(approval_id, Refusal::Denied)
+    } else if let Some(approval_id) = expired {
+        Standing::Refused(approval_id, Refusal::Expired)
+    } else {
+        Standing::Answered
+    })
+}
+
+/// Ends stored run `row`, whose every request refused its call (A3 and A8
+/// of the review of #280), unreplayed, with request `approval_id`'s
+/// `refusal`: claims it, so one process ends it; expires each request still
+/// pending past its expiry, or journals how it was decided; journals
+/// `run_finished` with the refusal as its code and cause; and removes the
+/// row. The answer is what every later `resume_run` gets, from the journal.
+/// `None` when another process claimed it first.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
     row: &SuspendedRow,
+    approval_id: &str,
     refusal: Refusal,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
@@ -946,17 +1084,24 @@ async fn end_refused(
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
-        match engine.row(&row.approval_id).await {
-            Ok(Some(request)) if request.state == ApprovalState::Pending => {
-                if let Err(error) = engine.expire(&row.approval_id, now).await {
-                    tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+        for (id, _) in waits_of(row) {
+            match engine.row(id).await {
+                Ok(Some(request)) if request.state == ApprovalState::Pending => {
+                    if let Err(error) = engine.expire(id, now).await {
+                        tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+                    }
                 }
+                Ok(Some(request)) => engine.journal_decided(&request, now).await,
+                _ => {}
             }
-            Ok(Some(request)) => engine.journal_decided(&request, now).await,
-            _ => {}
         }
     }
-    let answer = error_result(&run_refused(run_id, &row.approval_id, refusal));
+    let answer = error_result(&run_refused(
+        run_id,
+        approval_id,
+        refusal,
+        !row.also.is_empty(),
+    ));
     let code = refusal.code().as_str();
     calls
         .journal()
@@ -964,7 +1109,7 @@ async fn end_refused(
             RunFinished::new(run_id, RunEnd::Denied)
                 .code(code)
                 .cause(code)
-                .approval_id(&row.approval_id),
+                .approval_id(approval_id),
         )
         .await;
     if let Err(error) = calls.journal().flush().await {
@@ -977,20 +1122,35 @@ async fn end_refused(
 
 /// `approval_denied` or `approval_expired`, for a stored run whose request
 /// refused its call: the run ended there, unreplayed, and its call was not
-/// made.
-fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal) -> ModelError {
-    let (how, reason, next) = match refusal {
-        Refusal::Denied => (
+/// made. `several`: the run waited on several calls of one batch, each
+/// refused (K4 of the review of #285), and calls gathered with them may
+/// have run.
+fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal, several: bool) -> ModelError {
+    let (how, reason, next) = match (refusal, several) {
+        (Refusal::Denied, false) => (
             "which the person asked denied",
             "The approver refused the call, so it was not made, and nothing after it ran.",
             "Do not retry this call; ask the user.",
         ),
-        Refusal::Expired => (
+        (Refusal::Denied, true) => (
+            "which the person asked denied",
+            "The approver refused every call the run waited on, so none of them was made; \
+             calls gathered with them may have run, and nothing after them did.",
+            "Do not retry these calls; ask the user.",
+        ),
+        (Refusal::Expired, false) => (
             "which expired before anyone answered it",
             "Pending approvals fail closed: the call that asked was not made, and nothing after \
              it ran.",
             "Do not retry on your own; ask the user to approve the call or to make it, then run \
              the script again.",
+        ),
+        (Refusal::Expired, true) => (
+            "which expired before anyone answered it",
+            "Pending approvals fail closed: none of the calls the run waited on was made; calls \
+             gathered with them may have run, and nothing after them did.",
+            "Do not retry on your own; ask the user to approve the calls or to make them, then \
+             run the script again.",
         ),
     };
     ModelError::new(
@@ -1373,10 +1533,11 @@ impl ToolHost for Host<'_> {
         let Some(first) = calls.first().map(|call| call.seq) else {
             return;
         };
-        let pending_here = self
-            .replay
-            .as_ref()
-            .is_some_and(|replay| calls.iter().any(|call| call.seq == replay.pending));
+        let pending_here = self.replay.as_ref().is_some_and(|replay| {
+            calls
+                .iter()
+                .any(|call| replay.pending.contains_key(&call.seq))
+        });
         self.earlier_settled(first).await;
         // A resumed run's calls are served from what they recorded, and
         // never recorded again (forward note 2 of the review of #242;
@@ -1452,53 +1613,58 @@ impl ToolHost for Host<'_> {
                 },
             )
             .collect::<Vec<_>>();
-        let asked =
-            async {
-                if asking.is_empty() {
-                    return None;
-                }
-                // One asking call asks on its own, as a single call does: its
-                // run can be stored and suspended while it waits (APP-006),
-                // and a resumed run's pending call answers from the request
-                // it asked. Several share one request and wait live.
-                if asking.len() == 1 {
-                    let (call, started) = asking.into_iter().next().expect("one asking call");
-                    let outcome = self.complete(call, started, None).await;
-                    // The run stops at this call only once the batch's other
-                    // calls are back and recorded: a resume serves each of
-                    // them, and never finds one sent with no result.
-                    if matches!(outcome, ToolOutcome::Halt) {
-                        return Some((call.seq, outcome));
-                    }
-                    self.settled_outcome(call.seq, outcome, &done).await;
-                    return None;
-                }
-                let answers = match self.calls.approver() {
-                    Some(approver) => {
-                        let asks = asking
-                            .iter()
-                            .filter_map(|(_, started)| started.begun.ask())
-                            .collect();
-                        approver.ask_many(asks).await
-                    }
-                    None => asking.iter().map(|_| Answered::Unavailable).collect(),
-                };
-                let finishing = asking
+        let asked = async {
+            // A resumed run's calls that waited answer from the requests they
+            // asked, each its own (APP-006), and one asking call alone asks
+            // as a single call does: its run can be stored and suspended
+            // while it waits. Two or more others ask together.
+            let (resumed, fresh): (Vec<_>, Vec<_>) = asking
                 .into_iter()
-                .zip(answers)
-                .map(|((call, started), answer)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-                    let done = done.clone();
-                    Box::pin(async move {
-                        let outcome = self.complete(call, started, Some(answer)).await;
-                        self.settled_outcome(call.seq, outcome, &done).await;
-                    })
-                })
-                .collect();
-                join_all(finishing).await;
-                None
+                .partition(|(_, started)| started.begun.resumes());
+            let (alone, together) = if fresh.len() >= 2 {
+                (resumed, fresh)
+            } else {
+                (resumed.into_iter().chain(fresh).collect(), Vec::new())
             };
+            let waited = self.ask_together(&together).await;
+            // The run stops at a call only once the batch's other calls are
+            // back and recorded: a resume serves each of them, and never
+            // finds one sent with no result.
+            let halted = Mutex::new(Vec::new());
+            let finishing = alone
+                .into_iter()
+                .map(|(call, started)| (call, started, None))
+                .chain(
+                    together
+                        .into_iter()
+                        .zip(waited)
+                        .map(|((call, started), waited)| (call, started, Some(waited))),
+                )
+                .map(
+                    |(call, started, waited)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                        let done = done.clone();
+                        let halted = &halted;
+                        Box::pin(async move {
+                            let outcome = self.complete(call, started, waited).await;
+                            if matches!(outcome, ToolOutcome::Halt) {
+                                halted
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .push((call.seq, outcome));
+                                return;
+                            }
+                            self.settled_outcome(call.seq, outcome, &done).await;
+                        })
+                    },
+                )
+                .collect::<Vec<_>>();
+            join_all(finishing).await;
+            halted
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
         let (_, halted) = tokio::join!(join_all(allowed), asked);
-        if let Some((seq, outcome)) = halted {
+        for (seq, outcome) in halted {
             self.settled_outcome(seq, outcome, &done).await;
         }
     }
@@ -1669,6 +1835,54 @@ impl Host<'_> {
         let _ = done.send((seq, outcome));
     }
 
+    /// The answers to `together`, two or more asking calls of one batch
+    /// (EXE-006), in order. When the run can be stored, each asks its own
+    /// request, and the run is suspended at its batch until every one is
+    /// answered (K4 of the review of #285); else one request lists them
+    /// all, each item bound on its own, and the run waits for it live
+    /// (ruling 6 on #229).
+    async fn ask_together(&self, together: &[(&BatchCall, Box<Begin<'_>>)]) -> Vec<Waited> {
+        if together.is_empty() {
+            return Vec::new();
+        }
+        let Some(approver) = self.calls.approver() else {
+            return together
+                .iter()
+                .map(|_| Waited::Answered(Answered::Unavailable))
+                .collect();
+        };
+        let asks = together
+            .iter()
+            .filter_map(|(_, started)| started.begun.ask())
+            .collect();
+        let Some(suspend) = self.suspend else {
+            return approver
+                .ask_many(asks)
+                .await
+                .into_iter()
+                .map(Waited::Answered)
+                .collect();
+        };
+        match approver.ask_each(asks, suspend).await {
+            EachWaited::Answered(answers) => answers.into_iter().map(Waited::Answered).collect(),
+            EachWaited::Suspended { each, open } => {
+                // The run stops at its batch, waiting on the requests still
+                // open; each call stops with its own.
+                self.stop_with(Stop::Suspended { open });
+                each.into_iter()
+                    .map(|(approval_id, expires_at_ms)| Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    })
+                    .collect()
+            }
+            EachWaited::Failed(error) => together
+                .iter()
+                .map(|_| Waited::Failed(error.clone()))
+                .collect(),
+        }
+    }
+
     /// A batch's call, its tool `found` on `server`, up to the gate's first
     /// decision: refused before the gate, or begun ([`Calls::begin`]).
     async fn begin<'c>(
@@ -1699,8 +1913,8 @@ impl Host<'_> {
             resume: self
                 .replay
                 .as_ref()
-                .filter(|replay| replay.pending == seq)
-                .map(|replay| replay.approval_id.as_str()),
+                .and_then(|replay| replay.pending.get(&seq))
+                .map(String::as_str),
             recorded: Some(self),
         };
         match self.calls.begin(dispatch, arguments).await {
@@ -1717,7 +1931,7 @@ impl Host<'_> {
         &self,
         call: &BatchCall,
         started: Box<Begin<'_>>,
-        answered: Option<Answered>,
+        answered: Option<Waited>,
     ) -> ToolOutcome {
         let Begin {
             begun,
@@ -1834,8 +2048,11 @@ impl Host<'_> {
                 approval_id,
                 expires_at_ms,
             } => self.stop_with(Stop::Suspended {
-                approval_id,
-                expires_at_ms,
+                open: vec![Open {
+                    approval_id,
+                    sequence: seq,
+                    expires_at_ms,
+                }],
             }),
             CallEnd::Stopped(error) => {
                 self.record(seq, tool, "failed", Some(&error));

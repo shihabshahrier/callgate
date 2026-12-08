@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use callgate_exec::RunRequest;
-use callgate_journal::{Claim, Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore};
+use callgate_journal::{
+    AlsoWaits, Claim, Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore,
+};
 
 use crate::clock::Clock;
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -84,15 +86,49 @@ impl Snapshot {
     }
 }
 
-/// What a stored run holds: its snapshot, and the call that waits.
+/// What a stored run holds: its snapshot, and the calls that wait.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Stored {
     pub(crate) snapshot: Snapshot,
-    /// The request the run waits for.
+    /// The request the run waits for: its batch's first asking call's.
     pub(crate) approval_id: String,
     /// The sequence of the call that asked.
     pub(crate) sequence: u64,
+    /// The batch's other asking calls, each with its own request, by
+    /// sequence (EXE-006, K4 of the review of #285). Empty when one call
+    /// asked.
+    #[serde(default)]
+    pub(crate) also: Vec<Waits>,
+}
+
+impl Stored {
+    /// Every call the run waits on, by sequence: its own, then the rest.
+    pub(crate) fn waits(&self) -> Vec<Waits> {
+        let mut waits = vec![Waits {
+            approval_id: self.approval_id.clone(),
+            sequence: self.sequence,
+        }];
+        waits.extend(self.also.iter().cloned());
+        waits
+    }
+}
+
+/// A call a stored run waits on: the request it asked, and its sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Waits {
+    pub(crate) approval_id: String,
+    pub(crate) sequence: u64,
+}
+
+/// A request a stopped run waits on, still open: what `approval_pending`
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Open {
+    pub(crate) approval_id: String,
+    pub(crate) sequence: u64,
+    pub(crate) expires_at_ms: u64,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -193,10 +229,19 @@ impl Suspensions {
         let stored: Stored = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         // The row's own fields are the ones claims compare: they must be
         // the sealed ones.
+        let also: Vec<AlsoWaits> = stored
+            .also
+            .iter()
+            .map(|waits| AlsoWaits {
+                approval_id: waits.approval_id.clone(),
+                sequence: waits.sequence,
+            })
+            .collect();
         if stored.snapshot.run_id != row.run_id
             || stored.snapshot.user != row.user
             || stored.approval_id != row.approval_id
             || stored.sequence != row.sequence
+            || also != row.also
         {
             return Err("the row's fields are not the sealed ones".to_owned());
         }
@@ -239,14 +284,12 @@ impl Suspensions {
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Stores `snapshot`'s run, waiting for request `approval_id` at call
-    /// `sequence`, once its results so far are stored.
-    async fn put(
-        &self,
-        snapshot: &Snapshot,
-        approval_id: &str,
-        sequence: u64,
-    ) -> Result<(), String> {
+    /// Stores `snapshot`'s run, waiting on `waits`, by sequence (the first
+    /// is the row's own), once its results so far are stored.
+    async fn put(&self, snapshot: &Snapshot, waits: &[Waits]) -> Result<(), String> {
+        let Some((first, also)) = waits.split_first() else {
+            return Err("a stored run waits on no call".to_owned());
+        };
         // The results the run made so far go through the journal's queue:
         // stored before the run is, so a resume finds them (data.md,
         // "Recorded results").
@@ -256,8 +299,9 @@ impl Suspensions {
             .map_err(|error| error.to_string())?;
         let stored = Stored {
             snapshot: snapshot.clone(),
-            approval_id: approval_id.to_owned(),
-            sequence,
+            approval_id: first.approval_id.clone(),
+            sequence: first.sequence,
+            also: also.to_vec(),
         };
         let bytes = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
         let sealed = self
@@ -267,14 +311,21 @@ impl Suspensions {
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
             user: snapshot.user.clone(),
-            approval_id: approval_id.to_owned(),
-            sequence,
+            approval_id: first.approval_id.clone(),
+            sequence: first.sequence,
             taken: false,
             wall_ms: snapshot.limits.duration_ms,
             claimer: None,
             lease_until_ms: 0,
             sealed,
             answer: None,
+            also: also
+                .iter()
+                .map(|waits| AlsoWaits {
+                    approval_id: waits.approval_id.clone(),
+                    sequence: waits.sequence,
+                })
+                .collect(),
         };
         self.store
             .put_suspended(&row)
@@ -299,8 +350,19 @@ impl Suspend<'_> {
     /// before the request goes out. A run that cannot be stored stops with
     /// `journal_error`.
     pub(crate) async fn store(&self, approval_id: &str, sequence: u64) -> Result<(), ModelError> {
+        self.store_all(&[Waits {
+            approval_id: approval_id.to_owned(),
+            sequence,
+        }])
+        .await
+    }
+
+    /// Stores the run once, waiting on every call of `waits`, by sequence:
+    /// a batch's asking calls, each with its own request (K4 of the review
+    /// of #285), before any request goes out.
+    pub(crate) async fn store_all(&self, waits: &[Waits]) -> Result<(), ModelError> {
         self.suspensions
-            .put(self.snapshot, approval_id, sequence)
+            .put(self.snapshot, waits)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -444,6 +506,55 @@ pub(crate) fn pending(run_id: &str, approval_id: &str, expires_at_ms: u64) -> Mo
 /// [`pending`] as the tool result a client gets.
 pub(crate) fn waiting(run_id: &str, approval_id: &str, expires_at_ms: u64) -> CallToolResult {
     callgate_mcp::error_result(&pending(run_id, approval_id, expires_at_ms))
+}
+
+/// `approval_pending` for a run that waits on `open`, by sequence: [`pending`]
+/// for one request; for several (a batch's asking calls, K4 of the review of
+/// #285), the same `details` for the first, and `approvals` listing each
+/// with its call's `seq` and expiry.
+pub(crate) fn pending_all(run_id: &str, open: &[Open]) -> ModelError {
+    let first = match open {
+        [] => return pending(run_id, "", 0),
+        [one] => return pending(run_id, &one.approval_id, one.expires_at_ms),
+        [first, ..] => first,
+    };
+    let rfc3339 = |ms| crate::runs::rfc3339(ms).unwrap_or_default();
+    let ids: Vec<&str> = open.iter().map(|one| one.approval_id.as_str()).collect();
+    ModelError::new(
+        ErrorCode::ApprovalPending,
+        format!(
+            "Run {run_id} is waiting for a person to approve {} calls (approvals {}), and \
+             nothing more was sent.",
+            open.len(),
+            ids.join(", ")
+        ),
+        "The policy asks a person before each of these calls and not all of them are answered \
+         yet, so the run is stored without its worker until every request is answered or \
+         expires.",
+        format!(
+            "Ask the user to answer each one (`callgate approvals approve <id>` or \
+             `callgate approvals deny <id>`), then call `resume_run` with run_id \
+             \"{run_id}\"; calls the run already made are not made again."
+        ),
+    )
+    .details(json!({
+        "approval_id": first.approval_id,
+        "run_id": run_id,
+        "expires_at": rfc3339(first.expires_at_ms),
+        "approvals": open
+            .iter()
+            .map(|one| json!({
+                "approval_id": one.approval_id,
+                "seq": one.sequence,
+                "expires_at": rfc3339(one.expires_at_ms),
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// [`pending_all`] as the tool result a client gets.
+pub(crate) fn waiting_all(run_id: &str, open: &[Open]) -> CallToolResult {
+    callgate_mcp::error_result(&pending_all(run_id, open))
 }
 
 /// `CALLGATE_TEST_STORE=fail:put_suspended` (test-hooks builds only; #206

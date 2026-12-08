@@ -748,7 +748,7 @@ impl Calls {
     /// when the batch asked already, else by asking now; then, for an allowed
     /// call, the journal's check, the call made with the gate's permit (the
     /// only way to the dispatcher), and its result journaled.
-    pub(crate) async fn complete(&self, begun: Begun<'_>, answered: Option<Answered>) -> CallEnd {
+    pub(crate) async fn complete(&self, begun: Begun<'_>, answered: Option<Waited>) -> CallEnd {
         self.complete_shaped(begun, answered, Shaped::whole).await
     }
 
@@ -757,7 +757,7 @@ impl Calls {
     pub(crate) async fn complete_shaped(
         &self,
         begun: Begun<'_>,
-        answered: Option<Answered>,
+        answered: Option<Waited>,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
         let Begun {
@@ -789,7 +789,7 @@ impl Calls {
                 // A batch's asking calls were asked together already
                 // (EXE-006); a lone one asks here, and its run can suspend.
                 let waited = match (answered, &self.approver) {
-                    (Some(answered), _) => Waited::Answered(answered),
+                    (Some(waited), _) => waited,
                     (None, Some(approver)) => {
                         approver
                             .ask(Ask {
@@ -1129,6 +1129,12 @@ pub(crate) struct Begun<'a> {
 
 impl Begun<'_> {
     /// The approval request item this call needs, when the gate asked.
+    /// Whether it is a resumed run's call that asked before the run was
+    /// suspended: it answers from the request it asked (APP-006).
+    pub(crate) fn resumes(&self) -> bool {
+        self.resume.is_some()
+    }
+
     pub(crate) fn ask(&self) -> Option<Ask<'_>> {
         match &self.outcome {
             Outcome::NeedsApproval(ticket) => Some(Ask {
@@ -1140,8 +1146,9 @@ impl Begun<'_> {
                 why: self.why.clone(),
                 pause: self.pause,
                 client: self.client,
-                // A request several calls share waits live: only a lone
-                // ask suspends its run (APP-006 with EXE-006).
+                // A batch's calls asked together are stored and suspended
+                // together (`Approver::ask_each`), or share one request that
+                // waits live: none suspends its run on its own.
                 suspend: None,
                 resume: None,
             }),

@@ -59,7 +59,9 @@ pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
-pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
+pub use suspended::{
+    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -3404,6 +3406,7 @@ mod tests {
                     lease_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
+                    also: Vec::new(),
                 })
                 .await
                 .expect("stored");

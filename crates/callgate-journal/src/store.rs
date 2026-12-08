@@ -454,6 +454,18 @@ fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, Sto
     })
 }
 
+/// What a journal's store of suspended runs holds (APP-006), by its tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredRuns {
+    /// No `suspended` table: a journal from before APP-006.
+    None,
+    /// `suspended` alone: each stored run waits for one request.
+    Single,
+    /// `suspended` and `suspended_requests`: a stored run may wait for
+    /// several (K4 of the review of #285).
+    Several,
+}
+
 /// A SQLite journal opened read-only (`callgate runs`, JRN-002). It never
 /// creates the database, writes to it or checkpoints it, and reads while
 /// `callgate serve` appends (WAL): each query sees the entries committed
@@ -534,7 +546,7 @@ pub struct RunEntries {
 /// script or an output is parsed but never returned, then filtered, sorted
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
-    ($where:literal, $requests:literal) => {
+    ($where:literal, $requests:expr) => {
         concat!("WITH scoped AS (
     SELECT * FROM journal_entries ", $where, "
 ), finals AS (
@@ -638,16 +650,45 @@ async fn pause_between_reads() {
     }
 }
 
-/// [`runs_query`] over every run. Each stored run's request comes from the
-/// `suspended` and `approvals` tables (Q6 on #280).
-const RUNS_ALL: &str = runs_query!(
+/// Each stored run's requests, from the `suspended`, `suspended_requests`
+/// and `approvals` tables, as one state (Q6 on #280; K4 of the review of
+/// #285): `pending` while any is open at `?1`; else `approved` when any
+/// was, since a resume replays the run; else `denied` when any was; else
+/// `expired`. A run with one request reads as that request.
+macro_rules! stored_requests {
+    () => {
+        "LEFT JOIN (SELECT r.run_id,
+                CASE
+                    WHEN SUM(a.state = 'pending' AND a.expires_at_ms > ?1) > 0 THEN 'pending'
+                    WHEN SUM(a.state = 'approved') > 0 THEN 'approved'
+                    WHEN SUM(a.state = 'denied') > 0 THEN 'denied'
+                    ELSE 'expired'
+                END AS request_state,
+                MAX(a.expires_at_ms) AS request_expires
+            FROM (SELECT run_id, approval_id FROM suspended
+                  UNION ALL SELECT run_id, approval_id FROM suspended_requests) AS r
+            JOIN approvals AS a ON a.approval_id = r.approval_id
+            GROUP BY r.run_id)
+         AS req ON req.run_id = runs.run_id"
+    };
+}
+
+/// [`runs_query`] over every run, with each stored run's requests
+/// ([`stored_requests`]).
+const RUNS_ALL: &str = runs_query!("", stored_requests!());
+/// [`runs_query`] over run `?7` alone.
+const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!());
+/// [`RUNS_ALL`], for a journal from before a stored run could wait for
+/// several requests: each stored run's one request.
+const RUNS_ALL_SINGLE: &str = runs_query!(
     "",
     "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id"
 );
-/// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!(
+/// [`RUNS_ONE`], for a journal from before a stored run could wait for
+/// several requests.
+const RUNS_ONE_SINGLE: &str = runs_query!(
     "WHERE run_id = ?7",
     "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
@@ -703,7 +744,7 @@ impl JournalReader {
         if !self.has_journal().await? {
             return Ok(Vec::new());
         }
-        let stored_runs = self.has_suspended_table().await?;
+        let stored_runs = self.stored_runs().await?;
         Self::runs_on(&self.pool, query, stored_runs).await
     }
 
@@ -726,7 +767,7 @@ impl JournalReader {
             run_id: Some(run_id.to_owned()),
             limit: 1,
         };
-        let stored_runs = self.has_suspended_table().await?;
+        let stored_runs = self.stored_runs().await?;
         // A deferred transaction: its first read fixes the snapshot (WAL)
         // that the second reads too.
         let mut transaction = self.pool.begin().await.map_err(sql)?;
@@ -744,13 +785,15 @@ impl JournalReader {
     async fn runs_on<'c>(
         executor: impl sqlx::SqliteExecutor<'c>,
         query: &RunQuery,
-        stored_runs: bool,
+        stored_runs: StoredRuns,
     ) -> Result<Vec<RunRow>, StoreError> {
         let text = match (query.run_id.is_some(), stored_runs) {
-            (true, true) => RUNS_ONE,
-            (false, true) => RUNS_ALL,
-            (true, false) => RUNS_ONE_BEFORE,
-            (false, false) => RUNS_ALL_BEFORE,
+            (true, StoredRuns::Several) => RUNS_ONE,
+            (false, StoredRuns::Several) => RUNS_ALL,
+            (true, StoredRuns::Single) => RUNS_ONE_SINGLE,
+            (false, StoredRuns::Single) => RUNS_ALL_SINGLE,
+            (true, StoredRuns::None) => RUNS_ONE_BEFORE,
+            (false, StoredRuns::None) => RUNS_ALL_BEFORE,
         };
         let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let mut statement = sqlx::query(text)
@@ -902,13 +945,27 @@ impl JournalReader {
     /// Whether the journal has the store of suspended runs: one written
     /// before it has none.
     async fn has_suspended_table(&self) -> Result<bool, StoreError> {
-        let table: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'suspended'",
+        Ok(self.stored_runs().await? != StoredRuns::None)
+    }
+
+    /// What the journal's store of suspended runs holds, by its tables: a
+    /// journal written before a stored run could wait for several requests
+    /// has no `suspended_requests`, and one written before APP-006 has
+    /// neither.
+    async fn stored_runs(&self) -> Result<StoredRuns, StoreError> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name IN ('suspended', 'suspended_requests')",
         )
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(sql)?;
-        Ok(table > 0)
+        let has = |name: &str| tables.iter().any(|table| table == name);
+        Ok(match (has("suspended"), has("suspended_requests")) {
+            (true, true) => StoredRuns::Several,
+            (true, false) => StoredRuns::Single,
+            (false, _) => StoredRuns::None,
+        })
     }
 
     /// How many runs are suspended for approval and not claimed yet, with
@@ -917,20 +974,34 @@ impl JournalReader {
     /// when `serve` next sees it (A8 of the review of #280), so it is not
     /// one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
-        if !self.has_suspended_table().await? {
-            return Ok(0);
-        }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM suspended AS s
-             LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
-             WHERE s.taken = 0
-               AND NOT COALESCE(
-                   a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1), 0)",
-        )
-        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
-        .fetch_one(&self.pool)
-        .await
-        .map_err(sql)?;
+        // A run that waits for several requests (K4 of the review of #285)
+        // is one while any of them has not expired.
+        let text = match self.stored_runs().await? {
+            StoredRuns::None => return Ok(0),
+            StoredRuns::Single => {
+                "SELECT COUNT(*) FROM suspended AS s
+                 LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
+                 WHERE s.taken = 0
+                   AND NOT COALESCE(
+                       a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1), 0)"
+            }
+            StoredRuns::Several => {
+                "SELECT COUNT(*) FROM suspended AS s
+                 WHERE s.taken = 0 AND EXISTS (
+                     SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                    UNION ALL SELECT approval_id FROM suspended_requests
+                                              WHERE run_id = s.run_id) AS r
+                     LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
+                     WHERE NOT COALESCE(
+                         a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1),
+                         0))"
+            }
+        };
+        let count: i64 = sqlx::query_scalar(text)
+            .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 }

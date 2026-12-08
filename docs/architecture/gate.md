@@ -360,6 +360,14 @@ Waiting for a person must not hold resources or break on restarts (APP-006). A s
 
 At resume, the calls the run made are served from its recorded results, with no decision. The call that asked is checked again against the current catalog and pins (a quarantined tool is refused) and decided again under the current policy: its approval applies only if the verdict is still `ask` and the binding matches, and a new `deny` wins, its decision naming the new policy hash (ruling 6 on #218).
 
+**A batch with several asking calls** (an `asyncio.gather`, EXE-006) suspends like a single call (K4 of the review of #285):
+
+- Each asking call asks its own request, so each is answered on its own. The run is stored once, waiting on all of them, before any goes out; the `suspended` row holds the first, and `suspended_requests` the others (data.md, "Suspended runs").
+- The live run waits for every answer within one short wait. If all come, it claims itself and each call is decided with its own answer. Otherwise it is suspended once, and `approval_pending` lists the requests still open in `details.approvals`, each with its call's `seq` and expiry; `approval_id` and `expires_at` name the first.
+- `resume_run` answers `approval_pending` while any request is open. Once none is, a run whose every request refused its call ends unreplayed, with the first denial (else the first expiry), as a single call does (A3 and A8 of the review of #280). Otherwise the run is replayed, each call decided with its own request's answer: a refused call gets its error, which is final for it, and the others keep their answers. `serve`'s sweep and `runs list` read the requests the same way.
+- A 2026-07-28 client holds one request at a time: it is handed the next once the one before is answered, live or by a `requestState` retry, and the retry that answers the last resumes the run.
+- A run that cannot be stored (no result key) waits live: its asking calls share one request, each item bound on its own (ruling 6 on #229).
+
 ### Escalation and fatigue
 
 - **In a run,** the `denials_per_run`th denied call returns `too_many_denials`, with JRN-003's report, and the run ends with status `denied`: the worker is stopped, and `try`/`except` cannot save the run (APP-008; decisions on #219). With `denials_per_run = 3`, the 3rd denial ends the run.
