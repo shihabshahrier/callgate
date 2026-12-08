@@ -270,7 +270,7 @@ impl Surface for CodeMode {
             Some(approver) => {
                 let mode = self.clone();
                 approver
-                    .respond(from, Some(self), move |from| async move {
+                    .respond(from, Some(self), &*self.calls, move |from| async move {
                         Ok(mode.answer(request, &from).await)
                     })
                     .await

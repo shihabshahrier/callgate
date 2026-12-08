@@ -20,7 +20,10 @@
   at least the taint its conversation had when it started, and a run that waits for a person
   keeps that floor through a suspension. A resumed run's answer adds its taint and its floor to
   both the conversation it started in and the one that resumed it. A later `resume_run` that
-  gets the kept answer adds the same taint to its own conversation first.
+  gets the kept answer adds the same taint to its own conversation first, and gets the answer even
+  if it was withheld at the run's end because the store failed then. A `requestState` retry
+  from another conversation adds the run's taint to its own conversation before it gets the
+  waiting call's result.
 - Each decision records the conversation taint it read (`conversation_taint`, also in
   `runs show --json`), and each run its conversation (`conversation_id`).
 - A new error code, `taint_unavailable`: a call whose conversation's taint the store cannot

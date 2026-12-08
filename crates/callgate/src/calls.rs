@@ -125,6 +125,23 @@ struct RunConversation {
     floor: Vec<String>,
 }
 
+#[async_trait::async_trait]
+impl crate::approvals::Joins for Calls {
+    async fn join(&self, run_id: &str, from: &CallContext) -> Result<(), ()> {
+        self.join_retry(run_id, from).await
+    }
+}
+
+/// How a run ended (GAT-005): what the model receives now, and what a
+/// suspended run keeps for every later delivery, the answer before any
+/// conversation took it with the taint it carries (L2 of the re-check of
+/// #281).
+#[derive(Debug)]
+pub(crate) struct Ended {
+    pub(crate) answer: CallToolResult,
+    pub(crate) kept: Kept,
+}
+
 /// The labels of `a` and of `b`, each once, in order.
 fn union(a: &[String], b: &[String]) -> Vec<String> {
     a.iter()
@@ -429,20 +446,24 @@ impl Calls {
         Ok(conversation.floor.clone())
     }
 
-    /// What the model receives when run `run_id` ends with `answer`
-    /// (GAT-005), with the taint the answer carries: the run's taint and
-    /// its floor. That taint joins each of the run's conversations first,
-    /// since the answer is how the data reaches the model. The floor joins
-    /// too (J3 of the delta re-review of #281): the script was written by a
-    /// model that had seen it, so even a run that read nothing carries it
-    /// into a conversation that resumes it. For a run never resumed, the
-    /// floor came from those same conversations.
-    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> Kept {
+    /// How run `run_id` ends with `answer` (GAT-005): what the model
+    /// receives now, and the answer as the run gave it with the taint it
+    /// carries, the run's taint and its floor, for a later delivery. That
+    /// taint joins each of the run's conversations first, since the answer
+    /// is how the data reaches the model. The floor joins too (J3 of the
+    /// delta re-review of #281): the script was written by a model that had
+    /// seen it, so even a run that read nothing carries it into a
+    /// conversation that resumes it. For a run never resumed, the floor
+    /// came from those same conversations. What is kept is the answer
+    /// before any conversation took it, so an answer withheld now, for a
+    /// store that failed, is withheld or delivered again by each later
+    /// delivery (L2 of the re-check of #281).
+    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> Ended {
         let conversation = lock(&self.run_conversations)
             .remove(run_id)
             .unwrap_or_default();
         let taint = union(&self.run_taint(run_id), &conversation.floor);
-        let answer = self
+        let delivered = self
             .deliver(
                 run_id,
                 &conversation.keys,
@@ -451,7 +472,13 @@ impl Calls {
                 &taint,
             )
             .await;
-        Kept { answer, taint }
+        Ended {
+            answer: delivered,
+            kept: Kept {
+                answer: answer.clone(),
+                taint,
+            },
+        }
     }
 
     /// A suspended run's kept answer, as a later `resume_run` from `from`
@@ -469,6 +496,110 @@ impl Calls {
         let (keys, returned) = self.conversations_of(from);
         self.deliver(run_id, &keys, returned, &kept.answer, &kept.taint)
             .await
+    }
+
+    /// Joins the conversations of `from`, a `requestState` retry that
+    /// answers a call of run `run_id`, to the run (GAT-005; L1 of the
+    /// re-check of #281): the result the retry gets carries the run's
+    /// output.
+    ///
+    /// - **A run that runs here** belongs to them from now on, as a resumed
+    ///   run belongs to the conversation that resumed it: their taint joins
+    ///   its floor, its later calls decide with it, and its answer taints
+    ///   them.
+    /// - **A run that ended** (its call is kept for the retry) has its
+    ///   taint, as its journal holds it, join them now.
+    ///
+    /// `Err` when the store cannot take it, or the journal cannot be read:
+    /// the retry's result is then withheld.
+    async fn join_retry(&self, run_id: &str, from: &CallContext) -> Result<(), ()> {
+        let (keys, _) = self.conversations_of(from);
+        let live = {
+            let mut runs = lock(&self.run_conversations);
+            match runs.get_mut(run_id) {
+                Some(conversation) => {
+                    for key in keys.iter() {
+                        if !conversation.keys.contains(key) {
+                            conversation.keys.push(key.clone());
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if live {
+            // Their taint joins the floor now; a store that cannot return
+            // it fails each later call closed, as it would anyway.
+            let _ = self.conversation_taint(run_id).await;
+            return Ok(());
+        }
+        let taint = self.ended_taint(run_id).await?;
+        if taint.is_empty() {
+            return Ok(());
+        }
+        for key in &keys {
+            self.conversations
+                .add_conversation_taint(
+                    key,
+                    &taint,
+                    self.conversation_now(),
+                    self.conversation_ttl_ms,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        run_id = %run_id,
+                        error = %error,
+                        "an ended run's taint could not be added to a retry's conversation; \
+                         its result is withheld",
+                    );
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The taint run `run_id`'s answer carried when it ended, from its
+    /// journal: every label of its decisions' run taint and conversation
+    /// taint, and every source label of the calls it decided. It holds at
+    /// least the run's taint and its floor (each call reads its floor
+    /// again, and records it); it can hold more, a denied call's sources,
+    /// which over-taints and never under-taints.
+    async fn ended_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
+        let logged = |error: &dyn fmt::Display| {
+            tracing::warn!(run_id = %run_id, error = %error, "an ended run's journal cannot be read; a retry's result is withheld");
+        };
+        self.journal.flush().await.map_err(|error| logged(&error))?;
+        let entries = self
+            .journal
+            .entries(run_id)
+            .await
+            .map_err(|error| logged(&error))?;
+        let mut taint = std::collections::BTreeSet::new();
+        let names = |value: &Value| -> Vec<String> {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|label| label.as_str().map(str::to_owned))
+                .collect()
+        };
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Decision)
+        {
+            taint.extend(names(&entry.data["run_taint"]));
+            taint.extend(names(&entry.data["conversation_taint"]));
+            taint.extend(
+                entry.data["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|used| used["kind"] == "source")
+                    .filter_map(|used| used["label"].as_str().map(str::to_owned)),
+            );
+        }
+        Ok(taint.into_iter().collect())
     }
 
     /// `answer`, from run `run_id`, as conversations `keys` receive it once
@@ -1505,18 +1636,18 @@ impl Calls {
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
     /// and when it stopped at call `seq`, that sequence and why (`cause`,
-    /// such as `replay_diverged`). What the model receives, with the taint
-    /// it carries: that taint joins its conversation first, as for any run
-    /// that ends (GAT-005).
+    /// such as `replay_diverged`). What the model receives, once its taint
+    /// joined its conversation, as for any run that ends (GAT-005), and
+    /// what is kept for a later delivery.
     pub(crate) async fn stop_script(
         &self,
         run_id: &str,
         answer: &CallToolResult,
         code: &str,
         at: Option<(u64, Option<String>)>,
-    ) -> Kept {
-        let kept = self.conclude(run_id, answer).await;
-        let answer = &kept.answer;
+    ) -> Ended {
+        let ended = self.conclude(run_id, answer).await;
+        let answer = &ended.answer;
         self.forget_taint(run_id);
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
         if let Some((seq, cause)) = at {
@@ -1527,7 +1658,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        kept
+        ended
     }
 
     /// What the model receives when run `run_id` is stored to wait for a
@@ -1549,8 +1680,8 @@ impl Calls {
 
     /// Ends a script's run: its answer, what the script printed as the
     /// client was shown it (`None` when the worker failed), and the limit
-    /// that stopped it (EXE-003). What the model receives, with the taint
-    /// it carries, which a suspended run keeps with its answer (J1).
+    /// that stopped it (EXE-003). What the model receives, and what a
+    /// suspended run keeps for a later delivery (J1, L2).
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
@@ -1558,9 +1689,9 @@ impl Calls {
         answer: &CallToolResult,
         output: Option<&str>,
         limit: Option<&str>,
-    ) -> Kept {
-        let kept = self.conclude(run_id, answer).await;
-        let answer = &kept.answer;
+    ) -> Ended {
+        let ended = self.conclude(run_id, answer).await;
+        let answer = &ended.answer;
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
@@ -1571,14 +1702,14 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        kept
+        ended
     }
 }
 
 /// A run's answer withheld because what the run read could not be added to
 /// its conversation (GAT-005): its calls were made, but none of their data
 /// reaches the model unrecorded.
-fn taint_unavailable_answer() -> ModelError {
+pub(crate) fn taint_unavailable_answer() -> ModelError {
     ModelError::new(
         ErrorCode::TaintUnavailable,
         "callgate could not record what this conversation read, so it withheld the answer.",

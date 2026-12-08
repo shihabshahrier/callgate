@@ -114,7 +114,7 @@ impl Surface for Passthrough {
             Some(approver) => {
                 let direct = self.clone();
                 approver
-                    .respond(from, None, move |from| async move {
+                    .respond(from, None, &*self.calls, move |from| async move {
                         let answer = direct.answer(request, &from).await;
                         Ok(direct.calls.secrets().result(answer))
                     })

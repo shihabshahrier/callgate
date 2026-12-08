@@ -525,11 +525,13 @@ impl Scripts {
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run does not open; it is not resumed");
                 let answer = error_result(&state_unreadable(run_id));
-                let kept = calls
+                let ended = calls
                     .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
                     .await;
-                suspensions.keep_answer(run_id, &row.user, &kept).await;
-                return kept.answer;
+                suspensions
+                    .keep_answer(run_id, &row.user, &ended.kept)
+                    .await;
+                return ended.answer;
             }
         };
         // What was sent is decided from the journal, so its chain is checked
@@ -689,7 +691,7 @@ impl Scripts {
         if let Some((seq, error)) = ended_early {
             tracing::warn!(run_id = %run_id, seq, "a resumed run ended before the call that asked");
             let answer = error_result(&error);
-            let kept = calls
+            let ended = calls
                 .stop_script(
                     &run_id,
                     &answer,
@@ -698,9 +700,9 @@ impl Scripts {
                 )
                 .await;
             if let Some(suspend) = suspend {
-                suspend.answered(&kept).await;
+                suspend.answered(&ended.kept).await;
             }
-            return kept.answer;
+            return ended.answer;
         }
         // The journal keeps what the client was shown of the output (JRN-002).
         let (answer, end, shown) = match outcome {
@@ -780,13 +782,13 @@ impl Scripts {
                 if let Some(limit) = limit {
                     // The answer as its conversation took it (GAT-005), then
                     // kept for a retry of a suspended run (APP-006).
-                    let kept = calls
+                    let ended = calls
                         .finish_script(&run_id, RunEnd::Failed, &answer, Some(&shown), Some(limit))
                         .await;
                     if let Some(suspend) = suspend {
-                        suspend.answered(&kept).await;
+                        suspend.answered(&ended.kept).await;
                     }
-                    return kept.answer;
+                    return ended.answer;
                 }
                 (answer, RunEnd::Failed, Some(shown))
             }
@@ -825,13 +827,13 @@ impl Scripts {
                         .details_value()
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
-                    let kept = calls
+                    let ended = calls
                         .stop_script(&run_id, &answer, error.code().as_str(), Some((seq, cause)))
                         .await;
                     if let Some(suspend) = suspend {
-                        suspend.answered(&kept).await;
+                        suspend.answered(&ended.kept).await;
                     }
-                    return kept.answer;
+                    return ended.answer;
                 }
                 None => {
                     tracing::warn!(run_id = %run_id, seq, "a script was stopped with no reason");
@@ -847,13 +849,13 @@ impl Scripts {
                 (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }
         };
-        let kept = calls
+        let ended = calls
             .finish_script(&run_id, end, &answer, shown.as_deref(), None)
             .await;
         if let Some(suspend) = suspend {
-            suspend.answered(&kept).await;
+            suspend.answered(&ended.kept).await;
         }
-        kept.answer
+        ended.answer
     }
 }
 
