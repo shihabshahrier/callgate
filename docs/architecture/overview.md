@@ -78,8 +78,8 @@ A test enumerates every public path to the dispatcher (GAT-001), and a compile-f
    - **allow:** the gate journals the decision and mints a permit; the dispatcher makes the downstream call with the user's credentials; the result is normalized, redacted, labeled (updating the run's taint), journaled, and sent back to the worker.
    - **deny:** the worker receives a `denied` error, which the script sees as an exception.
    - **ask:** if an approved plan already covers this exact call, it proceeds as allow. Otherwise the run suspends for approval.
-6. **Suspend and resume.** A short wait keeps the worker blocked; that is what is in effect (APP-005). Planned (APP-006): a long wait, or a restart, stores the run: a signed interpreter snapshot where the tier supports it, otherwise only the journal and the run's sealed recorded results, and on resume the script re-runs with recorded results served for calls already made (JRN-004). Any replica can resume.
-7. **Finish.** The worker sends `done` with printed output and the final value. The host truncates and redacts it and returns it to the model, with a short summary of the calls made. On failure, the model gets the partial-failure report (JRN-003, planned).
+6. **Suspend and resume** (APP-006). A short wait keeps the worker blocked. A long wait, or a restart, stores the run: the journal and the run's sealed recorded results (a signed interpreter snapshot, where a tier supports one, is planned), and on resume the script re-runs with recorded results served for calls already made (JRN-004). Any replica can resume.
+7. **Finish.** The worker sends `done` with printed output and the final value. The host truncates and redacts it and returns it to the model, with a short summary of the calls made. On failure, the model gets the partial-failure report (JRN-003).
 
 Direct `call_tool` and passthrough calls skip steps 2–4 and 6's worker handling; they go straight to step 5.
 
