@@ -35,6 +35,9 @@ pub(crate) enum Ended {
     /// The request's POST was redirected to this URL, which `[servers]` does
     /// not admit (CON-006): nothing was sent there.
     NotAllowed(String),
+    /// The answer repeated this key (named escaped and bounded) in one of
+    /// its objects, and was dropped (TRU-003, the ruling on #336).
+    RepeatedKey(String),
 }
 
 /// The ids of requests the transport ended on one connection (answers over
@@ -49,6 +52,9 @@ pub(crate) struct Oversized {
     empty_scopes: Mutex<VecDeque<RequestId>>,
     /// How many waits there are for each id.
     waiting: Mutex<HashMap<RequestId, usize>>,
+    /// Whether a message with a repeated key was logged for this server
+    /// already: it is logged once (#336).
+    logged_repeat: std::sync::atomic::AtomicBool,
     seen: Notify,
 }
 
@@ -64,6 +70,12 @@ impl Oversized {
     /// it.
     pub(crate) fn refuse(&self, id: RequestId, url: &str) -> bool {
         self.end(id, Ended::NotAllowed(url.to_owned()))
+    }
+
+    /// Records that the answer to `id` repeated `key` in one of its objects.
+    /// Returns whether a request is waiting for it.
+    pub(crate) fn repeated(&self, id: RequestId, key: String) -> bool {
+        self.end(id, Ended::RepeatedKey(key))
     }
 
     fn end(&self, id: RequestId, why: Ended) -> bool {
@@ -186,6 +198,9 @@ pub(crate) enum Seen {
     /// Not over the bound: the answer to request `id`, whose `result` has
     /// `cacheScope: ""`.
     EmptyCacheScope(RequestId),
+    /// A message that repeats `key` in one of its objects (#336): the answer
+    /// to request `id`, or something else when `id` is `None`.
+    Repeated { id: Option<RequestId>, key: String },
 }
 
 /// Records or logs what an oversized message was, for `server`.
@@ -212,6 +227,32 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
             "a message of {bytes} bytes, over the {bound} MiB bound on one message, was dropped"
         ),
         Seen::EmptyCacheScope(id) => oversized.empty_cache_scope(id),
+        // Logged once for the message, naming the key, already escaped and
+        // bounded; an answer fails its request at once.
+        Seen::Repeated { id, key } => {
+            let answer = id.is_some();
+            if let Some(id) = id {
+                oversized.repeated(id, key.clone());
+            }
+            let first = !oversized
+                .logged_repeat
+                .swap(true, std::sync::atomic::Ordering::Relaxed);
+            if first {
+                tracing::warn!(
+                    server,
+                    key = %key,
+                    answer,
+                    "a message that repeats a key in one of its objects was refused: a message \
+                     must read one way; later ones from this server are logged at debug"
+                );
+            } else {
+                tracing::debug!(
+                    server,
+                    answer,
+                    "another message with a repeated key was refused"
+                );
+            }
+        }
     }
 }
 
@@ -227,6 +268,10 @@ pub(crate) struct LineScan {
     /// Bytes of the line so far, without its `\n`.
     length: usize,
     message: Message,
+    /// Its keys, for a repeated one (#336).
+    keys: crate::keys::KeyScan,
+    /// The key the line repeated, once found: it is cut there.
+    repeated: Option<String>,
     /// Whether the line was cut.
     cut: bool,
     /// Whether this line's answer was reported.
@@ -242,6 +287,8 @@ impl LineScan {
             bound,
             length: 0,
             message: Message::default(),
+            keys: crate::keys::KeyScan::new(),
+            repeated: None,
             cut: false,
             reported: false,
         }
@@ -256,9 +303,13 @@ impl LineScan {
         if byte == b'\n' {
             // rmcp ends a message at every `\n`, inside a string or not.
             let seen = (self.cut && !self.reported)
-                .then(|| match self.message.answer() {
-                    Some(id) => Seen::Answer(id.clone()),
-                    None => Seen::Dropped(self.length.saturating_add(1)),
+                .then(|| match (self.repeated.take(), self.message.answer()) {
+                    (Some(key), id) => Seen::Repeated {
+                        id: id.cloned(),
+                        key,
+                    },
+                    (None, Some(id)) => Seen::Answer(id.clone()),
+                    (None, None) => Seen::Dropped(self.length.saturating_add(1)),
                 })
                 .or_else(|| {
                     (!self.cut)
@@ -273,6 +324,15 @@ impl LineScan {
         }
         self.length = self.length.saturating_add(1);
         self.message.byte(byte);
+        // A repeated key ends the line for rmcp where it is found, as the
+        // bound does (#336).
+        if !self.cut
+            && let Some(key) = self.keys.byte(byte)
+        {
+            self.repeated = Some(key.to_owned());
+            self.cut = true;
+            return (Some(b'\n'), None);
+        }
         let pass = if self.cut {
             None
         } else if self.length.saturating_add(1) > self.bound {
@@ -283,7 +343,7 @@ impl LineScan {
         } else {
             Some(byte)
         };
-        let seen = if self.cut && !self.reported {
+        let seen = if self.cut && !self.reported && self.repeated.is_none() {
             self.message.answer_so_far().cloned().map(|id| {
                 self.reported = true;
                 Seen::Answer(id)

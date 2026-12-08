@@ -559,6 +559,27 @@ impl StreamableHttpClient for BoundedHttp {
         if let Some(id) = scan.empty_cache_scope_answer() {
             self.oversized.empty_cache_scope(id.clone());
         }
+        // A body that repeats a key reads two ways: refused before rmcp
+        // reads it, and an answer's request gets an error in its place
+        // (#336).
+        if let Some(key) = crate::keys::repeated_key(&body) {
+            let id = match &message {
+                JsonRpcMessage::Request(request) => Some(request.id.clone()),
+                _ => None,
+            };
+            handle(
+                &self.server,
+                &self.oversized,
+                Seen::Repeated {
+                    id: id.clone(),
+                    key,
+                },
+            );
+            return Ok(match id {
+                Some(id) => StreamableHttpPostResponse::Json(crate::sse::repeated(id), new_session),
+                None => StreamableHttpPostResponse::Accepted,
+            });
+        }
         match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
             Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),
             // A notification's or an answer's POST waits for no reply.

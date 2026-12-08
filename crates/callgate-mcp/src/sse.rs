@@ -30,6 +30,16 @@ use crate::listing::MAX_MESSAGE_BYTES;
 pub(crate) const TOO_LARGE: &str = "callgate dropped the answer: it is over the 16 MiB bound on \
                                     one message";
 
+/// What a request gets in place of an answer that repeated a key (#336).
+pub(crate) const REPEATED: &str =
+    "callgate dropped the answer: it repeats a key in one of its objects, so it reads two ways";
+
+/// The answer to request `id` that repeated a key, as an error rmcp reads
+/// for it, so rmcp lets the request go.
+pub(crate) fn repeated(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(ErrorData::internal_error(REPEATED, None), Some(id))
+}
+
 /// The answer to request `id` over the bound, as an error rmcp reads for
 /// it.
 pub(crate) fn too_large(id: RequestId) -> ServerJsonRpcMessage {
@@ -77,6 +87,8 @@ pub(crate) struct Events {
     over: bool,
     /// The event's data, scanned.
     message: Message,
+    /// The event's keys, for a repeated one (#336).
+    keys: crate::keys::KeyScan,
     data_lines: usize,
     /// The answer of an event over the bound, once reported.
     answered: Option<RequestId>,
@@ -103,6 +115,7 @@ impl Events {
             previous_cr: false,
             over: false,
             message: Message::default(),
+            keys: crate::keys::KeyScan::new(),
             data_lines: 0,
             answered: None,
         }
@@ -166,6 +179,7 @@ impl Events {
             Field::Data { first } => {
                 if !std::mem::take(first) || byte != b' ' {
                     self.message.byte(byte);
+                    self.keys.byte(byte);
                 }
                 None
             }
@@ -186,6 +200,7 @@ impl Events {
     fn data_line(&mut self) {
         if self.data_lines > 0 {
             self.message.byte(b'\n');
+            self.keys.byte(b'\n');
         }
         self.data_lines = self.data_lines.saturating_add(1);
     }
@@ -248,6 +263,23 @@ impl Events {
                 }
                 None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
             }
+        } else if let Some(key) = self.keys.repeated().map(str::to_owned) {
+            // An event that repeats a key reads two ways: refused, and an
+            // answer's request gets an error in its place (#336).
+            let id = self.message.answer().cloned();
+            handle(
+                &self.server,
+                &self.oversized,
+                Seen::Repeated {
+                    id: id.clone(),
+                    key,
+                },
+            );
+            if let Some(id) = id {
+                let error =
+                    serde_json::to_string(&repeated(id)).unwrap_or_else(|_| String::from("{}"));
+                out.push_back(Bytes::from(format!("data: {error}\n\n")));
+            }
         } else if !self.event.is_empty() {
             // Recorded before rmcp reads the answer (C4 (d) of the review
             // of #275).
@@ -265,6 +297,7 @@ impl Events {
         self.retained = 0;
         self.over = false;
         self.message = Message::default();
+        self.keys = crate::keys::KeyScan::new();
         self.data_lines = 0;
         self.answered = None;
     }
