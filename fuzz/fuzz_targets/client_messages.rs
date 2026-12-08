@@ -4,7 +4,12 @@
 //! as rmcp's `ClientJsonRpcMessage`, a client's requests and
 //! notifications to the front end (EXP-001). Any bytes parse or are
 //! refused without a panic, and what parses writes back to JSON that parses
-//! to the same message: reading and writing agree.
+//! to the same message: reading and writing agree. A message that repeats a
+//! key in any object is refused by callgate's own scan before rmcp reads it
+//! (the ruling on #336), so every message rmcp reads has one reading and
+//! the round trip holds with no carve-out. The `repeated_key_*` seeds are
+//! such messages (callgate-mcp's `tru_003_the_repeated_key_seeds_are_refused`
+//! checks the scan refuses each).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -12,6 +17,10 @@ use rmcp::model::ClientJsonRpcMessage;
 use serde_json::Value;
 
 fuzz_target!(|data: &[u8]| {
+    // What callgate's scan refuses never reaches rmcp (#336).
+    if callgate_mcp::repeated_key(data).is_some() {
+        return;
+    }
     let Ok(message) = serde_json::from_slice::<ClientJsonRpcMessage>(data) else {
         return;
     };
