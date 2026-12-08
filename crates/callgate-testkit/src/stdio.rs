@@ -86,6 +86,22 @@ pub struct Scenario {
     /// ([`MockServerBuilder::generated_tools`](crate::MockServerBuilder::generated_tools)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_tools: Option<crate::mock::GeneratedTools>,
+    /// Fields written into every `tools/list` result as sent, over stdio
+    /// only: the 2026-07-28 caching hints `ttlMs` and `cacheScope` (CON-005),
+    /// valid or not (`-5`, `1.5`, `"60s"`), since they are put in the JSON
+    /// after the server has built its typed result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_result: Option<serde_json::Map<String, Value>>,
+    /// Fields written into the last page of a `tools/list` result (one
+    /// with no `nextCursor`) in place of `list_result`'s, over stdio only:
+    /// a listing whose pages carry different hints (CON-005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_result_last_page: Option<serde_json::Map<String, Value>>,
+    /// Sends `notifications/tools/list_changed` just before each
+    /// `tools/list` result, over stdio only: a change that lands while a
+    /// listing is under way (CON-005).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_changed_with_each_listing: bool,
 }
 
 /// A tool that changes when the server receives its `after_calls`-th
@@ -101,6 +117,10 @@ pub struct ToolChange {
     /// Its response; `"ok"` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponseSpec>,
+    /// Makes the change without `notifications/tools/list_changed`
+    /// ([`MockServer::change_silently_after_calls`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 /// A crash: when a `tools/call` arrives after `after_calls` calls have been
@@ -331,7 +351,11 @@ impl Scenario {
             if let Some(response) = &change.response {
                 mock = mock.respond(response.to_response());
             }
-            server.change_after_calls(change.after_calls, mock);
+            if change.silent {
+                server.change_silently_after_calls(change.after_calls, mock);
+            } else {
+                server.change_after_calls(change.after_calls, mock);
+            }
         }
         Ok(server)
     }
@@ -384,8 +408,17 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         Ok(server) => server,
         Err(error) => return usage(&error),
     };
-    if http.is_some() && (scenario.crash.is_some() || scenario.freeze_after_calls.is_some()) {
-        return usage("`crash` and `freeze_after_calls` work over stdio only, not with --http");
+    if http.is_some()
+        && (scenario.crash.is_some()
+            || scenario.freeze_after_calls.is_some()
+            || scenario.list_result.is_some()
+            || scenario.list_result_last_page.is_some()
+            || scenario.list_changed_with_each_listing)
+    {
+        return usage(
+            "`crash`, `freeze_after_calls`, `list_result`, `list_result_last_page` and \
+             `list_changed_with_each_listing` work over stdio only, not with --http",
+        );
     }
     exit_when_orphaned();
     let file = match std::fs::OpenOptions::new()
@@ -445,13 +478,96 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         });
         hook
     });
+    let rewrite = ListRewrite {
+        fields: scenario.list_result.clone().unwrap_or_default(),
+        last_page: scenario.list_result_last_page.clone(),
+        notify: scenario.list_changed_with_each_listing,
+    };
+    if !rewrite.applies() {
+        let transport = rmcp::transport::IntoTransport::<
+            rmcp::RoleServer,
+            std::io::Error,
+            rmcp::transport::async_rw::TransportAdapterAsyncRW,
+        >::into_transport(rmcp::transport::stdio());
+        server.serve_recorded(transport, on_call).await;
+        return ExitCode::SUCCESS;
+    }
+    // The server writes into a pipe; each line it writes goes to stdout,
+    // rewritten by `rewrite` when it is a `tools/list` result.
+    let (writer, reader) = tokio::io::duplex(1 << 20);
+    let pump = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let mut stdout = tokio::io::stdout();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = rewrite.apply(&line);
+            if stdout
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+                || stdout.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
     let transport = rmcp::transport::IntoTransport::<
         rmcp::RoleServer,
         std::io::Error,
         rmcp::transport::async_rw::TransportAdapterAsyncRW,
-    >::into_transport(rmcp::transport::stdio());
+    >::into_transport((tokio::io::stdin(), writer));
     server.serve_recorded(transport, on_call).await;
+    let _ = pump.await;
     ExitCode::SUCCESS
+}
+
+/// How the stdio mock rewrites its `tools/list` results as they go out.
+struct ListRewrite {
+    /// Merged into every page ([`Scenario::list_result`]).
+    fields: serde_json::Map<String, Value>,
+    /// Merged into the last page instead
+    /// ([`Scenario::list_result_last_page`]).
+    last_page: Option<serde_json::Map<String, Value>>,
+    /// A `list_changed` notification before each result
+    /// ([`Scenario::list_changed_with_each_listing`]).
+    notify: bool,
+}
+
+impl ListRewrite {
+    fn applies(&self) -> bool {
+        !self.fields.is_empty() || self.last_page.is_some() || self.notify
+    }
+
+    /// `line`, a JSON-RPC message: a `tools/list` result (a result with a
+    /// `tools` array) with its page's fields merged, after a `list_changed`
+    /// line when asked; any other line as it is.
+    fn apply(&self, line: &str) -> String {
+        let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+            return line.to_owned();
+        };
+        let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) else {
+            return line.to_owned();
+        };
+        if !result.get("tools").is_some_and(Value::is_array) {
+            return line.to_owned();
+        }
+        let last = !result
+            .get("nextCursor")
+            .is_some_and(|cursor| !cursor.is_null());
+        let fields = match (&self.last_page, last) {
+            (Some(last_page), true) => last_page,
+            _ => &self.fields,
+        };
+        for (key, value) in fields {
+            result.insert(key.clone(), value.clone());
+        }
+        if self.notify {
+            let notice = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+            format!("{notice}\n{message}")
+        } else {
+            message.to_string()
+        }
+    }
 }
 
 async fn serve_http(server: &MockServer, address: &str) -> ExitCode {
@@ -734,5 +850,83 @@ fn process_command_line(pid: u32) -> Option<String> {
             .to_ascii_lowercase()
             .ends_with(".exe")
             .then(|| image.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::ListRewrite;
+
+    fn rewrite(fields: Value, last_page: Option<Value>, notify: bool) -> ListRewrite {
+        ListRewrite {
+            fields: serde_json::from_value(fields).expect("fields"),
+            last_page: last_page
+                .map(|v| serde_json::from_value::<Map<String, Value>>(v).expect("fields")),
+            notify,
+        }
+    }
+
+    /// CON-005: `list_result`'s fields go into a `tools/list` result as they
+    /// are, invalid ones included, and into nothing else.
+    #[test]
+    fn list_result_fields_go_into_listings_as_they_are() {
+        let rewrite = rewrite(
+            json!({"ttlMs": -5, "cacheScope": "private", "extra": 1.5}),
+            None,
+            false,
+        );
+        let listing = json!({"jsonrpc": "2.0", "id": 3,
+                             "result": {"tools": [], "nextCursor": "2"}})
+        .to_string();
+        let merged: Value = serde_json::from_str(&rewrite.apply(&listing)).expect("json");
+        assert_eq!(
+            merged["result"],
+            json!({"tools": [], "nextCursor": "2", "ttlMs": -5,
+                   "cacheScope": "private", "extra": 1.5})
+        );
+        for other in [
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"content": []}}).to_string(),
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+            "not json".to_owned(),
+        ] {
+            assert_eq!(rewrite.apply(&other), other);
+        }
+    }
+
+    /// CON-005: `list_result_last_page` goes into the page with no
+    /// `nextCursor`, in place of `list_result`.
+    #[test]
+    fn the_last_page_gets_its_own_fields() {
+        let rewrite = rewrite(
+            json!({"ttlMs": 1000}),
+            Some(json!({"ttlMs": 600_000})),
+            false,
+        );
+        let first = json!({"jsonrpc": "2.0", "id": 3,
+                           "result": {"tools": [], "nextCursor": "1"}})
+        .to_string();
+        let last = json!({"jsonrpc": "2.0", "id": 4, "result": {"tools": []}}).to_string();
+        let first: Value = serde_json::from_str(&rewrite.apply(&first)).expect("json");
+        let last: Value = serde_json::from_str(&rewrite.apply(&last)).expect("json");
+        assert_eq!(first["result"]["ttlMs"], 1000);
+        assert_eq!(last["result"]["ttlMs"], 600_000);
+    }
+
+    /// CON-005: `list_changed_with_each_listing` sends the notification on
+    /// the line before each listing result.
+    #[test]
+    fn a_list_changed_goes_out_before_each_listing() {
+        let rewrite = rewrite(json!({}), None, true);
+        let listing = json!({"jsonrpc": "2.0", "id": 3, "result": {"tools": []}}).to_string();
+        let out = rewrite.apply(&listing);
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!(lines[0]["method"], "notifications/tools/list_changed");
+        assert_eq!(lines[1]["id"], 3);
     }
 }

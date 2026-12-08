@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::approvals::{Approver, Ask, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
-use crate::listing::{Listings, Lookup};
+use crate::listing::{Listings, Lookup, RunListing};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
@@ -200,6 +200,17 @@ impl Calls {
         self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
+    /// Tool listings kept until they expire by `clock`, each at most `cap`
+    /// (`[limits] listing_ttl_max`; CON-005).
+    pub(crate) fn listing_cache(
+        mut self,
+        clock: Arc<dyn crate::clock::Clock>,
+        cap: Duration,
+    ) -> Self {
+        self.listings = self.listings.expiring(clock, cap);
+        self
+    }
+
     /// The calls of a surface that offers scripts, or not (passthrough).
     pub(crate) fn offering_scripts(mut self, scripts: bool) -> Self {
         self.scripts = scripts;
@@ -245,10 +256,11 @@ impl Calls {
         self.secrets.clone()
     }
 
-    /// Every server's usable tools, listed now and at once, in config
-    /// order, and kept ([`Listings::list_all`]).
+    /// Every server's usable tools, in config order: from its kept listing
+    /// while that is fresh, else listed now ([`Listings::current`];
+    /// passthrough's `tools/list`, ruling 2 on #225).
     pub(crate) async fn list_all(&self) -> Vec<(String, Result<Vec<Tool>, DispatchError>)> {
-        self.listings.list_all().await
+        self.listings.current().await
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
@@ -267,18 +279,29 @@ impl Calls {
     }
 
     /// What a script may call ([`Listings::script_tools`]).
-    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
+    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
         self.listings.script_tools().await
     }
 
-    /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
-    /// `wall` the longest it may take (its server's timeout), when known.
+    /// `server`'s tool `tool` for a script's call, from `run`, the listing
+    /// its run started with ([`Listings::lookup_in`]; Q2 on #275).
+    pub(crate) async fn lookup_in(
+        &self,
+        run: &RunListing,
+        server: &str,
+        tool: &str,
+    ) -> Result<Lookup, DispatchError> {
+        self.listings.lookup_in(run, server, tool).await
+    }
+
     /// Now on `serve`'s clock, in milliseconds since 1970: what a run's
     /// worker is given as its clock (#266).
     pub(crate) fn now_ms(&self) -> u64 {
         self.run_ids.now_ms()
     }
 
+    /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
+    /// `wall` the longest it may take (its server's timeout), when known.
     pub(crate) async fn start(
         &self,
         mode: &str,
@@ -484,7 +507,7 @@ impl Calls {
         mode: &str,
         name: &str,
         server: &str,
-        tool: &Tool,
+        (tool, listed_at): (&Tool, Option<u64>),
         arguments: Value,
         from: &CallContext,
         progress: Option<&dyn ProgressSink>,
@@ -499,6 +522,7 @@ impl Calls {
             name,
             server,
             tool,
+            listed_at,
             caller: Caller::Direct,
             progress,
             pause: None,
@@ -595,6 +619,7 @@ impl Calls {
             name,
             server,
             tool,
+            listed_at,
             caller,
             progress,
             pause,
@@ -640,6 +665,51 @@ impl Calls {
             });
             return CallEnd::Rejected(error);
         }
+        // C2 of the review of #275: the tool was looked up at a listing
+        // epoch. When the server's epoch moved since (a reconnect, a server
+        // updated on restart, or `list_changed`), it is listed again,
+        // through the pin check, before the call is decided: a changed
+        // tool is refused as quarantined, and nothing is sent.
+        let relisted;
+        let mut checked_at = None;
+        let tool = match listed_at {
+            None => tool,
+            Some(listed_at) => match self.listing_now(name, server, &tool.name, listed_at).await {
+                Ok((None, epoch)) => {
+                    checked_at = Some(epoch);
+                    tool
+                }
+                Ok((Some(fresh), epoch)) => {
+                    checked_at = Some(epoch);
+                    relisted = fresh;
+                    &relisted
+                }
+                Err(error) => {
+                    let call = RejectedCall::new(
+                        run_id,
+                        seq,
+                        &namespaced,
+                        arguments,
+                        error.code().as_str(),
+                    )
+                    .caller(caller);
+                    self.journal.rejected(call).await;
+                    log_call(
+                        run_id,
+                        &namespaced,
+                        "rejected",
+                        &[],
+                        begun,
+                        error.code().as_str(),
+                    );
+                    span.end(SpanEnd {
+                        error_code: Some(error.code().as_str()),
+                        ..SpanEnd::default()
+                    });
+                    return CallEnd::Rejected(error);
+                }
+            },
+        };
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -693,6 +763,11 @@ impl Calls {
             .idempotency_key(key);
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
+        }
+        // The dispatcher sends it only while the server's listing epoch is
+        // the one it was checked at (C2).
+        if let Some(epoch) = checked_at {
+            call = call.listed_at(epoch);
         }
         // A person's refusal of the call before its run was suspended is
         // final: the policy now can make it stricter, never looser (A3 of
@@ -948,6 +1023,39 @@ impl Calls {
             .await;
     }
 
+    /// Whether `server`'s listing epoch is still `listed_at`, the one tool
+    /// `tool_name` was looked up at, once connected (C2 of the review of
+    /// #275): the epoch now and `None` when it is; otherwise the tool as
+    /// the server lists it now, through the pin check, and the new
+    /// listing's epoch. A tool the new listing quarantines, or no longer
+    /// lists, is an error, and nothing is sent.
+    async fn listing_now(
+        &self,
+        name: &str,
+        server: &str,
+        tool_name: &str,
+        listed_at: u64,
+    ) -> Result<(Option<Tool>, u64), ModelError> {
+        let now = self
+            .dispatcher
+            .connected_epoch(server)
+            .await
+            .map_err(|error| dispatch_error(name, &error))?;
+        if now == listed_at {
+            return Ok((None, now));
+        }
+        match self.listings.relisted(server, tool_name).await {
+            Ok(Lookup::Offered(tool, epoch)) => Ok((Some(tool), epoch)),
+            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool_name, &changed)),
+            Ok(Lookup::NotListed) => Err(unknown_tool(
+                name,
+                "Its server no longer lists it: the server reconnected or said its tools changed.",
+                "Call a tool its server lists now; `search_tools` finds them.",
+            )),
+            Err(error) => Err(dispatch_error(name, &error)),
+        }
+    }
+
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
         self.forget_taint(run_id);
@@ -1067,6 +1175,11 @@ pub(crate) struct Dispatch<'a> {
     pub(crate) name: &'a str,
     pub(crate) server: &'a str,
     pub(crate) tool: &'a Tool,
+    /// The listing epoch `tool` was looked up at: a call whose server's
+    /// epoch moved since (a reconnect, or `list_changed`) is checked again
+    /// before it is decided or sent (C2 of the review of #275). `None`
+    /// takes `tool` as it is.
+    pub(crate) listed_at: Option<u64>,
     pub(crate) caller: Caller,
     /// Where the server's progress for the call goes: the client's, for a
     /// passthrough call that asked for it; `None` otherwise (decision on
@@ -1314,6 +1427,20 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// server's protocol error, which the server wrote for its client, is passed
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
+    if error.code() == "listing_changed" {
+        let server = error.server().unwrap_or("?");
+        return ModelError::new(
+            ErrorCode::ServerUnavailable,
+            format!(
+                "{} was not made: server `{server}`'s tools changed as it was about to be sent.",
+                the_call(name)
+            ),
+            "callgate sends a call only to tools it checked against their pins, and the server \
+             reconnected or said its tools changed.",
+            "Call it again; callgate checks the server's new tools first.",
+        )
+        .details(json!({"server": server, "cause": "listing_changed"}));
+    }
     if error.code() == "not_allowed" {
         // The URL is the server's, so it is not quoted to the model.
         return not_allowed(
