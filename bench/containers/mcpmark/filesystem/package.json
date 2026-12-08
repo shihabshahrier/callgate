@@ -1,0 +1,8 @@
+{
+  "name": "callgate-bench-mcpmark-filesystem",
+  "private": true,
+  "description": "MCPMark's filesystem server, at the version MCPMark cd45b7f pins (src/agents/base_agent.py)",
+  "dependencies": {
+    "@modelcontextprotocol/server-filesystem": "2025.12.18"
+  }
+}

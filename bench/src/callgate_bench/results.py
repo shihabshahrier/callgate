@@ -189,6 +189,17 @@ _SCHEMA: dict[str, Any] = {
     ),
 }
 
+# Optional, so records from before it stay valid: the attempt directory the
+# runner kept under raw/ for a utility suite (BEN-002), one {path, sha256}
+# line per file, which the suite's grader graded and `bench regrade` reads.
+_SCHEMA["properties"]["attempt_files"] = {
+    "description": (
+        "The files of the attempt directory kept under raw/, one {path, sha256} line"
+        " each; absent or null where the runner keeps none."
+    ),
+    "anyOf": [_RAW_FILE, {"type": "null"}],
+}
+
 
 def result_schema() -> dict[str, Any]:
     """Return the JSON Schema (draft 2020-12) for one result record."""

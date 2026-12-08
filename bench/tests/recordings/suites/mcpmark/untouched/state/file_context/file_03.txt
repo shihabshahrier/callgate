@@ -1,0 +1,3 @@
+Python programming language is widely used for automation.
+It has simple syntax and powerful libraries.
+Many developers prefer Python for data analysis.
