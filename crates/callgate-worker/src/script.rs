@@ -358,6 +358,15 @@ impl Script<'_> {
                 call.resume_pending(PrintWriter::Callback(&mut self.printer)),
             )));
         }
+        // The futures made before this call have lower `seq`s, and the host
+        // takes each `seq` in turn: they go first (K1 of the review of
+        // #285), and this call waits for room among the calls out.
+        if let Some(end) = self.flush()? {
+            return Ok(Step::End(end));
+        }
+        while u64::try_from(self.outstanding.len()).unwrap_or(u64::MAX) >= MAX_CALLS_IN_FLIGHT {
+            self.keep_next_result()?;
+        }
         let message = WorkerMessage::Call {
             seq,
             tool: name,
@@ -444,29 +453,8 @@ impl Script<'_> {
                     futures.resume(ready, PrintWriter::Callback(&mut self.printer)),
                 )));
             }
-            if !self.unsent.is_empty() {
-                let out =
-                    u64::try_from(self.unsent.len() + self.outstanding.len()).unwrap_or(u64::MAX);
-                if out > MAX_CALLS_IN_FLIGHT {
-                    let exception = MontyException::new(
-                        ExcType::RuntimeError,
-                        Some(format!(
-                            "the script awaits {out} tool calls at once; at most \
-                             {MAX_CALLS_IN_FLIGHT} can be out together, so gather fewer"
-                        )),
-                    );
-                    return Ok(Step::End(self.failed(&exception, false)));
-                }
-                let unsent = std::mem::take(&mut self.unsent);
-                for (call_id, call) in &unsent {
-                    self.outstanding.insert(call.seq, *call_id);
-                }
-                let message = WorkerMessage::Calls {
-                    calls: unsent.into_iter().map(|(_, call)| call).collect(),
-                };
-                if let Some(end) = self.send_calls(&message)? {
-                    return Ok(Step::End(end));
-                }
+            if let Some(end) = self.flush()? {
+                return Ok(Step::End(end));
             }
             if self.outstanding.is_empty() {
                 // A future no call of this worker made: never the case.
@@ -478,14 +466,50 @@ impl Script<'_> {
                     PrintWriter::Callback(&mut self.printer),
                 ))));
             }
-            let (answered, outcome) = self.next_result()?;
-            let Some(call_id) = self.outstanding.remove(&answered) else {
-                return Err(Fatal::Protocol(format!(
-                    "a result for call {answered}, which is not out"
-                )));
-            };
-            self.buffered.push((call_id, result_of(outcome)));
+            self.keep_next_result()?;
         }
+    }
+
+    /// Sends the futures not sent yet as one `calls` message, at most
+    /// [`MAX_CALLS_IN_FLIGHT`] out at once (ruling 5 on #229: a gather of
+    /// more is a `script_error`, and nothing of it is sent). The run's end
+    /// instead when they cannot go.
+    fn flush(&mut self) -> Result<Option<WorkerMessage>, Fatal> {
+        if self.unsent.is_empty() {
+            return Ok(None);
+        }
+        let out = u64::try_from(self.unsent.len() + self.outstanding.len()).unwrap_or(u64::MAX);
+        if out > MAX_CALLS_IN_FLIGHT {
+            let exception = MontyException::new(
+                ExcType::RuntimeError,
+                Some(format!(
+                    "the script awaits {out} tool calls at once; at most \
+                     {MAX_CALLS_IN_FLIGHT} can be out together, so gather fewer"
+                )),
+            );
+            return Ok(Some(self.failed(&exception, false)));
+        }
+        let unsent = std::mem::take(&mut self.unsent);
+        for (call_id, call) in &unsent {
+            self.outstanding.insert(call.seq, *call_id);
+        }
+        let message = WorkerMessage::Calls {
+            calls: unsent.into_iter().map(|(_, call)| call).collect(),
+        };
+        self.send_calls(&message)
+    }
+
+    /// Reads the host's next result, for a future that is out, and keeps it
+    /// for the task that awaits it.
+    fn keep_next_result(&mut self) -> Result<(), Fatal> {
+        let (answered, outcome) = self.next_result()?;
+        let Some(call_id) = self.outstanding.remove(&answered) else {
+            return Err(Fatal::Protocol(format!(
+                "a result for call {answered}, which is not out"
+            )));
+        };
+        self.buffered.push((call_id, result_of(outcome)));
+        Ok(())
     }
 }
 
