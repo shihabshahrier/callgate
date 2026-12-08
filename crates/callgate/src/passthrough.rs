@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use callgate_mcp::{CallContext, Surface};
 use rmcp::ErrorData;
-use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool};
 use serde_json::Value;
 
 use crate::calling::CallingMode;
@@ -16,6 +16,8 @@ use crate::calls::{
     Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
+use crate::outputs::{Outputs, Scope};
+use crate::sizes::{Keep, cut_blocks};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -32,11 +34,15 @@ const NEXT_HYBRID: &str = "Call it with `call_tool` as `<server>.<tool>`, or fro
                            with `execute_code`; tools/list shows the direct tools.";
 
 /// The passthrough surface.
+#[derive(Clone)]
 pub(crate) struct Passthrough {
     calls: Arc<Calls>,
     /// Whether it serves `hybrid`'s direct tools: only those `[expose]
     /// direct` names are listed (EXP-004).
     hybrid: bool,
+    /// Where a cut result is kept in `hybrid`, which offers scripts to read
+    /// it (DAT-002); `None` in passthrough, which keeps nothing.
+    outputs: Option<Arc<Outputs>>,
 }
 
 impl fmt::Debug for Passthrough {
@@ -52,15 +58,18 @@ impl Passthrough {
         Self {
             calls,
             hybrid: false,
+            outputs: None,
         }
     }
 
     /// The direct tools of `hybrid` (EXP-004): only those `[expose] direct`
-    /// names are listed.
-    pub(crate) fn hybrid(calls: Arc<Calls>) -> Self {
+    /// names are listed. A result cut past `result_kb` is kept whole in
+    /// `outputs`, the scripts' (DAT-002).
+    pub(crate) fn hybrid(calls: Arc<Calls>, outputs: Arc<Outputs>) -> Self {
         Self {
             calls,
             hybrid: true,
+            outputs: Some(outputs),
         }
     }
 }
@@ -94,10 +103,24 @@ impl Surface for Passthrough {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
-        // Whatever the answer, a loaded secret in it does not reach the model.
-        let answer = self.answer(request, from).await;
-        Ok(self.calls.secrets().result(answer))
+    ) -> Result<CallToolResponse, ErrorData> {
+        // Whatever the answer, a loaded secret in it does not reach the
+        // model; a call can wait for its client's approval (APP-005).
+        match self.calls.approver() {
+            Some(approver) => {
+                let direct = self.clone();
+                approver
+                    .respond(from, None, move |from| async move {
+                        let answer = direct.answer(request, &from).await;
+                        Ok(direct.calls.secrets().result(answer))
+                    })
+                    .await
+            }
+            None => {
+                let answer = self.answer(request, from).await;
+                Ok(self.calls.secrets().result(answer).into())
+            }
+        }
     }
 }
 
@@ -151,8 +174,8 @@ impl Passthrough {
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
-        let found = match calls.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+        let (found, listed_at) = match calls.lookup(server, tool).await {
+            Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
                 return calls.reject(MODE, name, arguments, &error, from).await;
@@ -171,18 +194,35 @@ impl Passthrough {
         // journaled under the tool's own name, nothing sent. Only a tool the
         // server lists gets there, so a name made up under a code-only
         // pattern stays `unknown_tool`.
-        // The result goes back unchanged, and so does the server's progress,
-        // when the client asked for it (decision on #19).
+        // The result goes back unchanged within `result_kb`, and so does the
+        // server's progress, when the client asked for it (decision on #19).
+        // Past it, the result is redacted, then cut block by block; only
+        // `hybrid`, which offers scripts, keeps the whole (DAT-002).
+        let secrets = calls.secrets();
+        let max = calls.size_limits().result_bytes();
+        let outputs = self.outputs.as_deref();
+        let scope = Scope::of(from);
+        // D1 of the review of #271: a tool with an output schema must get its
+        // structured content.
+        let typed = found.output_schema.is_some();
         calls
             .run(
                 MODE,
                 name,
                 server,
-                &found,
+                (&found, Some(listed_at)),
                 arguments,
                 from,
                 from.progress(),
-                |result| result,
+                |run_id, result| {
+                    // A kept result carries its run's taint, this call's
+                    // labels, to a script that reads it (GAT-004).
+                    let taint = calls.run_why(run_id);
+                    let keep = outputs.map(|outputs| -> Keep<'_> {
+                        Box::new(move |text| outputs.store(scope, run_id, text, &taint))
+                    });
+                    cut_blocks(secrets.result(result), max, keep, typed)
+                },
             )
             .await
     }
@@ -222,7 +262,7 @@ impl Surface for Hybrid {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         if crate::code::is_meta_tool(request.name.as_ref()) {
             self.code.call_tool(request, from).await
         } else {

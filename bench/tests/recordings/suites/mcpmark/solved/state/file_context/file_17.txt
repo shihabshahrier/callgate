@@ -1,0 +1,3 @@
+Mobile app development targets smartphones and tablets.
+iOS development uses Swift or Objective-C.
+Android development uses Java or Kotlin.

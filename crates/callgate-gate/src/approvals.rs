@@ -10,7 +10,9 @@
 //!   it, and spends it, when the approval becomes a permit. The token never
 //!   leaves the host.
 //! - **Key ring.** `callgate.approval-key` is 1 to 8 lines of
-//!   `<base64 32 bytes> [<expires RFC 3339>]` ([`KeyRing::parse`]). The
+//!   `<base64 32 bytes> [<expires RFC 3339>]`. The host parses that text
+//!   and gives the gate each line's key and expiry in milliseconds
+//!   ([`KeyRing::new`]), so no time library decides (ruling on #260). The
 //!   first line signs; the others only verify, until they expire. A key's
 //!   id is the first 16 hex characters of its SHA-256. Nothing here prints
 //!   a key.
@@ -25,13 +27,13 @@ use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use callgate_proto::text::raw_chars;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{ArgsHash, ArgsMac, canonical_json};
+use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
 
 /// Most keys a ring holds.
 pub const MAX_KEYS: usize = 8;
@@ -137,6 +139,25 @@ impl std::str::FromStr for BoundArgs {
     }
 }
 
+/// One line of a key ring, as the host reads it from the secret: a key, and
+/// when it stops verifying.
+#[derive(Clone)]
+pub struct KeyLine {
+    /// The key.
+    pub secret: [u8; 32],
+    /// Valid strictly before this, in milliseconds since 1970.
+    pub expires_at_ms: Option<u64>,
+}
+
+impl fmt::Debug for KeyLine {
+    /// The expiry only, never the key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyLine")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One key of a ring.
 struct RingKey {
     id: String,
@@ -183,68 +204,35 @@ impl fmt::Display for KeyRingError {
 impl std::error::Error for KeyRingError {}
 
 impl KeyRing {
-    /// The secret's value: 1 to [`MAX_KEYS`] lines, each a base64 key of
-    /// exactly 32 bytes, then optionally its expiry as an RFC 3339 time
-    /// with an offset. Surrounding whitespace is ignored; anything else is
-    /// refused, naming the line and never quoting it.
-    pub fn parse(text: &str) -> Result<KeyRing, KeyRingError> {
-        let whole = |message: &str| KeyRingError {
-            line: 0,
-            message: message.to_owned(),
-        };
-        let text = text.trim();
-        if text.is_empty() {
-            return Err(whole("the key ring is empty: it needs a base64 key"));
+    /// The ring of `lines`, in the secret's order: the first signs, and the
+    /// others only verify, until they expire. It holds 1 to [`MAX_KEYS`]
+    /// keys, none repeated; an error names the line, from 1, never a key.
+    pub fn new(lines: Vec<KeyLine>) -> Result<KeyRing, KeyRingError> {
+        let whole = |message: String| KeyRingError { line: 0, message };
+        if lines.is_empty() {
+            return Err(whole(
+                "the key ring is empty: it needs a base64 key".to_owned(),
+            ));
         }
-        let lines: Vec<&str> = text.lines().collect();
         if lines.len() > MAX_KEYS {
-            return Err(whole(&format!(
-                "the key ring holds {} lines, and at most {MAX_KEYS} keys are allowed",
+            return Err(whole(format!(
+                "the key ring holds {} keys, and at most {MAX_KEYS} are allowed",
                 lines.len()
             )));
         }
         let mut keys: Vec<RingKey> = Vec::with_capacity(lines.len());
-        for (index, line) in lines.iter().enumerate() {
-            let at = index + 1;
-            let error = |message: &str| KeyRingError {
-                line: at,
-                message: message.to_owned(),
-            };
-            let mut fields = line.split_whitespace();
-            let Some(encoded) = fields.next() else {
-                return Err(error("the line is empty; each line holds one key"));
-            };
-            let expiry = fields.next();
-            if fields.next().is_some() {
-                return Err(error(
-                    "the line holds more than a key and its expiry, separated by a space",
-                ));
-            }
-            let secret: [u8; 32] = STANDARD
-                .decode(encoded)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| error("the key is not exactly 32 bytes in base64"))?;
-            let expires_at_ms = match expiry {
-                None => None,
-                Some(expiry) => Some(parse_rfc3339_ms(expiry).ok_or_else(|| {
-                    error(
-                        "the expiry is not an RFC 3339 time with an offset, such as \
-                         2027-01-01T00:00:00Z",
-                    )
-                })?),
-            };
-            let id = key_id(&secret);
+        for (index, line) in lines.into_iter().enumerate() {
+            let id = key_id(&line.secret);
             if let Some(first) = keys.iter().position(|key| key.id == id) {
-                return Err(error(&format!(
-                    "the key repeats the key on line {}",
-                    first + 1
-                )));
+                return Err(KeyRingError {
+                    line: index + 1,
+                    message: format!("the key repeats the key on line {}", first + 1),
+                });
             }
             keys.push(RingKey {
                 id,
-                secret,
-                expires_at_ms,
+                secret: line.secret,
+                expires_at_ms: line.expires_at_ms,
             });
         }
         Ok(KeyRing { keys })
@@ -295,79 +283,6 @@ fn key_id(secret: &[u8; 32]) -> String {
             let _ = write!(id, "{byte:02x}");
             id
         })
-}
-
-/// An RFC 3339 time with an offset, in milliseconds since 1970; `None`
-/// when it is not one, or is before 1970.
-fn parse_rfc3339_ms(text: &str) -> Option<u64> {
-    if !is_rfc3339(text) {
-        return None;
-    }
-    let at: jiff::Timestamp = text.parse().ok()?;
-    u64::try_from(at.as_millisecond()).ok()
-}
-
-/// Whether `text` has exactly RFC 3339's form,
-/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` with upper-case `T` and `Z`,
-/// each field in range (finding 10 on #241). jiff reads more than this (a
-/// basic format, a lower-case `t` or `z`, `+00`, a `[UTC]` annotation,
-/// `-00:00`, a leap second, a six-digit year, a comma), so this runs
-/// first, and jiff then checks the day of the month.
-fn is_rfc3339(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let digits = |at: usize, count: usize| {
-        bytes
-            .get(at..at + count)
-            .is_some_and(|run| run.iter().all(u8::is_ascii_digit))
-    };
-    let two = |at: usize| u32::from(bytes[at] - b'0') * 10 + u32::from(bytes[at + 1] - b'0');
-    let shape = digits(0, 4)
-        && bytes.get(4) == Some(&b'-')
-        && digits(5, 2)
-        && bytes.get(7) == Some(&b'-')
-        && digits(8, 2)
-        && bytes.get(10) == Some(&b'T')
-        && digits(11, 2)
-        && bytes.get(13) == Some(&b':')
-        && digits(14, 2)
-        && bytes.get(16) == Some(&b':')
-        && digits(17, 2);
-    if !shape
-        || !(1..=12).contains(&two(5))
-        || !(1..=31).contains(&two(8))
-        || two(11) > 23
-        || two(14) > 59
-        || two(17) > 59
-    {
-        return false;
-    }
-    let mut at = 19;
-    if bytes.get(at) == Some(&b'.') {
-        let fraction = bytes[at + 1..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        if !(1..=9).contains(&fraction) {
-            return false;
-        }
-        at += 1 + fraction;
-    }
-    match &bytes[at..] {
-        b"Z" => true,
-        [
-            sign @ (b'+' | b'-'),
-            b'0'..=b'9',
-            b'0'..=b'9',
-            b':',
-            b'0'..=b'9',
-            b'0'..=b'9',
-        ] => {
-            two(at + 1) <= 23
-                && two(at + 4) <= 59
-                && !(*sign == b'-' && &bytes[at + 1..] == b"00:00")
-        }
-        _ => false,
-    }
 }
 
 fn mac(key: &RingKey, bytes: &str) -> Hmac<Sha256> {
@@ -505,6 +420,34 @@ impl Spend for HashSet<(String, u32)> {
     }
 }
 
+/// A token for `bytes` with `purpose`, in the token's form under `ring`'s
+/// signing key: what callgate hands a client to echo back, such as an MCP
+/// `requestState` (APP-005). The purpose is part of what is signed, so it is
+/// never a binding's token or a seal, and one purpose's token is not
+/// another's.
+pub fn sign_for(ring: &KeyRing, purpose: &str, bytes: &str) -> String {
+    signed(ring, &purpose_bytes(purpose, bytes))
+}
+
+/// Whether `token` is [`sign_for`]'s token for `purpose` and `bytes` under a
+/// key of `ring` that is unexpired at `now_ms`.
+pub fn check_for(
+    ring: &KeyRing,
+    purpose: &str,
+    token: &str,
+    bytes: &str,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &purpose_bytes(purpose, bytes))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)
+}
+
+fn purpose_bytes(purpose: &str, bytes: &str) -> String {
+    canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
+}
+
 /// A token's or a seal's key and tag: its form (at most
 /// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
 /// then its key, which must be in `ring` and unexpired at `now_ms`.
@@ -559,6 +502,106 @@ pub fn verify(
         return Err(Invalid::AlreadyUsed);
     }
     Ok(())
+}
+
+/// The call an approval is held to, as the host made it.
+#[derive(Debug, Clone, Copy)]
+pub struct Called<'a> {
+    /// The tool, as `server.tool`.
+    pub tool: &'a str,
+    /// The call's real arguments.
+    pub arguments: &'a Value,
+    /// Their MAC under the journal MAC key, which the host holds: what a
+    /// binding of redacted arguments is held to (R7.2 on #241).
+    pub args_mac: Option<ArgsMac>,
+    /// The run.
+    pub run_id: &'a str,
+    /// The user the run acts for.
+    pub user: &'a str,
+}
+
+/// Proof that a person's approval was verified and spent for one call
+/// (APP-005; finding 11 of the architect's review of #273). Only
+/// [`approve`] makes one, once the item's token verified for its binding,
+/// the binding matched the call and the item was spent.
+/// [`Gate::answer`](crate::Gate::answer) allows an ask with it only for that
+/// call. No crate outside the gate can build or copy one, so none turns an
+/// ask into a permit without a token.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Approval {
+    approval_id: String,
+    tool: String,
+    args_hash: ArgsHash,
+    run_id: String,
+}
+
+impl Approval {
+    /// The approval request it proves.
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    /// Whether it proves an approval of the call `tool`, with arguments
+    /// hashing to `args_hash`, in run `run_id`.
+    pub(crate) fn proves(&self, tool: &str, args_hash: &ArgsHash, run_id: &str) -> bool {
+        self.tool == tool && &self.args_hash == args_hash && self.run_id == run_id
+    }
+}
+
+/// Whether `token` authorizes `binding` for `call` at `now_ms`, spending
+/// nothing: [`verify`]'s checks of its form, its key, its binding and the
+/// approval's expiry, then the binding against the call. The tool, the run
+/// and the user must be the call's. The arguments must be the call's by
+/// hash, or by the host's MAC when the binding is a MAC.
+pub fn check(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    let same_args = match binding.args {
+        BoundArgs::Hash(hash) => hash == args_hash(call.arguments),
+        BoundArgs::Mac(mac) => call.args_mac == Some(mac),
+    };
+    let same = binding.tool == call.tool
+        && same_args
+        && binding.run_id == call.run_id
+        && binding.user == call.user;
+    if same {
+        Ok(())
+    } else {
+        Err(Invalid::WrongBinding)
+    }
+}
+
+/// The proof that `token` approves `call`: [`check`], then the item spent
+/// through `spend`. A token that does not pass spends nothing.
+pub fn approve(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<Approval, Invalid> {
+    check(ring, token, binding, call, now_ms)?;
+    if !spend.spend(&binding.approval_id, binding.item) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(Approval {
+        approval_id: binding.approval_id.clone(),
+        tool: call.tool.to_owned(),
+        args_hash: args_hash(call.arguments),
+        run_id: call.run_id.to_owned(),
+    })
 }
 
 // --- the request text ---------------------------------------------------------------
@@ -699,8 +742,9 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 /// (github.get_file)"; a label another run of the conversation added is
 /// "run r_7 in this conversation read private content (github.get_file)"
 /// (finding 13 on #241). This run's labels come first, then each other
-/// run's in the order they appear, joined by "; ".
-fn why_text(why: &[Taint], run_id: &str) -> String {
+/// run's in the order they appear, joined by "; ". The channels that show a
+/// request's items say it the same way (APP-005).
+pub fn why_text(why: &[Taint], run_id: &str) -> String {
     let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     for taint in why {
         let run = taint.run_id.as_deref().filter(|run| *run != run_id);
@@ -851,4 +895,99 @@ fn escape_units(text: &str) -> Vec<String> {
 /// `text` escaped for a line of the request.
 fn line_text(text: &str) -> String {
     escape_units(text).concat()
+}
+
+/// A request's arguments as its JSON body shows them (interface.md,
+/// "Approval callback"; APP-005): each key and string value escaped by the
+/// fail-safe rule, as the text is, and cut at [`MAX_VALUE_CHARS`] escaped
+/// characters ending with `…`; an object or array as its compact JSON, so
+/// escaped and cut the same way; a number, `true`, `false` or `null` as it
+/// is. JSON quotes `"` and `\` itself, so only what the rule does not show
+/// raw is escaped here.
+pub fn shown_arguments(arguments: &Value) -> Value {
+    let Value::Object(map) = arguments else {
+        return shown_value(arguments);
+    };
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (shown_text(key), shown_value(value)))
+            .collect(),
+    )
+}
+
+fn shown_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(shown_text(text)),
+        Value::Object(_) | Value::Array(_) => Value::String(shown_text(&value.to_string())),
+        literal => literal.clone(),
+    }
+}
+
+fn shown_text(text: &str) -> String {
+    let units: Vec<String> = raw_chars(text)
+        .map(|(c, raw)| match c {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            shown.push('…');
+            return shown;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(byte: u8) -> KeyLine {
+        KeyLine {
+            secret: [byte; 32],
+            expires_at_ms: None,
+        }
+    }
+
+    /// The ring the host builds holds 1 to [`MAX_KEYS`] keys, none
+    /// repeated, and an error names the line, never a key (ruling on #260).
+    #[test]
+    fn app_003_a_ring_holds_one_to_eight_keys_none_repeated() {
+        assert_eq!(KeyRing::new(Vec::new()).err().map(|e| e.line), Some(0));
+        let eight: Vec<KeyLine> = (1..=8).map(line).collect();
+        assert_eq!(
+            KeyRing::new(eight.clone()).map(|ring| ring.key_ids().len()),
+            Ok(8)
+        );
+        let mut nine = eight;
+        nine.push(line(9));
+        assert_eq!(KeyRing::new(nine).err().map(|e| e.line), Some(0));
+        let repeated =
+            KeyRing::new(vec![line(1), line(2), line(1)]).expect_err("a repeated key is refused");
+        assert_eq!(repeated.line, 3, "{repeated}");
+        assert!(repeated.message.contains("line 1"), "{repeated}");
+    }
+
+    /// A line's `Debug` shows its expiry, never its key.
+    #[test]
+    fn app_003_a_key_line_shows_no_key() {
+        let shown = format!(
+            "{:?}",
+            KeyLine {
+                secret: [0xab; 32],
+                expires_at_ms: Some(7),
+            }
+        );
+        assert!(shown.contains('7'), "{shown}");
+        assert!(!shown.contains("171"), "{shown}");
+    }
 }

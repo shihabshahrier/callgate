@@ -62,6 +62,12 @@ pub(crate) const STALE_PIN: &str = "stale_pin";
 /// `tools accept`: the listed definition held a loaded secret's value.
 pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 
+/// `policy test`: a fixture's decision is not the one it expects (GAT-008).
+pub(crate) const FIXTURES_FAILED: &str = "fixtures_failed";
+/// `policy test`, `policy explain`: the fixture or call file cannot be
+/// parsed, or names a label the policy does not have (GAT-008).
+pub(crate) const FIXTURE_INVALID: &str = "fixture_invalid";
+
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
 /// `secrets set`: the value read is empty.
@@ -110,6 +116,13 @@ pub(crate) const ALL: &[&str] = &[
     NOT_QUARANTINED,
     STALE_PIN,
     HOLDS_SECRET,
+    FIXTURES_FAILED,
+    FIXTURE_INVALID,
+    // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
+    // has the id, it is decided already, the answer is refused.
+    "unknown_approval",
+    "approval_decided",
+    "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
@@ -132,11 +145,19 @@ mod tests {
 
     use super::*;
 
-    /// Decision on #108: a CLI code never collides with a model-facing one.
+    /// Decision on #108: a CLI code never collides with a model-facing one,
+    /// but for the three approval answer codes (APP-005, the architect's
+    /// ruling of 2026-11-11 on #217): what happened to an answer has one
+    /// name in every channel, the CLI's and the MCP channel's tool results
+    /// alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
+        const ANSWER_CODES: [&str; 3] = ["invalid_answer", "approval_decided", "unknown_approval"];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
-        let shared: Vec<&&str> = ALL.iter().filter(|code| model.contains(**code)).collect();
+        let shared: Vec<&&str> = ALL
+            .iter()
+            .filter(|code| model.contains(**code) && !ANSWER_CODES.contains(code))
+            .collect();
         assert!(shared.is_empty(), "model-facing codes: {shared:?}");
     }
 

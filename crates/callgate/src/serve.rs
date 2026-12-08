@@ -20,19 +20,27 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 
+use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::observed::Observations;
 use crate::outputs::Outputs;
 use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
+use crate::suspend::Suspensions;
+use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// How long `stop` waits for observed types' queued samples to be stored
+/// (TYP-004).
+const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -43,6 +51,13 @@ pub const APPROVAL_KEY_SECRET: &str = "callgate.approval-key";
 /// [`APPROVAL_KEY_SECRET`] as the `env` backend's variable.
 pub const APPROVAL_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY";
 
+/// The secret that holds the resume key ring, which signs the
+/// `requestState` that resumes a suspended run: a ring as the approval key
+/// is (data.md, "Keys and cryptography"; OQ3 on #218, Q3 on #280).
+pub const RESUME_KEY_SECRET: &str = "callgate.resume-key";
+/// [`RESUME_KEY_SECRET`] as the `env` backend's variable.
+pub const RESUME_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_RESUME_KEY";
+
 /// The secret that holds the result key, which seals recorded results:
 /// 32 random bytes, base64 (data.md, "Recorded results"; JRN-004).
 pub use callgate_journal::RESULT_KEY_SECRET;
@@ -51,7 +66,7 @@ pub const RESULT_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_RESULT_KEY";
 
 /// A key `serve` needs and generates itself where the secrets backend can
 /// store it, or names, with how to create it, where it cannot: the journal
-/// MAC key, the approval key and the result key.
+/// MAC key, the approval key, the resume key and the result key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostKey {
     /// The secret's name.
@@ -76,6 +91,13 @@ pub const APPROVAL_KEY: HostKey = HostKey {
     noun: "approval key",
 };
 
+/// The resume key.
+pub const RESUME_KEY: HostKey = HostKey {
+    secret: RESUME_KEY_SECRET,
+    variable: RESUME_KEY_VARIABLE,
+    noun: "resume key",
+};
+
 /// The result key.
 pub const RESULT_KEY: HostKey = HostKey {
     secret: RESULT_KEY_SECRET,
@@ -83,7 +105,36 @@ pub const RESULT_KEY: HostKey = HostKey {
     noun: "result key",
 };
 
+/// The keys `serve` needs for `loaded`: the
+/// journal MAC key when redaction can apply, the approval and resume keys
+/// when approvals are in use or suspended runs are kept, the result key
+/// when results are recorded or suspended runs are kept. `doctor` checks
+/// them, and `init` lists them for a backend that cannot create them
+/// (Q5 on #280).
+pub fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
+    let mut keys = Vec::new();
+    if loaded.needs_journal_mac() {
+        keys.push(JOURNAL_MAC);
+    }
+    if loaded.needs_approval_key() {
+        keys.push(APPROVAL_KEY);
+    }
+    if loaded.needs_resume_key() {
+        keys.push(RESUME_KEY);
+    }
+    if loaded.needs_result_key() {
+        keys.push(RESULT_KEY);
+    }
+    keys
+}
+
 impl HostKey {
+    /// Whether its value is a key ring, 1 to 8 lines of a base64 key and an
+    /// optional expiry (the approval and resume keys), not one key.
+    pub fn is_ring(&self) -> bool {
+        *self == APPROVAL_KEY || *self == RESUME_KEY
+    }
+
     /// How to create it in `backend`: what `serve` says when it is missing
     /// from a backend that cannot store it, and what `doctor` and `init`
     /// say too (#179). A new key is 32 random bytes as base64, which is a
@@ -109,8 +160,8 @@ impl HostKey {
     /// Why `text` is not a value `serve` can use, if it is not one: the
     /// message `serve` would stop with, naming the secret, never the value.
     pub fn problem(&self, text: &str) -> Option<String> {
-        if *self == APPROVAL_KEY {
-            approval_key_problem(text)
+        if self.is_ring() {
+            ring_problem(*self, text)
         } else {
             decode_key(*self, text).err().map(|error| error.0)
         }
@@ -129,6 +180,16 @@ pub struct Service {
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
+    /// The local callback's answer listener, when it runs (APP-005).
+    pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
+    /// The span exporter, stopped after the servers (JRN-006).
+    pub(crate) telemetry: Telemetry,
+    /// Observed types (TYP-004): every sample queued is stored before the
+    /// journal closes.
+    pub(crate) observations: Arc<Observations>,
+    /// Where scripts that wait for a person are stored (APP-006): in code
+    /// mode with an approval channel configured.
+    pub(crate) suspensions: Option<Arc<Suspensions>>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -185,24 +246,38 @@ impl Service {
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
+        // `[execute] pool_size`, else one worker per CPU (runtime.md,
+        // "Worker pool").
+        let size = loaded
+            .pool_size
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
-                let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let scripts = Arc::new(
-                    Scripts::new(worker_path(), size, limits, outputs)
-                        .redacting(calls.shared_secrets()),
-                );
+                let mut scripts = Scripts::new(worker_path(), size, limits, outputs)
+                    .redacting(calls.shared_secrets());
+                if let Some(suspensions) = &parts.suspensions {
+                    scripts = scripts.suspending(suspensions.clone());
+                }
+                let scripts = Arc::new(scripts);
                 scripts.warm();
+                // Stored runs whose request was refused meanwhile (denied,
+                // or expired) end before `serve` answers anything, so no
+                // request finds one half-ended (A3 and A8 of the review of
+                // #280).
+                scripts.end_refused_runs(&calls).await;
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
+                    // A direct tool's cut result is kept with the scripts'
+                    // outputs, for a script to read (DAT-002).
+                    let outputs = scripts.outputs().clone();
                     Arc::new(Hybrid::new(
                         CodeMode::new(calls.clone(), scripts),
-                        Passthrough::hybrid(calls),
+                        Passthrough::hybrid(calls, outputs),
                     ))
                 } else {
                     Arc::new(CodeMode::new(calls, scripts))
@@ -226,7 +301,15 @@ impl Service {
         let Some(parts) = self.parts else {
             return Ok(());
         };
+        if let Some(listener) = &parts.listener {
+            listener.abort();
+        }
         parts.dispatcher.shutdown().await;
+        // What is queued is sent within a bound, and never holds the exit.
+        parts.telemetry.stop().await;
+        // Samples queued before the stop are kept for the next start; a
+        // store that hangs never holds the exit past the bound.
+        let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
         parts
             .journal
             .close()
@@ -287,37 +370,66 @@ pub(crate) async fn open(
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
-    // when results are recorded (#206 ruling 4).
+    // when results are recorded (#206 ruling 4); both of the last two also
+    // when suspended runs are kept (Q4 on #280).
     let redaction = loaded.needs_journal_mac();
     let approvals = loaded.needs_approval_key();
-    let recording = loaded.needs_result_key();
+    let sealing = loaded.needs_result_key();
+    let recording = loaded.records_results();
+    // One time source for everything `serve` dates (#266): run ids, the
+    // journal, the worker's clock, approvals and spans.
+    let clock = crate::clock::from_env();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(
-        &loaded,
-        &secrets_loaded,
-        redaction || approvals || recording,
-    )
-    .await?;
+    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing).await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
-    if let (Some(store), true) = (&secrets, approvals) {
-        approval_key_ring(store.as_ref(), now_ms()).await?;
-    }
+    let ring = match (&secrets, approvals) {
+        (Some(store), true) => Some(Arc::new(
+            key_ring(
+                store.as_ref(),
+                APPROVAL_KEY,
+                crate::clock::now_ms(clock.as_ref()),
+            )
+            .await?,
+        )),
+        _ => None,
+    };
+    let telemetry =
+        start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()).await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
         .redact(loaded.journal.redact.iter().cloned())
         .queue_capacity(resolved.queue_capacity)
-        .write_timeout(resolved.write_timeout);
+        .write_timeout(resolved.write_timeout)
+        .clock(clock.clone());
     if let (Some(store), true) = (&secrets, redaction) {
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)
             .secret_values(secrets_loaded.clone());
     }
-    if let (Some(store), true) = (&secrets, recording) {
+    // The result key seals recorded results, and runs that wait for a
+    // person (APP-006).
+    let mut result_key = None;
+    if let (Some(store), true) = (&secrets, sealing) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
-        config = config.result_key(ResultKey::new(decode_key(RESULT_KEY, key.expose_secret())?));
+        let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
+        config = config.result_key(ResultKey::new(bytes));
+        result_key = Some(Arc::new(ResultKey::new(bytes)));
     }
+    // The resume key signs the `requestState` that resumes a suspended run
+    // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
+    let resume_ring = match (&secrets, loaded.needs_resume_key()) {
+        (Some(store), true) => Some(Arc::new(
+            key_ring(
+                store.as_ref(),
+                RESUME_KEY,
+                crate::clock::now_ms(clock.as_ref()),
+            )
+            .await?,
+        )),
+        _ => None,
+    };
     let path = loaded.journal.path.as_deref().ok_or_else(|| {
         ServeError(
             "no journal database: set `store = \"sqlite:<path>\"` in [journal] (no user data \
@@ -325,8 +437,77 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = open_store(path, loaded.journal.durability).await?;
-    let journal = Arc::new(Journal::new(Arc::new(store), config));
+    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let observations = Observations::start(store.clone(), secrets_loaded.clone());
+    let journal = Arc::new(Journal::new(slowed(store.clone()), config));
+    // APP-005: asks wait for a person, through the store the journal is in,
+    // and go to the local callback when `channels` lists it.
+    let callback = match (&secrets, &loaded.approvals.callback, approvals) {
+        (Some(secret_store), Some(settings), true)
+            if loaded.approvals.channels.iter().any(|c| c == "callback") =>
+        {
+            let key = secret_store
+                .get(&settings.secret, None)
+                .await
+                .map_err(|error| {
+                    ServeError(format!(
+                        "cannot read the callback's secret, `secret:{}` ([approvals.callback] \
+                         secret): {error}",
+                        settings.secret
+                    ))
+                })?;
+            Some(Arc::new(
+                Callback::new(&settings.url, settings.listen, key, clock.clone())
+                    .map_err(ServeError)?,
+            ))
+        }
+        _ => None,
+    };
+    // A script that asks is stored before its request goes out, and gives
+    // its worker back after the short wait (APP-006). In code mode, a
+    // configured channel is enough to keep the store and offer
+    // `resume_run`, so a run stored before a policy change that stops it
+    // asking is resumed, and gets the new verdict (Q4 on #280).
+    let suspensions = match (&ring, &result_key) {
+        (Some(_), Some(key)) if loaded.keeps_suspended_runs() => Some(Arc::new(
+            Suspensions::new(
+                store.clone(),
+                key.clone(),
+                journal.clone(),
+                loaded.approvals.short_wait,
+            )
+            .clocked(clock.clone()),
+        )),
+        _ => None,
+    };
+    let approver = ring.map(|ring| {
+        let engine = crate::approvals::Approvals::new(
+            ring,
+            store.clone(),
+            journal.clone(),
+            loaded.approvals.timeout,
+        )
+        .clocked(clock.clone());
+        let mut approver = Approver::new(Arc::new(engine), journal.clone());
+        if let Some(resume_ring) = &resume_ring {
+            approver = approver.resuming(resume_ring.clone());
+        }
+        if let Some(callback) = &callback {
+            approver = approver.callback(callback.clone());
+        }
+        if loaded.approvals.channels.iter().any(|c| c == "mcp") {
+            approver = approver.asking_clients();
+        }
+        Arc::new(approver)
+    });
+    let listener = match (&callback, &approver) {
+        (Some(callback), Some(approver)) => callback
+            .clone()
+            .listen(approver.clone())
+            .await
+            .map_err(ServeError)?,
+        _ => None,
+    };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
     let pending = PendingTools::open(path).await.map_err(|error| {
@@ -344,15 +525,21 @@ pub(crate) async fn open(
         .map_err(ServeError)?,
     );
 
+    let listing_ttl_max = loaded.listing_ttl_max;
     let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
     let names = servers
         .iter()
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
-    let gate = Gate::new(loaded.policy, journal.clone());
+    // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
+    // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
+    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let gate = Gate::new(loaded.policy, journal.clone())
+        .with_ledger(Arc::new(ledger))
+        .approvals(approvals);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
-    let run_ids = RunIds::new().map_err(|error| {
+    let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
         ))
@@ -366,19 +553,100 @@ pub(crate) async fn open(
         secrets_loaded,
         pins,
     )
+    .telemetry(telemetry.clone())
     .calling_modes(loaded.calling_modes)
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
-    .excluding(excluded);
+    // CON-005: listings kept until they expire by `serve`'s clock, each at
+    // most `[limits] listing_ttl_max`.
+    .listing_cache(clock.clone(), listing_ttl_max)
+    .sizes(resolved.sizes)
+    .excluding(excluded)
+    // TYP-004: results teach the types of tools without an
+    // `outputSchema`, kept in the journal's store by pin.
+    .observing(observations.clone());
+    let calls = match approver {
+        Some(approver) => calls.with_approver(approver),
+        None => calls,
+    };
     Ok((
         Arc::new(calls),
         Parts {
             dispatcher,
             journal,
+            listener,
+            telemetry,
+            observations,
+            suspensions,
         },
     ))
+}
+
+/// A build without the `telemetry` feature: `check` refuses an endpoint, so
+/// a config with one never gets here.
+#[cfg(not(feature = "telemetry"))]
+async fn start_telemetry(
+    loaded: &Loaded,
+    _store: Option<&dyn SecretStore>,
+    _seen: &Arc<LoadedSecrets>,
+    _clock: Arc<dyn crate::clock::Clock>,
+) -> Result<Telemetry, ServeError> {
+    match &loaded.telemetry {
+        None => Ok(Telemetry::off()),
+        Some(_) => Err(ServeError(
+            "[telemetry] otlp_endpoint is set, but this callgate was built without the \
+             `telemetry` feature"
+                .into(),
+        )),
+    }
+}
+
+/// The span exporter `[telemetry]` sets up (JRN-006), or none without an
+/// endpoint. A `secret:` header is resolved now, from `store`, and joins
+/// what logs redact; it is never exported.
+#[cfg(feature = "telemetry")]
+async fn start_telemetry(
+    loaded: &Loaded,
+    store: Option<&dyn SecretStore>,
+    seen: &Arc<LoadedSecrets>,
+    clock: Arc<dyn crate::clock::Clock>,
+) -> Result<Telemetry, ServeError> {
+    let Some(settings) = &loaded.telemetry else {
+        return Ok(Telemetry::off());
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &settings.headers {
+        let value = match value.strip_prefix("secret:") {
+            Some(reference) => {
+                let missing = |why: String| {
+                    ServeError(format!(
+                        "cannot resolve `secret:{reference}` for the telemetry header `{name}`: \
+                         {why}"
+                    ))
+                };
+                let name = SecretName::parse(reference).map_err(|e| missing(e.to_string()))?;
+                let store = store.ok_or_else(|| missing("no secrets backend is open".into()))?;
+                let secret = store
+                    .get(&name, None)
+                    .await
+                    .map_err(|e| missing(e.to_string()))?;
+                secret.expose_secret().to_owned()
+            }
+            None => value.clone(),
+        };
+        let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ServeError(format!("the telemetry header `{name}`: {e}")))?;
+        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+            ServeError(format!(
+                "the telemetry header `{name}` has an invalid value"
+            ))
+        })?;
+        value.set_sensitive(true);
+        headers.insert(header, value);
+    }
+    Telemetry::start(&settings.endpoint, headers, seen.clone(), clock).map_err(ServeError)
 }
 
 /// The secrets backend `loaded` names, when `needed`, with every value it
@@ -549,50 +817,84 @@ async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError
 /// The approval key ring from `store`, checked at `now_ms` (ruling 3 on
 /// #215): a signing key that has expired stops `serve`, and each
 /// verify-only key that has gets one `warn`, by its id.
-async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRing, ServeError> {
-    let value = host_key_value(store, APPROVAL_KEY).await?;
-    let ring = parse_approval_key(value.expose_secret())?;
+async fn key_ring(
+    store: &dyn SecretStore,
+    key: HostKey,
+    now_ms: u64,
+) -> Result<KeyRing, ServeError> {
+    let value = host_key_value(store, key).await?;
+    let ring = crate::approvals::parse_key_ring(value.expose_secret())
+        .map_err(|error| ServeError(ring_message(key, &error)))?;
     let expired = ring
         .check(now_ms)
-        .map_err(|error| ServeError(approval_key_message(&error)))?;
+        .map_err(|error| ServeError(ring_message(key, &error)))?;
     if !expired.is_empty() {
         tracing::warn!(
-            secret = APPROVAL_KEY_SECRET,
+            secret = key.secret,
             key_ids = ?expired,
-            "approval keys past their expiry verify nothing; remove their lines"
+            "keys past their expiry verify nothing; remove their lines"
         );
     }
     Ok(ring)
 }
 
+/// The approval key ring `loaded`'s secrets backend holds, read only: for
+/// another process than `serve` (`callgate approvals`, APP-005), which
+/// answers with the ring `serve` signs with and never makes one. Missing,
+/// it is an error naming the secret.
+pub(crate) async fn read_approval_key_ring(loaded: &Loaded) -> Result<KeyRing, ServeError> {
+    let seen = LoadedSecrets::shared();
+    let store = secrets_store(loaded, &seen).map_err(|error| {
+        ServeError(format!(
+            "cannot open the `{}` secrets backend: {error}",
+            loaded.secrets.backend
+        ))
+    })?;
+    let name = SecretName::parse(APPROVAL_KEY_SECRET)
+        .map_err(|error| ServeError(format!("secret `{APPROVAL_KEY_SECRET}`: {error}")))?;
+    let value = store.get(&name, None).await.map_err(|error| {
+        ServeError(format!(
+            "cannot read the approval key, secret `{APPROVAL_KEY_SECRET}`: {error}"
+        ))
+    })?;
+    parse_approval_key(value.expose_secret())
+}
+
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {
-    KeyRing::parse(text).map_err(|error| ServeError(approval_key_message(&error)))
+    crate::approvals::parse_key_ring(text)
+        .map_err(|error| ServeError(ring_message(APPROVAL_KEY, &error)))
 }
 
 /// A key ring error, naming the secret and the line, never the value.
-fn approval_key_message(error: &KeyRingError) -> String {
-    format!("secret `{APPROVAL_KEY_SECRET}` is not an approval key ring: {error}")
+fn ring_message(key: HostKey, error: &KeyRingError) -> String {
+    let article = if key.noun.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
+    format!(
+        "secret `{}` is not {article} {} ring: {error}",
+        key.secret, key.noun
+    )
 }
 
 /// Why `text` is not an approval key ring `serve` can start with now, if it
 /// is not one: the message naming the secret and the line, never the value.
 pub fn approval_key_problem(text: &str) -> Option<String> {
-    match KeyRing::parse(text) {
-        Err(error) => Some(approval_key_message(&error)),
-        Ok(ring) => ring
-            .check(now_ms())
-            .err()
-            .map(|error| approval_key_message(&error)),
-    }
+    ring_problem(APPROVAL_KEY, text)
 }
 
-/// Milliseconds since 1970, from the host's clock.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+/// Why `text` is not a ring of `key` that `serve` can start with now, if
+/// it is not one: the message naming the secret and the line, never the
+/// value.
+fn ring_problem(key: HostKey, text: &str) -> Option<String> {
+    match crate::approvals::parse_key_ring(text) {
+        Err(error) => Some(ring_message(key, &error)),
+        Ok(ring) => ring
+            .check(crate::clock::now_ms(crate::clock::from_env().as_ref()))
+            .err()
+            .map(|error| ring_message(key, &error)),
+    }
 }
 
 /// How to create the journal MAC key in `backend` (data.md, "Journal"):
@@ -629,6 +931,68 @@ fn decode_key(key: HostKey, text: &str) -> Result<[u8; 32], ServeError> {
             key.secret, key.noun
         ))
     })
+}
+
+/// `CALLGATE_TEST_STORE=slow:journal` (test-hooks builds only; #206 ruling
+/// 2): the journal's store, each write held back 2 s, so a test sees that a
+/// run waits for its records before it is stored (M3 of the review of
+/// #280).
+#[cfg(feature = "test-hooks")]
+fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
+    if std::env::var("CALLGATE_TEST_STORE").as_deref() == Ok("slow:journal") {
+        return Arc::new(SlowJournal(store));
+    }
+    store
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
+    store
+}
+
+/// A journal store whose every write waits 2 s first (test-hooks builds
+/// only).
+#[cfg(feature = "test-hooks")]
+struct SlowJournal(Arc<SqliteStore>);
+
+#[cfg(feature = "test-hooks")]
+#[async_trait::async_trait]
+impl callgate_journal::Store for SlowJournal {
+    async fn append(
+        &self,
+        entries: &[callgate_journal::Entry],
+    ) -> Result<(), callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append(entries).await
+    }
+
+    async fn entries(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<callgate_journal::Entry>, callgate_journal::StoreError> {
+        self.0.entries(run_id).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+    ) -> Result<(), callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_with_results(entries, results).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, callgate_journal::StoreError> {
+        self.0.sealed_result(run_id, sequence).await
+    }
+
+    async fn close(&self) {
+        self.0.close().await;
+    }
 }
 
 #[cfg(test)]

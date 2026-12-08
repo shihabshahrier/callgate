@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{FailureKind, Language, LimitKind, Limits, Position, Stream};
@@ -72,6 +72,14 @@ pub trait ToolHost: Send + Sync {
     fn stray(&self, seq: u64, violation: Violation) -> impl Future<Output = ()> + Send {
         let _ = (seq, violation);
         std::future::ready(())
+    }
+
+    /// How long the run has spent waiting for a person so far (APP-005:
+    /// an approval's live wait), the wait in progress included. Wall time
+    /// does not count it: the run's deadline moves on by as much. None by
+    /// default.
+    fn paused(&self) -> Duration {
+        Duration::ZERO
     }
 }
 
@@ -168,13 +176,9 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 
 impl RunRequest {
     /// A run of `code`, with no tools, the default limits, seed 0 and the
-    /// clock at now.
+    /// clock at 0 (1970). The executor reads no clock: the host sets
+    /// [`RunRequest::clock_ms`] from its own (#266).
     pub fn new(run_id: impl Into<String>, language: Language, code: impl Into<String>) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
         Self {
             run_id: run_id.into(),
             language,
@@ -183,7 +187,7 @@ impl RunRequest {
             names: BTreeMap::new(),
             limits: DEFAULT_LIMITS,
             seed: 0,
-            clock_ms: now,
+            clock_ms: 0,
             max_calls: DEFAULT_MAX_CALLS,
             cpu_ms: DEFAULT_CPU_MS,
         }
@@ -246,6 +250,18 @@ pub enum ToolOutcome {
     Result(Value),
     /// No result; the script sees an exception.
     Error(ModelError),
+    /// No result, and the run ends here: the call passed a limit the host
+    /// enforces itself, such as DAT-002's `run_results_mb`. The script
+    /// never gets an answer, the worker is killed as after any limit, and
+    /// the run fails with kind `limit`, this message and no [`LimitKind`]:
+    /// the host knows which of its own limits it was.
+    Stop(String),
+    /// No answer at all: the run halts at this call, before the worker gets
+    /// anything, and ends [`RunOutcome::Stopped`]. The worker is killed,
+    /// since its interpreter waits mid-call, and the pool starts another.
+    /// The host keeps why: a run suspended for approval (APP-006), or a
+    /// resume that may not go on (a replay that diverged).
+    Halt,
 }
 
 /// How a run ended.
@@ -279,6 +295,14 @@ pub enum RunOutcome {
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
         limit: Option<LimitKind>,
+    },
+    /// The host halted the run at a call ([`ToolOutcome::Halt`]); its
+    /// worker was killed.
+    Stopped {
+        /// The call it stopped at.
+        seq: u64,
+        /// What the run used.
+        stats: RunStats,
     },
 }
 

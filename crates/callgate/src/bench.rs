@@ -73,7 +73,7 @@ impl Bench {
             .await
             .map_err(|error| error.to_string())?
         {
-            crate::listing::Lookup::Offered(found) => Ok(found),
+            crate::listing::Lookup::Offered(found, _) => Ok(found),
             _ => Err(format!("`{server}` offers no tool `{tool}`")),
         }
     }
@@ -95,8 +95,13 @@ impl Bench {
             name: &name,
             server,
             tool,
+            listed_at: None,
             caller: Caller::Direct,
             progress: None,
+            pause: None,
+            client: None,
+            suspend: None,
+            resume: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
@@ -105,7 +110,13 @@ impl Bench {
             CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (callgate_mcp::error_result(&error), RunEnd::Failed)
+            }
+            // A direct call waits live: it never suspends.
+            CallEnd::Suspended { approval_id, .. } => {
+                return Err(format!("{name}: suspended waiting for {approval_id}"));
+            }
         };
         self.calls.finish(&run_id, end, &answer).await;
         answered(&name, &answer)?;
@@ -133,9 +144,11 @@ impl Bench {
         answered("execute_code", &answer)
     }
 
-    /// Stops the downstream servers and waits for the journal.
+    /// Stops the downstream servers, sends the spans queued (with
+    /// telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
         self.parts.dispatcher.shutdown().await;
+        self.parts.telemetry.stop().await;
         self.parts
             .journal
             .flush()
@@ -153,10 +166,15 @@ async fn call_tool(
         return Err("arguments must be an object".into());
     };
     let request = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
-    surface
+    match surface
         .call_tool(request, &CallContext::new())
         .await
-        .map_err(|error| error.message.to_string())
+        .map_err(|error| error.message.to_string())?
+    {
+        rmcp::model::CallToolResponse::Complete(result) => Ok(result),
+        // A bench's calls are allowed by rule: none waits for a person.
+        _ => Err("the call waits for input".into()),
+    }
 }
 
 /// `Ok` for an answer that is not an error.
@@ -234,8 +252,13 @@ mod tests {
             name: "svc.ping",
             server: "svc",
             tool: &ping,
+            listed_at: None,
             caller: Caller::Code,
             progress: None,
+            pause: None,
+            client: None,
+            suspend: None,
+            resume: None,
         };
         match bench.calls.call(dispatch, json!({})).await {
             CallEnd::Rejected(error) => {

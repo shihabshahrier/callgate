@@ -7,7 +7,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below). `141`: stdout or stderr closed (below).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr. `serve` is the exception: its stdout is the MCP protocol (or the `listening` line), so there `--json` makes its logs JSON lines, and its own errors stay text on stderr.
 - **A closed stdout or stderr** (#155), as when `| head` has read what it wanted and gone, is not a crash: the command stops writing, stops any server it still runs (as on a signal), and exits `141` (128 + SIGPIPE, what a shell reports for a process SIGPIPE ended), with no message and whether or not its work was done. Help, `--version` and usage errors follow it too. `serve --stdio` is the exception for stdout, which is its MCP transport: a closed stdout there means the client left, and the session ends as when its input closes (exit `0`). A closed stderr does not end a running `serve`: its logs are dropped and it keeps serving. What `serve` writes to stderr itself, such as a config warning before it serves or the error it ends with, follows the rule above and exits `141`. Any other failed write (a full disk under a redirected stdout) is said on stderr and is exit `1`.
-- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Three are shared:
+- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls, except the three approval answer codes, `invalid_answer`, `approval_decided` and `unknown_approval` (APP-005; ruling of 2026-11-11 on #217): one event has one name in every channel, so a script and a model read the same code for what became of an answer. Three are shared by every command:
 
 | Code | Exit | Meaning |
 |---|---|---|
@@ -21,7 +21,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **Secret values are never printed**, in any mode and in no error message.
 - **Untrusted text is escaped** (#131, #133, R7.3 on #241): what a command prints from a config, the journal, a server or a client's config shows a character raw only when it draws as itself. That is a letter, mark, number, punctuation mark, symbol or U+0020 that is not a default-ignorable code point, and a mark only up to the third in a row. Every other character but a newline is an escape (`\t`, `\r`, else `\u{…}`, such as `\u{1b}`, `\u{202e}` or `\u{fe0f}`), so text can neither drive the terminal nor show other text than it holds. That covers controls, bidi and other format characters, line and paragraph separators, spaces other than U+0020, variation selectors and tags, private-use and unassigned code points, and a fourth stacked mark. A value shown within one line (a table cell, a field, a check's message) shows a newline as `\n` too, so it cannot start a line that looks like another row. In `--json` output, those characters but C0, which JSON escapes already, are `\uXXXX` escapes inside the strings.
 - **`--help`** (`-h`) and **`--version`** (`-V`) print to stdout and exit `0`.
-- **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
+- **No surprises:** `check`, `policy test`, `policy explain`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
 
@@ -54,7 +54,7 @@ With `--json`:
 
 Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, `./.mcp.json`) and Cursor (`~/.cursor/mcp.json`, `./.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate (CON-002).
 
-- **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add, says to run `init` again with the same flags, and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed. With `env` or `file`, a config that refers to a secret also needs the journal MAC key, `callgate.journal-mac`, which those stores cannot create: `init` lists it with how to create it, until the store holds a valid one. The keychain needs nothing: `serve` creates the key there.
+- **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add, says to run `init` again with the same flags, and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed. With `env` or `file`, `init` also lists the keys `serve` needs for the config it writes, which those stores cannot create, with how to create each, until the store holds a valid one, by the rule `serve` and `doctor` use (Q5 on #280): the journal MAC key, `callgate.journal-mac`, once the config refers to a secret; and, since it sends approval requests in code mode, the approval, resume and result keys, `callgate.approval-key`, `callgate.resume-key` and `callgate.result-key`. The keychain needs nothing: `serve` creates the keys there.
 - **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired. The entry runs this `callgate` binary as `serve --stdio --config <file>`, where `<file>` is the new config's absolute path with symlinks resolved, so the client finds that config from whatever directory it starts callgate in. An entry an earlier `init` wrote without `--config` still counts as callgate's: `init` does not import it again, `--undo` restores it, and `doctor` counts the client as wired.
 - **The config file**, `./callgate.toml` or `--config <FILE>`, must not exist yet: `init` never merges into a config. Directories above it that do not exist are created, readable only by the user (mode 700 on Unix), so `--config ~/.config/callgate/callgate.toml` (on macOS, `--config "$HOME/Library/Application Support/callgate/callgate.toml"`) works on a new machine. If `init` stops before the config is written, it removes the directories it created.
 - **The first lock** (CON-004, ruling 1 on #224). After writing the config, `init` lists each imported server once, each within 10 seconds, and writes `callgate.lock` beside the config, pinning every tool as listed, so the tools set up are the tools offered (interface.md, "Pinning"). A server that cannot list its tools is named in a warning, and its tools stay quarantined until `callgate tools accept`. A tool whose definition holds a secret's value is not pinned, with a warning. A `callgate.lock` already there is kept, with a warning: `init` never replaces pins.
@@ -109,7 +109,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
   - No level logs argument values, results or tool descriptions (data.md, "Telemetry").
   - A line that cannot be written (stderr closed) is dropped, and `serve` keeps serving.
 - **Secrets.** Before it answers anything, `serve` resolves every `secret:` reference of every server from the secret store, so each is redacted from the first answer on. If one cannot be resolved, `serve` exits `1` and the message names the server and the secret.
-- **macOS: `env`-backend secrets.** If any `CALLGATE_SECRET_*` variable is set, `serve` first re-execs itself once without them, handing their values to the new image over an inherited pipe (named by `CALLGATE_SERVE_SECRETS_FD`, which holds no secret), so another process of the user cannot read them from its exec-time environment (#111; threat model, macOS). If the re-exec fails, `serve` exits `1`. The values together may take at most 16 KiB; keep more in the `keychain` or `file` backend.
+- **`env`-backend secrets** (every unix). If any `CALLGATE_SECRET_*` variable is set, `serve` first re-execs itself once without them (every variable whose name starts with the prefix, also one whose name or value is not UTF-8, which the backend cannot read and which is dropped), handing their values to the new image over an inherited pipe (named by `CALLGATE_SERVE_SECRETS_FD`, which holds no secret) that it closes after reading, so another process of the user, a downstream server included, cannot read them from its exec-time environment (`/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on macOS; #111, #312; threat model). On Linux it then reads `/proc/self/environ` and refuses to start if a `CALLGATE_SECRET_*` is left. If the re-exec fails, `serve` exits `1`. The values together may take at most 16 KiB; keep more in the `keychain` or `file` backend. `doctor` and `tools`, which start servers too, do the same.
 - **What a stdio server's process gets** (decision on #114):
   - these eight variables of `serve`'s environment, when they are set: `HOME`, `LANG`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`. They are the MCP SDKs' defaults, which servers started with `npx` or `uvx` rely on, plus `LANG` and `TMPDIR`. On Windows the base is the SDKs' list: `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`, `PROGRAMFILES`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME` and `USERPROFILE`;
   - the variables its `env_inherit` names, when they are set, for example `env_inherit = ["HTTPS_PROXY", "NO_PROXY"]`. These are names only, never values. `check` refuses a name that is not `[A-Z_][A-Z0-9_]*`, refuses any `CALLGATE_*` name, and refuses `env_inherit` on an HTTP server;
@@ -126,10 +126,10 @@ Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` o
 
 | Check | What it does |
 |---|---|
-| `config` | Finds the config in the discovery order above and validates it as `callgate check` does. `fail` names the files looked in, or quotes the first problems. A `callgate.lock` beside it that does not parse is `fail` too, naming the place, since `serve` would not start (CON-004). |
+| `config` | Finds the config in the discovery order above and validates it as `callgate check` does. `fail` names the files looked in, or quotes the first problems. A `callgate.lock` beside it that does not parse is `fail` too, naming the place, since `serve` would not start (CON-004). When the journal holds runs suspended for approval and `serve` would not offer `resume_run` (no `[approvals] channels`, or `[expose] mode` is passthrough), the check is `warn` (a failure stays one): "N suspended runs, and no approval channel configured", with the fix of configuring a channel to resume them, and `callgate runs list --status waiting` to list them; `details.suspended_runs` is N (Q4 on #280). |
 | `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend, and says that a stdio server's `env` secrets are in its environment whatever the backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
 | `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Each tool is checked against `callgate.lock` as `serve` checks it (CON-004): when every server answers and a tool is quarantined, the check is `warn`, naming each quarantined tool and what changed, and each server's report lists them under `quarantined` (`[{"tool", "changed"}]`). Doctor records nothing: `callgate tools list` records the changes for `tools diff`. A server that `[servers]` excludes (CON-006) is not started: it is reported with `status: "excluded"` and its `reason` (which entry matched, or that no allow entry did), and makes the check `warn`. Quarantined tools and excluded servers are named together in one message, each with its fix. Any server that does not answer is `fail`, with its error, and the message still names the quarantined tools and the excluded servers. A server whose listing is over a listing limit in `[limits]` is `fail` with `listing_too_large`, its error naming the limit (#162). |
-| `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. Wherever `serve` needs the journal MAC key, `callgate.journal-mac` (once a server refers to a secret, or `[journal] redact` is set; data.md, "Journal"), it is read too, within the same `--timeout`. Missing from `env` or `file`, which cannot create it, or not 32 bytes of base64, it is `fail`, with how to create it for that backend as the fix. Missing from the keychain is `ok`: `serve` creates it at its first start. Wherever `serve` needs the approval key, `callgate.approval-key` (the policy can ask and `[approvals] channels` names a channel), it is checked by the same rules: a ring that does not parse, or whose signing key has expired, is `fail`, naming the line, never the value. Wherever `serve` needs the result key, `callgate.result-key` (results are recorded; config.md, `[journal]`), it is checked as the journal MAC key is. |
+| `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. Wherever `serve` needs the journal MAC key, `callgate.journal-mac` (once a server refers to a secret, or `[journal] redact` is set; data.md, "Journal"), it is read too, within the same `--timeout`. Missing from `env` or `file`, which cannot create it, or not 32 bytes of base64, it is `fail`, with how to create it for that backend as the fix. Missing from the keychain is `ok`: `serve` creates it at its first start. Wherever `serve` needs the approval key, `callgate.approval-key` (the policy can ask and `[approvals] channels` names a channel, or in code mode a channel alone), it is checked by the same rules: a ring that does not parse, or whose signing key has expired, is `fail`, naming the line, never the value. The resume key, `callgate.resume-key`, is checked wherever the approval key is, by the same rules. Wherever `serve` needs the result key, `callgate.result-key` (results are recorded, or suspended runs are kept; config.md, `[journal]`), it is checked as the journal MAC key is. On unix, `details.environment` says whether `env`-backend secrets were kept out of callgate's exec-time environment: `scrubbed`, with how many in `details.environment_variables`, when `CALLGATE_SECRET_*` variables were set and `doctor` re-execed without them, as `serve` does (on Linux, checked in `/proc/self/environ`), which the message also says; or `none_set`. |
 | `policy` | The rules compiled and every preset is one callgate has (the config check fails otherwise). A preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
 | `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A client's `callgate` entry, with or without `--config`, counts as wired. One whose `--config` names a file that does not exist, cannot be read or does not load is `fail`, naming the file and why, since that client's `serve` would not start (#189). One whose `--config` is a relative path (`~/` included, since a client does not expand it) is `warn` and not judged: the client resolves it from the directory it starts `serve` in, which `doctor` cannot know (#194). One without `--config` finds its config by discovery, as `serve` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
 
@@ -167,10 +167,14 @@ Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlit
 Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
 - `ok`: it finished;
 - `error`: it failed, or its only call was refused before the gate (`rejected`);
-- `denied`: the gate denied it;
+- `denied`: the gate denied it, or a person denied the request a stored run waits for (derived from the request in the same file until `serve` ends the run; Q6 on #280);
 - `waiting`: it waits for an approval (Phase 2);
 - `running`: it has not ended, and its wall-time limit and 60 s have not yet passed since it started; `duration_ms` is `null`;
 - `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
+- `expired`: a stored run whose approval request expired with nobody answering. Until `serve` ends the run (as it starts, or at a `resume_run` of it), this is derived from the request in the same file, judged on the command's clock; `runs` itself stays read-only (Q6 on #280);
+- `interrupted`: a run that waited for an approval and went on (its answer came, or a `resume_run` resumed it), with no end, though its wall-time limit and 30 s have passed since it went on. callgate stopped mid-way; `resume_run` continues it (APP-006; A2 of the review of #280). Derived when the journal is read and never written; `duration_ms` is `null`.
+
+A journal store that only `callgate tools` has opened holds the pending tools (CON-004), and no journal until `serve` first opens it. `runs` lists no runs there, and `runs show` finds none (#295). A store with any of the journal's own tables (`budget_counters`, `approvals`, `results` and the rest) but no `journal_entries` is damaged, and `runs` fails on it.
 
 A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
 
@@ -247,6 +251,40 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 | `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
+
+## `callgate approvals`
+
+Answers approval requests from a terminal of your own (APP-005; gate.md, "Channels"), while a client owns `serve`'s terminal. The requests are in the discovered config's `[journal] store`, beside the journal; an answer goes into the store, where `serve`'s waiting call takes it, journals it and goes on. The first answer from any channel decides; a later one is refused with `approval_decided`. `approvals` journals nothing itself. Answering needs the approval key, the secret `callgate.approval-key`, read from the config's secrets backend, which it never creates: `serve` does.
+
+### `callgate approvals list [--config <FILE>] [--json]`
+
+Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`), run, expiry and tools. With `--json`, a JSON array of `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`, `expires_at` in RFC 3339 UTC.
+
+### `callgate approvals approve <ID> [--config <FILE>] [--json]`
+
+Approves the pending request `ID` (`apr_…`), and prints the id. The call is then made once. A run id is refused, with a hint naming that run's pending approval id.
+
+### `callgate approvals deny <ID> [--config <FILE>] [--json]`
+
+Denies the pending request `ID`, and prints the id. The call is never made, and the model gets `approval_denied`.
+
+### `callgate approvals watch [--config <FILE>] [--json]`
+
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. It reads its answers from stdin and stops when stdin ends.
+
+With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `unknown_approval` | 1 | `approve`, `deny`: no request has the id; for a run id, the hint names its pending approval |
+| `approval_decided` | 1 | `approve`, `deny`: the request is decided already, or expired; the message says how, and through which channel |
+| `invalid_answer` | 1 | The answer is refused: it does not name the request, or the request was changed in the store |
+| `config_invalid` | 1 | The discovered config is not valid |
+| `io_error` | 1 | The store or the approval key cannot be read |
+
+A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
 
 ## `callgate tools`
 
@@ -345,6 +383,101 @@ Pins `TOOL` in `callgate.lock` at its recorded pending pin, the definition `tool
 | `holds_secret` | 1 | `accept`: the tool's listed definition held a loaded secret's value, so it is not pinned |
 
 A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 characters is a usage error, exit 2.
+
+## `callgate policy`
+
+Decides calls with the gate itself, from the facts a file gives, under the config's policy (GAT-008). `policy test` checks a suite of calls against the decisions they expect; `policy explain` shows why one call is decided as it is. Each call goes through `Gate::check`, as in `serve`: the same rule compiler and evaluator, the same label resolution, budgets and codes. Neither command starts a server, resolves a secret, or opens or writes the journal: decisions are recorded in memory only, and dropped.
+
+**The policy** is the discovered config's (`--config <FILE>`, then the discovery order above), or the one a fixture file names with `policy = "<path>"`, relative to the fixture file. That file is in `callgate.toml` format and is checked as `check` checks it. Its rules, `[[budget]]` entries, `[[label]]` entries, `[label_kinds]` and `[approvals]` decide; nothing else in it is used. `--config` together with a fixture file that names its own policy is a usage error (exit 2), so it is always clear which policy ran. The config's warnings go to stderr, as `check` prints them.
+
+### Fixtures
+
+A fixture file is TOML: an optional `policy`, then one `[[fixture]]` entry per call, each with a `[fixture.expect]` table. It holds at most 4 MiB.
+
+```toml
+policy = "policies/p.toml"        # optional, relative to this file; not with --config
+
+[[fixture]]
+name               = "a pull request after untrusted content"
+tool               = "github.create_pull_request"
+arguments          = { owner = "acme", title = "Fix" }
+caller             = "code"                  # direct (the default), code or adapter
+labels             = ["write", "public"]     # final; or annotations, below
+run_taint          = ["untrusted"]
+run_calls          = 2
+conversation_taint = ["private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"             # optional
+rule    = "no-public-after-untrusted"        # optional: the deciding rule
+rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching rule
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | The fixture's name, shown with its result |
+| `tool` | yes | The tool, `server.tool` |
+| `arguments` | yes | The call's arguments, a table (`{}` for none), nested at most 64 deep. A TOML date or time has no JSON form and is refused |
+| `caller` | no | `direct` (the default), `code` or `adapter` |
+| `labels` | no | The tool's labels, final: no `[[label]]` entry or annotation changes them. Each is a built-in label or one `[label_kinds]` declares |
+| `annotations` | no | The tool's MCP annotations: `readOnlyHint`, `destructiveHint` and `openWorldHint` decide labels; `title` and `idempotentHint` are accepted and change nothing |
+| `trust_annotations` | no | Whether the tool's server is trusted, so its annotations give the tool's labels (`false` by default, as in `[server.<name>]`) |
+| `run_taint` | no | The source labels the run has read so far (`run.seen`) |
+| `run_calls` | no | The calls the run has made so far (`run.calls`), 0 by default |
+| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says, and `explain` marks the line `(not read until GAT-005)` |
+| `over_budget` | no | The budgets that are spent, by `[[budget]]` id (GAT-007). One that applies to the call refuses an allow or an ask with `budget_exceeded`, before anyone is asked; its reason leaves out a rate's reset time, since a fixture has no clock. Every other budget has counted no call. An id that names no `[[budget]]` is refused |
+| `approved` | no | `true`: a person's approval of this exact call is at hand (APP-005). An `ask` becomes an `allow` (`allowed_by: "approval"`), decided by the gate's own answer to an approval of the call. Any other verdict is left as it is, and `explain` says the approval was not used |
+
+- **Labels.** With `labels`, the call has exactly those. Without them, the tool's labels are resolved as the gate resolves them (gate.md, "Where labels come from"): the policy's most specific operator entry, else `annotations` when `trust_annotations` is `true`, else the pessimistic default; then each `[[label]]` entry with `when` whose condition holds for the arguments, or cannot be evaluated. Nothing is listed from a server. `labels` together with `annotations` or `trust_annotations` is refused.
+- **Taint** lists source labels only: `untrusted`, `private`, or a source `[label_kinds]` declares. A sink there is refused.
+- **`[fixture.expect]`**: `verdict` (`allow`, `ask` or `deny`), and, when given, `code`, the decision's code (`denied_by_rule`, `no_matching_rule`, `approval_unavailable`, `budget_exceeded`, …); `rule`, the deciding rule; and `rules`, every matching rule, in any order. A fixture passes when the verdict and each one given are the decision's. An ask keeps its verdict while it is enforced as a deny: with no approval channel, its code is `approval_unavailable`; with approvals in use (`[approvals] channels`), it has no code, since it would wait for a person.
+- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. A budget not in `over_budget` has counted no call. `grants` joins the format with APP-004, and is refused until then.
+- **Strict.** An unknown key, a repeated key, a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
+
+### `callgate policy test <FIXTURES> [--config <FILE>] [--json]`
+
+Decides each fixture's call and checks the decision against `[fixture.expect]`. Exit 0 when every fixture passes, 1 when any does not (`fixtures_failed`), 2 on a usage error.
+
+Without `--json`, each passing fixture is a line on stdout, `ok    <name>: <verdict> (<code>)`, and a summary line ends the run. Each failing fixture goes to stderr: `FAIL  <name> (<file>:<line>:<column>)`, then what it expected and what the gate decided, each with its code, deciding rule and matching rules. Names, tools and rule ids are escaped as untrusted text.
+
+```json
+{"file": "fixtures.toml", "policy": "./callgate.toml", "policy_hash": "<64 hex>", "passed": 5, "failed": 1,
+ "fixtures": [{"name": "wrongly expected to publish", "line": 2, "passed": false, "verdict": "ask", "code": "approval_unavailable",
+               "rule": "no-public-after-untrusted", "rules": ["no-public-after-untrusted", "publish"],
+               "expected": {"verdict": "allow", "rule": "publish"}}],
+ "error": {"code": "fixtures_failed", "message": "1 of 6 fixtures failed"}}
+```
+
+- `fixtures` lists every fixture in file order; `expected` holds only what the fixture states.
+- When the file or the config cannot be used, `fixtures` is empty and `error` says why.
+
+### `callgate policy explain <CALL> [--config <FILE>] [--json]`
+
+Shows why the gate decides one call as it does: the verdict and its code, the deciding rule and its reason, every matching rule (sorted), each label with its kind and where it came from, the run's calls and taint, the conversation's taint, the budgets that applied, and the policy's hash. `CALL` is a JSON file with a fixture's keys but `expect` (and `name` is optional), at most 1 MiB, parsed as strictly: no key is repeated at any depth. It exits 0 whatever the verdict.
+
+```json
+{"call": "call.json", "policy": "./callgate.toml", "tool": "github.create_pull_request", "caller": "direct",
+ "verdict": "ask", "code": "approval_unavailable", "rule": "no-public-after-untrusted",
+ "reason": "This run read untrusted content and is about to publish.", "rules": ["no-public-after-untrusted", "publish"],
+ "labels": [{"label": "public", "kind": "sink", "from": "fixture", "entry": null}, {"label": "write", "kind": "sink", "from": "fixture", "entry": null}],
+ "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "approval_id": null, "policy_hash": "<64 hex>"}
+```
+
+- `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
+- `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
+- `budgets` lists each budget that applied, with its `limit`, its `count` (its limit when `over_budget` names it, else 0) and whether it is `spent`. Text output says a spent rate's reset time is not shown in fixtures.
+- `allowed_by` is `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`. Text output shows it as an `approval:` row, after `approved:`, when there is one.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `fixtures_failed` | 1 | `test`: a fixture's decision is not the one it expects |
+| `fixture_invalid` | 1 | The fixture or call file does not parse, is over its bound, or names a label or budget the policy does not have; the message gives the file, line and column |
+| `config_invalid` | 1 | The config, or the policy file a fixture file names, is not valid |
+| `io_error` | 1 | No config is found, or the config, the fixture file or the call file cannot be read |
+
+A missing `FIXTURES` or `CALL`, an unknown flag or subcommand, and `--config` with a fixture file that names its own policy are usage errors, exit 2.
 
 ## `callgate secrets`
 

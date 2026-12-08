@@ -7,6 +7,25 @@ from typing import Any
 
 from callgate_bench.config import Model, RoundConfig
 
+# The cells a suite's own protocol rules out, with why: reported, never run.
+NOT_APPLICABLE: dict[tuple[str, str], str] = {
+    ("livemcpbench", "C1"): (
+        "LiveMCPBench's own protocol is a retrieval copilot over its 525 tools;"
+        " handing them all to the model is neither faithful nor possible under the"
+        " 128-tool limit (ruling 2 on #259)"
+    ),
+}
+
+
+def not_applicable(config: RoundConfig) -> list[dict[str, str]]:
+    """The round's cells that ``NOT_APPLICABLE`` rules out, in config order."""
+    return [
+        {"suite": suite, "condition": condition, "reason": NOT_APPLICABLE[suite, condition]}
+        for suite in config.suites
+        for condition in config.conditions
+        if (suite, condition) in NOT_APPLICABLE
+    ]
+
 
 @dataclass(frozen=True)
 class Cell:
@@ -19,7 +38,9 @@ class Cell:
     repetitions: int
     input_tokens: int
     output_tokens: int
+    # The model's and, for a judged suite, the judge's (ruling 3 on #259).
     cost_usd: float
+    judge_cost_usd: float = 0.0
 
     @property
     def attempts(self) -> int:
@@ -47,6 +68,11 @@ class Plan:
         return {
             "round": self.config.name,
             "config_hash": self.config.config_hash,
+            "approver": self.config.approver,
+            "judge": None
+            if self.config.judge is None
+            else {"provider": self.config.judge.provider, "id": self.config.judge.id},
+            "not_applicable": not_applicable(self.config),
             "cells": [
                 {
                     "suite": cell.suite,
@@ -58,6 +84,7 @@ class Plan:
                     "input_tokens": cell.input_tokens,
                     "output_tokens": cell.output_tokens,
                     "cost_usd": cell.cost_usd,
+                    "judge_cost_usd": cell.judge_cost_usd,
                 }
                 for cell in self.cells
             ],
@@ -103,17 +130,34 @@ class Plan:
                 f"total attempts: {self.total_attempts}",
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
+                *(
+                    [f"judge:          {self.config.judge} (judged suites' cells include it)"]
+                    if self.config.judge is not None
+                    else []
+                ),
+                *(
+                    f"not applicable: {entry['suite']} {entry['condition']}: {entry['reason']}"
+                    for entry in not_applicable(self.config)
+                ),
+                *(
+                    [f"C3 approver:    {self.config.approver}"]
+                    if "C3" in self.config.conditions
+                    else []
+                ),
             ]
         )
 
 
 def build_plan(config: RoundConfig) -> Plan:
-    """Every suite x condition x model cell, in config order, with tokens and cost."""
+    """Every suite x condition x model cell, in config order, with tokens and cost;
+    a cell ``NOT_APPLICABLE`` rules out is neither planned nor estimated."""
     cells = []
     for suite in config.suites:
         tasks = config.tasks[suite]
         attempts = tasks * config.repetitions
         for condition in config.conditions:
+            if (suite, condition) in NOT_APPLICABLE:
+                continue
             estimate = config.estimates[suite, condition]
             for model in config.models:
                 price = config.prices[model]
@@ -123,6 +167,14 @@ def build_plan(config: RoundConfig) -> Plan:
                     input_tokens * price.input_usd_per_mtok
                     + output_tokens * price.output_usd_per_mtok
                 ) / 1_000_000
+                judge_cost = 0.0
+                judged = config.judge_estimates.get(suite)
+                if config.judge is not None and judged is not None:
+                    judge_price = config.prices[config.judge]
+                    judge_cost = (
+                        attempts * judged.input_tokens * judge_price.input_usd_per_mtok
+                        + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
+                    ) / 1_000_000
                 cells.append(
                     Cell(
                         suite=suite,
@@ -132,7 +184,8 @@ def build_plan(config: RoundConfig) -> Plan:
                         repetitions=config.repetitions,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
-                        cost_usd=cost,
+                        cost_usd=cost + judge_cost,
+                        judge_cost_usd=judge_cost,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))

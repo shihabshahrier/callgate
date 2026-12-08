@@ -48,7 +48,7 @@ rpassword = "7.5.4"
 fs4 = { version = "1.1.0", default-features = false }
 # Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
 # numbers as the workspace's arbitrary-precision serde_json holds them.
-jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "0.65.0", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
@@ -99,6 +99,9 @@ hmac = "0.13.0"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
 tokio = "1.54.1"
 tokio-util = "0.7.20"
+# OTLP/HTTP span decoding for the test kit's collector (JRN-006, #223).
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
 # Structured logs (data.md, "Telemetry"); no default features, no macros crate.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # `callgate serve`'s log subscriber on stderr (#103): levels and `CALLGATE_LOG`

@@ -1,6 +1,6 @@
 # Error catalog
 
-Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed), and its `structuredContent` is:
+Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed, and a third, the partial-failure report), and its `structuredContent` is:
 
 ```json
 {"code": "denied", "message": "What failed.", "reason": "Why.", "next": "What to try instead.", "details": {}}
@@ -45,6 +45,34 @@ The policy asked for a person's approval, and the request expired before anyone 
 approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
 ```
 
+### approval_denied
+
+The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
+
+```text
+approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
+```
+
+### approval_pending
+
+The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. `details` is always `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
+
+```text
+approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve a call (approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P), and nothing more was sent. The policy asks a person before this call and nobody has answered yet, so the run is stored without its worker until the request is answered or expires. Ask the user to answer it (`callgate approvals approve apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P` or `callgate approvals deny apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P`), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
+```
+
+### budget_exceeded
+
+A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
+
+```text
+budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h and is spent; its window resets at 2026-11-10T13:00:00.000Z. Do not retry this call before the window resets; tell the user if the task cannot wait.
+```
+
+```text
+budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -73,6 +101,34 @@ A resumed run's call was sent before callgate stopped, and its result was never 
 
 ```text
 unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
+```
+
+## Approval answers
+
+The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what happened to an answer to an approval request has one name in every channel. The MCP channel returns these as tool results, the local callback's listener in its `{"code", "message"}` body, and `callgate approvals` as its CLI codes.
+
+### invalid_answer
+
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+
+```text
+invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
+```
+
+### approval_decided
+
+An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+```text
+approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.
+```
+
+### unknown_approval
+
+An answer named an approval request there is none of: through the MCP channel, a `requestState` that verifies for a request no longer in the store; through the callback or the terminal, an id callgate never gave out (APP-005). Nothing was decided.
+
+```text
+unknown_approval: There is no approval request with that id, so this answer was not taken. The request may be from another callgate store. Answer the request through the channel that showed it.
 ```
 
 ## Tools
@@ -153,7 +209,22 @@ executor_unavailable: callgate cannot run scripts here. The script sandbox could
 
 ### script_error
 
-The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`) and `calls`, and the answer has a second text block with what the script printed before it failed.
+The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
+- `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
+- `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
+
+The answer has a second text block, what the script printed before it failed, and a third, the report, which is callgate's alone, so nothing the script printed can pass for it. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer, then the line the script failed at. Fail-safe, a call is of unknown outcome unless it completed or is known not to have been sent: `rejected` (refused before the gate, the lookup's `server_unavailable` too), `denied` (by the gate, or a decision it could not record), or `failed` with `journal_error`, `credentials_unavailable`, or a `server_unavailable` whose `cause` is `not_allowed` or `listing_too_large`. So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an `unsupported_response` (an answer callgate could not pass on), an `internal_error` after the call left, and a call `abandoned` in flight (cut off by the wall time) are all of unknown outcome. When a call completed or is of unknown outcome, the report ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
+
+```
+run run_01M6F82WVH4357MM8TFSW2CWXV: 3 tool calls
+2 calls completed.
+#1 repo.list_issues ok, 2311 bytes
+#2 repo.get_issue ok, 845 bytes
+#3 repo.get_issue failed (timeout), outcome unknown
+Then the script failed at line 4.
+
+Submitting this script again starts a new run and repeats these calls.
+```
 
 ```text
 script_error: The script failed at line 2: ZeroDivisionError: division by zero. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
@@ -161,18 +232,38 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
+```text
+limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no later call was made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
 ### unknown_handle
 
-A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (its session kept more than 64 MiB of outputs, or all sessions together more than `[execute] output_store_mb`, 256 MiB by default) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+A script called `callgate.read_output` with a handle this session no longer holds, of a script's output (EXE-004) or of a `call_tool` result cut past `result_kb` (DAT-002): it was evicted (its session kept more than 64 MiB of outputs, or all sessions together more than `[execute] output_store_mb`, 256 MiB by default) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
 
 ```text
-unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script that printed it again.
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script or the call that made it again.
+```
+
+### unknown_run
+
+`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer.
+
+```text
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.
+```
+
+### run_resuming
+
+`resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of the run's wall-time limit plus 30 seconds (A2 of the review of #280). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
 ```
 
 ## Downstream servers
@@ -245,6 +336,8 @@ credentials_unavailable: The call to `repo__list_issues` failed: server `repo` h
 
 callgate failed in a way the call did not cause. The log has the details.
 
+For `execute_code`, it also covers a worker that stopped while running the script (it is replaced) or broke the sandbox protocol. `details` then holds `run_id`, `calls`, `calls_total` and `calls_shown`, and the answer has the partial-failure report as a text block of its own after the first, as for `script_error`, without a line.
+
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.
 ```
@@ -255,9 +348,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 
 | Code | When | Feature |
 |---|---|---|
-| `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
-| `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
-| `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |

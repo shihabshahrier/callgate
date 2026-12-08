@@ -10,7 +10,7 @@
 
 use std::fmt::Write as _;
 
-use callgate_proto::text::raw_chars;
+use callgate_proto::text::{escape_untrusted, raw_chars};
 
 /// Whether `c` is printed as an escape even on its own, whatever is
 /// around it.
@@ -21,9 +21,11 @@ fn unsafe_char(c: char) -> bool {
 
 /// `text` for a terminal: each character the rule does not show raw
 /// written as an escape (`\t`, `\r`, else `\u{…}`), but `\n`. For text
-/// that is shown on lines of its own: a script, an output.
+/// that is shown on lines of its own: a script, an output. The exported
+/// spans write names through the same function
+/// (`callgate_proto::text::escape_untrusted`; ruling 2 on #252).
 pub(crate) fn text(text: &str) -> String {
-    escape(text, true)
+    escape_untrusted(text, true)
 }
 
 /// `text` for one line of a terminal: as [`text`], and `\n` too (as `\n`),
@@ -31,27 +33,7 @@ pub(crate) fn text(text: &str) -> String {
 /// row or field (#131, #133). For a table cell, a header field, a check's
 /// message.
 pub(crate) fn line(text: &str) -> String {
-    escape(text, false)
-}
-
-fn escape(text: &str, newlines: bool) -> String {
-    if raw_chars(text).all(|(c, raw)| raw || (newlines && c == '\n')) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for (c, raw) in raw_chars(text) {
-        match c {
-            '\n' if newlines => out.push('\n'),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if !raw => {
-                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    escape_untrusted(text, false)
 }
 
 /// `document`, a serialized JSON document, with every character the rule

@@ -1,0 +1,646 @@
+//! An approver's answer, as every channel carries it (APP-005; interface.md,
+//! "Approval callback"; rulings on #217): the callback's POSTed body,
+//! `approvals watch --json`'s input lines, and the MCP channel's form, once
+//! mapped onto it. Answers come from outside callgate, so they are parsed
+//! strictly ([`AnswerForm::parse`]): at most [`MAX_ANSWER_BYTES`], JSON
+//! objects with no key repeated at any depth and only the keys the form
+//! has, each of its type. Then the answer is held to the request it answers
+//! ([`AnswerForm::check`]): a grant names an item that asked, at most once,
+//! constrains only keys the request offered, and expires within its scope's
+//! cap. Anything else refuses the whole answer with `invalid_answer`, and
+//! the request stays pending.
+//!
+//! A grant constrains by key (finding 6 of the architect's review of
+//! #273): the value it keeps for a key is always the call's own, taken by
+//! callgate (APP-004 applies it). A value the answer echoes, the call's or
+//! the shown one, cut and escaped, or any other, is not read.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
+use std::time::Duration;
+
+use callgate_journal::ApprovalRow;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Value};
+
+/// The longest answer read, in bytes (interface.md: 64 KiB).
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
+/// The most grant entries one answer carries: a plan's `sites_shown` cap
+/// (ruling of 2026-11-09 on #217).
+pub const MAX_GRANTS: usize = 100;
+
+/// The cap of a `conversation` grant: `[taint] conversation_ttl`'s default.
+/// The key has no effect until GAT-005 (Phase 2), and the cap follows it
+/// then.
+pub(crate) const CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The longest approval id read, in characters.
+const MAX_ID_CHARS: usize = 64;
+
+/// The longest a `run` grant may last: a grant ends with its run anyway,
+/// and no run lasts longer than callgate's longest timeout.
+const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a grant lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Until the run ends.
+    Run,
+    /// For the conversation, until it expires.
+    Conversation,
+}
+
+/// One grant an answer asks for (APP-004 makes and applies it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The request item it answers, from 1.
+    pub item: u32,
+    /// How long it lasts.
+    pub scope: Scope,
+    /// Equalities on top-level arguments, by key, a subset of what was
+    /// offered. The values are the answer's, which callgate does not read:
+    /// a grant keeps the call's own value for each key.
+    pub constraints: Map<String, Value>,
+    /// How long it lasts, if the answer says.
+    pub expires: Option<Duration>,
+}
+
+/// What an answer says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Approve the request, with a grant per entry (none for a plain
+    /// approval).
+    Approve(Vec<Grant>),
+    /// Deny it.
+    Deny,
+}
+
+/// An answer, parsed: the request it names and what it says. A `grant`
+/// answer is an approval with one grant (ruling of 2026-11-09 on #217).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerForm {
+    /// The request it answers.
+    pub id: String,
+    /// What it says.
+    pub verdict: Verdict,
+}
+
+/// Why an answer was refused: `invalid_answer` and why, never quoting the
+/// answer's values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerRefused {
+    message: String,
+}
+
+impl AnswerRefused {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// The code every channel gives a refused answer.
+    pub fn code(&self) -> &'static str {
+        "invalid_answer"
+    }
+
+    /// Why, for the approver.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for AnswerRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code(), self.message)
+    }
+}
+
+impl std::error::Error for AnswerRefused {}
+
+// TRU-003: an answer comes from the approver's screen, a terminal or a
+// client; fuzzed by `approval_answer`.
+impl callgate_proto::UntrustedParser for AnswerForm {}
+
+impl AnswerForm {
+    /// `bytes`, parsed strictly as an answer: one JSON object, at most
+    /// [`MAX_ANSWER_BYTES`], with no key repeated at any depth (finding 7 of
+    /// the review of #273), with `id` and `answer` and only the keys that
+    /// answer takes.
+    pub fn parse(bytes: &[u8]) -> Result<Self, AnswerRefused> {
+        if bytes.len() > MAX_ANSWER_BYTES {
+            return Err(AnswerRefused::new(format!(
+                "the answer is over {} KiB",
+                MAX_ANSWER_BYTES / 1024
+            )));
+        }
+        let not_json = || AnswerRefused::new("the answer is not a JSON object");
+        // A repeated key would otherwise read as its last value.
+        serde_json::from_slice::<NoRepeatedKey>(bytes).map_err(|error| {
+            if error.is_data() {
+                AnswerRefused::new("the answer repeats a key")
+            } else {
+                not_json()
+            }
+        })?;
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| not_json())?;
+        Self::from_value(&value)
+    }
+
+    /// `value`, as [`parse`](Self::parse) reads it.
+    pub fn from_value(value: &Value) -> Result<Self, AnswerRefused> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| AnswerRefused::new("the answer is not a JSON object"))?;
+        let id = match object.get("id") {
+            Some(Value::String(id))
+                if !id.is_empty()
+                    && id.chars().count() <= MAX_ID_CHARS
+                    && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                id.clone()
+            }
+            Some(_) => return Err(AnswerRefused::new("`id` is not an approval id")),
+            None => return Err(AnswerRefused::new("the answer has no `id`")),
+        };
+        let verdict = match object.get("answer").and_then(Value::as_str) {
+            Some("approve") => {
+                only(object, &["id", "answer", "grants"])?;
+                let grants = match object.get("grants") {
+                    None => Vec::new(),
+                    Some(Value::Array(entries)) => {
+                        if entries.len() > MAX_GRANTS {
+                            return Err(AnswerRefused::new(format!(
+                                "the answer has more than {MAX_GRANTS} grant entries"
+                            )));
+                        }
+                        entries
+                            .iter()
+                            .map(|entry| {
+                                let entry = entry.as_object().ok_or_else(|| {
+                                    AnswerRefused::new("a grant entry is not an object")
+                                })?;
+                                only(entry, &["item", "scope", "constraints", "expires"])?;
+                                grant(entry)
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    }
+                    Some(_) => return Err(AnswerRefused::new("`grants` is not an array")),
+                };
+                Verdict::Approve(grants)
+            }
+            Some("deny") => {
+                only(object, &["id", "answer"])?;
+                Verdict::Deny
+            }
+            Some("grant") => {
+                only(
+                    object,
+                    &["id", "answer", "item", "scope", "constraints", "expires"],
+                )?;
+                Verdict::Approve(vec![grant(object)?])
+            }
+            Some(_) => {
+                return Err(AnswerRefused::new(
+                    "`answer` is not one of `approve`, `deny` and `grant`",
+                ));
+            }
+            None => return Err(AnswerRefused::new("the answer has no `answer`")),
+        };
+        Ok(Self { id, verdict })
+    }
+
+    /// The answer in interface.md's form, as [`parse`](Self::parse) reads
+    /// it: a `grant` answer is written as `approve` with its one grant, which
+    /// reads back the same.
+    pub fn to_json(&self) -> Value {
+        match &self.verdict {
+            Verdict::Deny => serde_json::json!({"id": self.id, "answer": "deny"}),
+            Verdict::Approve(grants) if grants.is_empty() => {
+                serde_json::json!({"id": self.id, "answer": "approve"})
+            }
+            Verdict::Approve(grants) => {
+                let grants: Vec<Value> = grants
+                    .iter()
+                    .map(|grant| {
+                        let mut entry = serde_json::json!({
+                            "item": grant.item,
+                            "scope": match grant.scope {
+                                Scope::Run => "run",
+                                Scope::Conversation => "conversation",
+                            },
+                            "constraints": grant.constraints,
+                        });
+                        if let Some(expires) = grant.expires {
+                            let ms = expires.as_millis();
+                            entry["expires"] = Value::String(if ms % 1000 == 0 {
+                                format!("{}s", ms / 1000)
+                            } else {
+                                format!("{ms}ms")
+                            });
+                        }
+                        entry
+                    })
+                    .collect();
+                serde_json::json!({"id": self.id, "answer": "approve", "grants": grants})
+            }
+        }
+    }
+
+    /// The answer held to `row`, the request it answers, with `[taint]
+    /// conversation_ttl` as the cap of a conversation grant: it names that
+    /// request, and each grant entry is one the request can take (module
+    /// docs). The whole answer is refused if any entry is not.
+    pub fn check(
+        &self,
+        row: &ApprovalRow,
+        conversation_ttl: Duration,
+    ) -> Result<(), AnswerRefused> {
+        if self.id != row.approval_id {
+            return Err(AnswerRefused::new("the answer's `id` is not the request's"));
+        }
+        let Verdict::Approve(grants) = &self.verdict else {
+            return Ok(());
+        };
+        let mut seen = BTreeSet::new();
+        for grant in grants {
+            if !seen.insert(grant.item) {
+                return Err(AnswerRefused::new(format!(
+                    "item {} has more than one grant entry",
+                    grant.item
+                )));
+            }
+            let Some(item) = row.items.iter().find(|item| item.item == grant.item) else {
+                return Err(AnswerRefused::new(format!(
+                    "the request has no item {}",
+                    grant.item
+                )));
+            };
+            if item.detail["verdict"] != "ask" {
+                return Err(AnswerRefused::new(format!(
+                    "item {} did not ask, so it takes no grant",
+                    grant.item
+                )));
+            }
+            let offered = offer(&item.detail);
+            // By key: the value is the call's own (finding 6).
+            if grant
+                .constraints
+                .keys()
+                .any(|key| !offered.contains_key(key))
+            {
+                // The key is the approver's: not quoted.
+                return Err(AnswerRefused::new(format!(
+                    "a constraint of item {}'s grant was not offered",
+                    grant.item
+                )));
+            }
+            let cap = match grant.scope {
+                Scope::Run => RUN_CAP,
+                Scope::Conversation => conversation_ttl,
+            };
+            if grant.expires.is_some_and(|expires| expires > cap) {
+                return Err(AnswerRefused::new(format!(
+                    "item {}'s grant expires past its scope's cap",
+                    grant.item
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The constraints a request item offers (APP-004), from the item's
+/// `detail`: an equality on each top-level argument whose value is a
+/// string, a number or a boolean, with the call's value. An argument the
+/// host's redaction touched (`detail.redacted`) is offered to no one,
+/// whatever its shown value looks like: nobody can see it (finding 6 of
+/// the review of #273).
+pub fn offer(detail: &Value) -> Map<String, Value> {
+    let Some(arguments) = detail["arguments"].as_object() else {
+        return Map::new();
+    };
+    let redacted: BTreeSet<&str> = detail["redacted"]
+        .as_array()
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    arguments
+        .iter()
+        .filter(|(key, value)| {
+            !redacted.contains(key.as_str())
+                && matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// A JSON value read only to find a key repeated in an object, at any
+/// depth: deserializing it fails there (finding 7 of the review of #273),
+/// with an error that names the key. `policy explain`'s call file is read
+/// with it too (GAT-008).
+pub(crate) struct NoRepeatedKey;
+
+impl<'de> Deserialize<'de> for NoRepeatedKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoRepeatedKey)
+    }
+}
+
+impl<'de> Visitor<'de> for NoRepeatedKey {
+    type Value = NoRepeatedKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<NoRepeatedKey>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if keys.contains(&key) {
+                return Err(serde::de::Error::custom(format!("repeated key `{key}`")));
+            }
+            keys.insert(key);
+            map.next_value::<NoRepeatedKey>()?;
+        }
+        Ok(self)
+    }
+}
+
+/// `object` holds only `keys`.
+fn only(object: &Map<String, Value>, keys: &[&str]) -> Result<(), AnswerRefused> {
+    match object.keys().find(|key| !keys.contains(&key.as_str())) {
+        // The key is the approver's: not quoted.
+        Some(_) => Err(AnswerRefused::new(format!(
+            "the answer has a key this form does not take; it takes {}",
+            keys.iter()
+                .map(|key| format!("`{key}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// One grant: `item`, `scope`, and optional `constraints` and `expires`.
+fn grant(object: &Map<String, Value>) -> Result<Grant, AnswerRefused> {
+    let item = object
+        .get("item")
+        .and_then(Value::as_u64)
+        .and_then(|item| u32::try_from(item).ok())
+        .filter(|item| *item >= 1)
+        .ok_or_else(|| AnswerRefused::new("a grant's `item` is not an item number"))?;
+    let scope = match object.get("scope").and_then(Value::as_str) {
+        Some("run") => Scope::Run,
+        Some("conversation") => Scope::Conversation,
+        _ => {
+            return Err(AnswerRefused::new(
+                "a grant's `scope` is not `run` or `conversation`",
+            ));
+        }
+    };
+    let constraints = match object.get("constraints") {
+        None => Map::new(),
+        Some(Value::Object(constraints)) => constraints.clone(),
+        Some(_) => {
+            return Err(AnswerRefused::new(
+                "a grant's `constraints` is not an object",
+            ));
+        }
+    };
+    let expires = match object.get("expires") {
+        None => None,
+        Some(Value::String(text)) => Some(
+            crate::config::parse_duration(text)
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| AnswerRefused::new("a grant's `expires` is not a duration"))?,
+        ),
+        Some(_) => return Err(AnswerRefused::new("a grant's `expires` is not a duration")),
+    };
+    Ok(Grant {
+        item,
+        scope,
+        constraints,
+        expires,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_journal::{ApprovalItem, ApprovalState};
+    use serde_json::json;
+
+    use super::*;
+
+    fn row() -> ApprovalRow {
+        ApprovalRow {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            kind: "call".into(),
+            text: String::new(),
+            created_ms: 0,
+            expires_at_ms: 1,
+            items: vec![ApprovalItem {
+                item: 1,
+                tool: "svc.refund".into(),
+                args: String::new(),
+                seal: String::new(),
+                detail: json!({"verdict": "ask", "redacted": ["token"], "arguments": {
+                    "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
+            }],
+            state: ApprovalState::Pending,
+            tokens: Default::default(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        }
+    }
+
+    fn parsed(value: Value) -> Result<AnswerForm, AnswerRefused> {
+        AnswerForm::parse(value.to_string().as_bytes())
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn app_005_the_answer_forms_parse() {
+        let approve = parsed(json!({"id": "apr_1", "answer": "approve"})).expect("approve");
+        assert_eq!(approve.verdict, Verdict::Approve(Vec::new()));
+        let deny = parsed(json!({"id": "apr_1", "answer": "deny"})).expect("deny");
+        assert_eq!(deny.verdict, Verdict::Deny);
+        let grant = parsed(
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run",
+                                   "constraints": {"order": "o-1"}, "expires": "1h"}),
+        )
+        .expect("grant");
+        let Verdict::Approve(grants) = &grant.verdict else {
+            panic!("{grant:?}")
+        };
+        assert_eq!(grants[0].expires, Some(Duration::from_secs(3600)));
+        grant.check(&row(), DAY).expect("offered");
+        let several = parsed(json!({"id": "apr_1", "answer": "approve", "grants": [
+            {"item": 1, "scope": "conversation", "constraints": {"n": 2}}]}))
+        .expect("grants");
+        several.check(&row(), DAY).expect("offered");
+    }
+
+    #[test]
+    fn app_005_an_answer_reads_back_from_its_own_form() {
+        for value in [
+            json!({"id": "apr_1", "answer": "approve"}),
+            json!({"id": "apr_1", "answer": "deny"}),
+            json!({"id": "apr_1", "answer": "grant", "item": 2, "scope": "conversation",
+                   "constraints": {"a": 1}, "expires": "1500ms"}),
+            json!({"id": "apr_1", "answer": "approve", "grants": [
+                {"item": 1, "scope": "run", "expires": "2d"}, {"item": 3, "scope": "run"}]}),
+        ] {
+            let form = parsed(value).expect("parses");
+            let again = AnswerForm::parse(form.to_json().to_string().as_bytes()).expect("again");
+            assert_eq!(again, form);
+        }
+    }
+
+    #[test]
+    fn app_005_an_answer_outside_the_form_is_refused() {
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"answer": "approve"}),
+            json!({"id": "", "answer": "approve"}),
+            json!({"id": "apr 1", "answer": "approve"}),
+            json!({"id": 7, "answer": "approve"}),
+            json!({"id": "apr_1"}),
+            json!({"id": "apr_1", "answer": "maybe"}),
+            json!({"id": "apr_1", "answer": "approve", "extra": 1}),
+            json!({"id": "apr_1", "answer": "deny", "item": 1}),
+            json!({"id": "apr_1", "answer": "grant"}),
+            json!({"id": "apr_1", "answer": "grant", "item": 0, "scope": "run"}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "forever"}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": []}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "expires": "soon"}),
+            json!({"id": "apr_1", "answer": "approve", "grants": {}}),
+            json!({"id": "apr_1", "answer": "approve", "grants": [{"item": 1, "scope": "run", "x": 1}]}),
+        ] {
+            let refused = parsed(bad.clone()).expect_err(&bad.to_string());
+            assert_eq!(refused.code(), "invalid_answer");
+        }
+        let many: Vec<Value> = (1..=101)
+            .map(|item| json!({"item": item, "scope": "run"}))
+            .collect();
+        assert!(parsed(json!({"id": "apr_1", "answer": "approve", "grants": many})).is_err());
+        let big = format!(
+            "{{\"id\":\"apr_1\",\"answer\":\"approve\",\"pad\":\"{}\"}}",
+            "x".repeat(MAX_ANSWER_BYTES)
+        );
+        assert!(AnswerForm::parse(big.as_bytes()).is_err());
+        assert!(AnswerForm::parse(b"{").is_err());
+    }
+
+    #[test]
+    fn app_005_an_answer_is_held_to_its_request() {
+        let check = |value: Value| parsed(value).expect("parses").check(&row(), DAY);
+        assert!(
+            check(json!({"id": "apr_2", "answer": "approve"})).is_err(),
+            "another id"
+        );
+        for refused in [
+            json!({"id": "apr_1", "answer": "grant", "item": 2, "scope": "run"}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"token": "[REDACTED:tok]"}}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"nested": {"a": 1}}}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"other": 1}}),
+            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "conversation", "expires": "25h"}),
+            json!({"id": "apr_1", "answer": "approve", "grants": [
+                {"item": 1, "scope": "run"}, {"item": 1, "scope": "run"}]}),
+            json!({"id": "apr_1", "answer": "approve", "grants": [
+                {"item": 1, "scope": "run", "constraints": {"order": "o-1"}}, {"item": 7, "scope": "run"}]}),
+        ] {
+            assert!(check(refused.clone()).is_err(), "{refused}");
+        }
+        assert!(check(json!({"id": "apr_1", "answer": "deny"})).is_ok());
+        // By key (finding 6): another value for an offered key is not read.
+        assert!(
+            check(json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"order": "o-2"}}))
+                .is_ok()
+        );
+    }
+
+    /// `row` with one asking item whose `order` argument is `order`.
+    fn asking(order: &str) -> ApprovalRow {
+        let mut row = row();
+        row.expires_at_ms = u64::MAX;
+        row.items[0].detail = json!({"verdict": "ask", "arguments": {"order": order}});
+        row
+    }
+
+    /// Finding 6 of the architect's review of #273: `offer` shows each value
+    /// escaped and cut, as the request's text does. A grant that keeps an
+    /// offered constraint exactly as shown (what the interactive `watch`'s
+    /// grant, or a receiver, sends back) is taken, for a value with a
+    /// newline and for one over 200 characters: a grant constrains by key,
+    /// and the value it keeps is the call's raw value.
+    #[test]
+    fn app_005_a_grant_of_what_offer_shows_is_taken() {
+        for order in ["o-1\nsecond line".to_owned(), "x".repeat(300)] {
+            let row = asking(&order);
+            let body = crate::approvals::body::request_body(&row);
+            let shown = body["items"][0]["offer"].clone();
+            assert!(shown.get("order").is_some(), "not offered: {body}");
+            for constraints in [shown, json!({"order": order})] {
+                let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                                    "scope": "run", "constraints": constraints});
+                let form = AnswerForm::from_value(&answer).expect("parses");
+                let checked = form.check(&row, CONVERSATION_TTL);
+                assert!(checked.is_ok(), "{constraints}: {checked:?}");
+            }
+        }
+    }
+
+    /// Finding 7 of the architect's review of #273: a repeated key is
+    /// refused at any depth, never read as its last value.
+    #[test]
+    fn app_005_a_repeated_key_is_refused_at_any_depth() {
+        for bytes in [
+            &br#"{"id":"apr_1","answer":"deny","answer":"approve"}"#[..],
+            br#"{"id":"apr_1","id":"apr_2","answer":"deny"}"#,
+            br#"{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{"order":"o-1","order":"o-1"}}"#,
+            br#"{"id":"apr_1","answer":"approve","grants":[{"item":1,"item":1,"scope":"run","constraints":{}}]}"#,
+        ] {
+            let parsed = AnswerForm::parse(bytes);
+            assert!(
+                parsed.is_err(),
+                "{}: {parsed:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+}

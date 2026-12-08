@@ -15,6 +15,7 @@
 //!   process group, for a server child that escapes it.
 //! - [`home`]: a config a test writes, with the lock and secrets callgate
 //!   needs beside it.
+//! - [`otlp`]: a test OpenTelemetry collector (OTLP/HTTP, protobuf).
 //! - [`model`]: the scripted fake model, which plays the model's side of an
 //!   MCP session from a script file.
 
@@ -26,6 +27,7 @@ pub mod fake_worker;
 pub mod home;
 mod mock;
 pub mod model;
+pub mod otlp;
 pub mod outside_group;
 mod recorder;
 pub mod stdio;

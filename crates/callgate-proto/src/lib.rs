@@ -14,9 +14,11 @@
 //! - unknown, missing or duplicate fields (also inside tool arguments and
 //!   values), wrong types, bad base64 and trailing bytes are errors.
 
+pub mod clock;
 pub mod errors;
 pub mod python;
 pub mod text;
+pub mod trace;
 
 use std::fmt;
 
