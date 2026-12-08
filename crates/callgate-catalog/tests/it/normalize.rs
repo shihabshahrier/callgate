@@ -404,3 +404,24 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn typ_003_an_output_schema_with_a_file_ref_is_not_read() {
+    // ADR-012, the file case (#333 moved `jsonschema` to 0.65): a `$ref` to
+    // a file that exists, whose schema the structured value meets, is never
+    // read. The schema does not compile, so it does not vouch for the
+    // structured value, and the text stands.
+    let dir =
+        std::env::temp_dir().join(format!("callgate-typ-003-file-ref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("schema.json");
+    std::fs::write(&file, r#"{"type": "object", "required": ["a"]}"#).expect("write");
+    let schema = json!({"$ref": format!("file://{}", file.display())});
+    let normalized = normalize(
+        &result(json!({"content": [text("plain")], "structuredContent": {"a": 1}})),
+        Some(&schema),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(value(normalized), json!("plain"));
+}

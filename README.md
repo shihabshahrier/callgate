@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/callgate-logo-dark.svg">
+    <img src="docs/assets/logo/callgate-logo.svg" alt="callgate" width="340">
+  </picture>
+</p>
+
 # callgate
 
 **Code mode you can ship.** callgate lets an AI agent write one script that calls many MCP tools, and it checks, approves, credentials and records every one of those calls.
