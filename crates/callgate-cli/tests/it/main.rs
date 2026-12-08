@@ -39,6 +39,7 @@ mod numeric_secrets;
 mod output;
 mod passthrough;
 mod pinning;
+mod policy_test;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]

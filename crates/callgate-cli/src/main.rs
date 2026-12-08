@@ -68,6 +68,7 @@ mod init;
 mod logs;
 mod output;
 mod panic;
+mod policy;
 #[cfg(unix)]
 mod reexec;
 mod runs;
@@ -259,6 +260,7 @@ fn cli() -> Command {
         .subcommand(runs::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
+        .subcommand(policy::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -362,6 +364,7 @@ fn main() -> ExitCode {
         Some(("runs", args)) => runs::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
+        Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
