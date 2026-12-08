@@ -2,7 +2,7 @@
 
 Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
 
-Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
 
 ## Values
 
