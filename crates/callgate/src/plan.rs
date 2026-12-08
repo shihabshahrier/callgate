@@ -70,7 +70,7 @@ struct Decision {
 /// The plan of script `code`, run `run_id`, decided: what happens before it
 /// runs. `Err` for a script with no plan, which is a `script_error`.
 pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
-    let (_, names) = calls.script_tools().await;
+    let (_, names, _) = calls.script_tools().await;
     // The worker's names, `module.function`, and the tool each is.
     let mut tools = Tools::new();
     let mut real: HashMap<String, String> = HashMap::new();
@@ -106,7 +106,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         if !found.contains_key(&name) {
             let offered = match name.split_once('.') {
                 Some((server, tool)) => match calls.lookup(server, tool).await {
-                    Ok(Lookup::Offered(tool)) => Some(tool),
+                    Ok(Lookup::Offered(tool, _)) => Some(tool),
                     _ => None,
                 },
                 None => None,

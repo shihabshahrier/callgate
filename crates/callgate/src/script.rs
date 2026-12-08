@@ -53,7 +53,7 @@ use crate::calls::{
     CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::Lookup;
+use crate::listing::{Lookup, RunListing};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
@@ -267,7 +267,7 @@ impl Scripts {
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = run_id.to_owned();
-        let (stubs, names) = calls.script_tools().await;
+        let (stubs, names, listing) = calls.script_tools().await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
@@ -292,6 +292,7 @@ impl Scripts {
             scope: &scope,
             pause: PauseClock::default(),
             client: from,
+            listing,
             suspend: self.suspend(snapshot.as_ref(), &stored),
             replay: None,
             stop: Mutex::new(None),
@@ -757,9 +758,15 @@ impl Scripts {
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
         let scope = Scope::of(from);
+        // The listing the resumed run looks its tools up in (Q2 on #275): the
+        // one a run starting now would get, since the listing it started
+        // with went with the process that suspended it. Its stubs are the
+        // snapshot's own.
+        let (_, _, listing) = calls.script_tools().await;
         let host = Host {
             calls,
             run_id,
+            listing,
             summary: Mutex::new(Vec::new()),
             in_flight: Mutex::new(BTreeMap::new()),
             outputs: &self.outputs,
@@ -1299,6 +1306,9 @@ struct Host<'a> {
     pause: PauseClock,
     /// The `execute_code` call the run is, whose client an approval can ask.
     client: &'a CallContext,
+    /// The listing the run started with, which its calls look tools up in
+    /// (Q2 on #275).
+    listing: RunListing,
     /// How the run is stored while it asks, when runs can be (APP-006).
     suspend: Option<Suspend<'a>>,
     /// The run being resumed, when it is: its calls are served from what it
@@ -1605,15 +1615,15 @@ impl Host<'_> {
         let calls = self.calls;
         let known = match tool.split_once('.') {
             Some((server, name)) if calls.servers().iter().any(|s| s == server) => calls
-                .lookup(server, name)
+                .lookup_in(&self.listing, server, name)
                 .await
                 .map(|found| (server, found)),
             _ => Ok(("", Lookup::NotListed)),
         };
-        let (server, found) = match known {
+        let (server, found, listed_at) = match known {
             // EXP-004: `Calls::call` refuses a direct-only tool before the
             // gate; the script sees `PermissionError`.
-            Ok((server, Lookup::Offered(found))) => (server, found),
+            Ok((server, Lookup::Offered(found, epoch))) => (server, found, epoch),
             Ok((server, Lookup::Quarantined(changed))) => {
                 let name = tool.split_once('.').map_or(tool, |(_, name)| name);
                 let error = quarantined_tool(server, name, &changed);
@@ -1650,6 +1660,7 @@ impl Host<'_> {
             name: tool,
             server,
             tool: &found,
+            listed_at: Some(listed_at),
             caller: Caller::Code,
             // A script's calls are not the client's: no progress for them
             // (decision on #19).
