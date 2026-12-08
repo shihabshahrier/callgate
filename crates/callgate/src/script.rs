@@ -1326,6 +1326,15 @@ struct Results {
     passed: std::sync::atomic::AtomicBool,
 }
 
+/// How DAT-002's stop ends when no call was made after the one whose result
+/// passed `run_results_mb`.
+const NO_LATER_CALL: &str = "no later call was made.";
+
+/// How it ends when calls gathered with that one were made already, and may
+/// have run (K5 of the review of #285).
+const GATHERED_CALLS: &str =
+    "no call was made after it, but calls gathered with it were made already and may have run.";
+
 impl Results {
     fn new(mb: u64) -> Self {
         Self {
@@ -1336,7 +1345,7 @@ impl Results {
     }
 
     /// Counts a result of `bytes`; `Err` with what the run ends with once
-    /// the results pass the limit.
+    /// the results pass the limit, ending with [`NO_LATER_CALL`].
     fn count(&self, bytes: usize, seq: u64, tool: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -1350,7 +1359,7 @@ impl Results {
         self.passed.store(true, Ordering::SeqCst);
         Err(format!(
             "its tool results passed {} MiB (`run_results_mb`) at call {seq} (`{tool}`), whose \
-             result did not reach the script; no later call was made.",
+             result did not reach the script; {NO_LATER_CALL}",
             self.mb
         ))
     }
@@ -1362,6 +1371,23 @@ impl Results {
 }
 
 impl Host<'_> {
+    /// Whether a call after `seq` is journaled already: one gathered with
+    /// it, made at once (EXE-006).
+    fn made_after(&self, seq: u64) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .range(seq + 1..)
+            .next()
+            .is_some()
+            || self
+                .summary
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|call| call.seq > seq)
+    }
+
     /// The host has the outcome of call `seq`.
     fn settle(&self, seq: u64) {
         self.settled
@@ -1999,6 +2025,13 @@ impl Host<'_> {
             CallEnd::Answered(result) => {
                 // DAT-002: past `run_results_mb`, the script never gets it.
                 if let Err(stop) = self.results.count(json_len(&result), seq, tool) {
+                    // In a gather, calls made with it may have run (K5 of the
+                    // review of #285).
+                    let stop = if self.made_after(seq) {
+                        stop.replacen(NO_LATER_CALL, GATHERED_CALLS, 1)
+                    } else {
+                        stop
+                    };
                     self.record(seq, tool, "ok", None);
                     return ToolOutcome::Stop(stop);
                 }
