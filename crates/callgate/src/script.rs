@@ -234,10 +234,10 @@ impl Scripts {
         // What a resume needs to start the same run, when runs that ask can
         // be stored (APP-006): the clock included, so a replay reads the
         // time the run started with.
-        let snapshot = self
-            .suspensions
-            .as_ref()
-            .map(|_| Snapshot::of(&request, LOCAL_USER, conversation));
+        let snapshot = self.suspensions.as_ref().map(|_| {
+            Snapshot::of(&request, LOCAL_USER, conversation)
+                .run_results_mb(self.limits.run_results_mb)
+        });
         let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
         let host = Host {
@@ -583,7 +583,8 @@ impl Scripts {
                 reached: std::sync::atomic::AtomicBool::new(false),
             }),
             stop: Mutex::new(None),
-            results: Results::new(self.limits.run_results_mb),
+            // The limit the run started with (M1 of the review of #323).
+            results: Results::new(snapshot.run_results_mb),
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, run_id, host, outcome).await
