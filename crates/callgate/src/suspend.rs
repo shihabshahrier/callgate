@@ -48,6 +48,12 @@ pub(crate) struct Snapshot {
     pub(crate) cpu_ms: u64,
     /// The conversation it belongs to, as the journal keeps it.
     pub(crate) conversation: Option<String>,
+    /// The run's floor when it was stored (GAT-005): every label its
+    /// conversations had while it ran. A resume starts from it, so a wait
+    /// longer than `conversation_ttl` does not clear what the run's model
+    /// had seen (J2 of the delta re-review of #281).
+    #[serde(default)]
+    pub(crate) floor: Vec<String>,
 }
 
 impl Snapshot {
@@ -563,6 +569,7 @@ mod tests {
             suspensions: &suspensions,
             snapshot: &snapshot,
             stored: &stored,
+            floor: &[],
         };
         suspend.store("apr_1", 2).await.expect("stored");
         let row = suspensions
@@ -590,8 +597,12 @@ mod tests {
         // Claimed once: by the live run or by one resume.
         assert!(suspend.claim("apr_1").await);
         assert!(!suspend.claim("apr_1").await);
-        // Its answer is kept for every later resume.
-        let answer = CallToolResult::success(vec![ContentBlock::text("done")]);
+        // Its answer is kept for every later resume, with the taint it
+        // carries (GAT-005, J1 of the delta re-review of #281).
+        let answer = Kept {
+            answer: CallToolResult::success(vec![ContentBlock::text("done")]),
+            taint: vec!["untrusted".to_owned()],
+        };
         suspend.answered(&answer).await;
         let row = suspensions
             .peek("run_01")
