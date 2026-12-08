@@ -249,6 +249,15 @@ impl Events {
                 None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
             }
         } else if !self.event.is_empty() {
+            // Recorded before rmcp reads the answer (C4 (d) of the review
+            // of #275).
+            if let Some(id) = self.message.empty_cache_scope_answer() {
+                handle(
+                    &self.server,
+                    &self.oversized,
+                    Seen::EmptyCacheScope(id.clone()),
+                );
+            }
             self.event.push(b'\n');
             out.push_back(Bytes::from(std::mem::take(&mut self.event)));
         }
@@ -388,5 +397,41 @@ mod tests {
         let comments = ": c\n".repeat(BOUND);
         let flood = format!("{comments}data: {{}}\n\n");
         assert_eq!(split(flood.as_bytes()).0, b"data: {}\n\n");
+    }
+
+    /// C4 (d) of the review of #275: an SSE event that answers a request
+    /// with `cacheScope: ""` in its `result` is recorded by its id by the
+    /// time the event is passed on, so before rmcp reads it; an event with
+    /// another scope, or a notification, records nothing.
+    #[test]
+    fn con_005_an_sse_answer_with_an_empty_cache_scope_is_recorded() {
+        let oversized = Arc::new(Oversized::default());
+        let mut events = Events::bounded(1_024, "svc", oversized.clone());
+        let mut out = VecDeque::new();
+        let empty = event(&json!({"jsonrpc": "2.0", "id": 4,
+                                  "result": {"tools": [], "cacheScope": ""}}));
+        let private = event(&json!({"jsonrpc": "2.0", "id": 5,
+                                    "result": {"tools": [], "cacheScope": "private"}}));
+        let notice = event(&json!({"jsonrpc": "2.0", "method": "x",
+                                   "params": {"cacheScope": ""}}));
+        // Data split over two lines, as an SSE server may send it.
+        let split_data = "data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"tools\":[],\ndata: \"cacheScope\":\"\"}}\n\n";
+        events.chunk(empty.as_bytes(), &mut out);
+        assert_eq!(out.len(), 1, "the event is passed on");
+        assert!(
+            oversized.take_empty_cache_scope(&RequestId::Number(4)),
+            "recorded by the time the event is passed on"
+        );
+        events.chunk(private.as_bytes(), &mut out);
+        events.chunk(notice.as_bytes(), &mut out);
+        events.chunk(split_data.as_bytes(), &mut out);
+        events.finish(&mut out);
+        assert_eq!(out.len(), 4, "every event is passed on");
+        assert!(!oversized.take_empty_cache_scope(&RequestId::Number(5)));
+        assert!(oversized.take_empty_cache_scope(&RequestId::Number(6)));
+        assert!(
+            oversized.recorded().is_empty(),
+            "nothing was over the bound"
+        );
     }
 }

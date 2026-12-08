@@ -471,7 +471,7 @@ impl Tools {
             )));
         };
         let found = match self.listings.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Offered(found, _)) => found,
             Ok(Lookup::Quarantined(changed)) => {
                 return Err(ShowError::Quarantined(format!(
                     "`{name}` is quarantined: {changed}; review it with `callgate tools diff \

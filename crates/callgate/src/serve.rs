@@ -513,6 +513,7 @@ pub(crate) async fn open(
         .map_err(ServeError)?,
     );
 
+    let listing_ttl_max = loaded.listing_ttl_max;
     let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
     let names = servers
         .iter()
@@ -546,6 +547,9 @@ pub(crate) async fn open(
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
+    // CON-005: listings kept until they expire by `serve`'s clock, each at
+    // most `[limits] listing_ttl_max`.
+    .listing_cache(clock.clone(), listing_ttl_max)
     .sizes(resolved.sizes)
     .excluding(excluded);
     let calls = match approver {

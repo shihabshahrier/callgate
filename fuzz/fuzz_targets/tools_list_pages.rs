@@ -7,13 +7,16 @@
 //! and their total bytes are within their caps, each counted as documented
 //! (`callgate_mcp::ListingLimits`).
 //!
-//! Needs `callgate_mcp::Tally` (today `pub(crate)` in `listing.rs`) and its
-//! error to be public.
+//! Each page is read as `serve` reads one (C7 of the review of #275):
+//! typed by rmcp as a server's result, or, when its `ttlMs` or `cacheScope`
+//! is not one rmcp types, by callgate's own fallback (`callgate_mcp::
+//! page_of`). A hint never panics, and a `ttlMs` read as milliseconds was
+//! an integer.
 #![no_main]
 
-use callgate_mcp::{ListingLimits, Tally};
+use callgate_mcp::{ListingLimits, Tally, TtlHint, page_of};
 use libfuzzer_sys::fuzz_target;
-use rmcp::model::ListToolsResult;
+use rmcp::model::ServerResult;
 
 fuzz_target!(|data: &[u8]| {
     // Four bytes of small caps, then the pages, separated by NUL.
@@ -29,9 +32,21 @@ fuzz_target!(|data: &[u8]| {
     let mut tally = Tally::new(limits);
     let (mut count, mut bytes) = (0usize, 0usize);
     for page in rest.split(|b| *b == 0) {
-        let Ok(page) = serde_json::from_slice::<ListToolsResult>(page) else {
+        let raw: Option<serde_json::Value> = serde_json::from_slice(page).ok();
+        let Ok(result) = serde_json::from_slice::<ServerResult>(page) else {
             continue;
         };
+        let Some(read) = page_of(result) else {
+            continue;
+        };
+        if let (TtlHint::Ms(_), Some(raw)) = (read.ttl, &raw) {
+            let ttl = &raw["ttlMs"];
+            assert!(
+                ttl.is_i64() || ttl.is_u64(),
+                "a ttlMs that is no integer was read as milliseconds: {ttl}"
+            );
+        }
+        let page = read.page;
         let passed = tally.page(&page.tools).is_ok();
         if !passed {
             // A page past a cap ends the listing: no further page is read.
