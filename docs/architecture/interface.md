@@ -177,7 +177,7 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 2. Otherwise, prefer `structuredContent` when it is present and valid against `outputSchema`, or when the tool has no output schema.
    - The schema is compiled with `jsonschema`, which fetches no remote or file `$ref` (ADR-012) and checks `pattern` with the linear-time `regex` engine.
    - A schema that does not compile vouches for nothing.
-3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text.
+3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text. A key the text repeats in one object keeps its last value, serde_json's rule, and redaction runs on that reading (#336; a repeated key in the protocol message itself, `structuredContent` included, is refused before this: data.md, "One reading per message").
 4. Otherwise:
    - no content is `null`;
    - text blocks join with `\n`;
