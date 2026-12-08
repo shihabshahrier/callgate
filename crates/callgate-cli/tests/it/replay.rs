@@ -154,21 +154,20 @@ impl Setup {
         self.svc.requests().len()
     }
 
-    /// The bytes of every `journal.db*` file.
+    /// The bytes of `journal.db` and of its `-wal` (none when there is no
+    /// `-wal`). A read-only reader creates the WAL's side files when they
+    /// are missing and leaves them empty of entries (cli.md, `callgate
+    /// runs`); what it must never change is the journal or its WAL.
     fn journal_bytes(&self) -> Vec<(String, Vec<u8>)> {
-        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(self.path())
-            .expect("dir")
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("journal.db"))
-            .map(|e| {
+        ["journal.db", "journal.db-wal"]
+            .into_iter()
+            .map(|name| {
                 (
-                    e.file_name().to_string_lossy().into_owned(),
-                    std::fs::read(e.path()).unwrap_or_default(),
+                    name.to_owned(),
+                    std::fs::read(self.path().join(name)).unwrap_or_default(),
                 )
             })
-            .collect();
-        files.sort();
-        files
+            .collect()
     }
 }
 

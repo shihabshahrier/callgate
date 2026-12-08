@@ -320,7 +320,8 @@ async fn jrn_004_a_redacted_call_sends_the_plain_key() {
 
 // --- the sealed result store (ruling 1 on #221, data.md "Recorded results") ---------------------
 
-/// The rows of the `results` table, read after `serve` has ended.
+/// The calls' rows of the `results` table, read after `serve` has ended:
+/// those of a sequence past 0, where a run keeps its stubs (JRN-005).
 async fn result_rows(dir: &std::path::Path) -> i64 {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
@@ -330,7 +331,7 @@ async fn result_rows(dir: &std::path::Path) -> i64 {
         )
         .await
         .expect("open the store read-only");
-    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM results")
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM results WHERE sequence > 0")
         .fetch_one(&pool)
         .await
         .expect("the `results` table");

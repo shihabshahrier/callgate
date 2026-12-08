@@ -846,7 +846,8 @@ async fn run_states(dir: &Path, run_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The `results` rows of `run_id`.
+/// The `results` rows of `run_id`'s calls: those of a sequence past 0,
+/// where a run keeps its stubs (JRN-005).
 async fn result_rows(dir: &Path, run_id: &str) -> i64 {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
@@ -856,11 +857,12 @@ async fn result_rows(dir: &Path, run_id: &str) -> i64 {
         )
         .await
         .expect("open the store");
-    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM results WHERE run_id = ?1")
-        .bind(run_id)
-        .fetch_one(&pool)
-        .await
-        .expect("count");
+    let (rows,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM results WHERE run_id = ?1 AND sequence > 0")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
     pool.close().await;
     rows
 }
