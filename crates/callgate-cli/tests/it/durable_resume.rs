@@ -2139,3 +2139,60 @@ async fn app_006_a_replayed_read_with_another_limit_is_diverged() {
         "a read with another limit at a recorded sequence was served: {resumed}"
     );
 }
+
+// --- JRN-003 x APP-006: a resumed run's report (#220, c39d3e22) ------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_003_a_resumed_runs_report_lists_its_served_calls_as_the_live_run_does() {
+    // A run pings, asks for a refund, fetches, then fails. Resumed after the
+    // refund's approval (a `serve` restart, the ping served from its
+    // record), its partial-failure report lists the same calls, each with
+    // the same status and size, as the run approved live.
+    const FAILS: &str =
+        "svc.ping()\nsvc.refund(order='o-1')\nsvc.fetch()\nraise ValueError('stop')\n";
+    let report = |answer: &Value| -> Vec<(Value, Value, Value)> {
+        answer["structuredContent"]["details"]["calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|c| (c["seq"].clone(), c["status"].clone(), c["size"].clone()))
+            .collect()
+    };
+    let live = Setup::new("5m", false, "");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let run = tokio::spawn(async move { peer.call_tool(execute(FAILS)).await });
+    let mut approved = false;
+    while !run.is_finished() {
+        if !approved && let [one] = live.pending().as_slice() {
+            live.approve(one["id"].as_str().expect("id"));
+            approved = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uninterrupted =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    let live_report = report(&uninterrupted);
+    assert_eq!(live_report.len(), 3, "{uninterrupted}");
+    assert!(
+        live_report
+            .iter()
+            .all(|(_, status, size)| status == "ok" && size.is_u64()),
+        "{uninterrupted}"
+    );
+
+    let suspended = Setup::new("0s", false, "");
+    let (child, client) = suspended.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": FAILS})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = suspended.one_pending().await;
+    stop(child, client).await;
+    suspended.approve(&approval);
+    let (child, client) = suspended.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    assert_eq!(report(&resumed), live_report, "{resumed}");
+}

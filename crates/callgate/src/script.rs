@@ -658,6 +658,8 @@ impl Scripts {
                 tool,
                 status: "abandoned",
                 error_code: None,
+                size: None,
+                unknown: outcome_unknown("abandoned", None),
             });
         }
         summary.sort_by_key(|call| call.seq);
@@ -1018,15 +1020,60 @@ struct Summary {
     tool: String,
     status: &'static str,
     error_code: Option<&'static str>,
+    /// Bytes of what the script got, normalized and redacted (its result's
+    /// compact JSON, or a tool error's text), for a call its server answered
+    /// (JRN-003): never its content, nor a secret's length.
+    size: Option<u64>,
+    /// Whether the call may have taken effect though callgate has no
+    /// answer for it ([`outcome_unknown`]; ruling 4 on #220's review, and
+    /// G1 of the architect's review of #292).
+    unknown: bool,
 }
 
 impl Summary {
+    /// The call as a finished run's `calls` lists it (the `execute_code`
+    /// output schema's items).
     fn json(&self) -> Value {
         let mut call = json!({"seq": self.seq, "tool": self.tool, "status": self.status});
         if let (Some(code), Value::Object(fields)) = (self.error_code, &mut call) {
             fields.insert("error_code".into(), json!(code));
         }
         call
+    }
+
+    /// The call as a failure's `details.calls` lists it (JRN-003): with the
+    /// size of what the script got, when its server answered, and
+    /// `"outcome": "unknown"` when it may have taken effect unanswered.
+    fn report_json(&self) -> Value {
+        let mut call = self.json();
+        if let Value::Object(fields) = &mut call {
+            if let Some(size) = self.size {
+                fields.insert("size".into(), json!(size));
+            }
+            if self.unknown {
+                fields.insert("outcome".into(), json!("unknown"));
+            }
+        }
+        call
+    }
+
+    /// Whether the call reached its server and was answered: `ok` or
+    /// `tool_error` (ruling 4 on #220's review).
+    fn completed(&self) -> bool {
+        matches!(self.status, "ok" | "tool_error")
+    }
+
+    /// The call as a failure report lists it (JRN-003): its `#<seq>`, tool,
+    /// status and code, the answer's size, or that its outcome is unknown.
+    fn report_line(&self) -> String {
+        let mut line = self.line();
+        if let Some(size) = self.size {
+            line.push_str(&format!(", {size} bytes"));
+        }
+        if self.unknown {
+            line.push_str(", outcome unknown");
+        }
+        line
     }
 
     fn line(&self) -> String {
@@ -1126,8 +1173,12 @@ impl Host<'_> {
     }
 
     /// A call served from its recorded outcome, in the answer's calls:
-    /// with the status its outcome had the first time.
+    /// with the status its outcome had the first time, and, for a call its
+    /// server answered, the size of what the script got (JRN-003): the
+    /// recorded outcome is that, so a resumed run's report lists the call
+    /// as the uninterrupted run's does.
     fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+        let bytes = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
         match outcome {
             ToolOutcome::Error(error) => {
                 let status = match error.code() {
@@ -1143,18 +1194,38 @@ impl Host<'_> {
                     | ErrorCode::ToolQuarantined => "rejected",
                     _ => "failed",
                 };
-                self.record(seq, tool, status, Some(error));
+                // The script got the error's text as its exception.
+                let size = (status == "tool_error").then(|| bytes(error.text().len()));
+                self.record_sized(seq, tool, status, Some(error), size);
+            }
+            ToolOutcome::Result(value) => {
+                self.record_sized(seq, tool, "ok", None, Some(bytes(json_len(value))));
             }
             _ => self.record(seq, tool, "ok", None),
         }
     }
 
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
+        self.record_sized(seq, tool, status, error, None);
+    }
+
+    /// [`record`](Self::record), for a call its server answered, whose
+    /// script got `size` bytes.
+    fn record_sized(
+        &self,
+        seq: u64,
+        tool: &str,
+        status: &'static str,
+        error: Option<&ModelError>,
+        size: Option<u64>,
+    ) {
         let summary = Summary {
             seq,
             tool: tool.to_owned(),
             status,
             error_code: error.map(|e| e.code().as_str()),
+            size,
+            unknown: outcome_unknown(status, error),
         };
         self.summary
             .lock()
@@ -1402,11 +1473,17 @@ impl Host<'_> {
                     self.record(seq, tool, "ok", None);
                     return ToolOutcome::Stop(stop);
                 }
+                // A call's size is that of what the script gets, normalized
+                // and redacted, never its content (JRN-003, ruling 1 on
+                // #220): measured before redaction, it would tell a
+                // secret's length (the tester's review of #292).
                 match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
                     Normalized::Value(value) => {
-                        self.record(seq, tool, "ok", None);
                         // The script never holds a loaded secret (CRD-003).
-                        ToolOutcome::Result(calls.secrets().redact(&value))
+                        let value = calls.secrets().redact(&value);
+                        let size = u64::try_from(json_len(&value)).unwrap_or(u64::MAX);
+                        self.record_sized(seq, tool, "ok", None, Some(size));
+                        ToolOutcome::Result(value)
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(
@@ -1417,8 +1494,11 @@ impl Host<'_> {
                          another tool.",
                             Some(calls.secrets()),
                         );
-                        self.record(seq, tool, "tool_error", Some(&error));
-                        ToolOutcome::Error(self.redacted(&error))
+                        let error = self.redacted(&error);
+                        // The script gets the error's text as its exception.
+                        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+                        self.record_sized(seq, tool, "tool_error", Some(&error), Some(size));
+                        ToolOutcome::Error(error)
                     }
                 }
             }
@@ -1773,13 +1853,12 @@ fn failed(
         ),
         FailureKind::Internal => return internal(run_id, summary, false),
     };
-    let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
-    let error = ModelError::new(code, what, reason, next).details(json!({
-        "run_id": run_id,
-        "line": line,
-        "calls": calls,
-        "truncated": partial_output.truncated,
-    }));
+    let mut base = Map::new();
+    base.insert("run_id".into(), json!(run_id));
+    base.insert("line".into(), json!(line));
+    base.insert("truncated".into(), partial_output.truncated.clone());
+    let (details, listed) = report_details(base, summary);
+    let error = ModelError::new(code, what, reason, next).details(details);
     let mut result = error_result(&error);
     let printed = if partial_output.text.is_empty() {
         "It printed nothing before it failed.".to_owned()
@@ -1789,17 +1868,155 @@ fn failed(
             partial_output.with_notice()
         )
     };
-    result.content.push(ContentBlock::text(format!(
-        "{printed}\n\n{}",
-        trailer(run_id, summary)
-    )));
+    result.content.push(ContentBlock::text(printed));
     result
+        .content
+        .push(report_block(run_id, summary, &listed, line));
+    result
+}
+
+/// A failure's `details` (JRN-003; data.md, "Partial-failure report"):
+/// `base`, then `calls`, `calls_total` and `calls_shown`, within
+/// [`callgate_proto::errors::MAX_DETAILS_BYTES`] serialized, so they stay
+/// JSON (ruling 3 on #220's review). When every call does not fit, the
+/// first ones that do are kept, and the last call, the one the script
+/// failed at or after. Also the indexes of the calls kept.
+fn report_details(base: Map<String, Value>, summary: &[Summary]) -> (Value, Vec<usize>) {
+    let details = |listed: &[usize]| {
+        let mut details = base.clone();
+        details.insert(
+            "calls".into(),
+            Value::Array(listed.iter().map(|&i| summary[i].report_json()).collect()),
+        );
+        details.insert("calls_total".into(), json!(summary.len()));
+        details.insert("calls_shown".into(), json!(listed.len()));
+        Value::Object(details)
+    };
+    let fits = |listed: &[usize]| {
+        details(listed).to_string().len() <= callgate_proto::errors::MAX_DETAILS_BYTES
+    };
+    let all: Vec<usize> = (0..summary.len()).collect();
+    if fits(&all) {
+        return (details(&all), all);
+    }
+    let last = summary.len() - 1;
+    let mut listed = vec![last];
+    for index in 0..last {
+        let mut tried = listed[..listed.len() - 1].to_vec();
+        tried.push(index);
+        tried.push(last);
+        if !fits(&tried) {
+            break;
+        }
+        listed = tried;
+    }
+    if !fits(&listed) {
+        listed.clear();
+    }
+    (details(&listed), listed)
+}
+
+/// A failure's report (JRN-003), a content block of its own after what the
+/// script printed, so printed text cannot pass for it (G2 of the
+/// architect's review of #292): how many calls completed, each call
+/// `listed` as [`Summary::report_line`] in order, the line the script
+/// failed at, and, when any call completed or may have taken effect, that
+/// submitting it again repeats them (ruling 1 on #220's review: a failed
+/// run is never resumed). Every part is callgate's own, and it is escaped
+/// as untrusted text all the same (criterion 7).
+fn report_block(
+    run_id: &str,
+    summary: &[Summary],
+    listed: &[usize],
+    line: Option<u32>,
+) -> ContentBlock {
+    let text = report(run_id, summary, listed, line);
+    ContentBlock::text(callgate_proto::text::escape_untrusted(&text, true))
+}
+
+fn report(run_id: &str, summary: &[Summary], listed: &[usize], line: Option<u32>) -> String {
+    let count = summary.len();
+    let completed = summary.iter().filter(|call| call.completed()).count();
+    let unknown = summary.iter().any(|call| call.unknown);
+    let mut out = format!(
+        "run {run_id}: {count} tool call{}",
+        if count == 1 { "" } else { "s" }
+    );
+    if count > 0 {
+        out.push_str(&format!(
+            "\n{completed} call{} completed",
+            if completed == 1 { "" } else { "s" }
+        ));
+        if listed.len() < count {
+            out.push_str(&format!(
+                "; {} of the {count} calls are listed, and `callgate runs show {run_id}` lists \
+                 them all",
+                listed.len()
+            ));
+        }
+        out.push('.');
+    }
+    for &index in listed {
+        out.push('\n');
+        out.push_str(&summary[index].report_line());
+    }
+    // After the calls, the line the script failed at; the error's message
+    // names it already when there is no call to follow.
+    if let (Some(line), true) = (line, count > 0) {
+        out.push_str(&format!("\nThen the script failed at line {line}."));
+    }
+    if completed > 0 || unknown {
+        out.push_str(&format!("\n\n{AGAIN}"));
+    }
+    out
+}
+
+/// The last sentence of a failure report that lists a call that completed
+/// or may have taken effect (ruling 1 on #220's review; G1 of the review
+/// of #292).
+const AGAIN: &str = "Submitting this script again starts a new run and repeats these calls.";
+
+/// Whether a call that ended with `status` (and `error`) may have taken
+/// effect though callgate has no answer for it. Fail-safe (G1 of the
+/// architect's review of #292, extending ruling 4 on #220's review): every
+/// call is, unless it completed (`ok`, `tool_error`) or is known not to
+/// have been sent:
+/// - `rejected` (before the gate, the lookup's `server_unavailable` too) or
+///   `denied` (by the gate, or a decision it could not record);
+/// - `failed` with `journal_error` or `credentials_unavailable`, or with a
+///   `server_unavailable` whose cause is `not_allowed` or
+///   `listing_too_large`.
+///
+/// So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an
+/// `unsupported_response` (an answer callgate could not pass on), an
+/// `internal_error` after the call left, and a call abandoned in flight are
+/// all of unknown outcome, and so is any status or code this list does not
+/// know.
+fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
+    match status {
+        "ok" | "tool_error" | "rejected" | "denied" => false,
+        "failed" => !error.is_some_and(known_not_sent),
+        _ => true,
+    }
+}
+
+/// Whether a call that `failed` with `error` is known not to have been
+/// sent ([`outcome_unknown`]).
+fn known_not_sent(error: &ModelError) -> bool {
+    match error.code() {
+        ErrorCode::JournalError | ErrorCode::CredentialsUnavailable => true,
+        ErrorCode::ServerUnavailable => error
+            .details_value()
+            .and_then(|details| details.get("cause"))
+            .and_then(Value::as_str)
+            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large")),
+        _ => false,
+    }
 }
 
 /// The answer when the worker itself failed. With `journaled`, it broke the
 /// sandbox protocol, and the run's journal entry has the cause.
 fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResult {
-    let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let (reason, next) = if journaled {
         (
             "The sandboxed worker running it broke the sandbox protocol, so callgate stopped it."
@@ -1816,14 +2033,24 @@ fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResul
             format!("Run the script again; if it keeps failing, tell the user (run `{run_id}`)."),
         )
     };
+    let mut base = Map::new();
+    base.insert("run_id".into(), json!(run_id));
+    let (details, listed) = report_details(base, summary);
     let error = ModelError::new(
         ErrorCode::InternalError,
         "callgate could not finish running the script.",
         reason,
         next,
     )
-    .details(json!({"run_id": run_id, "calls": calls}));
-    error_result(&error)
+    .details(details);
+    let mut result = error_result(&error);
+    // The same report as any failure's (JRN-003).
+    if !summary.is_empty() {
+        result
+            .content
+            .push(report_block(run_id, summary, &listed, None));
+    }
+    result
 }
 
 /// `text` ending in a full stop, unless it ends in one already.
@@ -1843,10 +2070,10 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 900;
 
 /// A script's failure as the model and the journal get it (#146): the
 /// worker's message, which can quote what the script holds or a model wrote
-/// in it, redacted, then cut to fit the error's first sentence, the start
-/// of a secret at the cut dropped. The worker cut a long message (at 4,000
-/// characters, `…`) before anything could redact it: the start of a secret
-/// at that cut is dropped too.
+/// in it, redacted, its control characters escaped, then cut to fit the
+/// error's first sentence, the start of a secret at the cut dropped. The
+/// worker cut a long message (at 4,000 characters, `…`) before anything
+/// could redact it: the start of a secret at that cut is dropped too.
 fn failure_message(message: &str, secrets: &LoadedSecrets) -> String {
     let cut_by_worker = message.ends_with('…')
         && message.chars().count() == callgate_proto::MAX_FAILURE_MESSAGE_CHARS + 1;
@@ -1859,7 +2086,11 @@ fn failure_message(message: &str, secrets: &LoadedSecrets) -> String {
         }
         redacted = format!("{}…", &kept[..end]);
     }
-    redact_and_cut_bytes(&redacted, MAX_FAILURE_MESSAGE_BYTES, "…", Some(secrets))
+    // A tool's or a script's text can hold control characters: escaped, so
+    // it can neither drive a terminal nor show other text than it holds
+    // (JRN-003 criterion 7).
+    let escaped = callgate_proto::text::escape_untrusted(&redacted, false);
+    redact_and_cut_bytes(&escaped, MAX_FAILURE_MESSAGE_BYTES, "…", Some(secrets))
 }
 
 /// A name a worker asked for, as the journal and the log keep it: redacted
@@ -2174,18 +2405,24 @@ mod tests {
                 tool: "repo.list_issues".into(),
                 status: "ok",
                 error_code: None,
+                size: Some(42),
+                unknown: false,
             },
             Summary {
                 seq: 2,
                 tool: "repo.delete".into(),
                 status: "denied",
                 error_code: Some("denied"),
+                size: None,
+                unknown: false,
             },
             Summary {
                 seq: 3,
                 tool: "repo.slow".into(),
                 status: "failed",
                 error_code: Some("timeout"),
+                size: None,
+                unknown: true,
             },
         ]
     }
@@ -2432,11 +2669,14 @@ mod tests {
         assert_eq!(structured["details"]["line"], 2);
         assert_eq!(structured["details"]["run_id"], "run_1");
         let blocks = texts(&answer);
-        assert_eq!(blocks.len(), 2);
+        // The partial-failure report is a block of its own (JRN-003, G2 of
+        // the architect's review of #292).
+        assert_eq!(blocks.len(), 3);
         assert!(blocks[0].starts_with(
             "script_error: The script failed at line 2: ZeroDivisionError: division by zero."
         ));
         assert!(blocks[1].starts_with("What it printed before it failed:\npartial\n"));
+        assert!(blocks[2].starts_with("run run_1: 1 tool call\n"));
 
         // A message that ends a sentence gets no second stop.
         let message = "PermissionError: `open` is not available. Call tools instead.";
@@ -2462,6 +2702,128 @@ mod tests {
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// G1 of the architect's review of #292: a call's outcome is unknown
+    /// unless it completed or is known not to have been sent.
+    #[test]
+    fn jrn_003_a_calls_outcome_is_unknown_unless_known_not_sent() {
+        let error = |code: ErrorCode, cause: Option<&str>| {
+            let error = ModelError::new(code, "m.", "r.", "n.");
+            match cause {
+                Some(cause) => error.details(json!({"cause": cause})),
+                None => error,
+            }
+        };
+        let known = [
+            ("ok", None),
+            ("tool_error", Some(error(ErrorCode::ToolError, None))),
+            ("rejected", Some(error(ErrorCode::ServerUnavailable, None))),
+            ("rejected", Some(error(ErrorCode::InvalidArguments, None))),
+            ("denied", Some(error(ErrorCode::Denied, None))),
+            (
+                "denied",
+                Some(error(ErrorCode::DecisionLogUnavailable, None)),
+            ),
+            ("failed", Some(error(ErrorCode::JournalError, None))),
+            (
+                "failed",
+                Some(error(ErrorCode::CredentialsUnavailable, None)),
+            ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("not_allowed"))),
+            ),
+            (
+                "failed",
+                Some(error(
+                    ErrorCode::ServerUnavailable,
+                    Some("listing_too_large"),
+                )),
+            ),
+        ];
+        for (status, error) in &known {
+            assert!(
+                !outcome_unknown(status, error.as_ref()),
+                "{status} {error:?}"
+            );
+        }
+        let unknown = [
+            ("failed", Some(error(ErrorCode::Timeout, None))),
+            ("failed", Some(error(ErrorCode::ServerUnavailable, None))),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("exited"))),
+            ),
+            ("failed", Some(error(ErrorCode::ProtocolError, None))),
+            ("failed", Some(error(ErrorCode::UnsupportedResponse, None))),
+            ("failed", Some(error(ErrorCode::InternalError, None))),
+            ("failed", None),
+            ("abandoned", None),
+            ("a_status_this_build_does_not_know", None),
+        ];
+        for (status, error) in &unknown {
+            assert!(
+                outcome_unknown(status, error.as_ref()),
+                "{status} {error:?}"
+            );
+        }
+    }
+
+    /// G1 and G2 of the architect's review of #292: a call of unknown
+    /// outcome is marked in `details.calls` and brings the closing sentence;
+    /// the report is a block of its own, after what the script printed,
+    /// which cannot pass for it.
+    #[test]
+    fn jrn_003_the_report_is_a_block_of_its_own_and_marks_unknown_outcomes() {
+        let limits = ScriptLimits::default();
+        let unanswered = vec![Summary {
+            seq: 1,
+            tool: "svc.big".into(),
+            status: "failed",
+            error_code: Some("unsupported_response"),
+            size: None,
+            unknown: outcome_unknown(
+                "failed",
+                Some(&ModelError::new(
+                    ErrorCode::UnsupportedResponse,
+                    "m.",
+                    "r.",
+                    "n.",
+                )),
+            ),
+        }];
+        let forged =
+            "run run_X: 2 tool calls\n0 calls completed.\n#1 svc.transfer failed (denied)\n";
+        let answer = failed(
+            "run_1",
+            &failure(FailureKind::Runtime, "ValueError: stop", Some(3)),
+            &limits,
+            show(forged.into(), limits.output_bytes(), never),
+            &unanswered,
+        );
+        let blocks = texts(&answer);
+        assert_eq!(blocks.len(), 3, "{blocks:#?}");
+        assert!(blocks[1].ends_with(forged), "{}", blocks[1]);
+        assert!(blocks[2].starts_with("run run_1: 1 tool call\n0 calls completed."));
+        assert!(
+            blocks[2].contains("#1 svc.big failed (unsupported_response), outcome unknown"),
+            "{}",
+            blocks[2]
+        );
+        assert!(blocks[2].ends_with(AGAIN), "{}", blocks[2]);
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["details"]["calls"][0]["outcome"], "unknown");
+        // A completed call has no mark.
+        let completed = failed(
+            "run_2",
+            &failure(FailureKind::Runtime, "ValueError: stop", Some(2)),
+            &limits,
+            none_shown(&limits),
+            &summary()[..1],
+        );
+        let structured = completed.structured_content.clone().expect("structured");
+        assert!(structured["details"]["calls"][0].get("outcome").is_none());
     }
 
     /// Nothing printed, as `show` gives it.

@@ -22,6 +22,7 @@ mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod durable_resume;
+mod failure_report;
 mod headers;
 mod idempotency;
 mod init;
