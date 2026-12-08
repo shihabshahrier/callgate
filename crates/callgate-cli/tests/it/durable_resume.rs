@@ -2426,3 +2426,96 @@ async fn app_006_replayed_tool_errors_count_toward_run_results_mb() {
         "the server got other calls"
     );
 }
+
+// --- #311 criterion 4, DAT-002's kept outputs (the architect's ruling on #311) ---------------
+//
+// Kept outputs live in memory, per session, and are never stored with a run.
+// A read before the call that asked is served from its record (A5); a read
+// after it is live, so a handle that is gone raises `unknown_handle`, which
+// the script can catch. A resumed run's own oversized output is kept in the
+// store of the session that called `resume_run`.
+
+/// A script that prints 20,000 lines: past the output cap, so its answer is
+/// cut and the whole output kept behind a handle.
+const LONG_OUTPUT: &str = "for i in range(20000):\n    print('line', i)\n";
+
+/// The handle of a cut answer.
+fn handle_of(answer: &Value) -> String {
+    answer["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {answer}"))
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_handle_read_after_the_resume_point_is_unknown_after_a_restart() {
+    // A script gets a handle, and a second script reads it: the handle is
+    // good. A third script waits for a refund, then reads the handle and
+    // catches what it raises. `serve` restarts, the refund is approved, and
+    // the run is resumed: the read comes after the call that asked, so it is
+    // live, and the restarted `serve` has no such handle. It raises
+    // `unknown_handle`, the script catches it and ends, and the refund is
+    // made once.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let first = call(&client, "execute_code", json!({"code": LONG_OUTPUT})).await;
+    let handle = handle_of(&first);
+    let read = format!(
+        "try:\n\
+         \x20   print('read', repr(callgate.read_output({handle:?}, offset=0, limit=6)))\n\
+         except RuntimeError as e:\n\
+         \x20   print('gone', str(e).split(':')[0])\n"
+    );
+    let good = call(&client, "execute_code", json!({"code": read})).await;
+    let code = format!("print(svc.refund(order='o-1'))\n{read}");
+    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(
+        output(&good),
+        "read 'line 0'\n",
+        "the handle was not good: {good}"
+    );
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        output(&resumed),
+        "refunded\ngone unknown_handle\n",
+        "{resumed}"
+    );
+    assert_eq!(setup.received("refund"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_runs_long_output_is_kept_in_the_session_that_resumed_it() {
+    // A run waits for a refund, then prints past the output cap. `serve`
+    // restarts, the refund is approved, and the run is resumed: its answer
+    // is cut, with a handle, and a later script of the session that resumed
+    // it reads the whole output through that handle.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let code = format!("print(svc.refund(order='o-1'))\n{LONG_OUTPUT}");
+    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    let handle = handle_of(&resumed);
+    let read = call(
+        &client,
+        "execute_code",
+        json!({"code": format!(
+            "print(repr(callgate.read_output({handle:?}, offset=0, limit=9)))\n"
+        )}),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(output(&read), "'refunded\\n'\n", "{read}");
+    assert_eq!(setup.received("refund"), 1);
+}
