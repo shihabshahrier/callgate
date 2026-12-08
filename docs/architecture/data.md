@@ -302,6 +302,18 @@ Beside the journal, the store's `pending_tools` table holds what an operator wou
 
 Each listing of a server (`serve`, or `callgate tools`) replaces that server's rows, and writes only when they differ from what it wrote last. `callgate tools diff` reads the rows, and `callgate tools accept` removes those it pins. The rows are not journal entries: they hold no call, are not chained, and are replaced, not appended. A definition that held a secret's value is kept redacted, and cannot be accepted, since the lock would keep the secret.
 
+### Observed types (TYP-004)
+
+The store's `observed_types` table holds, for each tool without an `outputSchema`, the type its results have had (interface.md, "Script stubs"; rulings on #230). One row per tool, keyed by `server.tool`:
+- the pin of the definition it was learned under, so a change of pin starts it again (criterion 8);
+- the type: for each place in a result, the kinds of value it held, and for an object, its keys with the number of samples each was in. No value is kept.
+
+A key in only one result is stored as the first 16 bytes of `SHA-256(salt ‖ key)`, never as text, and enters the type, by name, when a second, different result has it. A key repeated within one result, in the items of a list or the values of a map, stays pending (H1 in the review of #278), so a pivot-table result does not put its column keys in the type. The salt is 32 random bytes, made by the first process to sample and kept in the table `observed_salt`.
+
+**What the hash does not hide (R1 in the review of #278).** The salt is in the same store, so whoever can read the store can test guesses of a pending key against its hash. A key from a small or patterned space falls quickly: `order-48213` was found among 100,000 guesses in 0.29 s. For a script's results this hash is the only trace of a key seen once, since a script's run keeps only what it printed. So the store must be kept as private as the journal: its files are the user's alone (#299). A keyed MAC would hide guessable keys, but under `callgate.journal-mac` it would make that key necessary for every code-mode config, against #206 ruling 4, which asks a key only where its feature is in use. The salt still keeps one store's hashes from matching another's, and from precomputed tables. **Phase 4:** when team mode brings a store shared between people, revisit this with a keyed HMAC. Each successful result of such a tool, normalized and redacted as a script gets it, is one sample, from a script, `call_tool` or passthrough; a tool error is none. `serve` queues each sample (at most 32 waiting, and none over 1 MiB). One writer gathers samples for up to 150 ms (at most 512 samples or 8 MiB of results), or until `get_tool` or `search_tools` asks for a type, and then merges each tool's samples into its row in one `BEGIN IMMEDIATE` transaction (H5 in the review of #278). So a script of many calls costs a few store writes, not one per call. Processes sharing the store merge each other's samples in any order. A sample that does not fit the queue is dropped, and no call waits for it. The rows are not journal entries: they are replaced, not appended.
+
+Observed field names, and the count of results, are shared by every run and principal that uses the tool, and carry no GAT-004 labels (R2 in the review of #278); callgate has one local user until team mode. **Phase 4:** team mode scopes observed types per principal, or does not sample tools whose results carry confidentiality labels.
+
 ## Storage
 
 ```rust

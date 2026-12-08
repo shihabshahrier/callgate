@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{Note, python_signature, python_tool_stub_with};
+use crate::stubs::{Note, ObservedType, python_signature, python_tool_stub_with};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -231,19 +231,41 @@ impl Catalog {
     /// `tools` (as `server.tool`), in the order given, at `detail`. Names
     /// that are no tool are left out.
     pub fn describe(&self, tools: &[&str], detail: Detail) -> String {
+        self.describe_observed(tools, detail, &|_| None)
+    }
+
+    /// [`describe`](Self::describe), each tool's return type as `observed`
+    /// gives it by `server.tool` for a tool without an `outputSchema`
+    /// (TYP-004). Observed types change with every result, so they are
+    /// given here rather than built into the catalog.
+    pub fn describe_observed(
+        &self,
+        tools: &[&str],
+        detail: Detail,
+        observed: &dyn Fn(&str) -> Option<ObservedType>,
+    ) -> String {
         let found = tools.iter().filter_map(|full| self.entry(full));
         match detail {
             Detail::Name => found.map(|entry| format!("{}\n", entry.full)).collect(),
             Detail::Signature => found
                 .map(|entry| {
+                    let note = entry.note_with(observed(&entry.full));
                     format!(
                         "{}\n",
-                        python_signature(&entry.server, &entry.tool, entry.note.as_ref())
+                        python_signature(&entry.server, &entry.tool, note.as_ref())
                     )
                 })
                 .collect(),
             Detail::Full => found
-                .map(|entry| entry.stub(self.lock.as_deref()))
+                .map(|entry| {
+                    let note = entry.note_with(observed(&entry.full));
+                    python_tool_stub_with(
+                        &entry.server,
+                        &entry.tool,
+                        note.as_ref(),
+                        self.lock.as_deref(),
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         }
@@ -277,6 +299,17 @@ impl Entry {
     /// (CON-004).
     fn stub(&self, lock: Option<&str>) -> String {
         python_tool_stub_with(&self.server, &self.tool, self.note.as_ref(), lock)
+    }
+
+    /// Its note, with `observed` as its observed return type (TYP-004).
+    fn note_with(&self, observed: Option<ObservedType>) -> Option<Note> {
+        match observed {
+            None => self.note.clone(),
+            Some(observed) => Some(Note {
+                observed: Some(observed),
+                ..self.note.clone().unwrap_or_default()
+            }),
+        }
     }
 }
 
