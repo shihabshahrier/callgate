@@ -29,7 +29,15 @@
 //! 4. **The `/proc` and `/dev` rule:** a string is refused when any reading,
 //!    folded and with control characters removed, holds `/proc/`,
 //!    `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` anywhere, or starts
-//!    with `proc/` while a working directory is `/`. No link is followed.
+//!    with `proc/` while a working directory is `/`. It is also refused
+//!    when the reading, or a token of it a quote-stripping, JSON or shell
+//!    reader cuts out, read as a path (absolute, or from a working
+//!    directory), normalized lexically one step at a time (`.` and
+//!    repeated `/` dropped, `..` resolved one component at a time, as the
+//!    kernel walks it), starts with one of those at any step: the kernel
+//!    follows a link when it reaches it, so `/dev/x/../fd/..` passes
+//!    `/dev/fd` before its last `..`. No link is followed, and every check
+//!    is linear.
 //! 5. **Directories, best effort:** a reading, folded and without control
 //!    characters, that holds a protected directory's absolute path anywhere
 //!    (followed by `/`, a quote, `#`, `?`, a space or its end), or that,
@@ -65,6 +73,11 @@ use unicode_normalization::UnicodeNormalization;
 const DIR_SEPARATORS: &[char] = &[
     '"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>', ',', ';', '=', '|', ':', '?', '#',
 ];
+
+/// What a reader that strips quotes and brackets cuts a string at (rule
+/// 4): JSON, shell and URL quoting, but none of the punctuation a path
+/// component may hold.
+const QUOTES: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>'];
 
 /// Rounds of each decoder (rule 1).
 const DECODE_ROUNDS: usize = 3;
@@ -239,12 +252,15 @@ impl ProtectedPaths {
         if !mentions(text) && !self.work_dirs.iter().any(|dir| mentions(dir)) {
             return false;
         }
-        // Cut as rule 5 cuts, but not at `:`, so a URL keeps its scheme.
+        // Cut as rule 5 cuts, but not at `:`, so a URL keeps its scheme;
+        // and at quotes and brackets only, as a reader that strips them
+        // cuts, keeping `=` or `,` inside a path (`'/dev/=/../fd`).
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
         let mut distinct = BTreeSet::new();
         let tokens = text
             .split(move |c: char| c.is_whitespace() || separator(c))
             .chain(text.split(separator))
+            .chain(text.split(QUOTES))
             .filter(move |token| !token.is_empty() && distinct.insert(*token));
         std::iter::once(text).chain(tokens).any(|form| {
             let mut paths = Vec::new();
@@ -261,7 +277,9 @@ impl ProtectedPaths {
                 paths.extend(self.work_dirs.iter().map(|dir| format!("{dir}/{form}")));
             }
             paths.iter().any(|path| {
-                starts_with_link(&lexical(path)) || starts_with_link(&lexical(&url_lexical(path)))
+                starts_with_link(&lexical(path))
+                    || starts_with_link(&lexical(&url_lexical(path)))
+                    || passes_a_link(path)
             })
         })
     }
@@ -461,6 +479,41 @@ fn without_controls(text: &str) -> String {
 /// Whether `text` holds a `/proc` or `/dev` link anywhere (rule 4).
 fn holds_link(text: &str) -> bool {
     LINKS.iter().any(|link| text.contains(link))
+}
+
+/// Whether the absolute path `path`, normalized lexically one step at a
+/// time, starts with a `/proc` or `/dev` link at some step (rule 4). It is
+/// split on `/`, with empty and `.` components dropped and each `..`
+/// taking off the component before it; a step at which a component
+/// follows `proc` at the root, or `fd`, `std…`, `tcp` or `udp` follows
+/// `dev` there, reaches one. The kernel follows such a link as soon as it
+/// reaches it, so a later `..` does not undo it: `/dev/x/../fd/..` passes
+/// `/dev/fd` on its way to `/dev`. Each step checks only the component it
+/// adds, so the walk is linear.
+fn passes_a_link(path: &str) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => {
+                let linked = match parts.as_slice() {
+                    ["proc"] => true,
+                    ["dev"] => ["fd", "std", "tcp", "udp"]
+                        .iter()
+                        .any(|link| name.starts_with(link)),
+                    _ => false,
+                };
+                if linked {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    false
 }
 
 /// Whether the absolute path `path` starts with a `/proc` or `/dev` link
