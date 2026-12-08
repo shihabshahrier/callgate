@@ -1193,6 +1193,16 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
+/// `protocol_error`: `server`'s answer repeated `key` in one of its objects,
+/// so it reads two ways and was refused (TRU-003, the ruling on #336).
+fn repeated_key(server: &str, key: &str) -> DispatchError {
+    DispatchError::new(
+        "protocol_error",
+        Some(server),
+        format!("its answer repeats the key `{key}` in one of its objects, so it reads two ways"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use callgate_secrets::EnvStore;
@@ -1662,14 +1672,4 @@ mod tests {
             assert_eq!(read(extra.clone()), expected, "{extra}");
         }
     }
-}
-
-/// `protocol_error`: `server`'s answer repeated `key` in one of its objects,
-/// so it reads two ways and was refused (TRU-003, the ruling on #336).
-fn repeated_key(server: &str, key: &str) -> DispatchError {
-    DispatchError::new(
-        "protocol_error",
-        Some(server),
-        format!("its answer repeats the key `{key}` in one of its objects, so it reads two ways"),
-    )
 }

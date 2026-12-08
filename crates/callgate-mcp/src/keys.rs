@@ -246,29 +246,6 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tru_003_keys_compare_after_unescaping_and_utf8() {
-        assert_eq!(repeated_key(br#"{"a":1,"\u0061":2}"#), Some("a".to_owned()));
-        assert_eq!(
-            repeated_key("{\"é\":1,\"\\u00e9\":2}".as_bytes()),
-            Some("é".to_owned())
-        );
-        assert_eq!(
-            repeated_key(br#"{"\ud83d\ude00":1,"\ud83d\ude00":2}"#),
-            Some("😀".to_owned())
-        );
-        assert_eq!(repeated_key(br#"{"a":{"b":1},"c":{"b":2}}"#), None);
-        assert_eq!(repeated_key(br#"{"a":"x\"a","a\"":1}"#), None);
-        assert_eq!(repeated_key(br#"[{"a":1},{"a":1}]"#), None);
-        assert_eq!(repeated_key(br#"{"a":[1,{"a":2}],"b":3}"#), None);
-        assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
-    }
-}
-
 /// The method a client's message with a repeated key is replaced by, so
 /// the front end answers its request with `-32600` (invalid request).
 pub(crate) const REFUSED_METHOD: &str = "callgate/refused-repeated-key";
@@ -386,5 +363,28 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tru_003_keys_compare_after_unescaping_and_utf8() {
+        assert_eq!(repeated_key(br#"{"a":1,"\u0061":2}"#), Some("a".to_owned()));
+        assert_eq!(
+            repeated_key("{\"é\":1,\"\\u00e9\":2}".as_bytes()),
+            Some("é".to_owned())
+        );
+        assert_eq!(
+            repeated_key(br#"{"\ud83d\ude00":1,"\ud83d\ude00":2}"#),
+            Some("😀".to_owned())
+        );
+        assert_eq!(repeated_key(br#"{"a":{"b":1},"c":{"b":2}}"#), None);
+        assert_eq!(repeated_key(br#"{"a":"x\"a","a\"":1}"#), None);
+        assert_eq!(repeated_key(br#"[{"a":1},{"a":1}]"#), None);
+        assert_eq!(repeated_key(br#"{"a":[1,{"a":2}],"b":3}"#), None);
+        assert_eq!(repeated_key(br#"{"a":[1,2],"a":3}"#), Some("a".to_owned()));
     }
 }

@@ -473,7 +473,9 @@ impl FrontEnd {
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new().nest_service(HTTP_PATH, service);
+        let router = axum::Router::new()
+            .nest_service(HTTP_PATH, service)
+            .layer(axum::middleware::from_fn(refuse_repeated_keys));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -718,6 +720,82 @@ impl HttpFrontEnd {
     }
 }
 
+/// A client's POST whose JSON repeats a key in one of its objects is refused
+/// as an invalid request (`-32600`, HTTP 400) before rmcp reads it, and
+/// nothing of it reaches a server (TRU-003, the ruling on #336). A body over
+/// the bound on one message is refused as a parse error (`-32700`, HTTP
+/// 413). The first refusal is logged at `warn`, naming the key.
+async fn refuse_repeated_keys(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, crate::listing::MAX_MESSAGE_BYTES).await else {
+        return refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::Value::Null,
+            -32700,
+            "callgate refused the message: it is over the 16 MiB bound on one message".to_owned(),
+        );
+    };
+    if let Some(key) = crate::keys::repeated_key(&bytes) {
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!("another client message with a repeated key was refused");
+        } else {
+            tracing::warn!(
+                key = %key,
+                "a client message that repeats a key in one of its objects was refused: a \
+                 message must read one way; later ones are logged at debug"
+            );
+        }
+        let id = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|message| message.get("id").cloned())
+            .filter(|id| id.is_string() || id.is_number())
+            .unwrap_or(serde_json::Value::Null);
+        return refusal(
+            axum::http::StatusCode::BAD_REQUEST,
+            id,
+            -32600,
+            format!(
+                "callgate refused the message: it repeats the key `{key}` in one of its objects, \
+                 so it reads two ways"
+            ),
+        );
+    }
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
+
+/// A JSON-RPC error for request `id`, with `status`.
+fn refusal(
+    status: axum::http::StatusCode,
+    id: serde_json::Value,
+    code: i64,
+    message: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    });
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// How the HTTP server's task ended.
 fn http_ended(ended: Result<io::Result<()>, tokio::task::JoinError>) -> Result<(), FrontEndError> {
     match ended {
@@ -761,6 +839,55 @@ mod tests {
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    /// TRU-003 (#336): the HTTP front end refuses a client's POST whose JSON
+    /// repeats a key, as an invalid request with its id, before the service
+    /// behind it sees it; a clean POST passes, body intact.
+    #[tokio::test]
+    async fn tru_003_the_http_front_end_refuses_a_repeated_key() {
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { format!("passed {body}") }),
+            )
+            .layer(axum::middleware::from_fn(refuse_repeated_keys));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::new();
+        let post = |body: &'static str| {
+            client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+        };
+        let refused = post(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"a","arguments":{"to":"x","to":"y"}}}"#,
+        )
+        .await
+        .expect("post");
+        assert_eq!(refused.status(), 400);
+        let answer: serde_json::Value = refused.json().await.expect("json");
+        assert_eq!(answer["id"], 7, "{answer}");
+        assert_eq!(answer["error"]["code"], -32600, "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`to`")),
+            "{answer}"
+        );
+        let clean = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"a","arguments":{"to":"x"}}}"#;
+        let passed = post(clean).await.expect("post");
+        assert_eq!(passed.status(), 200);
+        assert_eq!(
+            passed.text().await.expect("text"),
+            format!("passed {clean}")
+        );
+        server.abort();
+    }
 
     /// A 2025-era client's `initialize`, with `capabilities`, named `name`.
     fn initialize(
