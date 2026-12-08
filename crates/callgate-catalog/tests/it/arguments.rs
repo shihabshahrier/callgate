@@ -88,3 +88,44 @@ fn gat_002_doubled_ref_targets_under_unevaluated_properties_take_linear_time() {
         "an unevaluated property passed: {refused:?}"
     );
 }
+
+/// A schema whose `$defs` chain `links` `$ref`s, the last one an object,
+/// with `unevaluatedProperties: false` at the root when `uneval`.
+fn ref_chain(links: usize, uneval: bool) -> Map<String, Value> {
+    let mut defs = Map::new();
+    for i in 0..links {
+        defs.insert(
+            format!("d{i}"),
+            json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+        );
+    }
+    defs.insert(format!("d{links}"), json!({"type": "object"}));
+    let mut schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": defs,
+        "$ref": "#/$defs/d0"
+    });
+    if uneval {
+        schema["unevaluatedProperties"] = json!(false);
+    }
+    object(schema)
+}
+
+#[test]
+fn gat_002_a_long_ref_chain_in_an_input_schema_is_refused_not_compiled() {
+    // A server's schema whose `$ref`s chain 10,000 deep under
+    // `unevaluatedProperties: false`, and 50,000 deep without it: compiled,
+    // either overflows the stack (an abort, which ends `serve`), even with
+    // `jsonschema` 0.65 in a release build. callgate refuses it before
+    // compiling, as a schema that does not compile, within the bound.
+    for (links, uneval) in [(10_000, true), (50_000, false)] {
+        let started = Instant::now();
+        let checked = InputSchemas::new().check(&ref_chain(links, uneval), &json!({"x": 1}));
+        let took = started.elapsed();
+        assert!(took < BOUND, "{links} links: took {took:?}");
+        assert!(
+            matches!(checked, Err(ArgumentsError::SchemaInvalid { .. })),
+            "{links} links, unevaluatedProperties {uneval}: {checked:?}"
+        );
+    }
+}
