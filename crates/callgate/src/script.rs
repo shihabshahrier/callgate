@@ -37,8 +37,8 @@ use callgate_exec::{
 };
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    ApprovalState, OutputRead as ReadRecord, RunEnd, RunFinished, RunStateKind, SecretValues as _,
-    SuspendedRow,
+    ApprovalState, OutputRead as ReadRecord, ReplayFacts, RunEnd, RunFinished, RunStateKind,
+    SecretValues as _, SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -62,6 +62,27 @@ use crate::suspend::{
     Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
     waiting,
 };
+
+/// The seed every script run's randomness starts from: `run_started`
+/// records it (JRN-005), so a replay gives the script the same.
+const SEED: u64 = 0;
+
+/// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
+/// OQ1 on #222).
+pub(crate) fn stubs_hash(stubs: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(stubs.as_bytes()).into()
+}
+
+/// `bytes` as lower-case hex, as `run_started` records a hash.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -221,15 +242,22 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let run_id = calls
-            .start_script(code, self.limits.wall_ms, conversation, from)
-            .await;
         let (stubs, names, listing) = calls.script_tools().await;
+        // The worker's clock is serve's (#266).
+        let clock_ms = calls.now_ms();
+        // What a replay needs beside the script (JRN-005): `run_started`
+        // holds it, the stubs are recorded with the run's results, and the
+        // request is built from the same facts.
+        let facts = self.limits.replay_facts(SEED, clock_ms, &stubs);
+        let run_id = calls
+            .start_script(code, self.limits.wall_ms, conversation, facts, from)
+            .await;
+        calls.record_stubs(&run_id, &stubs, &names).await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
-                // The worker's clock is serve's (#266).
-                .clock_ms(calls.now_ms()),
+                .seed(facts.seed)
+                .clock_ms(facts.clock_ms),
         );
         // What a resume needs to start the same run, when runs that ask can
         // be stored (APP-006): the clock included, so a replay reads the
@@ -1605,6 +1633,25 @@ impl Shown {
 /// `output` as the model is shown it. Past `max` bytes it is cut at a
 /// character boundary, and `keep` stores the whole of it and returns its
 /// handle (`None`: it could not be kept).
+/// What a script that ended `done` printed, with its last expression's
+/// `value` after it, on a line of its own, as the model is shown it: a
+/// string as it is, anything else as JSON, `null` not at all.
+pub(crate) fn with_value(mut output: String, value: &Value) -> String {
+    let shown = match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    };
+    if let Some(shown) = shown {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&shown);
+        output.push('\n');
+    }
+    output
+}
+
 pub(crate) fn show(
     output: String,
     max: usize,
@@ -1677,8 +1724,24 @@ impl ScriptLimits {
     }
 
     /// `output_kb`, in bytes: the most output the model is shown.
-    fn output_bytes(&self) -> usize {
+    pub(crate) fn output_bytes(&self) -> usize {
         usize::try_from(self.output_kb.saturating_mul(1024)).unwrap_or(usize::MAX)
+    }
+
+    /// What a replay of a run with these limits needs beside its script
+    /// (JRN-005): `seed` and `clock_ms` as the worker gets them, the
+    /// SHA-256 of `stubs`, and every limit beside `wall_ms`.
+    pub(crate) fn replay_facts(&self, seed: u64, clock_ms: u64, stubs: &str) -> ReplayFacts {
+        ReplayFacts {
+            seed,
+            clock_ms,
+            stubs_hash: stubs_hash(stubs),
+            cpu_ms: self.cpu_ms,
+            memory_mb: self.memory_mb,
+            output_kb: self.output_kb,
+            recursion: self.recursion,
+            calls_per_run: self.calls_per_run,
+        }
     }
 
     /// `request` with these limits.
@@ -1759,25 +1822,14 @@ fn trailer(run_id: &str, summary: &[Summary]) -> String {
 /// `None` adds nothing), redacted and shown as [`show`] cuts it.
 fn done(
     run_id: &str,
-    mut output: String,
+    output: String,
     value: &Value,
     summary: &[Summary],
     secrets: &crate::redaction::LoadedSecrets,
     max: usize,
     keep: impl FnOnce(String) -> Option<String>,
 ) -> CallToolResult {
-    let shown = match value {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
-    };
-    if let Some(shown) = shown {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&shown);
-        output.push('\n');
-    }
+    let output = with_value(output, value);
     let shown = show(secrets.text(&output), max, keep);
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let text = if shown.text.is_empty() {

@@ -27,6 +27,8 @@ pub mod doctor;
 
 pub mod policy_test;
 
+pub mod replay;
+
 pub mod review;
 
 pub mod runs;

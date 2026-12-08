@@ -252,6 +252,34 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
 
+## `callgate replay <RUN> [--config <FILE>] [--json]`
+
+Re-runs a recorded script against its recorded results and compares its output with the recording (JRN-005; data.md, "Replay"). `RUN` is a run id, or a prefix of one of at least 6 characters, as for `runs show`. It is for debugging, and for regression tests built from real runs (the test kit's `callgate_testkit::replay`).
+
+- **What it runs.** The script the run's `run_started` kept, in a fresh sandboxed worker (`CALLGATE_WORKER`, as `serve` takes it), with the run's recorded seed, `clock_ms` and limits (every `[execute.limits]` value and `calls_per_run`), and the stubs and names the run started with, from the result store. The config's catalog and limits now do not count, and its servers need not exist.
+- **How calls are answered.** Every call, and every `callgate.read_output`, gets the outcome the run recorded under its sequence, a recorded denial included: nothing is decided again, no server is started, and nothing is sent. A call the journal does not hold at its sequence, by tool and arguments, stops the replay: it exits 1 naming the call's sequence, tool and arguments hash.
+- **What it compares.** The output as the client was shown it (cut at the run's `output_kb`), and how many bytes the script printed in all (`run_finished`'s `output_bytes`). When they match it exits 0. When they do not, it exits 1 and prints the recorded and replayed output line by line, `-` for the recording, `+` for the replay and `=` for a line both hold, each line escaped as all untrusted text is, then the sizes when they differ.
+- **What it reads.** The config's `[journal] store`, read-only, as `runs` reads it: it never writes to the journal, and the side files SQLite reads a WAL journal through are created when missing and left empty of entries. Of the secrets, it reads `callgate.result-key` and no other, and never creates it.
+- **What it can replay.** A code-mode run that recorded its results: results are recorded when approvals are in use, or for every code-mode run with `[journal] record_results = true` (data.md, "Recorded results").
+
+`--json` prints one document: `{"run_id", "matched", "output", "output_bytes", "recorded_output", "recorded_bytes"}`, with `"divergence": {"sequence", "tool", "args_hash"}` when the replay made a call the record lacks; or, when it cannot replay the run, `{"error": {"code", "message"}}`, with `hint` and the `sequence` it is about when there are.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `not_a_script_run` | 1 | The run ran no script: it was a direct or passthrough call |
+| `script_truncated` | 1 | The journal kept only the first 1 MiB of the script, so the script that ran is not there |
+| `script_redacted` | 1 | The journal kept the script redacted (it held a loaded secret's value), so the script that ran is not there |
+| `results_missing` | 1 | A call's outcome, or the run's stubs, is not recorded: the error names the first sequence with none, and its hint names `[journal] record_results`. A run recorded before callgate kept what a replay needs gets it too |
+| `results_unreadable` | 1 | A recorded row does not open (changed, moved, or sealed under another `callgate.result-key`), the stubs are not the ones the run's start names, or the run's journal does not verify |
+| `secret_missing` | 1 | `callgate.result-key` is not in the secrets backend |
+| `journal_missing` | 1 | No journal is at the config's `[journal] store` |
+| `run_not_found` | 1 | No run starts with the id |
+| `ambiguous_run` | 1 | Several runs start with the prefix; the message names them |
+| `config_invalid` | 1 | No config is found, or it is not valid |
+| `io_error` | 1 | The journal or the secrets backend cannot be read, or the sandbox cannot start |
+
 ## `callgate approvals`
 
 Answers approval requests from a terminal of your own (APP-005; gate.md, "Channels"), while a client owns `serve`'s terminal. The requests are in the discovered config's `[journal] store`, beside the journal; an answer goes into the store, where `serve`'s waiting call takes it, journals it and goes on. The first answer from any channel decides; a later one is refused with `approval_decided`. `approvals` journals nothing itself. Answering needs the approval key, the secret `callgate.approval-key`, read from the config's secrets backend, which it never creates: `serve` does.

@@ -30,6 +30,7 @@ pub mod model;
 pub mod otlp;
 pub mod outside_group;
 mod recorder;
+pub mod replay;
 pub mod stdio;
 
 pub use mock::{

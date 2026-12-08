@@ -21,8 +21,8 @@ use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
-    CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord, RunStateKind, idempotency_key,
+    CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ReplayFacts, ResultRecord, RunEnd,
+    RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -211,6 +211,18 @@ impl Calls {
         self
     }
 
+    /// Records `stubs` and `names`, what script run `run_id` binds its
+    /// tools with, when this records results (JRN-005, OQ1 on #222): a
+    /// replay binds the names the run had, whatever the catalog says since.
+    pub(crate) async fn record_stubs(&self, run_id: &str, stubs: &str, names: &[(String, String)]) {
+        if !self.recording {
+            return;
+        }
+        self.journal
+            .record_stubs(run_id, &json!({"stubs": stubs, "names": names}))
+            .await;
+    }
+
     /// Records `outcome`, what call `seq` of script run `run_id` gave the
     /// script, when this records results (data.md, "Recorded results"):
     /// a value or an error, as the script saw it. Direct and passthrough
@@ -360,6 +372,7 @@ impl Calls {
         code: &str,
         wall_ms: u64,
         conversation: Option<&str>,
+        facts: ReplayFacts,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
@@ -368,7 +381,8 @@ impl Calls {
             .mode("code")
             .script(code)
             .tier(0)
-            .wall_ms(wall_ms);
+            .wall_ms(wall_ms)
+            .replay(facts);
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
@@ -1150,7 +1164,9 @@ impl Calls {
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
-            record = record.output(output);
+            record = record
+                .output(output)
+                .output_bytes(printed_bytes(answer, output));
         }
         if let Some(limit) = limit {
             record = record.limit(limit);
@@ -1176,6 +1192,21 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
 fn recorded_canonical(span: &OpenCall, recorded: &Value) -> Option<String> {
     span.recording()
         .then(|| callgate_gate::canonical_json(recorded))
+}
+
+/// How many bytes a script printed in all, before `shown` was cut at
+/// `output_kb` (JRN-005, OQ3 on #222): what its answer says was cut
+/// (`truncated.total_bytes`, in its details for a failed script), or
+/// `shown` whole.
+fn printed_bytes(answer: &CallToolResult, shown: &str) -> u64 {
+    let content = answer.structured_content.as_ref();
+    content
+        .and_then(|content| {
+            content["truncated"]["total_bytes"]
+                .as_u64()
+                .or_else(|| content["details"]["truncated"]["total_bytes"].as_u64())
+        })
+        .unwrap_or(u64::try_from(shown.len()).unwrap_or(u64::MAX))
 }
 
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
