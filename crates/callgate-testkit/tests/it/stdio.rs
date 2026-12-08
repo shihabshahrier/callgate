@@ -827,3 +827,41 @@ async fn records_every_environment_variable_by_digest_when_asked() {
     let log = std::fs::read_to_string(mock.record_path()).expect("record file");
     assert!(!log.contains("CANARY"), "the record file holds a value");
 }
+
+/// CON-005: a scenario's `list_result` fields reach the client in every
+/// page of the `tools/list` result: here the 2026-07-28 caching hints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adds_its_list_result_fields_to_every_listing() {
+    let tool = |name: &str| json!({"name": name, "inputSchema": {"type": "object"}});
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "hinted", "tools": [tool("a"), tool("b")], "tools_page_size": 1,
+                    "list_result": {"ttlMs": 60000, "cacheScope": "private"}})
+            .to_string(),
+        )
+        .expect("a valid scenario"),
+    );
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+    let first = tokio::time::timeout(LIMIT, client.peer().list_tools(None))
+        .await
+        .expect("in time")
+        .expect("the first page");
+    let second = tokio::time::timeout(
+        LIMIT,
+        client.peer().list_tools(Some(
+            rmcp::model::PaginatedRequestParams::default().with_cursor(first.next_cursor.clone()),
+        )),
+    )
+    .await
+    .expect("in time")
+    .expect("the second page");
+    for page in [&first, &second] {
+        assert_eq!(page.ttl_ms, Some(60_000), "{page:?}");
+        assert_eq!(
+            page.cache_scope,
+            Some(rmcp::model::CacheScope::Private),
+            "{page:?}"
+        );
+    }
+    stop(&mut child, client).await;
+}

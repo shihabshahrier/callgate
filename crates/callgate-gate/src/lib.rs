@@ -169,6 +169,47 @@ pub struct Call {
     /// (JRN-006); none with telemetry off.
     traceparent: Option<String>,
     labels: Option<Vec<LabelUse>>,
+    /// The server's listing epoch the call's tool was checked at: the
+    /// dispatcher sends it only while it is still the epoch (C2 of the
+    /// review of #275). It plays no part in the decision.
+    listed_at: Option<u64>,
+    /// A person's refusal of this same call, before its run was suspended:
+    /// final whatever the policy says now (APP-006).
+    refused: Option<Refused>,
+}
+
+/// A person's final answer against a call, made before the call's run was
+/// suspended (APP-006; A3 of the review of #280): the current policy can
+/// make a resumed call stricter, never looser than this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The person denied request `approval_id`.
+    Denied {
+        /// The approval request.
+        approval_id: String,
+    },
+    /// Request `approval_id` expired before anyone answered it.
+    Expired {
+        /// The approval request.
+        approval_id: String,
+    },
+}
+
+impl Refused {
+    /// The deny code a decision carries for it.
+    fn code(&self) -> &'static str {
+        match self {
+            Refused::Denied { .. } => "approval_denied",
+            Refused::Expired { .. } => "approval_expired",
+        }
+    }
+
+    /// The request it answered.
+    fn approval_id(&self) -> &str {
+        match self {
+            Refused::Denied { approval_id } | Refused::Expired { approval_id } => approval_id,
+        }
+    }
 }
 
 impl Call {
@@ -182,7 +223,31 @@ impl Call {
             idempotency_key: None,
             traceparent: None,
             labels: None,
+            listed_at: None,
+            refused: None,
         }
+    }
+
+    /// The call, sent only while its server's listing epoch is `epoch`, the
+    /// one its tool was checked at (C2 of the review of #275). It plays no
+    /// part in the decision.
+    pub fn listed_at(mut self, epoch: u64) -> Self {
+        self.listed_at = Some(epoch);
+        self
+    }
+
+    /// The listing epoch [`listed_at`](Self::listed_at) set, if any.
+    pub fn listing_epoch(&self) -> Option<u64> {
+        self.listed_at
+    }
+
+    /// The call, which a person refused before its run was suspended: its
+    /// decision is a deny with `refused`'s code, whatever the policy says
+    /// now, and a stricter one keeps its own (APP-006; A3 of the review of
+    /// #280).
+    pub fn refused_before(mut self, refused: Refused) -> Self {
+        self.refused = Some(refused);
+        self
     }
 
     /// The call's sequence in its run, which its decision carries, so the
@@ -625,6 +690,12 @@ impl Gate {
         }
     }
 
+    /// The hash of the policy this gate decides with, as each of its
+    /// decisions records it (`callgate policy explain`, GAT-008).
+    pub fn policy_hash(&self) -> PolicyHash {
+        self.policy_hash
+    }
+
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
     /// budgets and no ledger refuses every call they apply to: they cannot
     /// be counted, and an uncounted budget must not let calls through.
@@ -675,6 +746,16 @@ impl Gate {
             approval_id: None,
             answers: None,
         };
+        // A person's refusal before the run was suspended stands: the
+        // policy now can make the call stricter, never looser (A3 of the
+        // review of #280). A deny keeps its own code.
+        if let Some(refused) = &call.refused
+            && decision.verdict != Verdict::Deny
+        {
+            decision.verdict = Verdict::Deny;
+            decision.code = Some(refused.code().to_owned());
+            decision.approval_id = Some(refused.approval_id().to_owned());
+        }
         // Step 5: an allowed call, or an ask before anyone is asked (ruling
         // 7 on #211), is checked against its budgets; only an allowed call
         // takes from them (ruling 6). A deny takes nothing and names none.
@@ -771,6 +852,51 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// APP-006, A3 of the review of #280: a call a person refused before
+    /// its run was suspended is denied with that refusal's code, whatever
+    /// the policy says now, and its decision names the request. A deny the
+    /// policy makes itself keeps its own code: the policy can make the call
+    /// stricter, never looser.
+    #[tokio::test]
+    async fn app_006_a_persons_refusal_stands_against_a_looser_policy() {
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow).tools(["svc.refund"]),
+            Rule::new("asks", Verdict::Ask).tools(["svc.ask"]),
+            Rule::new("no", Verdict::Deny).tools(["svc.never"]),
+        ])
+        .expect("policy");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone()).approvals(true);
+        let run = RunState::new("run_1");
+        let denied = Refused::Denied {
+            approval_id: "apr_1".to_owned(),
+        };
+        let expired = Refused::Expired {
+            approval_id: "apr_2".to_owned(),
+        };
+        for (tool, refused, code) in [
+            ("svc.refund", &denied, "approval_denied"),
+            ("svc.ask", &denied, "approval_denied"),
+            ("svc.refund", &expired, "approval_expired"),
+            ("svc.never", &denied, "denied_by_rule"),
+        ] {
+            let call = Call::new(tool, json!({}))
+                .sequence(2)
+                .refused_before(refused.clone());
+            let Outcome::Denied(decision) = gate.check(&call, &run).await else {
+                panic!("{tool}: not denied");
+            };
+            assert_eq!(decision.verdict, Verdict::Deny, "{tool}");
+            assert_eq!(decision.code.as_deref(), Some(code), "{tool}");
+        }
+        let records = log.records();
+        assert_eq!(records[0].approval_id.as_deref(), Some("apr_1"));
+        assert_eq!(records[2].approval_id.as_deref(), Some("apr_2"));
+        // With no refusal, the same call is allowed.
+        let call = Call::new("svc.refund", json!({})).sequence(2);
+        assert!(matches!(gate.check(&call, &run).await, Outcome::Allowed(_)));
+    }
 
     /// GAT-007 (#260, the tester's Low finding): when the budget counters
     /// cannot be read, the deny says so. It keeps neither the matching
