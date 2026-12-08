@@ -23445,3 +23445,6 @@
 {"case": "fil\te:///dev\\fd\\3]"}
 {"case": "file:///proc\\self\\fd/0]"}
 {"case": "\\proc\\self\\fd/3 "}
+{"case": "/dev/x/../fd/.."}
+{"case": "'/dev/x=/../fd/1\u0001'"}
+{"case": "'/dev/=/../fd"}

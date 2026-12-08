@@ -4,8 +4,10 @@
 //! each with real Node (`readers.js`) and Python readers and a model of
 //! Linux's `/proc` links; whenever a reader opens a protected path, the
 //! gate must refuse the string. It replays the corpus of earlier misses
-//! (`misses.jsonl`), then runs [`CASES`] new cases at seed [`SEED`]; any
-//! miss fails it. `protected-diff-gate` is the gate's side: the layout the
+//! (`misses.jsonl`), then runs [`CASES`] new cases at seed [`SEED`]. A
+//! miss of a protected file or a process file fails it; a directory miss
+//! is reported, and does not, as it is the documented residual (gate.md,
+//! "Protected paths"). `protected-diff-gate` is the gate's side: the layout the
 //! differential's readers assume, read over stdin.
 
 use std::io::{BufRead, Write};
@@ -80,8 +82,8 @@ pub fn gate() -> ExitCode {
 }
 
 /// Replays the corpus of misses, then runs `cases` new cases at `seed`;
-/// fails on any miss, when fewer cases ran than asked, or when `python3`
-/// or `node` is missing.
+/// fails on a protected-file or process-file miss, when fewer cases ran
+/// than asked, or when `python3` or `node` is missing.
 pub fn run(root: &Path, cases: u64, seed: u64) -> ExitCode {
     let dir = root.join("fuzz/rv309b");
     let Ok(exe) = std::env::current_exe() else {

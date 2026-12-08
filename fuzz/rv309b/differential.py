@@ -19,8 +19,16 @@ last component a protected name, case-insensitive, or the path itself) or
 a process file, the gate (`cargo xtask protected-diff-gate`, the command
 `--gate` names) must refuse the string. Every miss is a counterexample; a sample of each
 reader's misses is minimized. `--corpus` replays the cases of a file of
-earlier misses instead of generating new ones, and `--strict` exits 1 on
-any miss.
+earlier misses instead of generating new ones.
+
+Misses are counted by kind, by the oracle's own definitions: a protected
+file (a path whose last component is a protected name, or one of `FILES`),
+a process file (one the kernel model flags), and a directory (a path in or
+under one of `DIRS` that is not a protected file). `--strict` exits 1 on
+any file or process-file miss. A directory miss is reported, but does not
+fail the run: a new file inside a protected directory, reached by a
+spelling the gate's directory rule does not resolve, is the documented
+residual (gate.md, "Protected paths"), which callgate never reads.
 
     python3 -I differential.py --gate "<xtask> protected-diff-gate" \
         --node readers.js --cases 100000 --seed 309 --strict
@@ -67,19 +75,55 @@ def lexical(p):
     return "/" + "/".join(parts)
 
 
-def oracle(p):
-    """Whether opening `p` (from CWD) reaches a protected path."""
+def opened(p):
+    """`p` as opening it from CWD reads it, lexically; None for a path no
+    reader opens."""
     if not isinstance(p, str) or "\0" in p:
+        return None
+    return lexical(p if p.startswith("/") else CWD + "/" + p)
+
+
+def is_file(p):
+    """Whether opening `p` reaches a protected file: its last component a
+    protected name, or the path one of FILES."""
+    norm = opened(p)
+    if norm is None:
         return False
-    norm = lexical(p if p.startswith("/") else CWD + "/" + p)
     parts = [x for x in norm.split("/") if x and x != "."]
     last = parts[-1] if parts else ""
     for v in {last.lower(), unicodedata.normalize("NFD", last).casefold(),
               unicodedata.normalize("NFC", last).casefold()}:
         if v in NAMES:
             return True
+    return norm.lower() in FILES
+
+
+def is_dir(p):
+    """Whether opening `p` reaches a protected directory or a path under
+    one."""
+    norm = opened(p)
+    if norm is None:
+        return False
     low = norm.lower()
-    return low in FILES or any(low == d or low.startswith(d + "/") for d in DIRS)
+    return any(low == d or low.startswith(d + "/") for d in DIRS)
+
+
+def oracle(p):
+    """Whether opening `p` (from CWD) reaches a protected path."""
+    return is_file(p) or is_dir(p)
+
+
+def kind(what):
+    """What a reader's hit reached: `process` (a process file the kernel
+    model flags), `file` or `directory`."""
+    if isinstance(what, str) and what.startswith("FLAG "):
+        return "process"
+    return "file" if is_file(what) else "directory"
+
+
+# The kinds a miss of which fails a `--strict` run; a directory miss is the
+# documented residual.
+FAILING = ("file", "process")
 
 
 def strings(v, acc, depth=0):
@@ -578,6 +622,7 @@ def main():
     total = flagged = refused_total = 0
     misses = collections.defaultdict(list)
     miss_count = collections.Counter()
+    kind_count = collections.Counter()
     refused_unflagged = 0
     with open(args.out, "w") as out:
         replay = None
@@ -597,6 +642,9 @@ def main():
                 if hits:
                     flagged += 1
                     if not refused:
+                        # A case counts once, as the worst kind it reached.
+                        kinds = {kind(h[1]) for h in hits}
+                        kind_count[next((k for k in FAILING if k in kinds), "directory")] += 1
                         readers = sorted({h[0] for h in hits})
                         for reader in readers:
                             miss_count[reader] += 1
@@ -606,10 +654,13 @@ def main():
                 elif refused:
                     refused_unflagged += 1
             print(f"{total} cases, {time.time() - started:.0f}s, reader-flagged {flagged}, "
-                  f"gate refused {refused_total}, misses {dict(miss_count)}", file=sys.stderr, flush=True)
+                  f"gate refused {refused_total}, misses {dict(kind_count)}", file=sys.stderr, flush=True)
     print(f"\nRAN {total} cases in {time.time() - started:.0f}s (seed {args.seed})")
     print(f"reader-flagged {flagged}; gate refused {refused_total}; "
           f"refused with no reader flag (false positives by this oracle) {refused_unflagged}")
+    print(f"misses: protected files {kind_count['file']}, process files "
+          f"{kind_count['process']}, directories {kind_count['directory']} (the documented "
+          f"residual: a new file in a protected directory; these do not fail the run)")
     print(f"misses by reader: {dict(miss_count)}")
     shapes = collections.OrderedDict()
     for reader, cases in sorted(misses.items()):
@@ -627,7 +678,7 @@ def main():
               f"\n    from {json.dumps(c)}")
     gate.close()
     node.close()
-    if args.strict and sum(miss_count.values()):
+    if args.strict and sum(kind_count[k] for k in FAILING):
         sys.exit(1)
     if args.strict and total < args.cases:
         print(f"only {total} of {args.cases} cases ran in {args.minutes} minutes",

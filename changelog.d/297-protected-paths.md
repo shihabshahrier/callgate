@@ -12,14 +12,17 @@
   `callgate.toml` is found in any spelling, directory, URL or JSON. Any
   `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` is refused too,
   also with `..` resolved and `\` read as `/` as URL readers read them,
-  and, best effort, any path into a protected directory. False positives
+  and when a path passes one on its way (`/dev/x/../fd/..` reaches
+  `/dev/fd` before its last `..`), and, best effort, any path into a
+  protected directory. False positives
   are accepted: text that mentions a protected file's name is refused. No
   rule, preset or approval lifts it. A journal or secrets file kept in the
   project directory protects only callgate's files there, not the whole
   project. `callgate check` lists the protected paths and warns about a
   protected file with a short name, and `callgate doctor` warns of a stdio
   server run from inside a protected directory and of a config, journal or
-  secrets file kept in the project.
+  secrets file kept in the project. `callgate policy test` and `policy
+  explain` refuse such a call with `protected_path` too, as `serve` does.
 
 ### Changed
 
