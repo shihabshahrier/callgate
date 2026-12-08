@@ -65,17 +65,16 @@ fn dx_001_check_accepts_minimal_config() {
 #[test]
 fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
-    // servers. Its taint condition loads with a fail-closed warning (#31):
-    // `no-public-after-untrusted`. Its label conditions give none since
-    // GAT-003 (criterion 7). Its preset warns that it has no effect yet
-    // (#149). Its ask rule, with no `[approvals] channels`, warns that
-    // every ask is refused at once (APP-005, #217).
+    // servers. Its run-taint condition (`no-public-after-untrusted`) gives
+    // no warning since GAT-004 (#208 criterion 8), as its label conditions
+    // give none since GAT-003 (criterion 7). Its preset warns that it has
+    // no effect yet (#149). Its ask rule, with no `[approvals] channels`,
+    // warns that every ask is refused at once (APP-005, #217).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
             ("policy.toml", 12, "`no-trifecta` has no effect yet"),
-            ("policy.toml", 28, "fail-closed"),
             ("policy.toml", 29, "names no channel"),
             // Denial limits have no effect yet either (the ruling on #177).
             (
@@ -605,12 +604,9 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         &result,
         "callgate.toml",
         &[
-            // `direct` is in effect since EXP-004: no warning for line 8.
-            (
-                "callgate.toml",
-                11,
-                "`conversation_ttl` in [taint] has no effect until GAT-005 (Phase 2)",
-            ),
+            // `direct` is in effect since EXP-004: no warning for line 8,
+            // and `conversation_ttl` since GAT-005 (#209, criterion 13): no
+            // warning for line 11.
             (
                 "callgate.toml",
                 14,
@@ -627,7 +623,7 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 3, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 2, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and

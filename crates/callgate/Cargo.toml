@@ -76,6 +76,8 @@ callgate-testkit = { path = "../callgate-testkit" }
 jsonschema.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
+# Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [[bench]]
@@ -88,6 +90,10 @@ harness = false
 
 [[bench]]
 name = "gate_check"
+harness = false
+
+[[bench]]
+name = "policy_fixtures"
 harness = false
 
 [features]

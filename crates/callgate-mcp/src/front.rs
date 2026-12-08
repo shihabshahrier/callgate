@@ -6,9 +6,10 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use axum::response::IntoResponse;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -16,7 +17,7 @@ use rmcp::model::{
     ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::service::{RequestContext, ServerInitializeError};
+use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
@@ -44,6 +45,160 @@ pub enum Session {
     Stdio,
     /// A 2025-11-25 Streamable HTTP session, by its `Mcp-Session-Id`.
     Http(String),
+}
+
+/// The `_meta` key that names a request's conversation (GAT-005; gate.md,
+/// "Taint tracking"). The client application sets it; the model cannot.
+pub const CONVERSATION_META_KEY: &str = "io.callgate/conversation";
+
+/// The HTTP header that names a request's conversation, when `_meta` does
+/// not (GAT-005).
+pub const CONVERSATION_HEADER: &str = "callgate-conversation";
+
+/// Longest conversation id a client may give, in characters (ruling 3 on
+/// the testability review of #209). A longer one is refused, never cut.
+pub const MAX_CONVERSATION_ID_CHARS: usize = 256;
+
+/// What a conversation id a client gives must be: 1 to 256 characters of
+/// `A–Z a–z 0–9 . _ : -` (ruling 3 on the testability review of #209).
+const CONVERSATION_ID_FORM: &str = "1 to 256 characters of `A-Z a-z 0-9 . _ : -`";
+
+/// Whether `id` is a conversation id a client may give.
+pub fn is_conversation_id(id: &str) -> bool {
+    (1..=MAX_CONVERSATION_ID_CHARS).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The conversation a request belongs to (GAT-005, criterion 9), from the
+/// first of: `_meta["io.callgate/conversation"]`, the
+/// `Callgate-Conversation` header, the transport session, and an id minted
+/// for the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    id: String,
+    source: ConversationSource,
+}
+
+/// Where a request's conversation id came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationSource {
+    /// The client named it, in `_meta` or the header. It is the client's
+    /// own text, in the form [`is_conversation_id`] checks.
+    Client,
+    /// The transport session's: the stdio process, or a 2025-era HTTP
+    /// session. Minted once for the session.
+    Session,
+    /// Minted for a stateless request that named none. The request's
+    /// answer returns it in `_meta["io.callgate/conversation"]`, so later
+    /// requests can join the conversation by sending it back.
+    Request,
+}
+
+impl Conversation {
+    /// A conversation the client named, `id`, which must be in the form
+    /// [`is_conversation_id`] checks.
+    pub fn named(id: &str) -> Option<Self> {
+        is_conversation_id(id).then(|| Self {
+            id: id.to_owned(),
+            source: ConversationSource::Client,
+        })
+    }
+
+    /// A conversation minted for one stateless request that named none
+    /// ([`ConversationSource::Request`]); `None` when the operating system
+    /// gives no randomness.
+    pub fn for_request() -> Option<Self> {
+        Some(Self {
+            id: random_id(MINTED_PREFIX)?,
+            source: ConversationSource::Request,
+        })
+    }
+
+    /// The conversation's id: the client's, or a minted `conv_…`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Where the id came from.
+    pub fn source(&self) -> ConversationSource {
+        self.source
+    }
+}
+
+/// `prefix` and 128 bits from the operating system's random source, in 26
+/// Crockford base32 digits: an output handle, an approval id, a minted
+/// conversation id. `None` when the operating system gives no randomness.
+pub fn random_id(prefix: &str) -> Option<String> {
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let value = u128::from_be_bytes(bytes);
+    let mut id = String::with_capacity(prefix.len() + 26);
+    id.push_str(prefix);
+    for digit in (0..26).rev() {
+        let index = ((value >> (digit * 5)) & 0x1f) as usize;
+        id.push(char::from(CROCKFORD[index]));
+    }
+    Some(id)
+}
+
+/// What a minted conversation id starts with.
+const MINTED_PREFIX: &str = "conv_";
+
+/// The conversation a request's `_meta` names: `Ok(None)` when it names
+/// none (no key, or `null`), an error naming the key when its value is not
+/// an id in the form (ruling 3 on the testability review of #209).
+fn meta_conversation(value: Option<&serde_json::Value>) -> Result<Option<Conversation>, ErrorData> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(id)) if is_conversation_id(id) => {
+            Ok(Conversation::named(id))
+        }
+        Some(_) => Err(ErrorData::invalid_params(
+            format!(
+                "`_meta[\"{CONVERSATION_META_KEY}\"]` must be a conversation id: \
+                 {CONVERSATION_ID_FORM}"
+            ),
+            None,
+        )),
+    }
+}
+
+/// The conversation the `Callgate-Conversation` header of a request that
+/// came over HTTP names; the HTTP layer refused any other value already
+/// ([`conversation_header`]).
+fn header_conversation(extensions: &rmcp::model::Extensions) -> Option<Conversation> {
+    let parts = extensions.get::<http::request::Parts>()?;
+    let value = parts.headers.get(CONVERSATION_HEADER)?.to_str().ok()?;
+    Conversation::named(value)
+}
+
+/// Refuses, with HTTP 400 and before anything else reads it, a request
+/// whose `Callgate-Conversation` header is not one conversation id in the
+/// form (ruling 3 on the testability review of #209).
+async fn conversation_header(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut values = request.headers().get_all(CONVERSATION_HEADER).iter();
+    let refused = match (values.next(), values.next()) {
+        (None, _) => false,
+        (Some(value), None) => !value.to_str().is_ok_and(is_conversation_id),
+        (Some(_), Some(_)) => true,
+    };
+    if refused {
+        return (
+            http::StatusCode::BAD_REQUEST,
+            format!(
+                "the Callgate-Conversation header must be one conversation id: \
+                 {CONVERSATION_ID_FORM}\n"
+            ),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// How a call's client can be asked for input while the call waits for
@@ -99,6 +254,8 @@ pub struct CallContext {
     input: Option<InputSender>,
     /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
     trace: Option<callgate_proto::trace::SpanContext>,
+    /// The conversation the request belongs to (GAT-005).
+    conversation: Option<Conversation>,
 }
 
 impl fmt::Debug for CallContext {
@@ -110,6 +267,7 @@ impl fmt::Debug for CallContext {
             .field("progress", &self.progress.is_some())
             .field("ask", &self.ask)
             .field("retry", &self.retry.is_some())
+            .field("conversation", &self.conversation)
             .finish()
     }
 }
@@ -220,6 +378,18 @@ impl CallContext {
         self.session.as_ref()
     }
 
+    /// A request in `conversation` (GAT-005).
+    pub fn with_conversation(mut self, conversation: Conversation) -> Self {
+        self.conversation = Some(conversation);
+        self
+    }
+
+    /// The conversation the request belongs to. The front end gives every
+    /// request one; `None` only for a context built outside it.
+    pub fn conversation(&self) -> Option<&Conversation> {
+        self.conversation.as_ref()
+    }
+
     /// A call whose client asked for its progress (`_meta.progressToken`),
     /// which goes to `sink`.
     pub fn with_progress(mut self, sink: Arc<dyn ProgressSink>) -> Self {
@@ -324,6 +494,11 @@ pub trait Surface: Send + Sync + fmt::Debug + 'static {
     fn tool(&self, _name: &str) -> Option<Tool> {
         None
     }
+
+    /// Activity in `from`'s conversation (GAT-005, the decision on #134):
+    /// the front end reports every request and notification it takes,
+    /// before it answers a request. The default does nothing.
+    async fn activity(&self, _from: &CallContext) {}
 }
 
 /// A fixed list of tools whose calls all fail: what a front end serves until
@@ -360,6 +535,11 @@ impl Surface for Fixed {
 #[derive(Debug, Clone)]
 pub struct FrontEnd {
     surface: Arc<dyn Surface>,
+    /// The transport session's conversation id, minted when first needed
+    /// (GAT-005): the stdio process's, or one 2025-era HTTP session's,
+    /// since rmcp makes a front end for each session
+    /// ([`FrontEnd::for_session`]).
+    session_conversation: Arc<OnceLock<String>>,
 }
 
 impl Default for FrontEnd {
@@ -376,7 +556,93 @@ impl FrontEnd {
 
     /// A front end that serves `surface`.
     pub fn with_surface(surface: Arc<dyn Surface>) -> Self {
-        Self { surface }
+        Self {
+            surface,
+            session_conversation: Arc::default(),
+        }
+    }
+
+    /// The front end of one new HTTP session, or of one stateless request:
+    /// the same surface, a conversation of its own.
+    fn for_session(&self) -> Self {
+        Self::with_surface(self.surface.clone())
+    }
+
+    /// The conversation of a request with `meta` (its `_meta`'s
+    /// conversation value) that came in with `extensions` (GAT-005,
+    /// criterion 9): `_meta`, then the header, then the transport session,
+    /// then an id minted for this request.
+    fn conversation(
+        &self,
+        meta: Option<&serde_json::Value>,
+        extensions: &rmcp::model::Extensions,
+    ) -> Result<Conversation, ErrorData> {
+        if let Some(named) = meta_conversation(meta)? {
+            return Ok(named);
+        }
+        if let Some(named) = header_conversation(extensions) {
+            return Ok(named);
+        }
+        let no_randomness = || {
+            ErrorData::internal_error("no operating-system randomness for a conversation id", None)
+        };
+        if session_of(extensions).is_some() {
+            let id = match self.session_conversation.get() {
+                Some(id) => id.clone(),
+                None => {
+                    let minted = random_id(MINTED_PREFIX).ok_or_else(no_randomness)?;
+                    self.session_conversation.get_or_init(|| minted).clone()
+                }
+            };
+            return Ok(Conversation {
+                id,
+                source: ConversationSource::Session,
+            });
+        }
+        Conversation::for_request().ok_or_else(no_randomness)
+    }
+
+    /// What the front end knows of a request with `meta` and `extensions`
+    /// before its method's own parameters: its session and conversation.
+    /// The request is activity in its conversation, reported before it is
+    /// answered. A conversation id outside its form refuses the request
+    /// (`-32602`) before any work.
+    async fn request(
+        &self,
+        meta: &serde_json::Map<String, serde_json::Value>,
+        extensions: &rmcp::model::Extensions,
+    ) -> Result<CallContext, ErrorData> {
+        let mut from = CallContext::new()
+            .with_conversation(self.conversation(meta.get(CONVERSATION_META_KEY), extensions)?);
+        if let Some(session) = session_of(extensions) {
+            from = from.with_session(session);
+        }
+        self.surface.activity(&from).await;
+        Ok(from)
+    }
+
+    /// A notification is activity in its conversation too. It has no answer
+    /// to refuse it with, so an id outside its form, or none in a request
+    /// with no session, reports nothing.
+    async fn notified(&self, context: &NotificationContext<RoleServer>) {
+        let meta = meta_conversation(context.meta.0.get(CONVERSATION_META_KEY))
+            .ok()
+            .flatten()
+            .or_else(|| header_conversation(&context.extensions));
+        let conversation = match meta {
+            Some(named) => Some(named),
+            None if session_of(&context.extensions).is_some() => {
+                self.conversation(None, &context.extensions).ok()
+            }
+            None => None,
+        };
+        if let Some(conversation) = conversation {
+            let mut from = CallContext::new().with_conversation(conversation);
+            if let Some(session) = session_of(&context.extensions) {
+                from = from.with_session(session);
+            }
+            self.surface.activity(&from).await;
+        }
     }
 
     /// Serves one MCP client on this process's stdin and stdout until the
@@ -455,7 +721,8 @@ impl FrontEnd {
         let front = self;
         let service: StreamableHttpService<FrontEnd, LocalSessionManager> =
             StreamableHttpService::new(
-                move || Ok(front.clone()),
+                // One front end, so one conversation, per session (GAT-005).
+                move || Ok(front.for_session()),
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default()
                     .with_json_response(true)
@@ -470,7 +737,9 @@ impl FrontEnd {
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new().nest_service(HTTP_PATH, service);
+        let router = axum::Router::new()
+            .nest_service(HTTP_PATH, service)
+            .layer(axum::middleware::from_fn(conversation_header));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -505,32 +774,43 @@ impl ServerHandler for FrontEnd {
     async fn set_level(
         &self,
         _request: rmcp::model::SetLevelRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
+        Ok(())
+    }
+
+    /// Any request is activity in its conversation (GAT-005, the decision
+    /// on #134), a ping included.
+    async fn ping(&self, context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Ok(())
     }
 
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<ListPromptsRequestMethod>())
     }
 
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<ListResourcesRequestMethod>())
     }
 
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<
             ListResourceTemplatesRequestMethod,
         >())
@@ -539,11 +819,45 @@ impl ServerHandler for FrontEnd {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Ok(ListToolsResult::with_all_items(
             self.surface.list_tools().await?,
         ))
+    }
+
+    async fn on_cancelled(
+        &self,
+        _notification: rmcp::model::CancelledNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
+    }
+
+    async fn on_progress(
+        &self,
+        _notification: rmcp::model::ProgressNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        tracing::info!("client initialized");
+        self.notified(&context).await;
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        self.notified(&context).await;
+    }
+
+    async fn on_custom_notification(
+        &self,
+        _notification: rmcp::model::CustomNotification,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -555,36 +869,26 @@ impl ServerHandler for FrontEnd {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let mut from = CallContext::new();
-        // A 2025-11-25 client named itself in `initialize`; a 2026-07-28
-        // client names itself in each request's `_meta` (#36), and declares
-        // its capabilities there too. A client that declared elicitation can
-        // be asked for an approval (APP-005).
-        if let Some(info) = context.peer.peer_info() {
-            from = from.with_client(&info.client_info.name);
-            if info.capabilities.elicitation.is_some() {
-                from = from.with_ask(ClientAsk::Elicit(context.peer.clone()));
-            }
-        } else {
-            if let Some(info) = context.meta.client_info() {
-                from = from.with_client(&info.name);
-            }
-            if context
-                .meta
-                .client_capabilities()
-                .is_some_and(|capabilities| capabilities.elicitation.is_some())
-            {
-                from = from.with_ask(ClientAsk::InputRequired);
-            }
+        // Its session and conversation; a conversation id outside its form
+        // refuses the call before any work (GAT-005).
+        let mut from = self.request(&context.meta.0, &context.extensions).await?;
+        // Who the client is, and whether it can be asked for an approval
+        // (APP-005), by one rule for every transport and revision (#301).
+        let peer_info = context.peer.peer_info();
+        let client = resolve_client(peer_info.as_deref(), &context.meta);
+        if let Some(name) = &client.name {
+            from = from.with_client(name);
+        }
+        match client.ask {
+            Asking::Elicit => from = from.with_ask(ClientAsk::Elicit(context.peer.clone())),
+            Asking::InputRequired => from = from.with_ask(ClientAsk::InputRequired),
+            Asking::No => {}
         }
         if let Some(state) = &request.request_state {
             from = from.with_retry(Retry {
                 state: state.clone(),
                 responses: request.input_responses.clone().unwrap_or_default(),
             });
-        }
-        if let Some(session) = session_of(&context.extensions) {
-            from = from.with_session(session);
         }
         if let Some(token) = context.meta.get_progress_token() {
             from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
@@ -596,6 +900,79 @@ impl ServerHandler for FrontEnd {
         self.surface.call_tool(request, &from).await
     }
 }
+
+/// A request's client as [`resolve_client`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Client {
+    /// The name it gave itself, if any.
+    name: Option<String>,
+    /// How it can be asked for input while a call waits.
+    ask: Asking,
+}
+
+/// How a request's client can be asked, before the handle to ask it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// A 2025-era session's client that declared `elicitation` in
+    /// `initialize`: sent `elicitation/create`.
+    Elicit,
+    /// A 2026-07-28 client that declared `elicitation` in the request's
+    /// `_meta`: answered `input_required`.
+    InputRequired,
+    /// It declared no `elicitation`: never asked in the protocol.
+    No,
+}
+
+/// A request's client (#301; interface.md, "Client capabilities"), by one
+/// rule for every transport and revision:
+/// - **Whether it can be asked:** the `elicitation` capability, from the
+///   request's `_meta` when it carries capabilities (a 2026-07-28 client
+///   declares them per request, statelessly, #36), else from a 2025-era
+///   session's `initialize`.
+/// - **How it is asked** follows the protocol revision in force for the
+///   request (`_meta`'s `protocolVersion`, else `initialize`'s), not where
+///   the capability came from (the architect's design point on #303):
+///   `input_required` from 2026-07-28 on, which only those revisions can
+///   answer, and `elicitation/create` before it. A request with no
+///   revision anywhere and no session is taken as 2026-07-28, the only
+///   revision without one.
+///
+/// rmcp gives a stateless Streamable HTTP request an `initialize` it made
+/// up, with no capabilities and a default name, so `_meta` is read first,
+/// and a made-up name is not taken for the client's.
+fn resolve_client(
+    peer: Option<&rmcp::model::InitializeRequestParams>,
+    meta: &rmcp::model::RequestMetaObject,
+) -> Client {
+    let made_up = peer.is_some_and(|peer| peer.client_info == Implementation::default());
+    let name = meta
+        .client_info()
+        .map(|info| info.name.clone())
+        .or_else(|| {
+            peer.filter(|_| !made_up)
+                .map(|peer| peer.client_info.name.clone())
+        });
+    let elicits = match meta.client_capabilities() {
+        Some(capabilities) => capabilities.elicitation.is_some(),
+        None => peer.is_some_and(|peer| peer.capabilities.elicitation.is_some()),
+    };
+    let input_required = match meta
+        .protocol_version()
+        .or_else(|| peer.map(|peer| peer.protocol_version.clone()))
+    {
+        Some(revision) => revision.to_string().as_str() >= INPUT_REQUIRED_SINCE,
+        None => true,
+    };
+    let ask = match (elicits, input_required) {
+        (false, _) => Asking::No,
+        (true, true) => Asking::InputRequired,
+        (true, false) => Asking::Elicit,
+    };
+    Client { name, ask }
+}
+
+/// The first protocol revision whose clients answer `input_required`.
+const INPUT_REQUIRED_SINCE: &str = "2026-07-28";
 
 /// A running Streamable HTTP front end.
 #[derive(Debug)]
@@ -662,6 +1039,232 @@ mod tests {
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    /// GAT-005, ruling 3 on the testability review of #209: a client's
+    /// conversation id is 1 to 256 characters of `A–Z a–z 0–9 . _ : -`;
+    /// `_meta` without one, or with `null`, names none, and anything else is
+    /// refused naming the key.
+    #[test]
+    fn gat_005_a_clients_conversation_id_is_read_strictly() {
+        for id in [
+            "a",
+            "Az09._:-",
+            &"x".repeat(256),
+            "conv_7Q3M0V9K2T8H5X1D4B6N2P0RJA",
+        ] {
+            let named = meta_conversation(Some(&serde_json::json!(id)))
+                .expect("valid")
+                .expect("named");
+            assert_eq!(
+                (named.id(), named.source()),
+                (id, ConversationSource::Client)
+            );
+        }
+        assert_eq!(meta_conversation(None), Ok(None));
+        assert_eq!(meta_conversation(Some(&serde_json::Value::Null)), Ok(None));
+        for wrong in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(257)),
+            serde_json::json!("a b"),
+            serde_json::json!("a/b"),
+            serde_json::json!("caf\u{e9}"),
+            serde_json::json!("\u{212a}"),
+            serde_json::json!(7),
+            serde_json::json!(["a"]),
+            serde_json::json!({"id": "a"}),
+            serde_json::json!(true),
+        ] {
+            let error = meta_conversation(Some(&wrong)).expect_err("refused");
+            assert_eq!(error.code.0, -32602, "{wrong}");
+            assert!(error.message.contains(CONVERSATION_META_KEY), "{wrong}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever string a client sends, it is taken exactly when it is in
+        /// the form, and taken as it is: never cut, folded or trimmed.
+        #[test]
+        fn gat_005_any_string_is_taken_exactly_when_it_is_in_the_form(id in "\\PC{0,300}") {
+            let in_form = !id.is_empty()
+                && id.chars().count() <= MAX_CONVERSATION_ID_CHARS
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c));
+            match meta_conversation(Some(&serde_json::json!(id))) {
+                Ok(Some(named)) => {
+                    proptest::prop_assert!(in_form);
+                    proptest::prop_assert_eq!(named.id(), id.as_str());
+                }
+                Ok(None) => proptest::prop_assert!(false, "a string always names or fails"),
+                Err(_) => proptest::prop_assert!(!in_form),
+            }
+        }
+    }
+
+    /// Minted ids are `conv_` and 26 Crockford base32 characters, and
+    /// differ.
+    #[test]
+    fn gat_005_minted_conversation_ids_are_random_crockford() {
+        let one = random_id(MINTED_PREFIX).expect("randomness");
+        let two = random_id(MINTED_PREFIX).expect("randomness");
+        assert_ne!(one, two);
+        for id in [&one, &two] {
+            let rest = id.strip_prefix("conv_").expect("prefix");
+            assert_eq!(rest.len(), 26, "{id}");
+            assert!(
+                rest.chars()
+                    .all(|c| c.is_ascii_digit() || (c.is_ascii_uppercase() && !"ILOU".contains(c))),
+                "{id}"
+            );
+        }
+    }
+
+    /// A 2025-era client's `initialize`, with `capabilities`, named `name`.
+    fn initialize(
+        name: &str,
+        capabilities: serde_json::Value,
+    ) -> rmcp::model::InitializeRequestParams {
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": capabilities,
+            "clientInfo": {"name": name, "version": "1"},
+        }))
+        .expect("initialize params")
+    }
+
+    /// The `initialize` rmcp makes up for a stateless Streamable HTTP
+    /// request, at the revision its `MCP-Protocol-Version` header names.
+    fn made_up(revision: &str) -> rmcp::model::InitializeRequestParams {
+        let mut made_up = initialize("", serde_json::json!({}));
+        made_up.client_info = Implementation::default();
+        made_up.protocol_version =
+            serde_json::from_value(serde_json::json!(revision)).expect("revision");
+        made_up
+    }
+
+    /// A request's `_meta`: its client named `name`, with `capabilities`,
+    /// at `revision` (2026-07-28 sends all three); no client when
+    /// `capabilities` is `None`.
+    fn meta(
+        name: &str,
+        capabilities: Option<serde_json::Value>,
+        revision: Option<&str>,
+    ) -> rmcp::model::RequestMetaObject {
+        let mut meta = rmcp::model::RequestMetaObject::default();
+        if let Some(capabilities) = capabilities {
+            meta.set_client_info(
+                serde_json::from_value(serde_json::json!({"name": name, "version": "1"}))
+                    .expect("client info"),
+            );
+            meta.set_client_capabilities(
+                serde_json::from_value(capabilities).expect("capabilities"),
+            );
+        }
+        if let Some(revision) = revision {
+            meta.set_protocol_version(
+                serde_json::from_value(serde_json::json!(revision)).expect("revision"),
+            );
+        }
+        meta
+    }
+
+    /// #301, criteria 2 to 4, with the design point on #303: whether a
+    /// request's client can be asked comes from its `_meta` capabilities
+    /// first, else a 2025-era session's `initialize`; how it is asked
+    /// follows the request's revision. Over stdio (no `initialize` for
+    /// 2026-07-28) and Streamable HTTP (where rmcp makes one up with no
+    /// capabilities) alike; a client that declares no `elicitation` is never
+    /// asked in the protocol.
+    #[test]
+    fn app_005_a_requests_client_resolves_by_one_rule_for_every_transport() {
+        const V2026: Option<&str> = Some("2026-07-28");
+        let elicits = || Some(serde_json::json!({"elicitation": {}}));
+        let plain = || Some(serde_json::json!({}));
+        let session = initialize("claude", serde_json::json!({"elicitation": {}}));
+        let plain_session = initialize("claude", serde_json::json!({}));
+        let http_2026 = made_up("2026-07-28");
+        let http_2025 = made_up("2025-03-26");
+        for (case, peer, meta, name, ask) in [
+            // 2025-era, stdio or an HTTP session: `initialize`.
+            (
+                "2025 session, elicits",
+                Some(&session),
+                meta("", None, None),
+                Some("claude"),
+                Asking::Elicit,
+            ),
+            (
+                "2025 session, plain",
+                Some(&plain_session),
+                meta("", None, None),
+                Some("claude"),
+                Asking::No,
+            ),
+            // 2026-07-28 over stdio: no `initialize`, `_meta` only.
+            (
+                "2026 stdio, elicits",
+                None,
+                meta("cursor", elicits(), V2026),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+            (
+                "2026 stdio, plain",
+                None,
+                meta("cursor", plain(), V2026),
+                Some("cursor"),
+                Asking::No,
+            ),
+            // 2026-07-28 over Streamable HTTP: rmcp's made-up `initialize`.
+            (
+                "2026 http, elicits",
+                Some(&http_2026),
+                meta("cursor", elicits(), V2026),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+            (
+                "2026 http, plain",
+                Some(&http_2026),
+                meta("cursor", plain(), V2026),
+                Some("cursor"),
+                Asking::No,
+            ),
+            // A stateless request with no `_meta`: nobody to ask, no name.
+            (
+                "http, no _meta",
+                Some(&http_2025),
+                meta("", None, None),
+                None,
+                Asking::No,
+            ),
+            // `_meta` capabilities win over a session's `initialize`; the
+            // mechanism stays the session's revision's.
+            (
+                "2025 session, plain _meta",
+                Some(&session),
+                meta("cursor", plain(), None),
+                Some("cursor"),
+                Asking::No,
+            ),
+            (
+                "2025 plain session, eliciting _meta",
+                Some(&plain_session),
+                meta("cursor", elicits(), None),
+                Some("cursor"),
+                Asking::Elicit,
+            ),
+            // A request with no revision anywhere and no session.
+            (
+                "no revision, elicits",
+                None,
+                meta("cursor", elicits(), None),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+        ] {
+            let client = resolve_client(peer, &meta);
+            assert_eq!((client.name.as_deref(), client.ask), (name, ask), "{case}");
+        }
+    }
 
     /// #43 (the tester's point on #174): the HTTP server's task panicking
     /// shows only fixed text, never the panic's payload.

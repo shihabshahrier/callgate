@@ -73,7 +73,10 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
+| `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
+| `policy_fixtures` | A fixture file for `callgate policy test`, which whoever sent the suite wrote (GAT-008) |
+| `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |
 
 ## Planned cases
 

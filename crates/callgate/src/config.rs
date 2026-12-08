@@ -19,8 +19,11 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{
+    LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
+};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -48,6 +51,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "label_kinds",
     "policy",
     "rule",
+    "budget",
     "taint",
     "limits",
     "approvals",
@@ -56,6 +60,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secrets",
 ];
 const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[[budget]]` keys (GAT-007, rulings on #211).
+const BUDGET_KEYS: &[&str] = &["id", "scope", "tools", "max_calls", "per"];
 /// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
 pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &[
@@ -88,7 +94,9 @@ const TELEMETRY_RESERVED_HEADERS: &[&str] =
 const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
-const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb", "pool_size"];
+/// Bounds of `[execute] pool_size`, in workers (APP-006; ruling 7 on #218).
+const POOL_SIZE_RANGE: (i64, i64) = (1, 256);
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
 /// `[execute] tier` when the config sets none.
@@ -197,7 +205,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
-    later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
@@ -219,6 +226,29 @@ const APPROVAL_TIMEOUT: DurationRule = DurationRule {
     max_ms: 30 * 24 * 60 * 60 * 1000,
     range: "1s to 30d",
     example: "timeout = \"10m\"",
+};
+
+/// `[limits] listing_ttl_max`: 1 minute to 7 days, no `ms` (CON-005; ruling
+/// 1 on #225): the longest a server's listing is kept.
+const LISTING_TTL_MAX: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 60 * 1000,
+    max_ms: 7 * 24 * 60 * 60 * 1000,
+    range: "1m to 7d",
+    example: "listing_ttl_max = \"24h\"",
+};
+
+/// `[limits] listing_ttl_max` when it is not set.
+pub const DEFAULT_LISTING_TTL_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `[approvals] short_wait`: 0 seconds to 5 minutes, no `ms` (APP-006;
+/// ruling 1 on #214).
+const SHORT_WAIT: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 0,
+    max_ms: 5 * 60 * 1000,
+    range: "0s to 5m",
+    example: "short_wait = \"30s\"",
 };
 
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
@@ -258,6 +288,9 @@ const LIMITS_KEYS: &[&str] = &[
     "listing_tools",
     "tool_description_kb",
     "tool_schema_kb",
+    "listing_ttl_max",
+    "result_kb",
+    "run_results_mb",
 ];
 /// The listing limits in `[limits]` (#162) and their largest values; each
 /// is at least 1.
@@ -267,9 +300,12 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
     ("tool_description_kb", 1_024),
     ("tool_schema_kb", 1_024),
 ];
+/// The size limits on tool results in `[limits]` (DAT-002; rulings on
+/// #231) and their largest values; each is at least 1.
+const SIZE_LIMITS: [(&str, i64); 2] = [("result_kb", 16_384), ("run_results_mb", 1_024)];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "short_wait", "callback"];
 /// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
 /// "Approval callback").
 const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
@@ -278,6 +314,14 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
+/// lasts 24 hours with no activity.
+pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
+pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
+
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -643,6 +687,7 @@ fn analyze(
         summary.rules += checker.included_file(table.get_ref());
     }
     checker.policy();
+    checker.budget_server_warnings();
     checker.ask_without_channel();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
@@ -750,6 +795,9 @@ pub struct Loaded {
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
     pub execute_limits: ExecuteLimits,
+    /// `pool_size` in `[execute]`: the warm workers; one per CPU when unset
+    /// (APP-006).
+    pub pool_size: Option<usize>,
     /// `output_store_mb` in `[execute]`: most MiB of outputs kept for all
     /// sessions together; `None` keeps the default, 256.
     pub output_store_mb: Option<u64>,
@@ -763,6 +811,15 @@ pub struct Loaded {
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
     pub listing: callgate_mcp::ListingLimits,
+    /// `listing_ttl_max` in `[limits]`: the longest a server's listing is
+    /// kept, `ttlMs` or not (CON-005).
+    pub listing_ttl_max: Duration,
+    /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
+    /// result the client gets (DAT-002); `None` keeps the default, 64.
+    pub result_kb: Option<u64>,
+    /// `run_results_mb` in `[limits]`: most MiB all of a script's tool
+    /// results may add up to (DAT-002); `None` keeps the default, 64.
+    pub run_results_mb: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting, or a `[telemetry]` header, refers to a
@@ -776,6 +833,9 @@ pub struct Loaded {
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
     pub approvals: ApprovalSettings,
+    /// `[taint] conversation_ttl` (GAT-005): how long a conversation's taint
+    /// lasts with no activity.
+    pub conversation_ttl: Duration,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -791,12 +851,32 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
+    /// Whether `serve` keeps the store of runs suspended for approval and
+    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
+    /// channels` names a channel, whether or not the policy can ask now. A
+    /// run stored while the policy asked is then resumed after a change
+    /// that stops it asking, and gets the new verdict (Q4 on #280, which
+    /// amends ruling 2 on #215 for this case). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn keeps_suspended_runs(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+    }
+
     /// Whether `serve` needs the approval binding key,
-    /// `callgate.approval-key`: exactly when approvals are in use, so a
-    /// config without them starts with the secrets it has today (#206
-    /// ruling 4). `doctor` checks the key by the same rule.
+    /// `callgate.approval-key`: when approvals are in use, or it keeps
+    /// suspended runs, whose requests it reads; so a config without either
+    /// starts with the secrets it has today (#206 ruling 4). `doctor` checks
+    /// the key by the same rule.
     pub fn needs_approval_key(&self) -> bool {
-        self.approvals_in_use()
+        self.approvals_in_use() || self.keeps_suspended_runs()
+    }
+
+    /// Whether `serve` needs the resume key, `callgate.resume-key`, which
+    /// signs the `requestState` that resumes a suspended run: by the
+    /// approval key's rule (OQ3 on #218). `doctor` checks it by the same
+    /// rule.
+    pub fn needs_resume_key(&self) -> bool {
+        self.needs_approval_key()
     }
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
@@ -809,12 +889,13 @@ impl Loaded {
             && (self.approvals_in_use() || self.journal.record_results)
     }
 
-    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
-    /// when results are recorded, so a config that records none starts with
+    /// Whether `serve` needs the result key, `callgate.result-key`: when
+    /// results are recorded, or it keeps suspended runs, which are sealed
+    /// under it with their results; so a config with neither starts with
     /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
     /// the same rule.
     pub fn needs_result_key(&self) -> bool {
-        self.records_results()
+        self.records_results() || self.keeps_suspended_runs()
     }
 
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
@@ -848,6 +929,9 @@ pub struct ApprovalSettings {
     /// `timeout`: how long a request waits for an answer, 10 minutes by
     /// default.
     pub timeout: Duration,
+    /// `short_wait`: how long a run waiting for an answer keeps its worker
+    /// before it is suspended, 30 seconds by default (APP-006).
+    pub short_wait: Duration,
     /// `[approvals.callback]`, when set.
     pub callback: Option<CallbackSettings>,
 }
@@ -879,15 +963,18 @@ pub(crate) struct Resolved {
     pub(crate) queue_capacity: usize,
     /// `[journal] write_timeout`.
     pub(crate) write_timeout: Duration,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) sizes: crate::sizes::SizeLimits,
 }
 
 /// `loaded` with every default applied ([`Resolved`]).
 pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
+    let sizes = crate::sizes::SizeLimits::from_config(loaded.result_kb, loaded.run_results_mb);
     Resolved {
-        script: crate::script::ScriptLimits::from_config(
-            &loaded.execute_limits,
-            loaded.calls_per_run,
-        ),
+        script: crate::script::ScriptLimits {
+            run_results_mb: sizes.run_results_mb,
+            ..crate::script::ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
+        },
         output_store_mb: loaded
             .output_store_mb
             .unwrap_or(crate::outputs::DEFAULT_STORE_MB),
@@ -899,6 +986,7 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
             .journal
             .write_timeout
             .unwrap_or(callgate_journal::DEFAULT_WRITE_TIMEOUT),
+        sizes,
     }
 }
 
@@ -956,6 +1044,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "limits.calls_per_run".into(),
         script.calls_per_run.to_string(),
     );
+    map.insert(
+        "limits.result_kb".into(),
+        resolved.sizes.result_kb.to_string(),
+    );
+    map.insert(
+        "limits.run_results_mb".into(),
+        resolved.sizes.run_results_mb.to_string(),
+    );
     let listing = &loaded.listing;
     for (key, value) in [
         ("listing_mb", listing.listing_bytes / 1_048_576),
@@ -965,9 +1061,21 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
     }
+    map.insert(
+        "limits.listing_ttl_max".into(),
+        toml_duration(loaded.listing_ttl_max),
+    );
     let approvals = &loaded.approvals;
     map.insert("approvals.channels".into(), toml_array(&approvals.channels));
     map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    map.insert(
+        "approvals.short_wait".into(),
+        toml_duration(approvals.short_wait),
+    );
+    map.insert(
+        "taint.conversation_ttl".into(),
+        toml_duration(loaded.conversation_ttl),
+    );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
         // `check` refuses one with a user name or password.
@@ -1283,9 +1391,17 @@ pub fn load_with(
     let output_store_mb = table(root, "execute")
         .and_then(|t| number(t, "output_store_mb"))
         .and_then(|n| u64::try_from(n).ok());
+    let pool_size = table(root, "execute")
+        .and_then(|t| number(t, "pool_size"))
+        .and_then(|n| usize::try_from(n).ok());
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let size_limit = |key: &str| {
+        table(root, "limits")
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
     let listing_key = |key: &str, default: usize| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1308,6 +1424,7 @@ pub fn load_with(
         journal,
         execute_limits,
         output_store_mb,
+        pool_size,
         language: table(root, "execute")
             .and_then(|t| text(t, "language"))
             .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
@@ -1316,6 +1433,11 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
+        listing_ttl_max: table(root, "limits")
+            .and_then(|t| duration(t, "listing_ttl_max"))
+            .unwrap_or(DEFAULT_LISTING_TTL_MAX),
+        result_kb: size_limit("result_kb"),
+        run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
         uses_secrets: uses_secrets
             || telemetry
@@ -1323,6 +1445,9 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
+        conversation_ttl: table(root, "taint")
+            .and_then(|t| duration(t, "conversation_ttl"))
+            .unwrap_or(DEFAULT_CONVERSATION_TTL),
         approvals: ApprovalSettings {
             channels: table(root, "approvals")
                 .map(|t| strings(t, "channels"))
@@ -1330,6 +1455,10 @@ pub fn load_with(
             timeout: table(root, "approvals")
                 .and_then(|t| duration(t, "timeout"))
                 .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            short_wait: table(root, "approvals")
+                .and_then(|t| text(t, "short_wait"))
+                .and_then(|value| zero_or_duration_ms(&value, &SHORT_WAIT))
+                .map_or(DEFAULT_SHORT_WAIT, Duration::from_millis),
             callback: table(root, "approvals")
                 .and_then(|t| table(t, "callback"))
                 .and_then(|t| {
@@ -1477,7 +1606,7 @@ fn decode(bytes: &[u8]) -> Result<&str, Diagnostic> {
 }
 
 /// The position of byte `offset`; `bytes[..offset]` must be valid UTF-8.
-fn position(bytes: &[u8], offset: usize) -> Position {
+pub(crate) fn position(bytes: &[u8], offset: usize) -> Position {
     let before = std::str::from_utf8(&bytes[..offset]).unwrap_or_default();
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     Position {
@@ -1528,6 +1657,15 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
+    budgets: Vec<Budget>,
+    /// Every valid `[server.*]` name, for the budget-pattern warning.
+    server_names: Vec<String>,
+    /// Each budget tool pattern, checked against the servers once every file
+    /// is read: its file order, file, position, budget and text.
+    budget_patterns: Vec<(usize, Option<PathBuf>, Position, String, String)>,
+    /// Where each budget id is first defined.
+    budget_ids: HashMap<String, String>,
     /// The compiled policy, once [`Checker::policy`] has built it.
     compiled: Option<Policy>,
     /// The compiled labels, once [`Checker::policy`] has built them.
@@ -1562,6 +1700,10 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            budgets: Vec::new(),
+            server_names: Vec::new(),
+            budget_patterns: Vec::new(),
+            budget_ids: HashMap::new(),
             compiled: None,
             compiled_labels: None,
             warnings: Vec::new(),
@@ -1792,6 +1934,9 @@ impl Checker {
         if let Some(value) = root.get("rule") {
             summary.rules = self.rules(value);
         }
+        if let Some(value) = root.get("budget") {
+            self.budgets(value);
+        }
         if let Some(value) = root.get("taint")
             && let Some(table) = self.table(value, "`taint`")
         {
@@ -1813,10 +1958,13 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [limits]"), min, max);
                 }
             }
-            for (key, max) in LISTING_LIMITS {
-                if let Some(v) = table.get(key) {
-                    self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
+            for (key, max) in LISTING_LIMITS.iter().chain(SIZE_LIMITS.iter()) {
+                if let Some(v) = table.get(*key) {
+                    self.bounded(v, &format!("`{key}` in [limits]"), 1, *max);
                 }
+            }
+            if let Some(v) = table.get("listing_ttl_max") {
+                self.bounded_duration(v, "`listing_ttl_max` in [limits]", &LISTING_TTL_MAX);
             }
         }
         if let Some(value) = root.get("approvals")
@@ -1830,6 +1978,9 @@ impl Checker {
             self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            if let Some(short_wait) = table.get("short_wait") {
+                self.bounded_duration(short_wait, "`short_wait` in [approvals]", &SHORT_WAIT);
             }
             match table.get("callback") {
                 Some(callback) => self.callback(callback),
@@ -2076,6 +2227,9 @@ impl Checker {
         };
         self.script_names(servers);
         for (name, server) in servers.iter() {
+            if is_name(name.get_ref()) {
+                self.server_names.push(name.get_ref().to_string());
+            }
             let ctx = format!("[server.{}]", name.get_ref());
             if !is_name(name.get_ref()) {
                 self.error(
@@ -2615,6 +2769,10 @@ impl Checker {
                 OUTPUT_STORE_MB_MAX,
             );
         }
+        if let Some(value) = table.get("pool_size") {
+            let (min, max) = POOL_SIZE_RANGE;
+            self.bounded(value, "`pool_size` in [execute]", min, max);
+        }
         if let Some(limits) = table.get("limits")
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
         {
@@ -3142,6 +3300,34 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
+    /// budget's fails open (the budget counts nothing), so `check` warns when
+    /// the server part of a budget's tool pattern names no `[server.*]`.
+    fn budget_server_warnings(&mut self) {
+        for (order, file, at, ctx, pattern) in std::mem::take(&mut self.budget_patterns) {
+            if check_tool_pattern(&pattern).is_err()
+                || self
+                    .server_names
+                    .iter()
+                    .any(|server| pattern_names_server(&pattern, server))
+            {
+                continue;
+            }
+            let diagnostic = Diagnostic {
+                file,
+                position: Some(at),
+                message: format!(
+                    "`{pattern}` in {ctx} names no [server.*] in this config, so the budget \
+                     counts no call through it: a typo in a budget lets every call through"
+                ),
+                hint: Some(
+                    "use a server name from your [server.*] tables, or `*` for every tool".into(),
+                ),
+            };
+            self.warnings.push((order, diagnostic));
+        }
+    }
+
     /// Warns that rule `ctx`, whose condition is at `span`, has `matches()`
     /// patterns that fold case by Unicode's rules (#150).
     fn case_insensitive_warning(&mut self, span: Range<usize>, ctx: &str, patterns: &[String]) {
@@ -3393,11 +3579,204 @@ impl Checker {
     /// Compiles every rule together with the gate's `Policy::new`, so a
     /// config `check` accepts is one the gate loads (#31). Each rule already
     /// compiled on its own; this catches anything only the whole set shows.
+    /// `[[budget]]` (GAT-007, rulings on #211): a required, unique `id`; a
+    /// `scope` of `run`, `user` or `tool`; optional `tools` patterns (none:
+    /// every tool); and one limit of the scope's shape: `max_calls` for
+    /// `run`, `per` (`"<N>/<unit>"`) for `user` and `tool`.
+    fn budgets(&mut self, value: &Value<'_>) {
+        let Some(entries) = self.array(value, "`budget`") else {
+            return;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let number = index + 1;
+            let Some(table) = self.table(entry, &format!("[[budget]] number {number}")) else {
+                continue;
+            };
+            let ctx = match table.get("id").and_then(|v| v.get_ref().as_str()) {
+                Some(id) => format!("[[budget]] `{id}`"),
+                None => format!("[[budget]] number {number}"),
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), BUDGET_KEYS);
+            let errors_before = self.diagnostics.len();
+            let id = self.optional_string(table, "id", &ctx);
+            match &id {
+                None if !table.contains_key("id") => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `id`"),
+                    Some("give every budget a unique `id`; a refusal names it".into()),
+                ),
+                Some((id, span)) => match self.budget_ids.get(id).cloned() {
+                    Some(first) => self.error(
+                        Some(span.clone()),
+                        format!("duplicate budget id `{id}`; it is first defined at {first}"),
+                        Some("budget ids must be unique".into()),
+                    ),
+                    None => {
+                        let at = self.location(span);
+                        self.budget_ids.insert(id.clone(), at);
+                    }
+                },
+                _ => {}
+            }
+            let scope = match table.get("scope") {
+                None => {
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `scope`"),
+                        Some("`scope` is one of `run`, `user` or `tool`".into()),
+                    );
+                    None
+                }
+                Some(value) => match self.string(value, &format!("`scope` in {ctx}")) {
+                    None => None,
+                    Some(text) => {
+                        let scope = BudgetScope::parse(text);
+                        if scope.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown `scope` {text:?} in {ctx}"),
+                                Some("`scope` is one of `run`, `user` or `tool`".into()),
+                            );
+                        }
+                        scope
+                    }
+                },
+            };
+            let mut tools = Vec::new();
+            if let Some(value) = table.get("tools") {
+                let what = format!("`tools` in {ctx}");
+                if let Some(items) = self.array(value, &what) {
+                    if items.is_empty() {
+                        self.error(
+                            Some(value.span()),
+                            format!("{what} is empty, so the budget counts no call"),
+                            Some("leave `tools` out to count every tool".into()),
+                        );
+                    }
+                    tools = items
+                        .iter()
+                        .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                        .collect();
+                    for item in items.iter() {
+                        if let Some(text) = item.get_ref().as_str() {
+                            self.budget_patterns.push((
+                                self.order,
+                                self.file.clone(),
+                                position(self.source.as_bytes(), item.span().start),
+                                ctx.clone(),
+                                text.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                self.tool_patterns(value, &what);
+            }
+            let limit = self.budget_limit(entry, table, &ctx, scope);
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(scope), Some(limit)) = (id, scope, limit)
+            {
+                match Budget::new(id, scope, tools, limit) {
+                    Ok(budget) => self.budgets.push(budget),
+                    Err(why) => self.error(Some(entry.span()), format!("{ctx}: {why}"), None),
+                }
+            }
+        }
+    }
+
+    /// The limit of a `[[budget]]`: `max_calls` for a `run` budget, `per`
+    /// for a `user` or `tool` one, and never both (rulings 2 and 3 on #211).
+    fn budget_limit(
+        &mut self,
+        entry: &Value<'_>,
+        table: &DeTable<'_>,
+        ctx: &str,
+        scope: Option<BudgetScope>,
+    ) -> Option<BudgetLimit> {
+        let max_calls = table.get("max_calls");
+        let per = table.get("per");
+        let wants_per = matches!(scope, Some(BudgetScope::User | BudgetScope::Tool));
+        let wants_max = matches!(scope, Some(BudgetScope::Run));
+        let shape = |scope: BudgetScope| {
+            if scope == BudgetScope::Run {
+                "a `run` budget takes `max_calls`, the calls one run may make".to_owned()
+            } else {
+                format!(
+                    "a `{}` budget takes `per`, a rate such as \"100/h\"",
+                    scope.as_str()
+                )
+            }
+        };
+        match (max_calls, per) {
+            (None, None) => {
+                if let Some(scope) = scope {
+                    let key = if wants_per { "per" } else { "max_calls" };
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `{key}`"),
+                        Some(shape(scope)),
+                    );
+                }
+                None
+            }
+            (Some(_), Some(per)) => {
+                self.error(
+                    Some(per.span()),
+                    format!("{ctx} has both `max_calls` and `per`; one budget is one limit"),
+                    Some("write two budgets for two limits".into()),
+                );
+                None
+            }
+            (Some(max), None) => {
+                if wants_per {
+                    self.error(
+                        Some(max.span()),
+                        format!("`max_calls` in {ctx} is for `run` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let what = format!("`max_calls` in {ctx}");
+                let before = self.diagnostics.len();
+                self.bounded(max, &what, 1, budgets::MAX_CALLS as i64);
+                if self.diagnostics.len() != before {
+                    return None;
+                }
+                match max.get_ref() {
+                    DeValue::Integer(i) => integer(i)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .map(BudgetLimit::MaxCalls),
+                    _ => None,
+                }
+            }
+            (None, Some(per)) => {
+                if wants_max {
+                    self.error(
+                        Some(per.span()),
+                        format!("`per` in {ctx} is for `user` and `tool` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let text = self.string(per, &format!("`per` in {ctx}"))?;
+                match budgets::parse_rate(text) {
+                    Ok((calls, seconds)) => Some(BudgetLimit::Per { calls, seconds }),
+                    Err(why) => {
+                        self.error(Some(per.span()), format!("`per` in {ctx}: {why}"), None);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn policy(&mut self) {
         if !self.diagnostics.is_empty() {
             return;
         }
-        match Policy::new(std::mem::take(&mut self.policy_rules)) {
+        let budgets = std::mem::take(&mut self.budgets);
+        match Policy::new(std::mem::take(&mut self.policy_rules))
+            .and_then(|policy| policy.with_budgets(budgets))
+        {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }
@@ -3535,7 +3914,7 @@ impl Checker {
         } else {
             "`s`, `m`, `h` or `d`"
         };
-        match duration_ms(text, rule.millis) {
+        match zero_or_duration_ms(text, rule) {
             None => self.error(
                 Some(value.span()),
                 format!(
@@ -3806,6 +4185,21 @@ fn duration_ms(text: &str, millis: bool) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// [`duration_ms`] for a key whose bounds start at zero (`[approvals]
+/// short_wait`), which also takes zero: `"0"` and a unit. Every other key
+/// refuses zero, as the parser does.
+fn zero_or_duration_ms(text: &str, rule: &DurationRule) -> Option<u64> {
+    let zero = rule.min_ms == 0
+        && text
+            .strip_prefix('0')
+            .is_some_and(|unit| ["s", "m", "h", "d"].contains(&unit));
+    if zero {
+        Some(0)
+    } else {
+        duration_ms(text, rule.millis)
+    }
 }
 
 /// `allow`, `ask` or `deny` ([`VERDICTS`]).
@@ -4080,13 +4474,17 @@ mod tests {
             }
         }
         // Every bound the checker enforces is the one the rows give.
-        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+        for (key, max) in EXECUTE_LIMITS
+            .iter()
+            .chain(LISTING_LIMITS.iter())
+            .chain(SIZE_LIMITS.iter())
+        {
             let row = text
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{key}` |")))
                 .unwrap_or_default();
             let max = max.to_string();
-            let grouped = if max.len() > 4 {
+            let grouped = if max.len() > 3 {
                 format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
             } else {
                 max.clone()
@@ -4368,14 +4766,11 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
-        for when in [
-            r#""pii" in run.seen"#,
-            "run.seen.size() > 0",
-            "has(run.seen)",
-            r#"run.seen("pii")"#,
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
-        ] {
+        // What is left fail-closed: `seen()` on anything but `run` and
+        // `conv`. Run taint is tracked since GAT-004 (#208 criterion 8) and
+        // conversation taint since GAT-005 (#209, criterion 13), so their
+        // conditions give no warning.
+        for when in [r#"args.seen("pii")"#, r#"tool.seen("pii")"#] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert_eq!(summary.warnings.len(), 1, "{when}: {:?}", summary.warnings);
@@ -4390,6 +4785,14 @@ mod tests {
             r#"tool.name == "x""#,
             r#""write" in tool.sinks"#,
             "has(tool.sources)",
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -4398,6 +4801,36 @@ mod tests {
                 "{when}: {:?}",
                 summary.warnings
             );
+        }
+    }
+
+    /// GAT-007, ruling 8 on #260: a typo in a rule fails closed, but a typo in
+    /// a budget fails open, so `check` warns when the server part of a
+    /// budget's tool pattern names no `[server.*]`. `*`, and a server part
+    /// whose `*` matches a server, give no warning.
+    #[test]
+    fn gat_007_check_warns_for_a_budget_that_names_no_server() {
+        let warnings = |tools: &str| {
+            let text = format!(
+                "version = 1\n\n[server.github]\ncommand = \"gh-mcp\"\n\n\
+                 [[budget]]\nid = \"b\"\nscope = \"run\"\ntools = [{tools}]\nmax_calls = 3\n"
+            );
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for tools in [r#""gihtub.*""#, r#""github.*", "gitlab.create_issue""#] {
+            let found = warnings(tools);
+            assert_eq!(found.len(), 1, "{tools}: {found:?}");
+            assert!(
+                found[0].message.contains("no [server.") && found[0].message.contains("[[budget]]"),
+                "{tools}: {found:?}"
+            );
+            assert_eq!(found[0].position.map(|p| p.line), Some(9), "{tools}");
+        }
+        for tools in [r#""*""#, r#""github.*""#, r#""git*.list_issues""#] {
+            let found = warnings(tools);
+            assert!(found.is_empty(), "{tools}: {found:?}");
         }
     }
 

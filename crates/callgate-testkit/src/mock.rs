@@ -283,6 +283,11 @@ pub enum Notice {
     },
     /// A pause of this many milliseconds before the next notice.
     Wait(u64),
+    /// `notifications/tools/list_changed`, with no change to the tools: a
+    /// server that says its list changed (CON-005). A stateless 2026-07-28
+    /// request has no channel for it, so give the scenario a 2025-era
+    /// `revision`.
+    ListChanged,
 }
 
 impl Notice {
@@ -640,7 +645,9 @@ struct State {
     /// `tools/call` requests received so far, to any tool.
     calls: u64,
     /// Tools that replace their namesakes once `calls` reaches the count.
-    changes: Vec<(u64, MockTool)>,
+    /// Tool changes still to come: the call that makes each due, the new
+    /// tool, and whether it is announced with `list_changed`.
+    changes: Vec<(u64, MockTool, bool)>,
 }
 
 #[derive(Debug)]
@@ -712,7 +719,14 @@ impl MockServer {
     /// server, so per process over stdio: a restarted process starts from
     /// the original definitions.
     pub fn change_after_calls(&self, after_calls: u64, tool: MockTool) {
-        self.state().changes.push((after_calls, tool));
+        self.state().changes.push((after_calls, tool, true));
+    }
+
+    /// As [`change_after_calls`](Self::change_after_calls), but silently:
+    /// no `notifications/tools/list_changed` is sent. A 2025-era server, or
+    /// a hostile one, that changes a tool and never says so (CON-005).
+    pub fn change_silently_after_calls(&self, after_calls: u64, tool: MockTool) {
+        self.state().changes.push((after_calls, tool, false));
     }
 
     /// Removes `tool`; later calls to it get an unknown-tool error.
@@ -852,10 +866,10 @@ impl MockServer {
         let (due, later): (Vec<_>, Vec<_>) = state
             .changes
             .drain(..)
-            .partition(|(after, _)| calls >= *after);
+            .partition(|(after, _, _)| calls >= *after);
         state.changes = later;
-        let changed = !due.is_empty();
-        for (_, tool) in due {
+        let changed = due.iter().any(|(_, _, announced)| *announced);
+        for (_, tool, _) in due {
             state.put_tool(tool);
         }
         (next, changed)
@@ -1003,6 +1017,29 @@ pub async fn connect_http(
     revision: Revision,
 ) -> Result<Client, Box<ClientInitializeError>> {
     let transport = StreamableHttpClientTransport::from_uri(url.to_owned());
+    rmcp::serve_client_with_lifecycle((), transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
+}
+
+/// [`connect_http`], with `headers` on every request: a client that names
+/// its conversation in the `Callgate-Conversation` header (GAT-005, #209).
+pub async fn connect_http_with_headers(
+    url: &str,
+    revision: Revision,
+    headers: &[(&str, &str)],
+) -> Result<Client, Box<ClientInitializeError>> {
+    let mut config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            url.to_owned(),
+        );
+    for (name, value) in headers {
+        config.custom_headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            reqwest::header::HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let transport = StreamableHttpClientTransport::from_config(config);
     rmcp::serve_client_with_lifecycle((), transport, revision.lifecycle())
         .await
         .map_err(Box::new)
@@ -1176,6 +1213,9 @@ impl ServerHandler for MockServer {
                                     );
                                     let _ = context.peer.notify_logging_message(params).await;
                                 }
+                            }
+                            Notice::ListChanged => {
+                                let _ = context.peer.notify_tool_list_changed().await;
                             }
                             Notice::Wait(ms) => {
                                 tokio::select! {

@@ -101,6 +101,9 @@ pub struct PoolMetrics {
     pub killed_crash: u64,
     /// Workers killed for breaking the protocol.
     pub killed_protocol: u64,
+    /// Workers killed because the host halted their run mid-call: a run
+    /// suspended for approval gives its worker back this way (APP-006).
+    pub killed_stopped: u64,
 }
 
 /// Why a worker may not serve another run.
@@ -109,6 +112,7 @@ enum Kill {
     Limit,
     Crash,
     Protocol,
+    Stopped,
 }
 
 /// A pool of confined workers. Implements [`Executor`].
@@ -302,6 +306,7 @@ impl Drop for PooledWorker {
             Some(Kill::Limit) => state.metrics.killed_limit += 1,
             Some(Kill::Crash) => state.metrics.killed_crash += 1,
             Some(Kill::Protocol) => state.metrics.killed_protocol += 1,
+            Some(Kill::Stopped) => state.metrics.killed_stopped += 1,
         }
         // Killed when dropped (`kill_on_drop`); a replacement starts in the
         // background so the pool stays warm.
@@ -383,19 +388,42 @@ impl WorkerPool {
     }
 }
 
+/// What the worker is sent for call `seq`'s `outcome`: [`wire`]'s message,
+/// or, when the host stops or halts the run, nothing: the run ends.
+fn answer(outcome: ToolOutcome, seq: u64) -> Result<CallOutcome, Broken> {
+    match outcome {
+        ToolOutcome::Stop(message) => Err(Broken::Stopped(message)),
+        ToolOutcome::Halt => Err(Broken::Halted(seq)),
+        outcome => Ok(wire(outcome)),
+    }
+}
+
 /// A call's outcome as the worker sees it: a value, or an error of one of
-/// the wire's kinds with the error's rendered text (runtime.md).
+/// the wire's kinds with the error's rendered text (runtime.md). [`answer`]
+/// ends the run on a [`ToolOutcome::Stop`] before it gets here; were one
+/// sent, the worker would see it as a tool error.
 fn wire(outcome: ToolOutcome) -> CallOutcome {
     match outcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
+        ToolOutcome::Stop(message) => CallOutcome::Error {
+            kind: CallErrorKind::ToolError,
+            message,
+        },
+        ToolOutcome::Halt => CallOutcome::Error {
+            kind: CallErrorKind::ToolError,
+            message: "the host stopped the run".to_owned(),
+        },
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
-                // A direct-only tool's refusal is a denial too (EXP-004), and
-                // so is a person's (APP-005).
+                // A direct-only tool's refusal is a denial too (EXP-004),
+                // and so are a person's (APP-005), a budget's (GAT-007)
+                // and an unreadable conversation taint's (GAT-005).
                 ErrorCode::Denied
                 | ErrorCode::ApprovalUnavailable
                 | ErrorCode::ApprovalDenied
-                | ErrorCode::NotCallableFromCode => CallErrorKind::Denied,
+                | ErrorCode::NotCallableFromCode
+                | ErrorCode::BudgetExceeded
+                | ErrorCode::TaintUnavailable => CallErrorKind::Denied,
                 ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,
@@ -433,6 +461,11 @@ enum Broken {
     Timeout,
     /// The run hit a limit the host enforces (tool calls, logged bytes).
     Limit(LimitKind, String),
+    /// The host stopped the run at a limit of its own
+    /// ([`ToolOutcome::Stop`]).
+    Stopped(String),
+    /// The host halted the run at call `seq` ([`ToolOutcome::Halt`]).
+    Halted(u64),
 }
 
 impl From<ExecError> for Broken {
@@ -489,8 +522,15 @@ impl Run<'_> {
                 pooled.discard(match broken {
                     Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
-                    Broken::Timeout | Broken::Limit(..) => Kill::Limit,
+                    Broken::Timeout | Broken::Limit(..) | Broken::Stopped(_) => Kill::Limit,
+                    Broken::Halted(_) => Kill::Stopped,
                 });
+                if let Broken::Halted(seq) = broken {
+                    return RunOutcome::Stopped {
+                        seq,
+                        stats: self.stats(None),
+                    };
+                }
                 self.broken(pooled.worker(), broken).await
             }
         }
@@ -590,7 +630,7 @@ impl Run<'_> {
                             .ok_or(Broken::Timeout)?;
                         let result = HostMessage::Result {
                             seq,
-                            outcome: wire(outcome),
+                            outcome: answer(outcome, seq)?,
                         };
                         tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
                             .await
@@ -624,7 +664,7 @@ impl Run<'_> {
                         .ok_or(Broken::Timeout)?;
                     let result = HostMessage::Result {
                         seq,
-                        outcome: wire(outcome),
+                        outcome: answer(outcome, seq)?,
                     };
                     tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
                         .await
@@ -694,6 +734,12 @@ impl Run<'_> {
                 limit = Some(hit);
                 (FailureKind::Limit, message)
             }
+            Broken::Stopped(message) => (FailureKind::Limit, message),
+            // `drive` answers a halt itself; this is only its text.
+            Broken::Halted(seq) => (
+                FailureKind::Internal,
+                format!("the host stopped the run at call {seq}"),
+            ),
             Broken::Protocol(broke, reason) => {
                 violation = Some(broke);
                 (
@@ -1230,6 +1276,55 @@ mod tests {
         assert_eq!(metrics.recycled, 1, "{metrics:?}");
         assert_eq!(metrics.started, 2, "{metrics:?}");
         assert_eq!((metrics.idle, metrics.busy, metrics.starting), (1, 0, 0));
+    }
+
+    /// Halts the run at its first call (APP-006: a run suspended for
+    /// approval), and answers every later run's calls.
+    #[derive(Default)]
+    struct Stopper {
+        stopped: std::sync::atomic::AtomicBool,
+    }
+
+    impl ToolHost for Stopper {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            if self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                ToolOutcome::Result(json!("pong"))
+            } else {
+                ToolOutcome::Halt
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    /// APP-006 criterion 3: a run the host halts at a call ends `Stopped`
+    /// at that call, its worker killed and replaced, so a pool of one
+    /// serves the next run.
+    #[tokio::test]
+    async fn app_006_a_stopped_run_gives_its_worker_back() {
+        let (pool, _root) = pool(1).await;
+        let host = Stopper::default();
+        let code = "print('before')\nrepo.list_issues(owner='a')\nprint('after')\n";
+        let request = RunRequest::new("run-1", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Stopped { seq, stats } = outcome else {
+            panic!("not stopped: {outcome:?}");
+        };
+        assert_eq!((seq, stats.calls), (1, 1));
+        let request = RunRequest::new(
+            "run-2",
+            Language::Python,
+            "print(repo.list_issues(owner='a'))",
+        )
+        .tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Done { output, .. } = outcome else {
+            panic!("the next run did not run: {outcome:?}");
+        };
+        assert_eq!(output.trim(), "pong");
+        let metrics = pool.metrics();
+        assert_eq!(metrics.killed_stopped, 1, "{metrics:?}");
+        assert_eq!(metrics.busy, 0, "{metrics:?}");
     }
 
     #[tokio::test]

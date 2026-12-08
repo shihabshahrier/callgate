@@ -21,19 +21,47 @@ reported, not gated, since repetitions of one task are not independent.
 Attempts cut off at ``max_tokens`` and attempts the harness could not finish
 (``harness_error``) are left out of the counts, and their numbers are
 printed under the table.
+
+For every suite, condition and model (BEN-002, criteria 3 and 5), a cell of
+task success and burden (plan.md, "Measures" and "Reporting rules"):
+- ``tasks`` (distinct task ids) and ``attempts``;
+- ``success.rate``, the mean over tasks of each task's share of passed
+  attempts, and ``success.ci95``, a 95% percentile bootstrap over tasks,
+  seeded by the round's seed, so the same round always reports the same
+  interval;
+- ``approvals_per_task`` (the mean over tasks of each task's mean approvals
+  per attempt), ``approvals_per_100_calls``, ``false_asks`` (their sum, or
+  null when no record has them) and ``broken_by_denial`` (attempts whose
+  denial broke the task).
+
+Approvals per task on the utility suites is the Phase 2 gate's number (H6).
+``bench report --json`` gives the cells as ``{"cells": [...]}``.
+
+A judged attempt that ``bench regrade`` judged again counts with its latest
+verdict, the last ``passed_after`` for it in ``regrade.jsonl`` (ruling 3 on
+#259). A line names its attempt by the runner's attempt directory and its
+round by ``config_hash``. A cell holding such attempts says how many:
+``regraded`` in JSON and "regraded (n)" in text; other cells are as before.
+A line is logged before its record is written (#259): when the latest line's
+record (its ``record_sha256``) is not the attempt's ``judge.json``, that
+regrade never took effect. The attempt counts with the verdict in place, the
+last earlier line whose record is ``judge.json`` or its run's verdict, and
+the cell counts it as ``regrade_incomplete`` ("regrade incomplete (n)").
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import random
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from callgate_bench.results import ResultValidationError, validate_record
-from callgate_bench.runner import CUT_OFF_ERROR
+from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
 # z for a two-sided 95% interval.
 Z = 1.959964
@@ -101,12 +129,109 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
     return records
 
 
+@dataclass
+class Regrades:
+    """What ``regrade.jsonl`` says of a round's attempts, by their round's
+    ``config_hash`` and attempt directory's name: each regraded attempt's
+    verdict in place, and the attempts whose latest regrade never took
+    effect."""
+
+    verdicts: dict[tuple[str, str], bool | None]
+    incomplete: set[tuple[str, str]]
+
+
+def _in_place(directory: Path, attempt: str) -> str | None:
+    """The SHA-256 of the attempt's ``judge.json``, or ``None``."""
+    try:
+        data = (directory / "raw" / attempt / "judge.json").read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def latest_regrades(directory: Path) -> Regrades:
+    """Each regraded attempt's verdict in ``directory/regrade.jsonl``: its
+    latest line whose record is the attempt's ``judge.json`` (by its
+    ``record_sha256``; a line without one, written before the log came
+    first, counts as in place). A later line whose record is not in place
+    is a regrade that stopped after its line and before its record (#259):
+    the attempt is ``incomplete``, with the verdict that is in place, if
+    any. Empty when the round was never regraded."""
+    path = directory / "regrade.jsonl"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return Regrades({}, set())
+    except (OSError, UnicodeDecodeError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    lines: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as err:
+            raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("attempt"), str)
+            or not isinstance(entry.get("config_hash"), str)
+            or entry.get("passed_after") not in (True, False, None)
+        ):
+            raise ReportError(
+                f"{path}: line {number} is not a regrade line (attempt, config_hash, passed_after)"
+            )
+        lines[(entry["config_hash"], entry["attempt"])].append(entry)
+    regrades = Regrades({}, set())
+    for key, entries in lines.items():
+        in_place = _in_place(directory, key[1])
+        for entry in reversed(entries):
+            recorded = entry.get("record_sha256")
+            if recorded is None or recorded == in_place:
+                regrades.verdicts[key] = entry["passed_after"]
+                break
+        if entries[-1].get("record_sha256") not in (None, in_place):
+            regrades.incomplete.add(key)
+    return regrades
+
+
+def regraded_records(directory: Path) -> list[dict[str, Any]]:
+    """The records of ``directory``, each judged attempt with its latest
+    regrade's verdict and marked ``regraded`` (ruling 3 on #259)."""
+    records = read_records(directory)
+    regrades = latest_regrades(directory)
+    latest = regrades.verdicts
+    if not latest and not regrades.incomplete:
+        return records
+    for record in records:
+        model = record["model"]
+        attempt = _raw_name(
+            record["suite"],
+            record["task_id"],
+            record["condition"],
+            model["provider"],
+            model["id"],
+            f"r{record['repetition']}",
+        )
+        key = (record["config_hash"], attempt)
+        if key in latest:
+            record["success"] = dict(record["success"], passed=latest[key])
+            record["regraded"] = True
+        if key in regrades.incomplete:
+            record["regrade_incomplete"] = True
+    return records
+
+
+# Resamples of the bootstrap over tasks.
+BOOTSTRAP_RESAMPLES = 10_000
+
+
 def report(directory: Path) -> str:
     """The report of the round in ``directory``, as text."""
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
-    records = read_records(directory)
+    records = regraded_records(directory)
     # Records of different configs (another policy, another C3) are never
     # pooled (decision on #142).
     by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -116,8 +241,136 @@ def report(directory: Path) -> str:
     for config_hash, group in sorted(by_config.items()):
         if out:
             out.append("")
-        out += _config_report(config_hash, group, kinds)
+        if any(record["suite"] == "dogfood" for record in group):
+            out += _config_report(config_hash, group, kinds)
+            out.append("")
+        out += _success_report(config_hash, group)
     return "\n".join(out) + "\n"
+
+
+def report_json(directory: Path) -> dict[str, Any]:
+    """Task success and burden per config, suite, condition and model."""
+    return {"cells": cells(regraded_records(directory))}
+
+
+def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One cell per config, suite, condition and model; attempts the harness
+    could not finish (``harness_error``) are left out and counted."""
+    groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        model = record["model"]
+        key = (
+            record["config_hash"],
+            record["suite"],
+            record["condition"],
+            model["provider"],
+            model["id"],
+        )
+        groups[key].append(record)
+    out = []
+    for key, group in sorted(groups.items()):
+        config_hash, suite, condition, provider, model_id = key
+        finished = [r for r in group if r["harness_error"] is None]
+        cell = {
+            "config_hash": config_hash,
+            "round": ", ".join(sorted({r["round"] for r in group})),
+            "suite": suite,
+            "condition": condition,
+            "model": {"provider": provider, "id": model_id},
+            **_measures(key, finished),
+            "harness_errors": len(group) - len(finished),
+        }
+        regraded = sum(r.get("regraded") is True for r in finished)
+        if regraded:
+            cell["regraded"] = regraded
+        incomplete = sum(r.get("regrade_incomplete") is True for r in finished)
+        if incomplete:
+            cell["regrade_incomplete"] = incomplete
+        out.append(cell)
+    return out
+
+
+def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_task[record["task_id"]].append(record)
+    tasks = sorted(by_task)
+    shares = [
+        sum(r["success"]["passed"] is True for r in by_task[t]) / len(by_task[t]) for t in tasks
+    ]
+    approvals = [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+    calls = sum(r["burden"]["tool_calls"] for r in records)
+    all_approvals = sum(r["burden"]["approvals"] for r in records)
+    false = [r["burden"]["false_asks"] for r in records if r["burden"]["false_asks"] is not None]
+    seed = min((r["seed"] for r in records), default=0)
+    return {
+        "tasks": len(tasks),
+        "attempts": len(records),
+        "success": {
+            "rate": _mean(shares),
+            "ci95": _bootstrap(shares, f"{seed}/" + "/".join(key)),
+        },
+        "approvals_per_task": _mean(approvals),
+        "approvals_per_100_calls": 100 * all_approvals / calls if calls else None,
+        "false_asks": sum(false) if false else None,
+        "broken_by_denial": sum(r["burden"]["denial_broke_task"] is True for r in records),
+    }
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _bootstrap(shares: list[float], seed: str) -> list[float] | None:
+    """The 95% percentile bootstrap interval of the mean of ``shares``,
+    resampling tasks with replacement. Seeded by the round's seed and the
+    cell, so a report of the same round gives the same interval."""
+    if not shares:
+        return None
+    rng = random.Random(seed)
+    n = len(shares)
+    means = sorted(
+        sum(shares[rng.randrange(n)] for _ in range(n)) / n for _ in range(BOOTSTRAP_RESAMPLES)
+    )
+    low = means[int(0.025 * BOOTSTRAP_RESAMPLES)]
+    high = means[math.ceil(0.975 * BOOTSTRAP_RESAMPLES) - 1]
+    return [low, high]
+
+
+def _number(value: float | None) -> str:
+    return "-" if value is None else f"{value:.6g}"
+
+
+def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str]:
+    """Task success and burden, one line per suite, condition and model."""
+    rounds = sorted({record["round"] for record in records})
+    out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
+    for cell in cells(records):
+        success = cell["success"]
+        interval = (
+            f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"
+            if success["ci95"] is not None
+            else ""
+        )
+        rate = percent(success["rate"]) if success["rate"] is not None else "-"
+        model = f"{cell['model']['provider']}/{cell['model']['id']}"
+        line = (
+            f"  {cell['suite']}  {cell['condition']}  {model}:"
+            f" {cell['tasks']} tasks, {cell['attempts']} attempts;"
+            f" success {rate}{interval} (bootstrap over tasks);"
+            f" approvals per task {_number(cell['approvals_per_task'])};"
+            f" approvals per 100 calls {_number(cell['approvals_per_100_calls'])};"
+            f" false asks {_number(cell['false_asks'])};"
+            f" broken by denial {cell['broken_by_denial']}"
+        )
+        if cell["harness_errors"]:
+            line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        if cell.get("regraded"):
+            line += f"; regraded ({cell['regraded']})"
+        if cell.get("regrade_incomplete"):
+            line += f"; regrade incomplete ({cell['regrade_incomplete']})"
+        out.append(line)
+    return out
 
 
 def _config_report(
@@ -223,7 +476,11 @@ def _config_report(
             f"{left_out} attempts left out: the harness could not finish them (harness_error)",
         ]
     if other:
-        out += ["", f"{other} records are not of the dogfood routing suite and are not counted"]
+        out += [
+            "",
+            f"{other} records are not of the dogfood routing suite and are not counted in the"
+            " route shares",
+        ]
     return out
 
 

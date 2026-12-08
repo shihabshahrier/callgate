@@ -40,9 +40,11 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
-pub(crate) use ask::{Approver, Ask, PauseClock};
+pub(crate) use answer::NoRepeatedKey;
+pub(crate) use ask::{Approver, Ask, PauseClock, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
+pub(crate) use mcp::{Joins, Replay, Resume};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -60,8 +62,13 @@ use callgate_journal::{
 use serde_json::{Value, json};
 
 use crate::calls::LOCAL_USER;
+use crate::clock::{Clock, SystemClock};
 use crate::outputs::random_id;
 use crate::serve::APPROVAL_KEY_SECRET;
+
+mod key_ring;
+
+pub(crate) use key_ring::parse_key_ring;
 
 /// What a request asks about: one call. A plan's sites (APP-001) join when
 /// plans make requests.
@@ -235,6 +242,8 @@ pub(crate) struct Approvals {
     /// no run's chain has two writers.
     journal: Option<Arc<Journal>>,
     timeout_ms: u64,
+    /// The host's clock, which dates every request and answer (#266).
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for Approvals {
@@ -261,6 +270,7 @@ impl Approvals {
             store,
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -273,7 +283,20 @@ impl Approvals {
             store,
             journal: None,
             timeout_ms: 0,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// The engine, reading the time from `clock` (#266): `serve`'s one
+    /// clock, or the terminal's.
+    pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Now on the engine's clock, in milliseconds since 1970.
+    pub(crate) fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
     }
 
     /// [`sign_for`](callgate_gate::approvals::sign_for)'s token for `bytes`
@@ -325,8 +348,33 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
-    /// it pending.
+    /// it pending: [`prepare`](Self::prepare), then [`insert`](Self::insert),
+    /// as an ask does with nothing to store between them.
+    #[cfg(test)]
     pub(crate) async fn request(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let pending = self.prepare(run_id, kind, items, now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// now on it can be answered.
+    pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
+        self.store.insert_approval(&pending.row).await?;
+        Ok(())
+    }
+
+    /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
+    /// pending, without storing it: a suspendable run is stored first, under
+    /// the request's id (APP-006, ruling 4 on #218), and only then the
+    /// request ([`insert`](Self::insert)).
+    pub(crate) fn prepare(
         &self,
         run_id: &str,
         kind: Kind,
@@ -400,7 +448,6 @@ impl Approvals {
             );
             row.items.push(stored);
         }
-        self.store.insert_approval(&row).await?;
         Ok(Pending {
             approval_id,
             text,
@@ -613,6 +660,26 @@ impl Approvals {
 /// at `now_ms`: "it expired" for an expired request, and for a pending one
 /// past its expiry that no process has marked yet (finding 8 of the
 /// architect's review of #273); otherwise how, and through which channel.
+/// The `why` an item's `detail` holds: each label of the asking run's
+/// taint with the call that first added it, in the order the run read them
+/// (ruling 5 on #215).
+pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
+    detail["why"]
+        .as_array()
+        .map(|why| {
+            why.iter()
+                .filter_map(|taint| {
+                    Some(Taint {
+                        label: taint["label"].as_str()?.to_owned(),
+                        tool: taint["tool"].as_str()?.to_owned(),
+                        run_id: taint["run_id"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
@@ -705,20 +772,7 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
                 args: bound.args,
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
-                why: item.detail["why"]
-                    .as_array()
-                    .map(|why| {
-                        why.iter()
-                            .filter_map(|taint| {
-                                Some(Taint {
-                                    label: taint["label"].as_str()?.to_owned(),
-                                    tool: taint["tool"].as_str()?.to_owned(),
-                                    run_id: taint["run_id"].as_str().map(str::to_owned),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
             })
             .collect(),
@@ -866,7 +920,7 @@ mod tests {
             });
             let records = Arc::new(MemoryStore::new());
             let journal = Arc::new(Journal::new(records.clone(), config.clone()));
-            let keys = Arc::new(KeyRing::parse(&STANDARD.encode([7u8; 32])).expect("a ring"));
+            let keys = Arc::new(parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring"));
             let engine = Arc::new(Approvals::new(
                 keys,
                 store.clone(),
@@ -1568,7 +1622,7 @@ mod tests {
             // 2026-11-06T16:30:01Z: a second after `NOW_MS`.
             let ring = format!("{} 2026-11-06T16:30:01Z", STANDARD.encode([7u8; 32]));
             let engine = Approvals::new(
-                Arc::new(KeyRing::parse(&ring).expect("a ring")),
+                Arc::new(parse_key_ring(&ring).expect("a ring")),
                 fixture.store.clone(),
                 fixture.journal.clone(),
                 TIMEOUT,

@@ -25,9 +25,12 @@
 
 mod approvals;
 mod chain;
+mod conversations;
+mod observed;
 mod pending;
 mod results;
 mod store;
+mod suspended;
 
 pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore};
 
@@ -36,7 +39,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use callgate_gate::approvals::{BoundArgs, Taint};
@@ -45,18 +48,22 @@ use callgate_gate::{
 };
 use callgate_policy::Caller;
 use callgate_policy::labels::LabelUse;
+use callgate_proto::clock::{Clock, now_ms};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use conversations::Conversations;
+pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{
-    DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
-    RunRow, SqliteStore, Store, StoreError,
+    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
+pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -327,6 +334,9 @@ pub struct ResultRecord {
     error_code: Option<String>,
     /// The result's canonical JSON, when the caller computed it already.
     canonical: Option<String>,
+    /// How the result was cut for the client (DAT-002): `{"handle",
+    /// "total_bytes", "returned_bytes"}`, never the cut content.
+    truncated: Option<Value>,
 }
 
 impl ResultRecord {
@@ -347,6 +357,7 @@ impl ResultRecord {
             reason: None,
             error_code: None,
             canonical: None,
+            truncated: None,
         }
     }
 
@@ -398,6 +409,40 @@ impl ResultRecord {
     pub fn canonical(mut self, canonical: String) -> Self {
         self.canonical = Some(canonical);
         self
+    }
+
+    /// How the result was cut before the client got it (DAT-002; data.md,
+    /// "Phase 2 records"): EXE-004's `{"handle", "total_bytes",
+    /// "returned_bytes"}`, `handle` `null` when nothing was kept. Sizes and
+    /// the handle only: the record never holds the cut content.
+    pub fn truncated(mut self, truncated: Value) -> Self {
+        self.truncated = Some(truncated);
+        self
+    }
+}
+
+/// A run's state, as a `run_state` record gives it (APP-006; runtime.md,
+/// "Run lifecycle"; data.md, "Phase 2 records"). A run that never asks a
+/// person writes none: its `run_started` and `run_finished` say it all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunStateKind {
+    /// A worker is executing the script: after a live answer, or on resume.
+    Running,
+    /// A call waits for a person's answer, the worker held.
+    AwaitingCallApproval,
+    /// The run is stored and holds no worker.
+    Suspended,
+}
+
+impl RunStateKind {
+    /// `running`, `awaiting_call_approval` or `suspended`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::AwaitingCallApproval => "awaiting_call_approval",
+            Self::Suspended => "suspended",
+        }
     }
 }
 
@@ -469,6 +514,9 @@ pub struct RunFinished {
     output: Option<String>,
     limit: Option<String>,
     code: Option<String>,
+    cause: Option<String>,
+    sequence: Option<u64>,
+    approval_id: Option<String>,
 }
 
 impl RunFinished {
@@ -481,7 +529,33 @@ impl RunFinished {
             output: None,
             limit: None,
             code: None,
+            cause: None,
+            sequence: None,
+            approval_id: None,
         }
+    }
+
+    /// The approval request whose refusal ended the run: a stored run whose
+    /// request was denied, or expired with nobody answering (APP-006; A3
+    /// and A8 of the review of #280).
+    pub fn approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
+        self
+    }
+
+    /// Why, beside the code (data.md, "Phase 2 records"): `replay_diverged`
+    /// for a resume whose script made another call than it did the first
+    /// time (APP-006).
+    pub fn cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
+
+    /// The sequence of the call the run stopped at, beside the code: the
+    /// call that diverged, or whose outcome is unknown.
+    pub fn sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
     }
 
     /// What a script printed, as the client was shown it (cut at
@@ -624,15 +698,21 @@ pub struct OutputRead {
     run_id: String,
     sequence: u64,
     handle: String,
+    /// The most bytes the read asked for, when given: what a replay's read
+    /// is compared on, with the handle and offset (E3 of the re-review of
+    /// #280).
+    limit: Option<u64>,
     found: Option<Found>,
 }
 
-/// What a read found: the output's run, and the byte range returned.
+/// What a read found: the output's run, the byte range returned, and the
+/// taint the source run had at its end, which the read added (GAT-004).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     source_run_id: String,
     offset: u64,
     bytes: u64,
+    labels_added: Vec<String>,
 }
 
 impl OutputRead {
@@ -645,8 +725,15 @@ impl OutputRead {
             run_id: run_id.into(),
             sequence,
             handle: kept,
+            limit: None,
             found: None,
         }
+    }
+
+    /// The read asked for at most `limit` bytes.
+    pub fn limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
     }
 
     /// Run `run_id`'s request `sequence` read `bytes` bytes from `offset` of
@@ -664,9 +751,23 @@ impl OutputRead {
                 source_run_id: source_run_id.into(),
                 offset,
                 bytes,
+                labels_added: Vec::new(),
             }),
             ..Self::unknown(run_id, sequence, handle)
         }
+    }
+
+    /// The read added `labels` to the reading run's taint: the source run's
+    /// taint at its end (GAT-004, #208 item 4), stored sorted. A read of an
+    /// unknown handle adds nothing.
+    pub fn labels_added(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        if let Some(found) = &mut self.found {
+            let mut labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+            labels.sort();
+            labels.dedup();
+            found.labels_added = labels;
+        }
+        self
     }
 }
 
@@ -713,12 +814,14 @@ pub enum EntryKind {
     ApprovalDeliveryFailed,
     /// A call of a resumed run served from its recorded result (JRN-004).
     Replayed,
+    /// A change of a run's state (APP-006).
+    RunState,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed` or `replayed`.
+    /// `approval_delivery_failed`, `replayed` or `run_state`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -731,6 +834,7 @@ impl EntryKind {
             Self::ApprovalInvalid => "approval_invalid",
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
+            Self::RunState => "run_state",
         }
     }
 }
@@ -750,6 +854,7 @@ impl FromStr for EntryKind {
             "approval_invalid" => Self::ApprovalInvalid,
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
+            "run_state" => Self::RunState,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -793,6 +898,7 @@ pub struct JournalConfig {
     result_key: Option<Arc<ResultKey>>,
     queue_capacity: Option<usize>,
     write_timeout: Option<Duration>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl fmt::Debug for JournalConfig {
@@ -805,6 +911,7 @@ impl fmt::Debug for JournalConfig {
             .field("result_key", &self.result_key.as_ref().map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
             .field("write_timeout", &self.write_timeout)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -864,6 +971,20 @@ impl JournalConfig {
         let (min, max) = WRITE_TIMEOUT_RANGE;
         self.write_timeout = Some(timeout.clamp(min, max));
         self
+    }
+
+    /// The host's clock (#266), which dates each record's `at_ms`. `serve`
+    /// gives the one clock it dates everything with, so under the test clock
+    /// a run's records, its id and its worker read the same time. The
+    /// journal reads no other clock: without one, `at_ms` is 0.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Now on the clock, in ms since the Unix epoch; 0 without a clock.
+    fn now_ms(&self) -> u64 {
+        self.clock.as_deref().map_or(0, now_ms)
     }
 }
 
@@ -955,7 +1076,7 @@ enum Body {
     Call(CallRecord),
     Rejected(RejectedCall),
     Result(Box<ResultRecord>),
-    RunFinished(RunFinished),
+    RunFinished(Box<RunFinished>),
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
@@ -964,6 +1085,10 @@ enum Body {
     /// A call's outcome, sealed, for `results`: a row, not an entry.
     Recorded(SealedResult),
     Replayed(Box<Replayed>),
+    RunState(RunStateKind),
+    /// A call the run's chain already holds, admitted to one more decision:
+    /// not an entry (a resumed run's call that asked; APP-006).
+    Readmit(Box<CallRecord>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -980,13 +1105,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 impl Journal {
@@ -1066,11 +1184,22 @@ impl Journal {
         self.enqueue(run_id, Body::Result(Box::new(result))).await;
     }
 
+    /// Admits one decision about `call`, whose call record the run's chain
+    /// already holds, and writes nothing: a resumed run's call that asked
+    /// before the run was suspended is decided again as the same call, with
+    /// no second call record (APP-006, A6 of the review of #280). The
+    /// caller checks first that `call` is the recorded one.
+    pub async fn readmit(&self, call: CallRecord) {
+        let run_id = call.run_id.clone();
+        self.enqueue(run_id, Body::Readmit(Box::new(call))).await;
+    }
+
     /// Records that a run ended. Does not wait for the store; waits only
     /// while the queue is full.
     pub async fn run_finished(&self, finished: RunFinished) {
         let run_id = finished.run_id.clone();
-        self.enqueue(run_id, Body::RunFinished(finished)).await;
+        self.enqueue(run_id, Body::RunFinished(Box::new(finished)))
+            .await;
     }
 
     /// Records a script's `callgate.read_output`. Does not wait for the
@@ -1188,6 +1317,12 @@ impl Journal {
         })
     }
 
+    /// Records that run `run_id` changed to `state` (APP-006). Does not wait
+    /// for the store; waits only while the queue is full.
+    pub async fn run_state(&self, run_id: &str, state: RunStateKind) {
+        self.enqueue(run_id.to_owned(), Body::RunState(state)).await;
+    }
+
     /// Records that a call of a resumed run was answered from its recorded
     /// result. Does not wait for the store; waits only while the queue is
     /// full.
@@ -1195,6 +1330,31 @@ impl Journal {
         let run_id = replayed.run_id.clone();
         self.enqueue(run_id, Body::Replayed(Box::new(replayed)))
             .await;
+    }
+
+    /// Whether `entry`, a `read_output` entry of run `run_id`, records read
+    /// `sequence` of `handle` from `offset` for at most `limit` bytes
+    /// (APP-006, A5 of the review of #280 and E3 of its re-review): the
+    /// same handle as the journal shows it and the same limit, and, for a
+    /// read that found its output, the same offset. What decides whether a
+    /// recorded read may answer a resumed run's read. An entry with no
+    /// limit records no read a replay can match.
+    pub fn records_read(
+        &self,
+        entry: &Entry,
+        run_id: &str,
+        sequence: u64,
+        handle: &str,
+        offset: u64,
+        limit: u64,
+    ) -> bool {
+        let data = &entry.data;
+        entry.kind == EntryKind::ReadOutput
+            && entry.run_id == run_id
+            && data["sequence"].as_u64() == Some(sequence)
+            && data["handle"].as_str() == Some(&shown(&self.config, handle, MAX_HANDLE_CHARS))
+            && data["limit"].as_u64() == Some(limit)
+            && (data["status"] != "ok" || data["offset"].as_u64() == Some(offset))
     }
 
     /// Whether `entry`, a `call` entry of run `run_id`, records call
@@ -1298,7 +1458,7 @@ impl Journal {
         self.take_slot().await;
         let item = Item::Record {
             run_id,
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body,
         };
         self.push(item, true);
@@ -1365,7 +1525,7 @@ impl DecisionLog for Journal {
         let (done, stored) = oneshot::channel();
         let item = Item::Record {
             run_id: decision.run_id.clone(),
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body: Body::Decision(Box::new(decision.clone()), done),
         };
         self.push(item, false);
@@ -1488,6 +1648,13 @@ impl Writer {
             // no chain.
             if let Body::Recorded(row) = body {
                 group_of(&mut groups, &run_id).results.push(row);
+                continue;
+            }
+            // An admission, not an entry.
+            if let Body::Readmit(call) = body {
+                let hash = args_hash(&call.arguments);
+                let args = self.call_args(&call);
+                self.admit_decision(&call, &hash, args);
                 continue;
             }
             if !self.chains.contains_key(&run_id) {
@@ -1666,6 +1833,11 @@ impl Writer {
                 self.replayed_data(&replayed, at_ms),
                 None,
             ),
+            Body::RunState(state) => (
+                EntryKind::RunState,
+                json!({"state": state.as_str(), "at_ms": at_ms}),
+                None,
+            ),
             Body::Result(result) if result.status == CallStatus::Abandoned => {
                 let data = json!({
                     "sequence": result.sequence,
@@ -1698,6 +1870,9 @@ impl Writer {
                     if let Some(code) = &result.error_code {
                         fields.insert("error_code".into(), json!(code));
                     }
+                    if let Some(truncated) = result.truncated.take() {
+                        fields.insert("truncated".into(), truncated);
+                    }
                     if redacted {
                         // A plain hash of a result with a secret in it could be
                         // checked against guesses; a keyed MAC cannot.
@@ -1726,12 +1901,16 @@ impl Writer {
                     "at_ms": at_ms,
                 });
                 if let Value::Object(fields) = &mut data {
+                    if let Some(limit) = read.limit {
+                        fields.insert("limit".into(), json!(limit));
+                    }
                     match read.found {
                         Some(found) => {
                             fields.insert("status".into(), json!("ok"));
                             fields.insert("source_run_id".into(), json!(found.source_run_id));
                             fields.insert("offset".into(), json!(found.offset));
                             fields.insert("bytes".into(), json!(found.bytes));
+                            fields.insert("labels_added".into(), json!(found.labels_added));
                         }
                         None => {
                             fields.insert("status".into(), json!("unknown_handle"));
@@ -1765,7 +1944,7 @@ impl Writer {
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.
-            Body::Recorded { .. } => return None,
+            Body::Recorded { .. } | Body::Readmit(_) => return None,
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
                 self.asked.remove(run_id);
@@ -1780,6 +1959,15 @@ impl Writer {
                     }
                     if let Some(code) = &finished.code {
                         fields.insert("code".into(), json!(code));
+                    }
+                    if let Some(cause) = &finished.cause {
+                        fields.insert("cause".into(), json!(cause));
+                    }
+                    if let Some(sequence) = finished.sequence {
+                        fields.insert("sequence".into(), json!(sequence));
+                    }
+                    if let Some(approval_id) = &finished.approval_id {
+                        fields.insert("approval_id".into(), json!(approval_id));
                     }
                     if let Some(output) = &finished.output {
                         fields.insert("output".into(), json!(self.redact_text(output)));
@@ -2028,6 +2216,21 @@ impl Writer {
         Value::Object(data)
     }
 
+    /// How a decision about `call` binds its arguments: by their MAC when
+    /// redaction changed them, else by their hash, as its call record does.
+    fn call_args(&self, call: &CallRecord) -> CallArgs {
+        let (_, redacted) = self.redact_arguments(&call.arguments);
+        if redacted {
+            CallArgs::Redacted(
+                self.config
+                    .mac_key
+                    .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes())),
+            )
+        } else {
+            CallArgs::Plain
+        }
+    }
+
     /// Lets one decision about `call`, at its sequence, follow it.
     fn admit_decision(&mut self, call: &CallRecord, hash: &ArgsHash, args: CallArgs) {
         self.unmatched_calls
@@ -2056,9 +2259,29 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "rules": decision.rules,
         "reason": decision.reason,
         "labels": labels_data(&decision.labels),
+        "run_taint": decision.run_taint,
+        "conversation_taint": decision.conversation_taint,
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // Every budget that applied, sorted by id (GAT-007; data.md, "Phase 2
+    // records"); no field when none did.
+    if !decision.budgets.is_empty() {
+        data["budgets"] = Value::Array(
+            decision
+                .budgets
+                .iter()
+                .map(|used| {
+                    let mut entry =
+                        json!({"id": used.id, "limit": used.limit, "count": used.count});
+                    if let Some(at) = used.resets_at_ms {
+                        entry["resets_at_ms"] = json!(at);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
     // An answered ask (APP-005): what allowed it, and the approval.
     if let Some(allowed_by) = &decision.allowed_by {
         data["allowed_by"] = json!(allowed_by);
@@ -2182,12 +2405,30 @@ mod tests {
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
+    /// The host's clock in these tests (#266): stopped at 2031-05-06, so a
+    /// record's `at_ms` and a listing's "now" are one known time.
+    const NOW_MS: u64 = 1_935_817_689_000;
+
+    #[derive(Debug)]
+    struct Stopped;
+
+    impl Clock for Stopped {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS))
+        }
+    }
+
     /// A real proof that `svc.refund` with `args`, in run `run_1`, was
     /// approved in `apr_7` (finding 11 of the review of #273).
     fn approval(args: &Value) -> callgate_gate::approvals::Approval {
-        use callgate_gate::approvals::{Binding, BoundArgs, Called, KeyRing, approve, sign};
-        // 32 bytes of 7, in base64.
-        let ring = KeyRing::parse("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("a ring");
+        use callgate_gate::approvals::{
+            Binding, BoundArgs, Called, KeyLine, KeyRing, approve, sign,
+        };
+        let ring = KeyRing::new(vec![KeyLine {
+            secret: [7u8; 32],
+            expires_at_ms: None,
+        }])
+        .expect("a ring");
         let binding = Binding {
             approval_id: "apr_7".into(),
             item: 1,
@@ -2389,7 +2630,8 @@ mod tests {
             Arc::new(store),
             JournalConfig::default()
                 .secret_values(Arc::new(Canary))
-                .mac_key([5; 32]),
+                .mac_key([5; 32])
+                .clock(Arc::new(Stopped)),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
         let gate = Gate::new(policy, journal.clone());
@@ -2471,7 +2713,7 @@ mod tests {
             run_id: None,
             limit: 100,
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let runs = reader.runs(&all(now)).await.expect("runs");
         assert_eq!(runs.len(), 2);
         let show = runs.iter().find(|r| r.run_id == "run_SHOW01").expect("run");
@@ -2553,7 +2795,7 @@ mod tests {
         let path = dir.path().join("journal.db");
         let journal = Journal::new(
             Arc::new(SqliteStore::open(&path).await.expect("store")),
-            JournalConfig::default(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
         );
         for (id, end) in [
             ("run_A_DONE", Some(RunEnd::Done)),
@@ -2587,7 +2829,7 @@ mod tests {
                 .map(|r| r.status.clone())
                 .expect("listed")
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let rows = reader.runs(&query(now, None, 100)).await.expect("runs");
         for (id, status) in [
             ("run_A_DONE", "ok"),
@@ -3128,5 +3370,196 @@ mod tests {
             );
             assert!(journal.ensure_writable("run_2").is_ok());
         }
+    }
+
+    /// Q6 on #280: `runs list` stays read-only, and shows a stored run
+    /// whose request a person denied as `denied`, and one whose request
+    /// expired, judged on the command's clock, as `expired`. Once `serve`
+    /// ends it, the journal says so (cause `approval_expired`), with the row
+    /// gone, and it still lists as `expired`.
+    #[tokio::test]
+    async fn app_006_runs_list_derives_a_refused_requests_run() {
+        use crate::{SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        for (run_id, approval_id, state) in [
+            ("run_D", "apr_D", "denied"),
+            ("run_E", "apr_E", "pending"),
+            ("run_P", "apr_P", "pending"),
+        ] {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: approval_id.to_owned(),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                })
+                .await
+                .expect("stored");
+            let expires = if run_id == "run_E" {
+                NOW_MS - 1
+            } else {
+                NOW_MS + 60_000
+            };
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, '{}')",
+            )
+            .bind(approval_id)
+            .bind(state)
+            .bind(i64::try_from(expires).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+        }
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms: NOW_MS,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_D").await, "denied");
+        assert_eq!(status("run_E").await, "expired");
+        assert_eq!(status("run_P").await, "waiting");
+
+        // `serve` ends the expired one: its journal says so, and its row goes.
+        journal
+            .run_finished(
+                RunFinished::new("run_E", RunEnd::Denied)
+                    .code("approval_expired")
+                    .cause("approval_expired"),
+            )
+            .await;
+        journal.flush().await.expect("flush");
+        store.delete_suspended("run_E").await.expect("removed");
+        assert_eq!(status("run_E").await, "expired");
+
+        // A journal from before the store of suspended runs lists as before.
+        sqlx::query("DROP TABLE suspended")
+            .execute(store.pool())
+            .await
+            .expect("dropped");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let query = RunQuery {
+            now_ms: NOW_MS,
+            since_ms: None,
+            status: None,
+            run_id: Some("run_P".to_owned()),
+            limit: 1,
+        };
+        assert_eq!(
+            reader.runs(&query).await.expect("runs")[0].status,
+            "waiting"
+        );
+        assert_eq!(
+            reader
+                .run("run_D", NOW_MS)
+                .await
+                .expect("run")
+                .expect("listed")
+                .0
+                .status,
+            "waiting"
+        );
+    }
+
+    /// APP-006 criterion 9: a run whose last state waits for a person lists
+    /// as `waiting`, never `abandoned`, however long it waits; once resumed,
+    /// its wall time counts from the resume.
+    #[tokio::test]
+    async fn app_006_a_run_that_waits_lists_as_waiting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let journal = Journal::new(
+            Arc::new(SqliteStore::open(&path).await.expect("store")),
+            // The host's clock dates every record (#266).
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        journal
+            .run_started(RunRecord::new("run_W", "python").wall_ms(1000))
+            .await;
+        journal
+            .run_state("run_W", RunStateKind::AwaitingCallApproval)
+            .await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |now_ms: u64| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some("run_W".to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        let far = NOW_MS + 30 * 24 * 60 * 60 * 1000;
+        assert_eq!(status(NOW_MS).await, "waiting");
+        journal.run_state("run_W", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        assert_eq!(
+            status(far).await,
+            "waiting",
+            "a suspended run is never abandoned"
+        );
+        // Resumed: running, then interrupted only past its wall time and the
+        // claim's lease grace after the resume: `resume_run` continues it (A2
+        // of the review of #280).
+        journal.run_state("run_W", RunStateKind::Running).await;
+        journal.flush().await.expect("flush");
+        let resumed = NOW_MS;
+        assert_eq!(status(resumed).await, "running");
+        assert_eq!(status(resumed + 1000 + LEASE_GRACE_MS).await, "running");
+        assert_eq!(
+            status(resumed + 1000 + LEASE_GRACE_MS + 1).await,
+            "interrupted"
+        );
+        journal
+            .run_finished(RunFinished::new("run_W", RunEnd::Done))
+            .await;
+        journal.flush().await.expect("flush");
+        assert_eq!(status(far).await, "ok");
+        let entries = journal.entries("run_W").await.expect("entries");
+        let states: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::RunState)
+            .map(|e| &e.data["state"])
+            .collect();
+        assert_eq!(
+            states,
+            [
+                &json!("awaiting_call_approval"),
+                &json!("suspended"),
+                &json!("running")
+            ]
+        );
+        verify_chain(&entries).expect("the chain holds");
     }
 }

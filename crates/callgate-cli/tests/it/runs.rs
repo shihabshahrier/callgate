@@ -384,8 +384,22 @@ async fn jrn_002_runs_list_json_has_the_documented_fields_newest_first() {
             entry["client"].as_str().is_some_and(|c| !c.is_empty()),
             "{id}: the client's name: {entry}"
         );
-        assert_eq!(entry["conversation_id"], Value::Null, "{id}: {entry}");
+        // GAT-005 (#209): a run is in the conversation of the session that
+        // served it, when the client names none: a minted `conv_` id.
+        let conversation = entry["conversation_id"].as_str().unwrap_or_default();
+        assert!(
+            conversation
+                .strip_prefix("conv_")
+                .is_some_and(|rest| rest.len() == 26),
+            "{id}: {entry}"
+        );
     }
+    // The passthrough run came from a second `serve`, another session; the
+    // other three share the first one's conversation.
+    let conversations: Vec<&Value> = entries.iter().map(|r| &r["conversation_id"]).collect();
+    assert_ne!(conversations[0], conversations[1], "{document}");
+    assert_eq!(conversations[1], conversations[2], "{document}");
+    assert_eq!(conversations[2], conversations[3], "{document}");
     let started: Vec<&str> = entries
         .iter()
         .filter_map(|r| r["started_at"].as_str())
@@ -649,7 +663,15 @@ fn assert_call_fields(call: &Value) {
     assert_eq!(found, expected, "exactly the call's fields: {call}");
     assert_eq!(
         keys(&call["decision"]),
-        set(&["verdict", "code", "rules", "labels", "policy_hash"]),
+        set(&[
+            "verdict",
+            "code",
+            "rules",
+            "labels",
+            "run_taint",
+            "conversation_taint",
+            "policy_hash"
+        ]),
         "{call}"
     );
     if !call["result"].is_null() {
@@ -722,13 +744,21 @@ async fn jrn_002_no_secret_value_reaches_runs_output() {
     }
 }
 
+/// A journal config dated by the system clock, as `serve`'s is outside the
+/// test clock: the journal reads no clock of its own (#266), and `callgate
+/// runs` judges `--since` and abandoned runs against the system time.
+fn system_clocked() -> callgate_journal::JournalConfig {
+    callgate_journal::JournalConfig::default()
+        .clock(std::sync::Arc::new(callgate::clock::SystemClock))
+}
+
 /// Direct runs `run_FIXTURE<n>` for each `n` in `numbers`, written to the
 /// journal at `path` through the journal API, `gap` apart, oldest first.
 /// Each has no calls and ends `done`, or `denied` when `n % 3 == 2`.
 async fn api_journal(path: &Path, numbers: std::ops::Range<usize>, gap: Duration) -> Vec<String> {
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let store = SqliteStore::open(path).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     let mut ids = Vec::new();
     for n in numbers {
         let id = format!("run_FIXTURE{n:02}");
@@ -938,9 +968,7 @@ async fn jrn_002_runs_finds_the_journal_from_the_config_or_store() {
 /// with its start moved back, its run id changed and its hash recomputed, so
 /// the run's chain is intact.
 async fn unfinished_run(path: &Path, id: &str, age: Duration) {
-    use callgate_journal::{
-        Entry, Journal, JournalConfig, RunRecord, SqliteStore, Store, verify_chain,
-    };
+    use callgate_journal::{Entry, Journal, RunRecord, SqliteStore, Store, verify_chain};
     let scratch = tempfile::tempdir().expect("scratch");
     let template = {
         let store = std::sync::Arc::new(
@@ -948,7 +976,7 @@ async fn unfinished_run(path: &Path, id: &str, age: Duration) {
                 .await
                 .expect("store"),
         );
-        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let journal = Journal::new(store.clone(), system_clocked());
         journal
             .run_started(
                 RunRecord::without_script("run_TEMPLATE00")
@@ -1164,9 +1192,9 @@ fn raw_chars(text: &str) -> Vec<String> {
 /// (`Journal::close`, re-verification on #131: dropping the journal does not
 /// close its pool reliably on macOS).
 async fn journal_with(path: &Path, id: &str, client: &str, script: &str, output: &str) {
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let store = SqliteStore::open(path).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     journal
         .run_started(
             RunRecord::new(id, "python")
@@ -1321,12 +1349,12 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
     // and filters, sorts and limits in SQL. 200 runs, each with a 256 KiB
     // script and a 256 KiB output (100 MiB in the journal): `runs list
     // --limit 1` stays far below what loading them would take.
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let setup = Setup::new();
     let blob = "x".repeat(256 * 1024);
     {
         let store = SqliteStore::open(setup.journal()).await.expect("store");
-        let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+        let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
         for n in 0..200 {
             let id = format!("run_01BIG{n:019}");
             journal
@@ -1940,11 +1968,11 @@ async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
     // The test hook `CALLGATE_TEST_RUNS_SHOW_PAUSE=<dir>` (test-hooks builds
     // only) makes `runs show` stop between the two reads: it creates
     // `<dir>/paused`, then waits until `<dir>/resume` exists.
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let setup = Setup::new();
     let id = "run_01ONETRANSACTION0000000000";
     let store = SqliteStore::open(&setup.journal()).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     journal
         .run_started(
             RunRecord::new(id, "python")
@@ -2020,5 +2048,61 @@ async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
     assert!(
         !output_shown,
         "the entries were read after the run ended: {document}"
+    );
+}
+
+/// #266, the tester's note on #279: `callgate runs` judges a run's status
+/// and `--since` on the host's clock, the one `serve` dates runs with, so
+/// under the test clock on the time the runs were dated by. A run started
+/// at 2025-11-10T12:00:00Z with a 1 s wall time and no end is `running`
+/// at the test clock's 12:00:00.500, and `--since 1h` lists it. On the
+/// system time, a year on, it is `abandoned` and `--since 1h` lists
+/// nothing, which tells the two clocks apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_007_runs_judges_status_and_since_on_the_host_clock() {
+    use callgate_journal::{Journal, JournalConfig, RunRecord, SqliteStore};
+
+    /// The time the run was dated by.
+    #[derive(Debug)]
+    struct Then;
+    impl callgate::clock::Clock for Then {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::UNIX_EPOCH + Duration::from_millis(1_762_776_000_000))
+        }
+    }
+
+    let setup = Setup::new();
+    let store = SqliteStore::open(setup.journal()).await.expect("store");
+    let journal = Journal::new(
+        std::sync::Arc::new(store),
+        JournalConfig::default().clock(std::sync::Arc::new(Then)),
+    );
+    journal
+        .run_started(RunRecord::new("run_CLOCKED", "python").wall_ms(1000))
+        .await;
+    journal.flush().await.expect("flush");
+    let clock = setup.project.path().join("clock");
+    std::fs::write(&clock, "2025-11-10T12:00:00.500Z").expect("the clock");
+    let clock = clock.display().to_string();
+    let list = |env: &[(&str, &str)]| {
+        let run = callgate_with_env(
+            setup.project.path(),
+            setup.home.path(),
+            env,
+            &["runs", "list", "--json", "--since", "1h"],
+        );
+        document("runs list --json", &run)["runs"].clone()
+    };
+
+    let runs = list(&[("CALLGATE_TEST_CLOCK", &clock)]);
+    assert_eq!(runs.as_array().map(Vec::len), Some(1), "{runs}");
+    assert_eq!(runs[0]["id"], "run_CLOCKED", "{runs}");
+    assert_eq!(runs[0]["status"], "running", "{runs}");
+
+    assert_eq!(list(&[]), serde_json::json!([]), "the system time");
+    let all = setup.callgate(&["runs", "list", "--json"]);
+    assert_eq!(
+        document("runs list --json", &all)["runs"][0]["status"],
+        "abandoned"
     );
 }

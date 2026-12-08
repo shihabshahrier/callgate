@@ -37,7 +37,15 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run")
+OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge", "postgres")
+# The suites graded by a model judge (ruling 3 on #259): a real run of one
+# needs `[judge]`, and its estimates name the judge's tokens per attempt.
+JUDGED_SUITES = ("livemcpbench",)
+
+# C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
+# every ask with an approval, which is C3's number on the utility suites,
+# whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
+APPROVERS = ("approve_all", "deny_all")
 MODEL_KEYS = ("provider", "id")
 MODEL_OPTIONAL_KEYS = ("base_url", "key")
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
@@ -118,6 +126,15 @@ class RoundConfig:
     # The dogfood tasks the round runs; `None` for all of them.
     task_ids: tuple[str, ...] | None = None
     run: RunSettings = field(default_factory=RunSettings)
+    # How C3's approver answers each ask (APPROVERS).
+    approver: str = "approve_all"
+    # The model that judges a judged suite's attempts (`[judge]`), if any.
+    judge: Model | None = None
+    # The judge's tokens per attempt of each judged suite the round runs.
+    judge_estimates: dict[str, Estimate] = field(default_factory=dict)
+    # The Postgres server MCPMark's postgres attempts get a fresh database on
+    # (`postgres`, ruling 2 on #259): a URL with a role and no password.
+    postgres: str | None = None
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -162,6 +179,22 @@ def load_config(path: str | Path) -> RoundConfig:
     models = _models(raw["models"], where)
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
     run = _run(raw.get("run"), where)
+    approver = raw.get("approver", "approve_all")
+    if approver not in APPROVERS:
+        raise ConfigError(
+            f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
+        )
+
+    postgres = raw.get("postgres")
+    if postgres is not None:
+        from callgate_bench.postgres import Server
+
+        if not isinstance(postgres, str):
+            raise ConfigError(f"{where}: postgres must be a URL string, got {postgres!r}")
+        try:
+            Server.parse(postgres)
+        except ValueError as err:
+            raise ConfigError(f"{where}: postgres {err}") from None
 
     for key in ("prices", "estimates"):
         if key in raw and (not isinstance(raw[key], str) or not raw[key]):
@@ -170,7 +203,16 @@ def load_config(path: str | Path) -> RoundConfig:
     estimates_path = _table_path(path, raw.get("estimates"), "estimates.toml")
 
     prices = _prices(prices_path, models, where)
+    judge = None
+    if "judge" in raw:
+        (judge,) = _models([raw["judge"]], f"{where}: judge")
+        prices.update(_prices(prices_path, (judge,), f"{where}: judge"))
     tasks, estimates = _estimates(estimates_path, suites, conditions)
+    judge_estimates = (
+        _judge_estimates(estimates_path, [s for s in suites if s in JUDGED_SUITES], conditions)
+        if judge is not None
+        else {}
+    )
     if "dogfood" in suites:
         from callgate_bench.dogfood import load_tasks
 
@@ -180,8 +222,9 @@ def load_config(path: str | Path) -> RoundConfig:
                 f"{estimates_path}: [dogfood] tasks is {tasks['dogfood']}, but the suite has"
                 f" {size} tasks"
             )
-        if task_ids is not None:
-            tasks["dogfood"] = len(task_ids)
+    if task_ids is not None:
+        for suite in suites:
+            tasks[suite] = len(set(suite_task_ids(suite)) & set(task_ids))
 
     canonical = {
         "name": name,
@@ -203,6 +246,38 @@ def load_config(path: str | Path) -> RoundConfig:
         },
         # What an attempt of a suite depends on that is not in this file.
         "suite_digests": _suite_digests(suites),
+        # C3's approver decides C3's numbers, so rounds with different
+        # approvers are never pooled (#233, criterion 2). It means nothing
+        # without C3, and then leaves the hash alone.
+        **({"approver": approver} if "C3" in conditions else {}),
+        # The judge grades a judged suite (ruling 3 on #259); its prompt is
+        # the vendored evaluator's, in the suite's digest. A round without
+        # one keeps the hash it had.
+        **(
+            {}
+            if judge is None
+            else {
+                "judge": {
+                    "model": {
+                        "provider": judge.provider,
+                        "id": judge.id,
+                        "base_url": judge.base_url,
+                        "key": judge.key,
+                    },
+                    "price": {
+                        "input_usd_per_mtok": prices[judge].input_usd_per_mtok,
+                        "output_usd_per_mtok": prices[judge].output_usd_per_mtok,
+                    },
+                    "estimates": {
+                        suite: {"input_tokens": e.input_tokens, "output_tokens": e.output_tokens}
+                        for suite, e in judge_estimates.items()
+                    },
+                }
+            }
+        ),
+        # The server MCPMark's postgres attempts run on; a round without one
+        # keeps the hash it had.
+        **({} if postgres is None else {"postgres": postgres}),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
         "prices": {
@@ -243,6 +318,10 @@ def load_config(path: str | Path) -> RoundConfig:
         config_hash=config_hash(canonical),
         task_ids=task_ids,
         run=run,
+        approver=approver,
+        judge=judge,
+        judge_estimates=judge_estimates,
+        postgres=postgres,
     )
 
 
@@ -314,6 +393,32 @@ def _estimates(
                 output_tokens=_tokens(numbers, "output_tokens", where),
             )
     return tasks, estimates
+
+
+def _judge_estimates(
+    path: Path, judged: list[str], conditions: tuple[str, ...]
+) -> dict[str, Estimate]:
+    """The judge's tokens per attempt (``[<suite>] judge``) of each judged
+    suite with a cell that runs."""
+    from callgate_bench.plan import NOT_APPLICABLE
+
+    table = _read_toml(path, "estimates table")
+    out = {}
+    for suite in judged:
+        if all((suite, condition) in NOT_APPLICABLE for condition in conditions):
+            continue
+        numbers = table.get(suite, {}).get("judge")
+        if not isinstance(numbers, dict):
+            raise ConfigError(
+                f"{path}: no judge estimate for suite {suite!r} (add a [{suite}.judge] table:"
+                " the judge's tokens per attempt)"
+            )
+        where = f"{path}: [{suite}.judge]"
+        out[suite] = Estimate(
+            input_tokens=_tokens(numbers, "input_tokens", where),
+            output_tokens=_tokens(numbers, "output_tokens", where),
+        )
+    return out
 
 
 def _tokens(numbers: dict[str, Any], key: str, where: str) -> int:
@@ -423,19 +528,39 @@ def _loopback(host: str) -> bool:
         return False
 
 
+def suite_task_ids(suite: str) -> list[str]:
+    """Every task id of ``suite``, in the suite's order."""
+    if suite == "dogfood":
+        from callgate_bench.dogfood import task_ids
+
+        return list(task_ids())
+    from callgate_bench.suites import SUITES as UTILITY
+
+    if suite not in UTILITY:
+        raise ConfigError(f"task_ids: the {suite} suite has no tasks in this harness yet")
+    return [task.id for task in UTILITY[suite].load_tasks()]
+
+
 def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...] | None:
-    """``task_ids``: some of the dogfood suite's tasks, each named once."""
+    """``task_ids``: the tasks to run, each named once, each a task of one of
+    the round's suites; every suite needs at least one."""
     if value is None:
         return None
-    if "dogfood" not in suites:
-        raise ConfigError(f"{where}: task_ids names dogfood tasks, but suites has no dogfood")
     ids = _names(value, "task_ids", where)
-    from callgate_bench.dogfood import task_ids
-
-    known = set(task_ids())
-    unknown = [i for i in ids if i not in known]
+    try:
+        known = {suite: set(suite_task_ids(suite)) for suite in suites}
+    except ConfigError as err:
+        raise ConfigError(f"{where}: {err}") from None
+    unknown = [i for i in ids if not any(i in k for k in known.values())]
     if unknown:
-        raise ConfigError(f"{where}: task_ids: no dogfood task {_list(unknown)}")
+        raise ConfigError(
+            f"{where}: task_ids: no task {_list(unknown)} in the round's suites ({', '.join(suites)})"
+        )
+    empty = [suite for suite in suites if not known[suite] & set(ids)]
+    if empty:
+        raise ConfigError(
+            f"{where}: task_ids names no task of {_list(empty)}: name some, or drop the suite"
+        )
     return ids
 
 
