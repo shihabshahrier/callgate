@@ -424,7 +424,7 @@ rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching 
 | `trust_annotations` | no | Whether the tool's server is trusted, so its annotations give the tool's labels (`false` by default, as in `[server.<name>]`) |
 | `run_taint` | no | The source labels the run has read so far (`run.seen`) |
 | `run_calls` | no | The calls the run has made so far (`run.calls`), 0 by default |
-| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says, and `explain` marks the line `(not read until GAT-005)` |
+| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`): the gate decides with them as `serve` does with the conversation's taint from the store (GAT-005) |
 | `over_budget` | no | The budgets that are spent, by `[[budget]]` id (GAT-007). One that applies to the call refuses an allow or an ask with `budget_exceeded`, before anyone is asked; its reason leaves out a rate's reset time, since a fixture has no clock. Every other budget has counted no call. An id that names no `[[budget]]` is refused |
 | `approved` | no | `true`: a person's approval of this exact call is at hand (APP-005). An `ask` becomes an `allow` (`allowed_by: "approval"`), decided by the gate's own answer to an approval of the call. Any other verdict is left as it is, and `explain` says the approval was not used |
 

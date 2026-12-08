@@ -2245,9 +2245,9 @@ mod tests {
 
     /// GAT-004, review of #274: only `seen()` on `run` reads the run taint
     /// (gate.md, "Expression context"). Called on anything else (`args`,
-    /// `tool`, a literal map) or in its global form, it counts as
-    /// conversation taint, not tracked until GAT-005, so it stays
-    /// fail-closed and `check` warns, whatever the call holds. The arguments
+    /// `tool`, a literal map) or in its global form, it reads neither the
+    /// run's taint nor the conversation's, so it stays fail-closed and
+    /// `check` warns, whatever the call holds. The arguments
     /// are the model's: `args.seen("x")` must never read a list the model
     /// put there.
     /// Tester's re-check of #274 (`baf0616`): the label shortcut takes only
