@@ -68,12 +68,11 @@ mod init;
 mod logs;
 mod output;
 mod panic;
+mod policy;
+#[cfg(unix)]
+mod reexec;
 mod runs;
 mod tools;
-// Called on macOS only; the rest of unix builds and tests it.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod reexec;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -261,6 +260,7 @@ fn cli() -> Command {
         .subcommand(runs::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
+        .subcommand(policy::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -364,6 +364,7 @@ fn main() -> ExitCode {
         Some(("runs", args)) => runs::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
+        Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -563,8 +564,9 @@ fn serve(
 ) -> ExitCode {
     let error = output.label("error");
     // Before anything starts: no env-backend secret stays in serve's
-    // exec-time environment, where another process could read it (#111).
-    #[cfg(target_os = "macos")]
+    // exec-time environment, where another process of the same user could
+    // read it (#111 on macOS, #312 on Linux).
+    #[cfg(unix)]
     if let Err(message) = reexec::without_env_secrets() {
         errln!("callgate serve: {error}: {message}");
         return ExitCode::FAILURE;

@@ -1,0 +1,16 @@
+---
+source: crates/callgate-cli/tests/it/policy_test.rs
+expression: text.stdout
+---
+call:               github.get_issue (direct)
+verdict:            allow
+rule:               -
+reason:             -
+matching rules:     reads
+labels:
+  untrusted  source  from operator (github.get_issue)
+run calls:          0
+run taint:          -
+conversation taint: - (not read until GAT-005)
+policy:             ./callgate.toml
+policy hash:        ceee3d7ff855f89f306fa86f6886971d41eb6a61af5a3eb5aa8386c94bc9d50a

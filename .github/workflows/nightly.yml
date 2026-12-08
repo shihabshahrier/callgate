@@ -38,6 +38,10 @@ jobs:
           - http_body
           - meta_tool_arguments
           - lock_parse
+          - approval_answer
+          - traceparent
+          - policy_fixtures
+          - policy_call
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

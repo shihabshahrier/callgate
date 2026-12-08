@@ -155,7 +155,7 @@ impl CodeMode {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
             // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found)) => {
+            Ok(Lookup::Offered(found, _)) => {
                 // TYP-004: a tool without an `outputSchema` shows the type
                 // its results gave, marked as observed.
                 let observed = self
@@ -204,8 +204,8 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
-        let found = match calls.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+        let (found, listed_at) = match calls.lookup(server, tool).await {
+            Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
@@ -239,7 +239,7 @@ impl CodeMode {
                 MODE,
                 name,
                 server,
-                &found,
+                (&found, Some(listed_at)),
                 call_arguments,
                 from,
                 None,

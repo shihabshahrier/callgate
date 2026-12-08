@@ -12,6 +12,7 @@ mod approval_taint;
 mod approval_wall_time;
 mod budgets;
 mod calling_modes;
+mod catalog_cache;
 mod check;
 mod closed_output;
 mod config_defaults;
@@ -22,6 +23,7 @@ mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod durable_resume;
+mod failure_report;
 mod headers;
 mod idempotency;
 mod init;
@@ -39,6 +41,7 @@ mod observed_types;
 mod output;
 mod passthrough;
 mod pinning;
+mod policy_test;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]
