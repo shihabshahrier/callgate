@@ -44,6 +44,7 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
+pub(crate) use answer::NoRepeatedKey;
 pub(crate) use ask::{Approver, Ask, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
