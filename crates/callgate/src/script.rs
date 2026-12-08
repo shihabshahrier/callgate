@@ -53,8 +53,8 @@ use serde_json::{Map, Value, json};
 
 use crate::approvals::PauseClock;
 use crate::calls::{
-    Begun, CallEnd, Calls, Dispatch, LOCAL_USER, Started, dispatch_error, quarantined_tool,
-    unknown_tool,
+    Begun, CallEnd, Calls, Dispatch, LOCAL_USER, OnRecord, Started, dispatch_error,
+    quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
@@ -1107,6 +1107,19 @@ impl Summary {
     }
 }
 
+/// A call is in flight from its call record until it is answered; a call
+/// dropped mid-way stays in the map and is abandoned. A call cut off before
+/// its record (waiting on an earlier one) was never journaled or sent, so
+/// it gets no end (K3 of the review of #285).
+impl OnRecord for Host<'_> {
+    fn recorded(&self, seq: u64, name: &str) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq, name.to_owned());
+    }
+}
+
 /// The script's side of the host: its tool calls, as calls of its run, and
 /// its reads of the session's stored outputs.
 struct Host<'a> {
@@ -1364,16 +1377,6 @@ impl ToolHost for Host<'_> {
             .replay
             .as_ref()
             .is_some_and(|replay| calls.iter().any(|call| call.seq == replay.pending));
-        {
-            // Until it is answered; a call dropped mid-way stays in the map.
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for call in &calls {
-                in_flight.insert(call.seq, call.tool.clone());
-            }
-        }
         self.earlier_settled(first).await;
         // A resumed run's calls are served from what they recorded, and
         // never recorded again (forward note 2 of the review of #242;
@@ -1698,6 +1701,7 @@ impl Host<'_> {
                 .as_ref()
                 .filter(|replay| replay.pending == seq)
                 .map(|replay| replay.approval_id.as_str()),
+            recorded: Some(self),
         };
         match self.calls.begin(dispatch, arguments).await {
             Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end, None)),

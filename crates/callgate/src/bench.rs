@@ -102,6 +102,7 @@ impl Bench {
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
@@ -258,6 +259,7 @@ mod tests {
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
         match bench.calls.call(dispatch, json!({}), Shaped::whole).await {
             CallEnd::Rejected(error) => {

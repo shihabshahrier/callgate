@@ -505,6 +505,7 @@ impl Calls {
             client: Some(from),
             suspend: None,
             resume: None,
+            recorded: None,
         };
         let shape = |result| answer(&run_id, result);
         let (shown, end) = match self.call(call, arguments, shape).await {
@@ -608,6 +609,7 @@ impl Calls {
             client,
             suspend,
             resume,
+            recorded,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -683,6 +685,9 @@ impl Calls {
             self.journal.readmit(record).await;
         } else {
             self.journal.call(record).await;
+        }
+        if let Some(recorded) = recorded {
+            recorded.recorded(seq, name);
         }
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
@@ -1210,6 +1215,16 @@ pub(crate) struct Dispatch<'a> {
     /// The request this call asked before its run was suspended: a resumed
     /// run's pending call answers from it.
     pub(crate) resume: Option<&'a str>,
+    /// Told once the call's record is queued, before its decision: from
+    /// then on, a call cut off with its run is abandoned (K3 of the review
+    /// of #285). A call refused before the gate is never told.
+    pub(crate) recorded: Option<&'a dyn OnRecord>,
+}
+
+/// What [`Dispatch::recorded`] tells: that call `seq`, as its caller named
+/// it, has its record queued.
+pub(crate) trait OnRecord: Sync {
+    fn recorded(&self, seq: u64, name: &str);
 }
 
 /// How one call ended.
