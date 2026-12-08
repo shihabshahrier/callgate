@@ -47,6 +47,9 @@ const LIMIT: Duration = Duration::from_secs(60);
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
 const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+/// `callgate.resume-key`: in code mode a channel keeps suspended runs, so
+/// `serve` needs it (APP-006, OQ3 on #218).
+const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 
 fn fs_scenario() -> Scenario {
     Scenario::from_json(
@@ -91,6 +94,7 @@ impl Setup {
                 ("callgate.journal-mac", JOURNAL_MAC),
                 ("callgate.approval-key", APPROVAL_KEY),
                 ("callgate.result-key", RESULT_KEY),
+                ("callgate.resume-key", RESUME_KEY),
             ],
         );
         std::fs::write(
@@ -700,6 +704,7 @@ fn shared(mode: &str) -> Setup {
             ("callgate.journal-mac", JOURNAL_MAC),
             ("callgate.approval-key", APPROVAL_KEY),
             ("callgate.result-key", RESULT_KEY),
+            ("callgate.resume-key", RESUME_KEY),
         ],
     );
     std::fs::write(
