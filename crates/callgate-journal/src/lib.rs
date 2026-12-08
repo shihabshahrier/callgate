@@ -26,6 +26,7 @@
 mod approvals;
 mod chain;
 mod conversations;
+mod observed;
 mod pending;
 mod results;
 mod store;
@@ -55,6 +56,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use conversations::Conversations;
+pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{

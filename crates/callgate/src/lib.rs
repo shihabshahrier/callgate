@@ -54,6 +54,7 @@ mod calls;
 pub mod clock;
 mod code;
 mod listing;
+mod observed;
 mod outputs;
 mod passthrough;
 mod pins;

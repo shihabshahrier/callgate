@@ -38,6 +38,7 @@ mod message_bound;
 mod meta_tools;
 mod model_errors;
 mod numeric_secrets;
+mod observed_types;
 mod output;
 mod passthrough;
 mod pinning;
