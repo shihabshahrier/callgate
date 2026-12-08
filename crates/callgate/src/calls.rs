@@ -22,7 +22,7 @@ use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord, idempotency_key,
+    RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -30,12 +30,14 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::approvals::{Approver, Ask, PauseClock};
+use crate::approvals::{Approver, Ask, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
+use crate::sizes::{Shaped, SizeLimits};
+use crate::suspend::Suspend;
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
@@ -76,6 +78,8 @@ pub(crate) struct Calls {
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
     recording: bool,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    sizes: SizeLimits,
     /// Each running run's taint (GAT-004; ruling 3 on #208): the source
     /// labels of the results it has received, kept in memory until the run
     /// ends. The gate decides each call with its run's taint, and never
@@ -118,8 +122,20 @@ impl Calls {
             labels: ToolLabels::default(),
             approver: None,
             recording: false,
+            sizes: SizeLimits::default(),
             taints: Mutex::default(),
         }
+    }
+
+    /// The calls, their results bounded by `sizes` (DAT-002).
+    pub(crate) fn sizes(mut self, sizes: SizeLimits) -> Self {
+        self.sizes = sizes;
+        self
+    }
+
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) fn size_limits(&self) -> SizeLimits {
+        self.sizes
     }
 
     /// The calls, their runs and calls exported as spans by `telemetry`
@@ -460,7 +476,8 @@ impl Calls {
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
     /// model named it, for messages; the server's progress for it goes to
     /// `progress`, if any; `answer` turns the tool's result into what the
-    /// model gets.
+    /// model gets, given the run's id, and says how it cut it (DAT-002),
+    /// before the result is journaled.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run(
         &self,
@@ -471,7 +488,7 @@ impl Calls {
         arguments: Value,
         from: &CallContext,
         progress: Option<&dyn ProgressSink>,
-        answer: impl FnOnce(CallToolResult) -> CallToolResult,
+        answer: impl FnOnce(&str, CallToolResult) -> Shaped + Send,
     ) -> CallToolResult {
         let run_id = self
             .start(mode, from, self.dispatcher.timeout(server))
@@ -486,12 +503,21 @@ impl Calls {
             progress,
             pause: None,
             client: Some(from),
+            suspend: None,
+            resume: None,
         };
-        let (shown, end) = match self.call(call, arguments).await {
-            CallEnd::Answered(result) => (answer(result), RunEnd::Done),
+        let shape = |result| answer(&run_id, result);
+        let (shown, end) = match self.call_shaped(call, arguments, shape).await {
+            CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (error_result(&error), RunEnd::Failed)
+            }
+            // A direct call waits live: it has no run to store.
+            CallEnd::Suspended { .. } => {
+                (error_result(&direct_call_suspended(name)), RunEnd::Failed)
+            }
         };
         let rejected = end == RunEnd::Rejected;
         self.finish(&run_id, end, &shown).await;
@@ -538,8 +564,9 @@ impl Calls {
         }
     }
 
-    /// Forgets run `run_id`'s taint: the run has ended.
-    fn forget_taint(&self, run_id: &str) {
+    /// Forgets run `run_id`'s taint: the run has ended, or is suspended and
+    /// its taint is rebuilt from its journal when it resumes (APP-006).
+    pub(crate) fn forget_taint(&self, run_id: &str) {
         lock(&self.taints).remove(run_id);
     }
 
@@ -549,6 +576,19 @@ impl Calls {
     /// schema refuses, or a schema that does not compile, end it before the
     /// gate: a rejected call with reason `schema` (#113).
     pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
+        self.call_shaped(call, arguments, Shaped::whole).await
+    }
+
+    /// [`call`](Self::call), with `shape` turning the tool's result into
+    /// what the caller gets before the result is journaled, so the record
+    /// says how it was cut (DAT-002). The record's size and hash are of the
+    /// server's own result.
+    pub(crate) async fn call_shaped(
+        &self,
+        call: Dispatch<'_>,
+        arguments: Value,
+        shape: impl FnOnce(CallToolResult) -> Shaped + Send,
+    ) -> CallEnd {
         let Dispatch {
             run_id,
             seq,
@@ -559,6 +599,8 @@ impl Calls {
             progress,
             pause,
             client,
+            suspend,
+            resume,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -625,10 +667,16 @@ impl Calls {
             return CallEnd::Rejected(error);
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
-        // The call record goes first: it admits the gate's decision.
-        self.journal
-            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
-            .await;
+        // The call record goes first: it admits the gate's decision. A
+        // resumed run's call that asked has its record from before the run
+        // was suspended, checked to be this call (A1 of the review of #280):
+        // it admits this decision too, and no second record is written (A6).
+        let record = CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller);
+        if resume.is_some() {
+            self.journal.readmit(record).await;
+        } else {
+            self.journal.call(record).await;
+        }
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
@@ -645,6 +693,14 @@ impl Calls {
             .idempotency_key(key);
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
+        }
+        // A person's refusal of the call before its run was suspended is
+        // final: the policy now can make it stricter, never looser (A3 of
+        // the review of #280).
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
+            && let Some(refused) = approver.refused_before(approval_id).await
+        {
+            call = call.refused_before(refused);
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
@@ -673,7 +729,7 @@ impl Calls {
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                let answered = match &self.approver {
+                let waited = match &self.approver {
                     Some(approver) => {
                         approver
                             .ask(Ask {
@@ -685,10 +741,56 @@ impl Calls {
                                 why: self.run_why(run_id),
                                 pause,
                                 client,
+                                suspend,
+                                resume,
                             })
                             .await
                     }
-                    None => Answered::Unavailable,
+                    None => Waited::Answered(Answered::Unavailable),
+                };
+                let answered = match waited {
+                    Waited::Answered(answered) => answered,
+                    // APP-006: the run is stored and stops here; the call
+                    // is decided again when it resumes.
+                    Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    } => {
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            "ask",
+                            &ticket.decision().rules,
+                            begun,
+                            "suspended",
+                        );
+                        span.end(SpanEnd {
+                            verdict: Some("ask"),
+                            rules: ticket.decision().rules.clone(),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Suspended {
+                            approval_id,
+                            expires_at_ms,
+                        };
+                    }
+                    Waited::Failed(error) => {
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            "ask",
+                            &ticket.decision().rules,
+                            begun,
+                            error.code().as_str(),
+                        );
+                        span.end(SpanEnd {
+                            verdict: Some("ask"),
+                            rules: ticket.decision().rules.clone(),
+                            error_code: Some(error.code().as_str()),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Stopped(error);
+                    }
                 };
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
@@ -767,7 +869,7 @@ impl Calls {
                 run_id: None,
             }),
         );
-        let (status, recorded, code, end) = match outcome {
+        let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
                     (CallStatus::ToolError, Some(ErrorCode::ToolError))
@@ -775,7 +877,14 @@ impl Calls {
                     (CallStatus::Ok, None)
                 };
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                (status, recorded, code, CallEnd::Answered(result))
+                let shaped = shape(result);
+                (
+                    status,
+                    recorded,
+                    code,
+                    CallEnd::Answered(shaped.result),
+                    shaped.truncated,
+                )
             }
             Err(error) => {
                 tracing::warn!(tool = %namespaced, error = %error, "a call failed");
@@ -785,6 +894,7 @@ impl Calls {
                     error.structured(),
                     Some(error.code()),
                     CallEnd::Failed(error),
+                    None,
                 )
             }
         };
@@ -808,6 +918,9 @@ impl Calls {
         }
         if let Some(canonical) = canonical {
             record = record.canonical(canonical);
+        }
+        if let Some(truncated) = truncated {
+            record = record.truncated(truncated);
         }
         self.journal.result(record).await;
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
@@ -836,6 +949,41 @@ impl Calls {
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
+        self.telemetry.run_finished(run_id, answer_code(answer));
+    }
+
+    /// The journal the calls are recorded in.
+    pub(crate) fn journal(&self) -> &Arc<Journal> {
+        &self.journal
+    }
+
+    /// Continues script run `run_id`, suspended for approval, as `from`
+    /// resumed it (APP-006): the resume is the `run_state` that leaves
+    /// `suspended`.
+    pub(crate) async fn resume_script(&self, run_id: &str, from: &CallContext) {
+        self.journal.run_state(run_id, RunStateKind::Running).await;
+        self.telemetry
+            .run_started(run_id, "code", Some(0), from.trace());
+    }
+
+    /// Ends a script's run stopped at a call (APP-006): failed, with `code`,
+    /// and when it stopped at call `seq`, that sequence and why (`cause`,
+    /// such as `replay_diverged`).
+    pub(crate) async fn stop_script(
+        &self,
+        run_id: &str,
+        answer: &CallToolResult,
+        code: &str,
+        at: Option<(u64, Option<String>)>,
+    ) {
+        let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
+        if let Some((seq, cause)) = at {
+            record = record.sequence(seq);
+            if let Some(cause) = cause {
+                record = record.cause(cause);
+            }
+        }
+        self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
     }
 
@@ -930,6 +1078,13 @@ pub(crate) struct Dispatch<'a> {
     /// The call that brought it, whose client an approval can ask
     /// (APP-005's MCP channel): the direct call's, or the script's.
     pub(crate) client: Option<&'a CallContext>,
+    /// A script's run, stored before an ask's request goes out and
+    /// suspended past the short wait (APP-006); `None` for a call that
+    /// waits live.
+    pub(crate) suspend: Option<Suspend<'a>>,
+    /// The request this call asked before its run was suspended: a resumed
+    /// run's pending call answers from it.
+    pub(crate) resume: Option<&'a str>,
 }
 
 /// How one call ended.
@@ -944,6 +1099,28 @@ pub(crate) enum CallEnd {
     Denied(ModelError),
     /// It could not be made, or failed on the way.
     Failed(ModelError),
+    /// It waits for a person past the short wait (APP-006): its run is
+    /// stored, and stops here until request `approval_id` is answered.
+    Suspended {
+        /// The request the run waits for.
+        approval_id: String,
+        /// When that request expires, in ms since the Unix epoch.
+        expires_at_ms: u64,
+    },
+    /// Its run stops here with this error, the call not made: the run could
+    /// not be stored before its request (`journal_error`).
+    Stopped(ModelError),
+}
+
+/// `internal_error`: a direct call came back suspended, which only a
+/// script's run can be (APP-006).
+fn direct_call_suspended(name: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!("The call to `{name}` failed inside callgate. This is not caused by the call."),
+        "A direct call waits for its approval live; it was stopped as a script's run is.",
+        "Tell the user; callgate's log has the details.",
+    )
 }
 
 /// The model named no tool that is offered: `reason` says why, `next`

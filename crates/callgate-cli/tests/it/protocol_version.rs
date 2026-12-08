@@ -32,29 +32,45 @@ fn unsafe_char(c: char) -> bool {
         )
 }
 
-/// A server whose `initialize` answers with `version`.
+/// A server whose `initialize` answers with `version`. It refuses
+/// `server/discover`, lists one tool, and answers any other request with
+/// `pong`. Each request is answered with its own id, as a JSON-RPC server
+/// must: callgate may probe more than once before `initialize` (#295).
 fn server(path: &Path, version: &str) {
-    let initialize = json!({"jsonrpc": "2.0", "id": 1, "result": {
+    const ID: &str = "__ID__";
+    let initialize = json!({"jsonrpc": "2.0", "id": ID, "result": {
         "protocolVersion": version, "capabilities": {"tools": {}},
         "serverInfo": {"name": "v", "version": "1"}}});
-    let list = json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+    let list = json!({"jsonrpc": "2.0", "id": ID, "result": {"tools": [
         {"name": "ping", "inputSchema": {"type": "object"}}]}});
-    let refuse = json!({"jsonrpc": "2.0", "id": 0, "error": {"code": -32601, "message": "Method not found"}});
-    // Each answer is one line of JSON, single-quoted for the shell.
-    let quoted = |value: &Value| format!("'{}'", value.to_string().replace('\'', "'\\''"));
-    let script = format!(
-        "#!/bin/sh\n\
-         read -r line\nprintf '%s\\n' {}\n\
-         read -r line\nprintf '%s\\n' {}\n\
-         read -r line\nread -r line\nprintf '%s\\n' {}\n\
-         while read -r line; do\n\
-         \x20 id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n\
-         \x20 [ -n \"$id\" ] && printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"pong\"}}]}}}}\\n' \"$id\"\n\
-         done\n",
-        quoted(&refuse),
-        quoted(&initialize),
-        quoted(&list),
-    );
+    let refuse = json!({"jsonrpc": "2.0", "id": ID, "error": {"code": -32601, "message": "Method not found"}});
+    let pong = json!({"jsonrpc": "2.0", "id": ID, "result": {"content": [{"type": "text", "text": "pong"}]}});
+    // Each answer is shell words that print one line of JSON with the
+    // request's id, `$id`, in place of the placeholder.
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let with_id = |value: &Value| {
+        let text = value.to_string();
+        let (before, after) = text
+            .split_once(&format!("\"{ID}\""))
+            .expect("an id placeholder");
+        format!("printf '%s\\n' {}\"$id\"{}", quoted(before), quoted(after))
+    };
+    let script = [
+        "#!/bin/sh".to_owned(),
+        "while read -r line; do".to_owned(),
+        r#"  id=$(printf '%s' "$line" | sed -nE 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+).*/\1/p')"#.to_owned(),
+        r#"  method=$(printf '%s' "$line" | sed -nE 's/.*"method":"([^"]*)".*/\1/p')"#.to_owned(),
+        r#"  [ -z "$id" ] && continue"#.to_owned(),
+        r#"  case "$method" in"#.to_owned(),
+        format!("    server/discover) {} ;;", with_id(&refuse)),
+        format!("    initialize) {} ;;", with_id(&initialize)),
+        format!("    tools/list) {} ;;", with_id(&list)),
+        format!("    *) {} ;;", with_id(&pong)),
+        "  esac".to_owned(),
+        "done".to_owned(),
+        String::new(),
+    ]
+    .join("\n");
     std::fs::write(path, script).expect("write the server");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }

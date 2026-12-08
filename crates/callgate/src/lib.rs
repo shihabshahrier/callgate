@@ -25,6 +25,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod policy_test;
+
 pub mod review;
 
 pub mod runs;
@@ -58,6 +60,8 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod sizes;
+mod suspend;
 mod telemetry;
 mod tool_labels;
 

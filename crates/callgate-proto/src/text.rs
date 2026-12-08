@@ -143,6 +143,15 @@ pub trait Redact: Send + Sync {
         let _ = text;
         0
     }
+
+    /// Whether `number`, a value a protocol field types as a number (a
+    /// progress value), holds a secret. Such a number cannot become a
+    /// marker string, so what carries it is dropped instead (B4 of the
+    /// architect's review of #293). None by default.
+    fn number_holds_secret(&self, number: f64) -> bool {
+        let _ = number;
+        false
+    }
 }
 
 /// `text` redacted with `redact`, then cut to at most `max_chars`

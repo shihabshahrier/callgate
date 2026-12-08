@@ -119,9 +119,11 @@ fn block_text(block: &Value) -> Option<&str> {
         .flatten()
 }
 
-/// `text` as a JSON object or array, when that is all it holds. serde_json's
-/// nesting limit makes very deep text fail to parse, so it stays text.
-fn parse_structure(text: &str) -> Option<Value> {
+/// `text` as a JSON object or array, when that is all it holds (whitespace
+/// around it allowed): the normalizer's rule for JSON held in text, which
+/// redaction follows too. serde_json's nesting limit makes very deep text
+/// fail to parse, so it stays text.
+pub fn parse_structure(text: &str) -> Option<Value> {
     let trimmed = text.trim();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return None;

@@ -101,12 +101,14 @@ pub trait ToolHost: Send + Sync {
     fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
 }
 #[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed, pub clock_ms, pub max_calls, pub cpu_ms }
-#[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
-#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, limit, stats } } // Phase 2 adds Suspended
+#[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError), Stop }
+#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, limit, stats }, Stopped { seq, stats } }
 pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<u64> } // peak memory only from `done`
 ```
 
 `ToolOutcome` (host side) is distinct from the wire's `callgate_proto::CallOutcome`. The executor maps a `ModelError` to the wire's `CallErrorKind`: codes `denied` and `approval_unavailable` → `denied`; a downstream tool error (`isError`) → `tool_error`; `timeout` → `timeout`; everything else → `tool_error` with the error's rendered message. The worker only ever sees wire kinds.
+
+`ToolOutcome::Stop` is the host's answer to a call that ends the run there: a run suspended for approval, or a resume that may not go on (APP-006). The worker gets nothing, since its interpreter waits mid-call, so it is killed and the pool starts another (metric `killed_stopped`), and the run ends `RunOutcome::Stopped` at that call. The host keeps why.
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
@@ -114,7 +116,7 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 
 ## Worker pool
 
-- One pool per tier per replica, pre-warmed to the number of CPUs (a config key for the size is planned).
+- One pool per tier per replica, pre-warmed to `[execute] pool_size` workers, by default the number of CPUs.
 - Checkout target: p50 under 5 ms.
 - A worker is recycled after 50 runs (a config key for it is planned) and killed and replaced after any limit violation, crash or protocol error.
 - **Nothing outside a run (#135).** A worker sends nothing between its `done` or `failed` for one run and the host's `start` of the next. When a run ends, the host checks the channel before the worker may go back to the pool, and checks it again at checkout, right before `start`. Neither check waits. Anything found, whole message or part of a frame, is a protocol violation (`malformed`, or `oversized`), with `after_end` or `before_start`. The worker is killed and never serves another run. The run keeps its outcome: an `after_end` is journaled in the run that just ended, and a `before_start` in the run being started, which takes another worker. So no message a worker sent for one run is read as another's.
@@ -148,7 +150,17 @@ Two mechanisms, chosen per tier:
 1. **Replay (default, every tier).** Nothing but the store is needed: the journal and the run's sealed recorded results beside it (data.md, "Recorded results"). On resume, the script runs again from the start in a fresh worker with the same seed; for every call whose idempotency key is already recorded, the host returns the recorded result instead of calling the server (JRN-004). Execution reaches the pending call, which now has its approval. This works for any deterministic engine, and Monty is deterministic once time, randomness and tool results come from the host.
 2. **Snapshot (fast path, Monty; a later phase: Phase 2 resumes by replay only, #218).** The worker serializes the suspended interpreter (`RunProgress` and session state implement serde; `monty` provides dump and load). The host **seals** the bytes with an AEAD (ChaCha20-Poly1305, key from the deployment's key ring) bound to the run id and user, stores them, and on resume verifies the seal before sending the bytes to a fresh sandboxed worker. Monty's snapshots are not authenticated and invalid ones may panic or hang, so unsealed bytes are never loaded, and loading happens only inside a sandboxed worker with limits. A snapshot is restored at most once (invariant I7).
 
-The resume token handed to clients (MRTR `requestState`, or the `run_id` used with `resume_run`) is an authenticated pointer to the stored run, sealed with rmcp's `RequestStateCodec` (HMAC-SHA256 with key rotation).
+Phase 2's replay (APP-006):
+- **Stored first.** The run's state (data.md, "Suspended runs") holds what the replay needs to start the same run: the code, the stubs and names it started with, the seed, `clock_ms` and the limits. It is stored before the request goes out, sealed under `callgate.result-key` and bound to the run and its user.
+- **Resumed by the client.** `resume_run(run_id)` continues a run of the same user, until team mode (forward note 1 of the review of #242, as amended by A4 of the review of #280): any session of that user can resume it, since sessions do not survive a restart; team mode (Phase 4) scopes runs by principal and tenant. A made-up or malformed run, one that never waited, or another user's gets `unknown_run`, one message for all. Before the request is answered it returns `approval_pending` again, with the same `approval_id`, and sends nothing. Once it is answered, it claims the stored run, checks the run's chain (`verify_chain`), and replays: a fresh worker, the stored stubs, seed and clock, every recorded call and read served from the result store and recorded no second time, and the call that asked decided again as that same call. A later `resume_run`, on any replica, gets the run's answer, kept sealed with the stored run, or `run_resuming` while the replay runs (A7: a run that waited and finished returns its final answer, never `unknown_run`).
+- **Wall time.** A suspended run has no deadline of its own: it ends when its request is answered and the client resumes it. The replay's wall time counts from the resume.
+- **Divergence.** A replay whose script makes another call, or the same call with other arguments, at a sequence the journal holds stops with `internal_error`, `details.cause: "replay_diverged"` and the sequence, journaled in `run_finished`; nothing is sent (OQ2 on #218). That includes the call that asked, which has a call record and no outcome (A1 of the review of #280), a read where the run called a tool, or a call where it read, and a read of the same handle and offset with another `limit` (E3 of its re-review). A replay that ends, done or failed, before it reaches the call that asked stops the same way, at that call's sequence: the approved call was never made, so it is no success (E2).
+- **The call that asked, decided again.** It gets no second call record: its new decision follows the one it has (A6). The current policy can make it stricter, never looser than a person's answer (ruling 6, as amended by A3): a request the person denied, or that expired, is final for the call, which is denied with `approval_denied` or `approval_expired` whatever the policy says now; an approved request whose call the policy now denies is denied; a pending one stays pending.
+- **Reads.** What `callgate.read_output` gave the run is served from its record; a replay never reads the output store (A5).
+- **Claims and leases (A2).** A run is claimed in one place at a time, under a lease of its wall-time limit plus 30 s. A live run that loses the claim to a resume answers `run_resuming`, as a second resume does, and so does a `requestState` retry while the lease holds and no answer is kept (E1 of the re-review of #280). Past the lease with no answer kept, a resume claims the run again: a call sent and never recorded stops it with `unknown_outcome`, never sent twice. `runs list` shows such a run as `interrupted`.
+- **A request that expired (A8).** A run whose request expired with nobody answering ends, unreplayed, with `approval_expired`, the first time `serve` sees it: as it starts, or at a `resume_run`.
+
+- **Resumed by a retry (Q3 on #280).** A 2026-07-28 client asked through `input_required` gets a `requestState` that names the stored run and its user, signed under `callgate.resume-key`. When the call no longer runs in the `serve` that takes the retry (it was suspended after the short wait, or callgate restarted), the retry's answer decides the request and the retry resumes the run by the same replay, on any replica. The run is claimed once (`take_suspended`), so the same state again replays nothing and gets `approval_decided`.
 
 ## Limits (EXE-003)
 
@@ -160,6 +172,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Tool calls per run | 100 | Host (`[limits] calls_per_run`) |
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
+| Tool results per run, added up | 64 MiB (`[limits] run_results_mb`, DAT-002) | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
 | Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | `calls_per_run` + 1,000 | Worker |
@@ -171,6 +184,7 @@ How each limit ends a run:
 - **Wall time.** The host's deadline (the worker pool, above); the run fails with `wall_time`.
 - **CPU time.** At checkout the host reads the worker's used CPU time (`/proc/<pid>/stat`) and its hard `RLIMIT_CPU` (`/proc/<pid>/limits`), and sets the soft limit to the time used plus `cpu_ms`, rounded up to whole seconds and never above the hard limit (`prlimit`). Past it the kernel sends `SIGXCPU`, the worker dies, and the run fails with `cpu_time`. A worker whose CPU limit cannot be set is killed and the run does not start (fail closed). On macOS and Windows wall time bounds CPU time.
 - **Memory.** Monty's allocator raises `MemoryError` at `memory_mb` (`memory`). Past the allocator's hard ceiling the worker exits with code 65 (`OOM_EXIT_CODE`), which the host reads as `memory` too.
+- **Tool results.** The host counts each result it receives as its JSON, as the server sent it. The result that passes `[limits] run_results_mb` is not sent to the worker: the host ends the run (`ToolOutcome::Stop`), the worker is killed as after any limit, and the run fails with `limit_exceeded`, journaled as `results` (DAT-002).
 - **Tool calls.** The executor counts the worker's tool calls (`callgate.read_output` is none); the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
