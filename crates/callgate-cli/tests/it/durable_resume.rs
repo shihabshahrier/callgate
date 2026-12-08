@@ -2576,3 +2576,326 @@ async fn jrn_003_a_resumed_runs_report_lists_its_served_calls_as_the_live_run_do
 
     assert_eq!(report(&resumed), live_report, "{resumed}");
 }
+
+// --- the architect's review of #323 at 873782c: every served result, to the byte; M1 ---------
+//
+// From the reviewer's probes. Four mutations of the replay's counting passed
+// every earlier test, which replayed one result and only in the direction
+// of passing the limit. Each test runs the same script twice: approved live
+// within a long short wait, and suspended at every ask (`short_wait =
+// "0s"`), approved while `serve` is down, and resumed on a new `serve`.
+
+/// `svc` with these `responses`, each tool with an open schema.
+fn scenario_of(responses: Value) -> Scenario {
+    let tools: Vec<Value> = responses
+        .as_object()
+        .expect("responses")
+        .keys()
+        .map(|name| {
+            json!({"name": name, "description": format!("The {name} tool."),
+                   "inputSchema": {"type": "object"}})
+        })
+        .collect();
+    Scenario::from_json(&json!({"name": "svc", "tools": tools, "responses": responses}).to_string())
+        .expect("a valid scenario")
+}
+
+/// A rule that allows `svc.fetch2`, for `more`.
+const ALLOW_FETCH2: &str =
+    "[[rule]]\nid = \"more-reads\"\ntools = [\"svc.fetch2\"]\nverdict = \"allow\"\n";
+
+/// How two runs of one script are compared: the code, the limit, the cause,
+/// the output, and the calls the answer lists.
+fn ending(answer: &Value) -> Value {
+    let structured = &answer["structuredContent"];
+    let calls = if structured["calls"].is_null() {
+        &structured["details"]["calls"]
+    } else {
+        &structured["calls"]
+    };
+    let calls: Vec<String> = calls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            format!(
+                "{}:{}:{}:{}",
+                c["seq"],
+                c["tool"].as_str().unwrap_or(""),
+                c["status"].as_str().unwrap_or(""),
+                c["error_code"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    json!({"code": structured["code"], "limit": structured["details"]["limit"],
+           "cause": structured["details"]["cause"], "output": output(answer), "calls": calls})
+}
+
+/// `code` on `setup`, approving each ask while the run waits live.
+async fn approved_live(setup: &Setup, code: &str) -> Value {
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let script = code.to_owned();
+    let run = tokio::spawn(async move { peer.call_tool(execute(&script)).await });
+    let mut answered = std::collections::BTreeSet::new();
+    while !run.is_finished() {
+        for one in setup.pending() {
+            let id = one["id"].as_str().expect("id").to_owned();
+            if answered.insert(id.clone()) {
+                setup.approve(&id);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let answer =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    answer
+}
+
+/// `code` on `setup`, suspended at every ask: `serve` stops, the request is
+/// approved, `between` runs, and a new `serve` resumes the run. The answer,
+/// and how many times the run was suspended.
+async fn resumed_at_each_ask(setup: &Setup, code: &str, between: impl Fn(usize)) -> (Value, usize) {
+    let (mut child, mut client) = setup.serve(&[]).await;
+    let mut answer = call(&client, "execute_code", json!({"code": code})).await;
+    let mut suspensions = 0;
+    while let Some(details) = pending_details(&answer) {
+        suspensions += 1;
+        assert!(suspensions < 10, "too many suspensions: {answer}");
+        let approval = details["approval_id"]
+            .as_str()
+            .expect("approval_id")
+            .to_owned();
+        let run_id = details["run_id"].as_str().expect("run_id").to_owned();
+        stop(child, client).await;
+        setup.approve(&approval);
+        between(suspensions);
+        (child, client) = setup.serve(&[]).await;
+        answer = resume(&client, &run_id).await;
+    }
+    stop(child, client).await;
+    (answer, suspensions)
+}
+
+/// Each result record's (sequence, tool, size), in chain order.
+async fn result_sizes(setup: &Setup) -> Vec<(u64, String, u64)> {
+    let mut tools = std::collections::BTreeMap::new();
+    let mut sizes = Vec::new();
+    for entry in journal_entries(setup.path()).await {
+        let seq = entry.data["sequence"].as_u64().unwrap_or(0);
+        match entry.kind {
+            callgate_journal::EntryKind::Call => {
+                tools.insert(
+                    (entry.run_id.clone(), seq),
+                    entry.data["tool"].as_str().unwrap_or("").to_owned(),
+                );
+            }
+            callgate_journal::EntryKind::Result => {
+                let tool = tools
+                    .get(&(entry.run_id.clone(), seq))
+                    .cloned()
+                    .unwrap_or_default();
+                sizes.push((seq, tool, entry.data["size"].as_u64().unwrap_or(u64::MAX)));
+            }
+            _ => {}
+        }
+    }
+    sizes
+}
+
+/// What the last `run_finished` record says of how its run ended.
+async fn last_finished(setup: &Setup) -> Value {
+    let last = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+        .map(|e| e.data)
+        .next_back()
+        .unwrap_or_default();
+    json!({"end": last["end"], "code": last["code"], "limit": last["limit"],
+           "cause": last["cause"], "sequence": last["sequence"], "output": last["output"]})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_results_limit_is_exact_to_the_byte_live_and_resumed() {
+    // #311 criterion 1, "the same bytes": a read, a refund that asks, a
+    // second read, under `run_results_mb = 1`. The second read is sized so
+    // that the results add up to exactly 1 MiB, then to one byte more. At
+    // exactly the limit the run completes, live and resumed; one byte past
+    // it, it stops with `limit_exceeded`, live and resumed. Each pair agrees
+    // on the answer, the calls `svc` got and `run_finished`. A replay that
+    // counted a served result a byte short, or a live run that did, moves
+    // one of the four.
+    const CODE: &str =
+        "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch2()\nprint(len(a), len(b))\n";
+    let responses = |n1: u64, n2: u64| {
+        scenario_of(
+            json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                           "fetch": {"huge": n1}, "fetch2": {"huge": n2}}),
+        )
+    };
+    // What a `huge` result of n bytes and the refund's result count as.
+    let calibrate = Setup::with_scenario(&responses(1000, 2000), "5m");
+    calibrate.write_config("5m", false, ALLOW_FETCH2, "ask");
+    let answer = approved_live(&calibrate, CODE).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let sizes = result_sizes(&calibrate).await;
+    let size_of = |tool: &str| {
+        sizes
+            .iter()
+            .find(|(_, t, _)| t == tool)
+            .map(|(_, _, s)| *s)
+            .unwrap_or_else(|| panic!("no size for {tool}: {sizes:?}"))
+    };
+    let overhead = size_of("svc.fetch") - 1000;
+    assert_eq!(
+        size_of("svc.fetch2") - 2000,
+        overhead,
+        "a huge result's overhead is not constant: {sizes:?}"
+    );
+    let limit: u64 = 1024 * 1024;
+    let n1: u64 = 600_000;
+    let exact = limit - size_of("svc.refund") - 2 * overhead - n1;
+    for (name, n2, stops) in [
+        ("exactly the limit", exact, false),
+        ("one byte past", exact + 1, true),
+    ] {
+        let make = |short_wait: &str| {
+            let setup = Setup::with_scenario(&responses(n1, n2), short_wait);
+            setup.write_config(
+                short_wait,
+                false,
+                &format!("[limits]\nrun_results_mb = 1\n\n{ALLOW_FETCH2}"),
+                "ask",
+            );
+            setup
+        };
+        let live_setup = make("5m");
+        let live = approved_live(&live_setup, CODE).await;
+        let resumed_setup = make("0s");
+        let (resumed, suspensions) = resumed_at_each_ask(&resumed_setup, CODE, |_| {}).await;
+        assert_eq!(suspensions, 1, "{name}");
+        assert_eq!(
+            ending(&live)["code"] == "limit_exceeded",
+            stops,
+            "{name}, live: {live}"
+        );
+        assert_eq!(ending(&live), ending(&resumed), "{name}");
+        assert_eq!(
+            live_setup.calls(),
+            resumed_setup.calls(),
+            "{name}: svc got other calls"
+        );
+        assert_eq!(
+            last_finished(&live_setup).await,
+            last_finished(&resumed_setup).await,
+            "{name}: journaled differently"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::passes_the_limit(419_430, true)]
+#[case::stays_under_it(314_572, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_suspended_twice_counts_every_served_result(
+    #[case] bytes: u64,
+    #[case] stops: bool,
+) {
+    // #311 criteria 1 and 2 across two suspensions: three reads around two
+    // refunds that ask, under `run_results_mb = 1`. With 0.4 MiB reads the
+    // third passes the limit; with 0.3 MiB reads the run completes. The run
+    // approved live and the run resumed after each ask agree on the answer,
+    // the calls `svc` got and `run_finished`. Counting only the first
+    // served result, or each a fifth too large, moves one of the two.
+    const CODE: &str = "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch()\n\
+                        svc.refund(order='o-2')\nc = svc.fetch()\nprint(len(a), len(b), len(c))\n";
+    let make = |short_wait: &str| {
+        let setup = Setup::with_scenario(
+            &scenario_of(
+                json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                                "fetch": {"huge": bytes}}),
+            ),
+            short_wait,
+        );
+        setup.write_config(short_wait, false, "[limits]\nrun_results_mb = 1\n", "ask");
+        setup
+    };
+    let live_setup = make("5m");
+    let live = approved_live(&live_setup, CODE).await;
+    let resumed_setup = make("0s");
+    let (resumed, suspensions) = resumed_at_each_ask(&resumed_setup, CODE, |_| {}).await;
+    assert_eq!(suspensions, 2);
+    assert_eq!(
+        ending(&live)["code"] == "limit_exceeded",
+        stops,
+        "live: {live}"
+    );
+    assert_eq!(ending(&live), ending(&resumed));
+    assert_eq!(
+        live_setup.calls(),
+        resumed_setup.calls(),
+        "svc got other calls"
+    );
+    assert_eq!(
+        last_finished(&live_setup).await,
+        last_finished(&resumed_setup).await,
+        "journaled differently"
+    );
+}
+
+#[rstest::rstest]
+#[case::lowered_while_it_waits(HEAVY_TWICE_THEN_ASK, 2, 1)]
+#[case::raised_while_it_waits(HEAVY, 1, 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_keeps_the_results_limit_it_started_with(
+    #[case] code: &str,
+    #[case] started_mb: u32,
+    #[case] then_mb: u32,
+) {
+    // M1, ruling (a): `run_results_mb` is stored with the suspended run, as
+    // `calls_per_run` is, so a resumed run keeps the limits it started with
+    // (data.md). Two 0.8 MiB reads, then a refund that asks, under 2 MiB:
+    // the limit is lowered to 1 MiB while the run waits, and the run still
+    // completes as it did live, with no `replay_diverged`. And [`HEAVY`]
+    // under 1 MiB, raised to 2 MiB while it waits, still stops at its
+    // second read as it did live.
+    let make = |short_wait: &str| {
+        let setup = Setup::with_scenario(&heavy_fetch(), short_wait);
+        setup.write_config(
+            short_wait,
+            false,
+            &format!("[limits]\nrun_results_mb = {started_mb}\n"),
+            "ask",
+        );
+        setup
+    };
+    let live_setup = make("5m");
+    let live = approved_live(&live_setup, code).await;
+    let resumed_setup = make("0s");
+    let (resumed, suspensions) = resumed_at_each_ask(&resumed_setup, code, |_| {
+        resumed_setup.write_config(
+            "0s",
+            false,
+            &format!("[limits]\nrun_results_mb = {then_mb}\n"),
+            "ask",
+        );
+    })
+    .await;
+    assert_eq!(suspensions, 1);
+    assert_ne!(
+        resumed["structuredContent"]["details"]["cause"], "replay_diverged",
+        "{resumed}"
+    );
+    assert_eq!(ending(&live), ending(&resumed));
+    assert_eq!(
+        live_setup.calls(),
+        resumed_setup.calls(),
+        "svc got other calls"
+    );
+}
+
+/// Two 0.8 MiB reads, then a refund that asks: within 2 MiB, past 1 MiB.
+const HEAVY_TWICE_THEN_ASK: &str =
+    "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-1')\nprint(len(a), len(b))\n";
