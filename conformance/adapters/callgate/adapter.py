@@ -61,6 +61,9 @@ VAULT_SECRET = "conf-vault-token"
 JOURNAL_MAC = "callgate.journal-mac"
 APPROVAL_KEY = "callgate.approval-key"
 RESULT_KEY = "callgate.result-key"
+# Signs the `requestState` that resumes a stored run (APP-006): `serve` needs
+# it whenever it needs the approval key (config.md, `[approvals]`).
+RESUME_KEY = "callgate.resume-key"
 
 # The default when a check sets no approval timeout: long enough that a
 # check never meets it unless it means to (`[approvals] timeout`, 1s to 30d).
@@ -177,6 +180,7 @@ class Adapter(BaseAdapter):
         if asks:
             secrets[APPROVAL_KEY] = _key()
             secrets[RESULT_KEY] = _key()
+            secrets[RESUME_KEY] = _key()
 
         lines = ["version = 1"]
         # Hybrid: the meta-tools for code, and every server's tools listed
