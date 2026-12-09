@@ -529,16 +529,19 @@ dependencies = [
 name = "callgate-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "callgate",
  "callgate-catalog",
  "callgate-mcp",
  "callgate-policy",
  "callgate-proto",
  "callgate-secrets",
+ "futures-util",
  "libfuzzer-sys",
  "rmcp",
  "serde",
  "serde_json",
+ "sse-stream",
 ]
 
 [[package]]

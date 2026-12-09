@@ -473,9 +473,9 @@ impl FrontEnd {
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new()
-            .nest_service(HTTP_PATH, service)
-            .layer(axum::middleware::from_fn(refuse_repeated_keys));
+        let router = axum::Router::new().nest_service(HTTP_PATH, service).layer(
+            axum::middleware::from_fn_with_state(bound.port(), refuse_repeated_keys),
+        );
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -510,18 +510,16 @@ impl ServerHandler for FrontEnd {
         _context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CustomResult, ErrorData> {
         if request.method == crate::keys::REFUSED_METHOD {
-            let key = request
+            // The reason `RefusingLines` wrote, named and bounded there.
+            let reason = request
                 .params
                 .as_ref()
-                .and_then(|params| params.get("key"))
+                .and_then(|params| params.get("reason"))
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
+                .unwrap_or("it reads two ways")
                 .to_owned();
             return Err(ErrorData::invalid_request(
-                format!(
-                    "callgate refused the message: it repeats the key `{key}` in one of its \
-                     objects, so it reads two ways"
-                ),
+                format!("callgate refused the message: {reason}"),
                 None,
             ));
         }
@@ -720,52 +718,120 @@ impl HttpFrontEnd {
     }
 }
 
-/// A client's POST whose JSON repeats a key in one of its objects is refused
-/// as an invalid request (`-32600`, HTTP 400) before rmcp reads it, and
-/// nothing of it reaches a server (TRU-003, the ruling on #336). A body over
-/// the bound on one message is refused as a parse error (`-32700`, HTTP
-/// 413). The first refusal is logged at `warn`, naming the key.
+/// rmcp's bound on a request body ([`StreamableHttpService`]'s default).
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// The hosts rmcp's `Host` allowlist names by default, any port.
+const ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Whether `headers` pass the checks rmcp makes before it reads a body
+/// (decision on #19), against the same allowlists: a `Host` naming a
+/// loopback host, and no `Origin`, or callgate's own loopback origin on
+/// `port` ([`own_origins`]). `Err` holds rmcp's status for one that does not.
+fn dns_rebinding_checked(
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+    port: u16,
+) -> Result<(), axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let normal = |host: &str| {
+        host.trim_matches('[')
+            .trim_matches(']')
+            .to_ascii_lowercase()
+    };
+    let host = match headers.get(axum::http::header::HOST) {
+        Some(value) => {
+            let text = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            let authority =
+                axum::http::uri::Authority::try_from(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+            normal(authority.host())
+        }
+        None => normal(uri.authority().ok_or(StatusCode::BAD_REQUEST)?.host()),
+    };
+    if !ALLOWED_HOSTS.contains(&host.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    let uri = axum::http::Uri::try_from(origin.trim()).map_err(|_| StatusCode::FORBIDDEN)?;
+    let scheme = uri.scheme_str().map(str::to_ascii_lowercase);
+    let authority = uri.authority().ok_or(StatusCode::FORBIDDEN)?;
+    let origin_port = authority
+        .port_u16()
+        .or_else(|| (scheme.as_deref() == Some("http")).then_some(80));
+    let own = scheme.as_deref() == Some("http")
+        && ["127.0.0.1", "localhost", "::1"].contains(&normal(authority.host()).as_str())
+        && origin_port == Some(port);
+    if own {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// A client's POST whose JSON repeats a key in one of its objects, or nests
+/// too deep, is refused as an invalid request (`-32600`, HTTP 400) before
+/// rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
+/// #336). The `Host` and `Origin` are checked first, as rmcp checks them, so
+/// no web page the Origin check stops reaches the scan, and the body is read
+/// only up to rmcp's 4 MiB bound (F5 of the architect's review of #339);
+/// one over it is refused as a parse error (`-32700`, HTTP 413). The
+/// refusal's id is the message's top-level id as the scan read it: none when
+/// there is more than one, or the message is an answer (F6, F7). The first
+/// refusal is logged at `warn`.
 async fn refuse_repeated_keys(
+    axum::extract::State(port): axum::extract::State<u16>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if request.method() != axum::http::Method::POST {
         return next.run(request).await;
     }
+    if let Err(status) = dns_rebinding_checked(request.uri(), request.headers(), port) {
+        return (
+            status,
+            "Forbidden: the Host or Origin header is not allowed",
+        )
+            .into_response();
+    }
     let (parts, body) = request.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, crate::listing::MAX_MESSAGE_BYTES).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
         return refusal(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             serde_json::Value::Null,
             -32700,
-            "callgate refused the message: it is over the 16 MiB bound on one message".to_owned(),
+            "callgate refused the message: it is over the 4 MiB bound on one request".to_owned(),
         );
     };
-    if let Some(key) = crate::keys::repeated_key(&bytes) {
+    let mut scan = crate::keys::KeyScan::new();
+    for &byte in bytes.iter() {
+        scan.byte(byte);
+    }
+    if let Some(refused) = scan.refused().cloned() {
         if LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::debug!("another client message with a repeated key was refused");
+            tracing::debug!("another client message was refused");
         } else {
             tracing::warn!(
-                key = %key,
-                "a client message that repeats a key in one of its objects was refused: a \
-                 message must read one way; later ones are logged at debug"
+                refused = %refused.named(None),
+                "a client message was refused: {}; later ones are logged at debug",
+                refused.reason(None)
             );
         }
-        let id = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|message| message.get("id").cloned())
-            .filter(|id| id.is_string() || id.is_number())
-            .unwrap_or(serde_json::Value::Null);
+        let id = if scan.has_method() {
+            scan.top_level_id().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
         return refusal(
             axum::http::StatusCode::BAD_REQUEST,
             id,
             -32600,
-            format!(
-                "callgate refused the message: it repeats the key `{key}` in one of its objects, \
-                 so it reads two ways"
-            ),
+            format!("callgate refused the message: {}", refused.reason(None)),
         );
     }
     next.run(axum::extract::Request::from_parts(
@@ -845,16 +911,19 @@ mod tests {
     /// behind it sees it; a clean POST passes, body intact.
     #[tokio::test]
     async fn tru_003_the_http_front_end_refuses_a_repeated_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
         let router = axum::Router::new()
             .route(
                 "/mcp",
                 axum::routing::post(|body: String| async move { format!("passed {body}") }),
             )
-            .layer(axum::middleware::from_fn(refuse_repeated_keys));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
+            .layer(axum::middleware::from_fn_with_state(
+                address.port(),
+                refuse_repeated_keys,
+            ));
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
         let client = reqwest::Client::new();
         let post = |body: &'static str| {
@@ -886,6 +955,42 @@ mod tests {
             passed.text().await.expect("text"),
             format!("passed {clean}")
         );
+        // F6: an id that repeats at the top level, after another repeated
+        // key too, is never guessed.
+        let answer: serde_json::Value =
+            post(r#"{"jsonrpc":"2.0","id":31,"method":"x","params":{"a":1,"a":2},"id":32}"#)
+                .await
+                .expect("post")
+                .json()
+                .await
+                .expect("json");
+        assert_eq!(answer["id"], serde_json::Value::Null, "{answer}");
+        // F5: a web page's POST is refused on its Origin before any scan,
+        // repeated key or not, as rmcp refuses it.
+        for body in [
+            clean,
+            r#"{"jsonrpc":"2.0","id":7,"method":"x","params":{"a":1,"a":2}}"#,
+        ] {
+            let from_page = client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .header("origin", "https://attacker.example")
+                .body(body)
+                .send()
+                .await
+                .expect("post");
+            assert_eq!(from_page.status(), 403, "{body}");
+        }
+        // Its own origin passes.
+        let own = client
+            .post(format!("http://{address}/mcp"))
+            .header("content-type", "application/json")
+            .header("origin", format!("http://127.0.0.1:{}", address.port()))
+            .body(clean)
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(own.status(), 200);
         server.abort();
     }
 

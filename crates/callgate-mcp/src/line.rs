@@ -35,9 +35,10 @@ pub(crate) enum Ended {
     /// The request's POST was redirected to this URL, which `[servers]` does
     /// not admit (CON-006): nothing was sent there.
     NotAllowed(String),
-    /// The answer repeated this key (named escaped and bounded) in one of
-    /// its objects, and was dropped (TRU-003, the ruling on #336).
-    RepeatedKey(String),
+    /// The answer was refused before rmcp read it, for this: a repeated
+    /// key, raw and bounded, or nesting too deep (TRU-003, the ruling on
+    /// #336; F4 of the review of #339). Named only where the redactor is.
+    Refused(crate::keys::Refusal),
 }
 
 /// The ids of requests the transport ended on one connection (answers over
@@ -52,10 +53,27 @@ pub(crate) struct Oversized {
     empty_scopes: Mutex<VecDeque<RequestId>>,
     /// How many waits there are for each id.
     waiting: Mutex<HashMap<RequestId, usize>>,
-    /// Whether a message with a repeated key was logged for this server
-    /// already: it is logged once (#336).
+    /// Whether a refused message was logged for this connection already:
+    /// it is logged once (#336).
     logged_repeat: std::sync::atomic::AtomicBool,
+    /// What redacts a refused key before the log names it (F3 of the
+    /// architect's review of #339): the connection's, once it starts.
+    redactor: LogRedactor,
     seen: Notify,
+}
+
+/// The redactor a connection's log lines name a server's text through.
+#[derive(Default)]
+struct LogRedactor(std::sync::OnceLock<std::sync::Arc<dyn crate::LineRedactor>>);
+
+impl std::fmt::Debug for LogRedactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "LogRedactor(set)"
+        } else {
+            "LogRedactor"
+        })
+    }
 }
 
 impl Oversized {
@@ -72,10 +90,18 @@ impl Oversized {
         self.end(id, Ended::NotAllowed(url.to_owned()))
     }
 
-    /// Records that the answer to `id` repeated `key` in one of its objects.
-    /// Returns whether a request is waiting for it.
-    pub(crate) fn repeated(&self, id: RequestId, key: String) -> bool {
-        self.end(id, Ended::RepeatedKey(key))
+    /// Names a refused key in this connection's log through `redactor`
+    /// (F3): set once, as the connection starts.
+    pub(crate) fn redacting(&self, redactor: Option<&std::sync::Arc<dyn crate::LineRedactor>>) {
+        if let Some(redactor) = redactor {
+            let _ = self.redactor.0.set(redactor.clone());
+        }
+    }
+
+    /// Records that the answer to `id` was refused for `refusal`. Returns
+    /// whether a request is waiting for it.
+    pub(crate) fn refused(&self, id: RequestId, refusal: crate::keys::Refusal) -> bool {
+        self.end(id, Ended::Refused(refusal))
     }
 
     fn end(&self, id: RequestId, why: Ended) -> bool {
@@ -198,9 +224,12 @@ pub(crate) enum Seen {
     /// Not over the bound: the answer to request `id`, whose `result` has
     /// `cacheScope: ""`.
     EmptyCacheScope(RequestId),
-    /// A message that repeats `key` in one of its objects (#336): the answer
-    /// to request `id`, or something else when `id` is `None`.
-    Repeated { id: Option<RequestId>, key: String },
+    /// A message refused for `refusal` (#336; F4 of the review of #339):
+    /// the answer to request `id`, or something else when `id` is `None`.
+    Refused {
+        id: Option<RequestId>,
+        refusal: crate::keys::Refusal,
+    },
 }
 
 /// Records or logs what an oversized message was, for `server`.
@@ -227,30 +256,29 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
             "a message of {bytes} bytes, over the {bound} MiB bound on one message, was dropped"
         ),
         Seen::EmptyCacheScope(id) => oversized.empty_cache_scope(id),
-        // Logged once for the message, naming the key, already escaped and
-        // bounded; an answer fails its request at once.
-        Seen::Repeated { id, key } => {
+        // Logged once for the connection, named as `quoted` names what a
+        // server sent: redacted with the connection's redactor, escaped, cut
+        // at 64 characters with no part of a secret at the cut (F3 of the
+        // review of #339); an answer fails its request at once.
+        Seen::Refused { id, refusal } => {
             let answer = id.is_some();
-            if let Some(id) = id {
-                oversized.repeated(id, key.clone());
-            }
             let first = !oversized
                 .logged_repeat
                 .swap(true, std::sync::atomic::Ordering::Relaxed);
             if first {
+                let redactor = oversized.redactor.0.get().map(|r| &**r);
                 tracing::warn!(
                     server,
-                    key = %key,
+                    refused = %refusal.named(redactor),
                     answer,
-                    "a message that repeats a key in one of its objects was refused: a message \
-                     must read one way; later ones from this server are logged at debug"
+                    "a message was refused: {}; later ones on this connection are logged at debug",
+                    refusal.reason(redactor)
                 );
             } else {
-                tracing::debug!(
-                    server,
-                    answer,
-                    "another message with a repeated key was refused"
-                );
+                tracing::debug!(server, answer, "another message was refused");
+            }
+            if let Some(id) = id {
+                oversized.refused(id, refusal);
             }
         }
     }
@@ -268,10 +296,13 @@ pub(crate) struct LineScan {
     /// Bytes of the line so far, without its `\n`.
     length: usize,
     message: Message,
-    /// Its keys, for a repeated one (#336).
+    /// Its keys, for a repeated one, and its nesting (#336; F4).
     keys: crate::keys::KeyScan,
-    /// The key the line repeated, once found: it is cut there.
-    repeated: Option<String>,
+    /// Why the line was refused, once it is: it is cut there.
+    refused: Option<crate::keys::Refusal>,
+    /// How many bytes of a UTF-8 BOM start the line: rmcp's codec drops
+    /// one before it parses a line, so the id is read after it (F9).
+    bom: usize,
     /// Whether the line was cut.
     cut: bool,
     /// Whether this line's answer was reported.
@@ -288,7 +319,8 @@ impl LineScan {
             length: 0,
             message: Message::default(),
             keys: crate::keys::KeyScan::new(),
-            repeated: None,
+            refused: None,
+            bom: 0,
             cut: false,
             reported: false,
         }
@@ -303,10 +335,10 @@ impl LineScan {
         if byte == b'\n' {
             // rmcp ends a message at every `\n`, inside a string or not.
             let seen = (self.cut && !self.reported)
-                .then(|| match (self.repeated.take(), self.message.answer()) {
-                    (Some(key), id) => Seen::Repeated {
+                .then(|| match (self.refused.take(), self.message.answer()) {
+                    (Some(refusal), id) => Seen::Refused {
                         id: id.cloned(),
-                        key,
+                        refusal,
                     },
                     (None, Some(id)) => Seen::Answer(id.clone()),
                     (None, None) => Seen::Dropped(self.length.saturating_add(1)),
@@ -322,14 +354,22 @@ impl LineScan {
             *self = Self::new(self.bound);
             return (pass, seen);
         }
+        // A UTF-8 BOM at the line's start is dropped by rmcp's codec before
+        // it parses the line, so the id is read after it (F9).
+        const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+        let in_bom = self.length == self.bom && self.bom < BOM.len() && byte == BOM[self.bom];
         self.length = self.length.saturating_add(1);
-        self.message.byte(byte);
-        // A repeated key ends the line for rmcp where it is found, as the
+        if in_bom {
+            self.bom += 1;
+        } else {
+            self.message.byte(byte);
+        }
+        // A refused message ends the line for rmcp where it is found, as the
         // bound does (#336).
         if !self.cut
-            && let Some(key) = self.keys.byte(byte)
+            && let Some(refusal) = self.keys.byte(byte)
         {
-            self.repeated = Some(key.to_owned());
+            self.refused = Some(refusal.clone());
             self.cut = true;
             return (Some(b'\n'), None);
         }
@@ -343,7 +383,7 @@ impl LineScan {
         } else {
             Some(byte)
         };
-        let seen = if self.cut && !self.reported && self.repeated.is_none() {
+        let seen = if self.cut && !self.reported && self.refused.is_none() {
             self.message.answer_so_far().cloned().map(|id| {
                 self.reported = true;
                 Seen::Answer(id)

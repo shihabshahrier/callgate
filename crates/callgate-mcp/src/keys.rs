@@ -12,8 +12,58 @@
 
 use std::collections::HashSet;
 
+use crate::LineRedactor;
+use crate::error::quoted;
+
 /// Most bytes of a repeated key a refusal names, its escapes included.
 pub const MAX_NAMED_KEY_BYTES: usize = 1_024;
+
+/// Most objects and arrays a message nests (F4 of the architect's review of
+/// #339): serde_json reads at most 127 levels into a value and refuses 128,
+/// so a message nested 128 deep or more is refused, as a repeated key is.
+pub const MAX_NESTING: usize = 127;
+
+/// Most characters of a repeated key a refusal carries, raw: enough that a
+/// secret starting inside the 64 characters a message shows is whole when
+/// it is redacted (F3 of that review).
+const MAX_CARRIED_CHARS: usize = 1_024;
+
+/// Why a message is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// One of its objects repeats this key: its first characters, raw,
+    /// named only through [`Refusal::named`].
+    RepeatedKey(String),
+    /// It nests [`MAX_NESTING`] + 1 deep or more.
+    TooDeep,
+}
+
+impl Refusal {
+    /// What refused it, as a message or a log line names it: the key
+    /// redacted with `redactor`, its control and invisible characters
+    /// escaped, cut at 64 characters with no part of a secret at the cut
+    /// (F3); or the nesting.
+    pub fn named(&self, redactor: Option<&dyn LineRedactor>) -> String {
+        match self {
+            Self::RepeatedKey(key) => quoted(key, redactor),
+            Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
+        }
+    }
+
+    /// Why, as one clause: "it repeats the key `k` in one of its objects, so
+    /// it reads two ways", or that it nests too deep.
+    pub fn reason(&self, redactor: Option<&dyn LineRedactor>) -> String {
+        match self {
+            Self::RepeatedKey(_) => format!(
+                "it repeats the key `{}` in one of its objects, so it reads two ways",
+                self.named(redactor)
+            ),
+            Self::TooDeep => {
+                format!("it nests deeper than {MAX_NESTING}, which callgate does not read")
+            }
+        }
+    }
+}
 
 /// What the scan is inside.
 #[derive(Debug)]
@@ -36,22 +86,44 @@ enum Escape {
     Unicode(u8, u16),
 }
 
+/// The value of a top-level `id` being read, raw (F6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Capture {
+    /// Not reading one.
+    Off,
+    /// After `"id":`, before its value.
+    Next,
+    /// Inside a string id, or a number id.
+    String(Vec<u8>),
+    Number(Vec<u8>),
+}
+
 /// One message's scan (see the module docs).
 #[derive(Debug)]
 pub struct KeyScan {
+    /// The frames open, at most [`MAX_NESTING`].
     frames: Vec<Frame>,
-    /// Inside a string, and whether it is a key.
+    /// How many objects and arrays are open, past the frames too.
+    depth: usize,
+    /// Inside a string, and whether it is a key it reads.
     string: Option<bool>,
     escape: Escape,
     /// The key being read, as UTF-16 code units.
     key: Vec<u16>,
     /// The bytes of a UTF-8 character not complete yet.
     pending: Vec<u8>,
-    /// The first repeated key, named, once found.
-    repeated: Option<String>,
-    /// How many objects and arrays were open around it: 1 for a key of the
-    /// message's top-level object.
+    /// Why the message is refused, once it is.
+    refused: Option<Refusal>,
+    /// How many objects and arrays were open around a repeated key: 1 for
+    /// a key of the message's top-level object.
     repeated_depth: usize,
+    /// The top-level `id` keys seen, the first one's value as written (a
+    /// string or a number), and whether a top-level `method` was seen: read
+    /// to the end of the message, after a refusal too (F6, F7).
+    ids: usize,
+    id: Option<Vec<u8>>,
+    capture: Capture,
+    method: bool,
 }
 
 /// A message read before rmcp parses it.
@@ -68,69 +140,147 @@ impl KeyScan {
     pub fn new() -> Self {
         Self {
             frames: Vec::new(),
+            depth: 0,
             string: None,
             escape: Escape::None,
             key: Vec::new(),
             pending: Vec::new(),
-            repeated: None,
+            refused: None,
             repeated_depth: 0,
+            ids: 0,
+            id: None,
+            capture: Capture::Off,
+            method: false,
         }
     }
 
-    /// The repeated key and its depth (1: the top-level object's), once
-    /// one is found.
-    pub fn repeated_at(&self) -> Option<(&str, usize)> {
-        self.repeated
-            .as_deref()
-            .map(|key| (key, self.repeated_depth))
+    /// Why the message is refused, once it is.
+    pub fn refused(&self) -> Option<&Refusal> {
+        self.refused.as_ref()
     }
 
-    /// The first repeated key, named escaped and bounded, once one is found.
-    pub fn repeated(&self) -> Option<&str> {
-        self.repeated.as_deref()
+    /// The first repeated key, named with no redactor, once one is found.
+    pub fn repeated(&self) -> Option<String> {
+        self.refused.as_ref().map(|refusal| refusal.named(None))
     }
 
-    /// Takes one byte of the message. Returns the repeated key the first
-    /// time one is found; after that, the scan reads nothing more.
-    pub fn byte(&mut self, byte: u8) -> Option<&str> {
-        if self.repeated.is_some() {
-            return None;
-        }
+    /// Takes one byte of the message. Returns the refusal the first time
+    /// the message is refused. After that, the scan reads on only for the
+    /// top level (its `id`s and `method`), keeping no keys.
+    pub fn byte(&mut self, byte: u8) -> Option<&Refusal> {
+        let was = self.refused.is_some();
+        self.capture_byte(byte);
         match self.string {
             Some(is_key) => self.in_string(byte, is_key),
             None => self.outside(byte),
         }
-        self.repeated.as_deref()
+        if was { None } else { self.refused.as_ref() }
+    }
+
+    /// The top-level `id` keys seen so far.
+    pub(crate) fn top_level_ids(&self) -> usize {
+        self.ids
+    }
+
+    /// The top-level id, when there is exactly one and it is a string or a
+    /// number: as its JSON.
+    pub(crate) fn top_level_id(&self) -> Option<serde_json::Value> {
+        if self.ids != 1 {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(self.id.as_deref()?)
+            .ok()
+            .filter(|id| id.is_string() || id.is_number())
+    }
+
+    /// Whether the top level has a `method` key: a request or a
+    /// notification, not an answer.
+    pub(crate) fn has_method(&self) -> bool {
+        self.method
+    }
+
+    fn refuse(&mut self, refusal: Refusal) {
+        if self.refused.is_none() {
+            self.refused = Some(refusal);
+            // Nothing below the top level is read from now on.
+            for frame in &mut self.frames {
+                if let Frame::Object { keys, .. } = frame {
+                    *keys = HashSet::new();
+                }
+            }
+        }
+    }
+
+    /// A top-level id's value, as written, byte by byte.
+    fn capture_byte(&mut self, byte: u8) {
+        match &mut self.capture {
+            Capture::Off => {}
+            Capture::Next => match byte {
+                b' ' | b'\t' | b'\r' | b'\n' | b':' => {}
+                b'"' => self.capture = Capture::String(vec![b'"']),
+                b'-' | b'0'..=b'9' => self.capture = Capture::Number(vec![byte]),
+                // An object, an array, `true`, `false` or `null`: no id.
+                _ => self.capture = Capture::Off,
+            },
+            Capture::String(value) => {
+                value.push(byte);
+                if byte == b'"' && self.escape == Escape::None {
+                    self.id = Some(std::mem::take(value));
+                    self.capture = Capture::Off;
+                }
+            }
+            Capture::Number(value) => {
+                if matches!(byte, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    self.id = Some(std::mem::take(value));
+                    self.capture = Capture::Off;
+                } else {
+                    value.push(byte);
+                }
+            }
+        }
     }
 
     fn outside(&mut self, byte: u8) {
         match byte {
-            b'{' => self.frames.push(Frame::Object {
-                keys: HashSet::new(),
-                expect_key: true,
-            }),
-            b'[' => self.frames.push(Frame::Array),
-            b'}' | b']' => {
-                self.frames.pop();
-            }
-            b',' => {
-                if let Some(Frame::Object { expect_key, .. }) = self.frames.last_mut() {
-                    *expect_key = true;
+            b'{' | b'[' => {
+                self.depth += 1;
+                if self.depth > MAX_NESTING {
+                    self.refuse(Refusal::TooDeep);
+                } else {
+                    self.frames.push(if byte == b'{' {
+                        Frame::Object {
+                            keys: HashSet::new(),
+                            expect_key: true,
+                        }
+                    } else {
+                        Frame::Array
+                    });
                 }
             }
-            b':' => {
-                if let Some(Frame::Object { expect_key, .. }) = self.frames.last_mut() {
-                    *expect_key = false;
+            b'}' | b']' => {
+                if self.depth <= self.frames.len() {
+                    self.frames.pop();
+                }
+                self.depth = self.depth.saturating_sub(1);
+            }
+            b',' | b':' => {
+                if self.depth == self.frames.len()
+                    && let Some(Frame::Object { expect_key, .. }) = self.frames.last_mut()
+                {
+                    *expect_key = byte == b',';
                 }
             }
             b'"' => {
-                let is_key = matches!(
-                    self.frames.last(),
-                    Some(Frame::Object {
-                        expect_key: true,
-                        ..
-                    })
-                );
+                let key_here = self.depth == self.frames.len()
+                    && matches!(
+                        self.frames.last(),
+                        Some(Frame::Object {
+                            expect_key: true,
+                            ..
+                        })
+                    );
+                // Once refused, only the top level's keys are read.
+                let is_key = key_here && (self.refused.is_none() || self.depth == 1);
                 self.string = Some(is_key);
                 self.key.clear();
                 self.pending.clear();
@@ -217,47 +367,54 @@ impl KeyScan {
 
     fn end_key(&mut self) {
         let key = std::mem::take(&mut self.key);
-        let depth = self.frames.len();
+        if self.depth == 1 {
+            if key == [u16::from(b'i'), u16::from(b'd')] {
+                self.ids += 1;
+                if self.ids == 1 {
+                    self.capture = Capture::Next;
+                }
+            } else if key == "method".encode_utf16().collect::<Vec<u16>>() {
+                self.method = true;
+            }
+        }
+        if self.refused.is_some() {
+            return;
+        }
         if let Some(Frame::Object { keys, .. }) = self.frames.last_mut()
             && let Some(repeated) = keys.replace(key)
         {
-            self.repeated = Some(named(&repeated));
-            self.repeated_depth = depth;
+            self.repeated_depth = self.depth;
+            self.refuse(Refusal::RepeatedKey(carried(&repeated)));
         }
     }
 }
 
-/// `key`, as a log or an error names it: control characters escaped, at
-/// most [`MAX_NAMED_KEY_BYTES`] bytes.
-fn named(key: &[u16]) -> String {
-    let text = String::from_utf16_lossy(key);
-    let mut out = String::new();
-    for c in text.chars() {
-        let shown: String = if c.is_control() {
-            c.escape_default().collect()
-        } else {
-            c.to_string()
-        };
-        if out.len() + shown.len() > MAX_NAMED_KEY_BYTES - 3 {
-            out.push('…');
-            break;
-        }
-        out.push_str(&shown);
-    }
-    out
+/// The first [`MAX_CARRIED_CHARS`] characters of `key`, raw.
+fn carried(key: &[u16]) -> String {
+    String::from_utf16_lossy(key)
+        .chars()
+        .take(MAX_CARRIED_CHARS)
+        .collect()
 }
 
-/// The first key `message` repeats in one of its objects, at any depth,
-/// named escaped and bounded; `None` when it repeats none (TRU-003, the
-/// ruling on #336).
-pub fn repeated_key(message: &[u8]) -> Option<String> {
+/// Why `message` is refused: an object of it repeats a key, at any depth,
+/// or it nests too deep; `None` when neither (TRU-003, the ruling on #336;
+/// F4 of the review of #339).
+pub fn refusal(message: &[u8]) -> Option<Refusal> {
     let mut scan = KeyScan::new();
     for &byte in message {
-        if let Some(key) = scan.byte(byte) {
-            return Some(key.to_owned());
+        if let Some(refusal) = scan.byte(byte) {
+            return Some(refusal.clone());
         }
     }
     None
+}
+
+/// What refuses `message`, named as a log or a message names it with no
+/// redactor ([`Refusal::named`]): the repeated key, escaped and cut at 64
+/// characters, or the nesting; `None` when nothing does.
+pub fn repeated_key(message: &[u8]) -> Option<String> {
+    refusal(message).map(|refusal| refusal.named(None))
 }
 
 /// The method a client's message with a repeated key is replaced by, so
@@ -300,16 +457,16 @@ impl<R> RefusingLines<R> {
                     self.pending.push_back(b'\n');
                 }
             }
-            Some((key, instead)) => {
+            Some((refusal, instead)) => {
                 if !self.logged {
                     self.logged = true;
                     tracing::warn!(
-                        key = %key,
-                        "a client message that repeats a key in one of its objects was refused: a \
-                         message must read one way; later ones are logged at debug"
+                        refused = %refusal.named(None),
+                        "a client message was refused: {}; later ones are logged at debug",
+                        refusal.reason(None)
                     );
                 } else {
-                    tracing::debug!("another client message with a repeated key was refused");
+                    tracing::debug!("another client message was refused");
                 }
                 if let Some(instead) = instead {
                     self.pending.extend(instead);
@@ -324,44 +481,49 @@ impl<R> RefusingLines<R> {
 // serde_json's, and [`refuse_lines`], which the `repeated_keys` fuzz target
 // drives, runs the same per-line rule.
 
-/// What a client's line that repeats a key becomes: `None` when it repeats
-/// none; else the key, and the line rmcp gets instead, if any (#336):
-/// - a request (an object with a string or number `id`): a request for
-///   [`REFUSED_METHOD`] with that id, which the front end refuses with
-///   `-32600`;
-/// - a batch, or a message whose own `id` repeats at the top level: `[]`,
-///   which rmcp answers with `-32600` and no id, as it answers any batch,
-///   since an id that cannot be told must not be guessed (F1 and F2 of the
-///   tester's review of #339);
-/// - anything else (a notification): nothing, dropped.
-fn refused_line(line: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
+/// What a client's refused line becomes: `None` when it is not refused;
+/// else why, and the line rmcp gets instead, if any (#336; F6 and F7 of the
+/// architect's review of #339). The whole line is read first, so its
+/// top-level `id`s are counted to its end:
+/// - a batch, or a message with more than one top-level `id`, or one whose
+///   id is neither a string nor a number: `[]`, which rmcp answers with
+///   `-32600` and no id, as it answers any batch: an id that cannot be told
+///   is never guessed;
+/// - a request (a top-level `method` and one string or number `id`): a
+///   request for [`REFUSED_METHOD`] with that id, which the front end
+///   refuses with `-32600`;
+/// - a notification (a `method` and no `id`), or an answer (no `method`):
+///   dropped. An answer is never made a request, which the front end would
+///   answer into the client's id space (F7).
+fn refused_line(line: &[u8]) -> Option<(Refusal, Option<Vec<u8>>)> {
     let mut scan = KeyScan::new();
     for &byte in line {
-        if scan.byte(byte).is_some() {
-            break;
-        }
+        scan.byte(byte);
     }
-    let (key, depth) = scan.repeated_at()?;
-    let key = key.to_owned();
+    let refusal = scan.refused()?.clone();
     let batch = line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
-    if batch || (depth == 1 && key == "id") {
-        return Some((key, Some(b"[]".to_vec())));
+    let ids = scan.top_level_ids();
+    if batch || ids > 1 {
+        return Some((refusal, Some(b"[]".to_vec())));
     }
-    let id = serde_json::from_slice::<serde_json::Value>(line)
-        .ok()
-        .and_then(|message| message.get("id").cloned())
-        .filter(|id| id.is_string() || id.is_number());
-    let instead = id.map(|id| {
-        serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": REFUSED_METHOD,
-            "params": {"key": key},
-        })
-        .to_string()
-        .into_bytes()
-    });
-    Some((key, instead))
+    if !scan.has_method() {
+        return Some((refusal, None));
+    }
+    let instead = match scan.top_level_id() {
+        Some(id) => Some(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": REFUSED_METHOD,
+                "params": {"reason": refusal.reason(None)},
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        None if ids == 1 => Some(b"[]".to_vec()),
+        None => None,
+    };
+    Some((refusal, instead))
 }
 
 /// What [`RefusingLines`] passes on for `input`, a client's stdio input,

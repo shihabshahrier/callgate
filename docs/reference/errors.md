@@ -302,7 +302,11 @@ timeout: The call to `repo__list_issues` failed: server `repo` did not answer in
 
 ### protocol_error
 
-The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key (data.md, "One reading per message"; #336).
+The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read (data.md, "One reading per message"; #336).
+
+```text
+protocol_error: The call to `svc__big` failed with a protocol error. Its answer was refused: it repeats the key `k` in one of its objects, so it reads two ways. Check the arguments against the tool's input schema, then try again.
+```
 
 ```text
 protocol_error: The call to `repo__list_issues` failed with a protocol error. The server answered with error -32602: missing field `owner`. Check the arguments against the tool's input schema, then try again.

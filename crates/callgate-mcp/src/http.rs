@@ -128,6 +128,37 @@ impl BoundedHttp {
 
     /// `body` over the bound, for `message`: an answer is recorded and
     /// replaced by an error for its request; anything else is logged.
+    /// The answer to `message` when `body` is refused before anything parses
+    /// it: it repeats a key in one of its objects, or nests too deep (#336;
+    /// F4 of the architect's review of #339). A request gets an error in its
+    /// place, so rmcp lets it go at once; anything else is taken as
+    /// accepted. Run on every body callgate parses, a failure's JSON-RPC
+    /// error too (F8). `None` when the body passes.
+    fn refused_body(
+        &self,
+        message: &ClientJsonRpcMessage,
+        body: &[u8],
+        session_id: Option<String>,
+    ) -> Option<StreamableHttpPostResponse> {
+        let refusal = crate::keys::refusal(body)?;
+        let id = match message {
+            JsonRpcMessage::Request(request) => Some(request.id.clone()),
+            _ => None,
+        };
+        handle(
+            &self.server,
+            &self.oversized,
+            Seen::Refused {
+                id: id.clone(),
+                refusal,
+            },
+        );
+        Some(match id {
+            Some(id) => StreamableHttpPostResponse::Json(crate::sse::refused(id), session_id),
+            None => StreamableHttpPostResponse::Accepted,
+        })
+    }
+
     fn too_large(
         &self,
         message: &ClientJsonRpcMessage,
@@ -499,7 +530,13 @@ impl StreamableHttpClient for BoundedHttp {
         }
         if !status.is_success() {
             let body = match read_bounded(response).await {
-                Ok(BoundedBody::Whole(body)) => String::from_utf8_lossy(&body).into_owned(),
+                Ok(BoundedBody::Whole(body)) => {
+                    // Scanned before either parse below reads it (F8).
+                    if let Some(refused) = self.refused_body(&message, &body, None) {
+                        return Ok(refused);
+                    }
+                    String::from_utf8_lossy(&body).into_owned()
+                }
                 Ok(BoundedBody::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
                 Err(_) => "<failed to read response body>".to_owned(),
             };
@@ -559,26 +596,10 @@ impl StreamableHttpClient for BoundedHttp {
         if let Some(id) = scan.empty_cache_scope_answer() {
             self.oversized.empty_cache_scope(id.clone());
         }
-        // A body that repeats a key reads two ways: refused before rmcp
-        // reads it, and an answer's request gets an error in its place
-        // (#336).
-        if let Some(key) = crate::keys::repeated_key(&body) {
-            let id = match &message {
-                JsonRpcMessage::Request(request) => Some(request.id.clone()),
-                _ => None,
-            };
-            handle(
-                &self.server,
-                &self.oversized,
-                Seen::Repeated {
-                    id: id.clone(),
-                    key,
-                },
-            );
-            return Ok(match id {
-                Some(id) => StreamableHttpPostResponse::Json(crate::sse::repeated(id), new_session),
-                None => StreamableHttpPostResponse::Accepted,
-            });
+        // A body that repeats a key, or nests too deep, is refused before
+        // rmcp reads it (#336).
+        if let Some(refused) = self.refused_body(&message, &body, new_session.clone()) {
+            return Ok(refused);
         }
         match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
             Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),

@@ -6,7 +6,10 @@
 //! must split without panics or unbounded allocation; the bytes passed on
 //! must not depend on where the chunks were cut; and each event passed on
 //! must be within the bound, unless it is the error callgate puts in place
-//! of an answer over it.
+//! of an answer over it. And no event `sse-stream` reads from the bytes
+//! passed on, as rmcp reads them, repeats a key or nests too deep (#336; F1
+//! of the architect's review of #339): the scan reads what the parser is
+//! handed, never a second framing of the stream.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -33,6 +36,12 @@ fuzz_target!(|data: &[u8]| {
     let chunked = callgate_mcp::split_sse_events(bytes, &cuts, bound);
     assert_eq!(whole, chunked, "the output depends on the chunks");
     let (passed, _) = whole;
+    for data in parsed(&passed) {
+        assert!(
+            callgate_mcp::refusal(data.as_bytes()).is_none(),
+            "an event that is refused was passed on: {data:?}"
+        );
+    }
     // Each event passed on ends with a blank line (the last one may be the
     // unfinished end of the response), and is counted as rmcp counts it: its
     // lines, one byte for each line's end.
@@ -50,3 +59,18 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 });
+
+/// The `data` of each event `sse-stream` reads from `passed`, as rmcp reads
+/// it, up to its first error (rmcp drops the stream there).
+fn parsed(passed: &[u8]) -> Vec<String> {
+    use futures_util::{FutureExt as _, StreamExt as _};
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
+        passed,
+    ))]);
+    let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
+    let mut data = Vec::new();
+    while let Some(Some(Ok(event))) = events.next().now_or_never() {
+        data.extend(event.data);
+    }
+    data
+}
