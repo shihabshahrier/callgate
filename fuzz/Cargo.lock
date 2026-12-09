@@ -537,6 +537,7 @@ dependencies = [
  "callgate-secrets",
  "libfuzzer-sys",
  "rmcp",
+ "serde",
  "serde_json",
 ]
 
