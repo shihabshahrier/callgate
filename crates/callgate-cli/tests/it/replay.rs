@@ -603,4 +603,670 @@ async fn jrn_005_a_call_whose_arguments_were_recorded_redacted_is_named_unmatcha
         "{document}"
     );
     assert_eq!(document["divergence"]["sequence"], json!(1), "{document}");
+    // F2: an unkeyed hash of arguments the journal bound only by MAC would
+    // be a guessing oracle, so it is left out.
+    assert!(
+        document["divergence"].get("args_hash").is_none(),
+        "{document}"
+    );
+}
+
+// --- the architect's review of #277 at 2f55cb6 (F1 to F7), from its probes ---------------------
+
+/// One stored entry of a run: its kind, data, and the chain fields.
+type Row = (String, Value, Option<String>, String);
+
+/// Changes run `run_id`'s journal entries as whoever can write the store
+/// can: `edit` gets them in order as (kind, data). With `rechain`, every
+/// hash is then recomputed, so `verify_chain` passes (threat-model B5: the
+/// chain is not keyed); without, the stored hashes stay.
+async fn rewrite(dir: &Path, run_id: &str, rechain: bool, edit: impl FnOnce(&mut Vec<Row>)) {
+    use sha2::Digest as _;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let stored: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT kind, data, prev_hash, hash FROM journal_entries WHERE run_id = ?1 ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's entries");
+    let mut rows: Vec<Row> = stored
+        .into_iter()
+        .map(|(kind, data, prev, hash)| {
+            (kind, serde_json::from_str(&data).expect("data"), prev, hash)
+        })
+        .collect();
+    edit(&mut rows);
+    for drop in [
+        "DROP TRIGGER IF EXISTS journal_entries_no_update",
+        "DROP TRIGGER IF EXISTS journal_entries_no_delete",
+    ] {
+        sqlx::query(drop)
+            .execute(&pool)
+            .await
+            .expect("drop the trigger");
+    }
+    sqlx::query("DELETE FROM journal_entries WHERE run_id = ?1")
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .expect("delete");
+    let mut previous: Option<String> = None;
+    for (index, (kind, data, prev, hash)) in rows.into_iter().enumerate() {
+        let (prev, hash) = if rechain {
+            let covered = json!({"run_id": run_id, "index": index, "kind": kind,
+                                 "data": data, "prev_hash": previous});
+            let digest = sha2::Sha256::digest(callgate_gate::canonical_json(&covered).as_bytes());
+            let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            (previous.clone(), hash)
+        } else {
+            (prev, hash)
+        };
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(run_id)
+        .bind(i64::try_from(index).expect("index"))
+        .bind(&kind)
+        .bind(callgate_gate::canonical_json(&data))
+        .bind(&prev)
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("insert");
+        previous = Some(hash);
+    }
+    pool.close().await;
+}
+
+/// `replay --json <run_id>`: its exit code and its one document.
+fn replay_json(setup: &Setup, env: &[(&str, &str)], run_id: &str) -> (Option<i32>, Value, String) {
+    let run = setup.replay(RESULT_KEY, env, &[run_id, "--json"]);
+    let document = serde_json::from_str(&run.stdout).unwrap_or(Value::Null);
+    (
+        run.code,
+        document,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_an_edited_journal_is_refused_before_anything_runs() {
+    // The integrity check: an entry edited in place (its hash left as it
+    // was) is refused with `results_unreadable`, and no worker is started.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &run_id, false, |rows| {
+        rows[0].1["script"] = json!("print('not what ran')\n");
+    })
+    .await;
+    let marker = setup.path().join("worker-started");
+    let wrapper = setup.path().join("worker.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n: > {:?}\nexit 1\n",
+            marker.display().to_string()
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(
+        &wrapper,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("chmod");
+    let worker = wrapper.display().to_string();
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
+    assert!(
+        !marker.exists(),
+        "a worker was started for a journal that does not verify"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_stubs_that_are_not_the_starts_are_refused() {
+    // `stubs_hash` binds the sealed stubs row to the run's start.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &run_id, true, |rows| {
+        rows[0].1["stubs_hash"] = json!("0".repeat(64));
+    })
+    .await;
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_run_recorded_before_the_replay_fields_is_refused() {
+    // An older-format journal: `run_started` as `main` wrote it before
+    // this change (no seed, clock, stubs hash or limits beside `wall_ms`).
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &run_id, true, |rows| {
+        let data = rows[0].1.as_object_mut().expect("object");
+        for field in [
+            "seed",
+            "clock_ms",
+            "stubs_hash",
+            "cpu_ms",
+            "memory_mb",
+            "output_kb",
+            "recursion",
+            "calls_per_run",
+        ] {
+            data.remove(field);
+        }
+    })
+    .await;
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "results_missing", "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_recorded_limits_past_the_configs_bounds_are_refused() {
+    // The journal is an input (threat-model B5: whoever can write the store
+    // can rewrite and re-chain a run). config.md bounds `[execute.limits]`:
+    // wall_ms and cpu_ms at 600,000, memory_mb at 4,096, output_kb at
+    // 1,024, recursion at 10,000. A replay must not run a script under
+    // limits no config could set.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print('x')\n").await;
+    rewrite(setup.path(), &run_id, true, |rows| {
+        let data = &mut rows[0].1;
+        data["wall_ms"] = json!(u64::MAX);
+        data["cpu_ms"] = json!(u64::MAX);
+        data["memory_mb"] = json!(u64::MAX);
+        data["output_kb"] = json!(u64::MAX);
+        data["recursion"] = json!(u32::MAX);
+        data["calls_per_run"] = json!(u32::MAX);
+    })
+    .await;
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    // F3 of the architect's review of #277: refused before a worker
+    // starts, as `results_unreadable`, naming the field.
+    assert_eq!(code, Some(1), "ran with unbounded limits: {said}");
+    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        [
+            "wall_ms",
+            "cpu_ms",
+            "memory_mb",
+            "output_kb",
+            "recursion",
+            "calls_per_run"
+        ]
+        .iter()
+        .any(|field| message.contains(field)),
+        "the refusal names no field: {said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_output_the_journal_keeps_redacted_is_not_printed_by_replay() {
+    // The live run redacts loaded secrets from the output it shows and
+    // journals (CRD-003). The replay loads no secret, so what the script
+    // prints is shown whole: a value the script put together at run time,
+    // which the journal's script and output do not hold in one piece.
+    let setup = Setup::new("code", true, "", "");
+    let code = "t = 'svc-token-' + 'jrn-005-' + '8c41d2'\nprint('token:', t)\n";
+    let (run_id, output) = record(&setup, code).await;
+    assert!(!output.contains(TOKEN), "the live output: {output}");
+    let journal = std::fs::read(setup.path().join("journal.db")).expect("journal");
+    assert!(
+        !journal.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+        "the journal holds the token"
+    );
+    for args in [vec![run_id.as_str()], vec![run_id.as_str(), "--json"]] {
+        let replayed = setup.replay(RESULT_KEY, &[], &args);
+        let printed = format!("{}{}", replayed.stdout, replayed.stderr);
+        assert!(
+            !printed.contains(TOKEN),
+            "replay {args:?} (exit {:?}) printed the secret the journal keeps redacted:\n{printed}",
+            replayed.code
+        );
+    }
+    // F2: `run_finished` says the output was redacted, and replay refuses
+    // the run with `output_redacted` before a worker starts.
+    refused(&setup, RESULT_KEY, &run_id, "output_redacted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_secret_decoded_from_a_result_is_not_printed_by_replay() {
+    // The same from a tool's answer: `svc.secret` returns the token
+    // reversed, which redaction does not know, and the script turns it
+    // round and prints it. Live, the output is redacted; the journal and
+    // the store never hold the token; `replay` prints it.
+    let reversed: String = TOKEN.chars().rev().collect();
+    let tool = json!({"name": "secret", "description": "The secret tool.",
+                      "inputSchema": {"type": "object"}});
+    let scenario = Scenario::from_json(
+        &json!({"name": "svc", "tools": [tool], "responses": {"secret": {"text": reversed}}})
+            .to_string(),
+    )
+    .expect("a valid scenario");
+    let setup = Setup {
+        dir: tempfile::tempdir().expect("dir"),
+        svc: StdioMock::new(&scenario),
+    };
+    setup.write_config("code", true, "", "", true);
+    let (run_id, output) = record(&setup, "r = svc.secret()\nprint('got', r[::-1])\n").await;
+    assert!(output.contains("got"), "{output}");
+    assert!(!output.contains(TOKEN), "the live output: {output}");
+    let replayed = setup.replay(RESULT_KEY, &[], &[&run_id]);
+    let printed = format!("{}{}", replayed.stdout, replayed.stderr);
+    assert!(
+        !printed.contains(TOKEN),
+        "replay (exit {:?}) printed the secret:\n{printed}",
+        replayed.code
+    );
+    refused(&setup, RESULT_KEY, &run_id, "output_redacted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_run_with_no_end_is_refused_not_diffed() {
+    // A run still in flight, or one `serve` died in, has no `run_finished`:
+    // there is no recorded output to compare with. (Cutting a run's tail
+    // leaves a chain that verifies, so this is also the truncated journal.)
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &run_id, false, |rows| {
+        let end = rows.pop().expect("an entry");
+        assert_eq!(end.0, "run_finished");
+    })
+    .await;
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    // F4: refused before a worker starts, naming the run's state.
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(
+        document["error"]["code"], "run_not_finished",
+        "a run with no end was replayed and diffed against nothing: {said}"
+    );
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        ["running", "waiting", "interrupted", "abandoned"]
+            .iter()
+            .any(|state| message.contains(state)),
+        "the refusal names no state: {said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_run_that_kept_no_output_is_refused() {
+    // F4: a `run_finished` that kept no output (a host stop, an internal
+    // failure) has nothing to compare with: `output_missing`, before a
+    // worker starts.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &run_id, true, |rows| {
+        let end = rows.last_mut().expect("an entry");
+        assert_eq!(end.0, "run_finished");
+        if let Some(fields) = end.1.as_object_mut() {
+            fields.remove("output");
+        }
+    })
+    .await;
+    refused(&setup, RESULT_KEY, &run_id, "output_missing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_the_same_tool_with_other_arguments_is_a_divergence() {
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, "print(svc.fetch(q='one'))\n").await;
+    let arguments = json!({"q": "two"});
+    let fake = worker(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "svc.fetch", "arguments": arguments,
+                 "position": {"line": 1, "column": 1}}),
+        ],
+        &output,
+    );
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["matched"], json!(false), "{said}");
+    assert_eq!(document["divergence"]["sequence"], 1, "{said}");
+    assert_eq!(
+        document["divergence"]["args_hash"],
+        callgate_gate::args_hash(&arguments).to_string(),
+        "{said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_call_past_the_recorded_ones_is_a_divergence() {
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, "print(svc.fetch(q='one'))\n").await;
+    let call = |seq: u64| {
+        json!({"type": "call", "seq": seq, "tool": "svc.fetch", "arguments": {"q": "one"},
+               "position": {"line": 1, "column": 1}})
+    };
+    let fake = worker(setup.path(), &[call(1), call(2)], &output);
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["divergence"]["sequence"], 2, "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_recorded_calls_in_another_order_are_a_divergence() {
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(
+        &setup,
+        "a = svc.fetch(q='one')\nb = svc.ping()\nprint(a, b)\n",
+    )
+    .await;
+    let fake = worker(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                 "position": {"line": 1, "column": 1}}),
+        ],
+        &output,
+    );
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["divergence"]["tool"], "svc.ping", "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_replay_that_skips_a_recorded_call_does_not_match() {
+    // F1 (c): the recording made one call; the replay makes none and
+    // prints the same output. A match needs every recorded call consumed
+    // (`Replayed::matched` says "every call was the recorded one").
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, "print(svc.fetch(q='one'))\n").await;
+    let fake = worker(setup.path(), &[], &output);
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    assert_eq!(document["matched"], json!(false), "{said}");
+    assert_eq!(code, Some(1), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_recorded_read_output_is_served_from_the_record() {
+    // Criterion 1 for `callgate.read_output`: run B read run A's kept
+    // output; the replay of B is served that read from the record, in
+    // another process, long after the session's output store is gone.
+    let setup = Setup::new("code", true, "output_kb = 1", "");
+    let (child, client) = setup.serve().await;
+    let first = call(
+        &client,
+        "execute_code",
+        json!({"code": "print('z' * 3000)\n"}),
+    )
+    .await;
+    let handle = first["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {first}"))
+        .to_owned();
+    let code = format!(
+        "more = callgate.read_output({handle:?}, offset=1024, limit=100)\nprint(len(more), more[:5])\n"
+    );
+    let second = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let run_id = second["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+    let before = setup.svc_requests();
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(
+        document["output"], second["structuredContent"]["output"],
+        "{said}"
+    );
+    assert_eq!(setup.svc_requests(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_failed_script_replays_to_the_same_partial_output() {
+    let setup = Setup::new("code", true, "", "");
+    let (child, client) = setup.serve().await;
+    let code = "print(svc.ping())\nraise ValueError('no')\n";
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    let runs = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&runs.stdout).expect("runs list --json");
+    let run_id = listed["runs"][0]["id"].as_str().expect("a run").to_owned();
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(document["output"], "pong\n", "{said}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_replay_keeps_no_env_secret_in_its_exec_time_environment() {
+    // reexec.rs: a command that starts a worker keeps no `CALLGATE_SECRET_*`
+    // in its exec-time environment, where an escaped script could read it
+    // (threat-model B1/B2; #111, #312). `serve`, `doctor` and `tools`
+    // re-exec without them. The worker here is a wrapper that counts those
+    // variables in its parent's `/proc/<pid>/environ`, then runs the real
+    // worker.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print('x')\n").await;
+    let real = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-worker");
+    let count = setup.path().join("parent-secrets");
+    let wrapper = setup.path().join("worker.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n/usr/bin/tr '\\0' '\\n' < /proc/$PPID/environ | /usr/bin/grep -c '^CALLGATE_SECRET_' > {:?}\nexec {:?} \"$@\"\n",
+            count.display().to_string(),
+            real.display().to_string(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(
+        &wrapper,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("chmod");
+    let worker = wrapper.display().to_string();
+    let replayed = setup.replay(
+        RESULT_KEY,
+        &[
+            ("CALLGATE_WORKER", worker.as_str()),
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+        ],
+        &[&run_id],
+    );
+    assert_eq!(
+        replayed.code,
+        Some(0),
+        "{}\n{}",
+        replayed.stdout,
+        replayed.stderr
+    );
+    let counted = std::fs::read_to_string(&count).expect("the wrapper ran");
+    assert_eq!(
+        counted.trim(),
+        "0",
+        "`callgate replay` ran a script's worker with CALLGATE_SECRET_* in its own exec-time environment"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_direct_run_keeps_no_row_at_all_in_results() {
+    // The `test-change` at 769da63 makes idempotency.rs's `result_rows`
+    // count `sequence > 0`; its "direct calls record no results" needs
+    // every row counted, the stubs row included.
+    let setup = Setup::new("code", true, "", "");
+    let (child, client) = setup.serve().await;
+    call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.ping", "arguments": {}}),
+    )
+    .await;
+    stop(child, client).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM results")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    pool.close().await;
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_replay_that_fails_where_the_recording_finished_does_not_match() {
+    // F1 (b): the recording ended `done`; the replay raises after printing
+    // the same bytes. A match needs the same end, not only the same
+    // output.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, "print('a')\n").await;
+    let failed = json!({"type": "failed", "kind": "runtime", "message": "boom", "line": 2,
+                        "partial_output": output, "limit": null});
+    let fake = callgate_testkit::fake_worker::install_scripted(setup.path(), &[failed])
+        .display()
+        .to_string();
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    // F1: the same output with another end is a divergence, not a match.
+    assert_eq!(document["matched"], json!(false), "{said}");
+    assert!(
+        document["error"].is_null(),
+        "a comparison, not a refusal: {said}"
+    );
+    assert_eq!(code, Some(1), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_worker_that_dies_does_not_match_a_recording_that_printed_nothing() {
+    // The recording printed nothing. The replay's worker dies mid-run
+    // (exit 3): that is no replay at all, and must not read as a match.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, "x = 1\n").await;
+    assert_eq!(output, "");
+    let fake = callgate_testkit::fake_worker::install_scripted(setup.path(), &[json!({"exit": 3})])
+        .display()
+        .to_string();
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    // F1: a worker that dies is a refusal (`io_error`), not a comparison.
+    assert_ne!(document["matched"], json!(true), "{said}");
+    assert_eq!(document["error"]["code"], "io_error", "{said}");
+    assert_eq!(code, Some(1), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_the_replay_runs_under_the_recorded_recursion_limit() {
+    // Criterion 2's limits beside `output_kb`: the run was recorded under
+    // `recursion = 40` and stopped there. The config has the default
+    // (1,000) again; the replay must stop at 40 as the run did.
+    let setup = Setup::new("code", true, "recursion = 40", "");
+    let code = "def f(n):\n    return 0 if n == 0 else 1 + f(n - 1)\n\
+                print('start')\nprint(f(200))\n";
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    assert_eq!(
+        answer["isError"],
+        json!(true),
+        "the run was not stopped: {answer}"
+    );
+    let runs = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&runs.stdout).expect("runs list --json");
+    let run_id = listed["runs"][0]["id"].as_str().expect("a run").to_owned();
+    setup.write_config("code", true, "", "", true);
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(document["output"], "start\n", "{said}");
+}
+
+/// The other limits a run records (the architect's review of #277: a
+/// replay that used the default limits passed every test but the recursion
+/// one). Each run was stopped, or its output cut, by a limit set below its
+/// default; the config then has the defaults again, and the replay must end
+/// as the run did, at the recorded limit. `wall_ms` and `cpu_ms` are
+/// recorded at 300 ms against a default of 30 s: a replay under the default
+/// would take 30 s, so the replay is also timed.
+#[rstest::rstest]
+#[case::output_kb("output_kb = 1", "", "print('z' * 3000)\n", false)]
+#[case::calls_per_run(
+    "",
+    "[limits]\ncalls_per_run = 1\n\n",
+    "print(svc.ping())\nprint(svc.ping())\n",
+    true
+)]
+#[case::memory_mb(
+    "memory_mb = 16",
+    "",
+    "print('start')\nx = 'a' * (64 * 1024 * 1024)\nprint(len(x))\n",
+    true
+)]
+#[case::wall_ms("wall_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
+#[case::cpu_ms("cpu_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_the_replay_runs_under_every_recorded_limit(
+    #[case] limits: &str,
+    #[case] rules: &str,
+    #[case] code: &str,
+    #[case] stopped: bool,
+) {
+    let setup = Setup::new("code", true, limits, rules);
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    assert_eq!(
+        answer["isError"] == json!(true),
+        stopped,
+        "the live run under {limits:?}{rules:?}: {answer}"
+    );
+    let runs = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&runs.stdout).expect("runs list --json");
+    let run_id = listed["runs"][0]["id"].as_str().expect("a run").to_owned();
+    setup.write_config("code", true, "", "", true);
+    let started = std::time::Instant::now();
+    let (exit, document, said) = replay_json(&setup, &[], &run_id);
+    let took = started.elapsed();
+    assert_eq!(exit, Some(0), "{said}");
+    assert_eq!(document["matched"], json!(true), "{said}");
+    assert!(
+        took < Duration::from_secs(15),
+        "the replay took {took:?}, as if under the default limits: {said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_prefix_of_two_runs_is_ambiguous_and_an_unknown_one_is_not_found() {
+    let setup = Setup::new("code", true, "", "");
+    let (child, client) = setup.serve().await;
+    for text in ["one", "two"] {
+        call(
+            &client,
+            "execute_code",
+            json!({"code": format!("print({text:?})\n")}),
+        )
+        .await;
+    }
+    stop(child, client).await;
+    // Every run id starts `run_01`: six characters, the shortest prefix.
+    let (code, document, said) = replay_json(&setup, &[], "run_01");
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "ambiguous_run", "{said}");
+    let (code, document, said) = replay_json(&setup, &[], "run_01ZZZZZZZZZZZZZZZZZZZZZZZZ");
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "run_not_found", "{said}");
 }

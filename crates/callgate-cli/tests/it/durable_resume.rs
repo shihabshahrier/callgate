@@ -2198,3 +2198,57 @@ async fn jrn_003_a_resumed_runs_report_lists_its_served_calls_as_the_live_run_do
 
     assert_eq!(report(&resumed), live_report, "{resumed}");
 }
+
+// --- the architect's review of #277 at 2f55cb6 (F1 to F7), from its probes ---------------------
+
+/// `callgate replay --json <run_id>` with the result key alone.
+fn replay_document(setup: &Setup, run_id: &str) -> (Option<i32>, Value, String) {
+    let run = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &[("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)],
+        &["replay", run_id, "--json"],
+    );
+    let document = serde_json::from_str(&run.stdout).unwrap_or(Value::Null);
+    (
+        run.code,
+        document,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_suspended_run_is_refused_and_a_resumed_one_replays() {
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+
+    // Suspended: it waits for a person, and has no end to compare with.
+    let (_, document, suspended) = replay_document(&setup, &run_id);
+    let suspended_refused = document["error"]["code"] == "run_not_finished"
+        && document["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("approval") || message.contains("waiting"));
+
+    setup.approve(&approval);
+    setup.set_clock(T2);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    let before = setup.calls();
+
+    // Resumed and ended: the whole run replays to the output it showed.
+    let (code, document, said) = replay_document(&setup, &run_id);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(document["matched"], json!(true), "{said}");
+    assert_eq!(
+        document["output"], resumed["structuredContent"]["output"],
+        "{said}"
+    );
+    assert_eq!(setup.calls(), before, "the replay sent a call");
+    assert!(
+        suspended_refused,
+        "a suspended run was not refused as `run_not_finished` waiting for approval: {suspended}"
+    );
+}
