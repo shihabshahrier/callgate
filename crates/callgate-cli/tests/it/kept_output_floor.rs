@@ -145,8 +145,14 @@ impl Setup {
     }
 
     async fn serve(&self) -> (Child, Client) {
+        self.serve_with(&[]).await
+    }
+
+    /// [`serve`](Self::serve) with `env` added.
+    async fn serve_with(&self, env: &[(&str, &str)]) -> (Child, Client) {
         let mut child = self
             .command(&["serve", "--stdio"])
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
@@ -469,4 +475,212 @@ async fn gat_005_a_reader_is_told_the_label_came_from_the_printing_runs_conversa
     for shape in [r#""tool":"conversation""#, r#""tool": "conversation""#] {
         assert!(!stored.contains(shape), "a record holds {shape}");
     }
+}
+
+// --- the architect's review of #348: a resumed run's kept output, and two hops ---------
+
+/// The terminal channel, runs suspended at once (`short_wait = "0s"`),
+/// `svc.probe` asked about so a script can wait without reading anything,
+/// and a one-minute conversation TTL.
+const ASKING: &str = "channels = [\"terminal\"]\nshort_wait = \"0s\"\n\n\
+                      [[rule]]\nid = \"probe-asks\"\ntools = [\"svc.probe\"]\nverdict = \"ask\"\n\n\
+                      [taint]\nconversation_ttl = \"1m\"\n";
+
+/// The test clock's file, set to 2031-05-06T07:08:09Z plus `seconds`.
+fn set_clock(file: &Path, seconds: u64) {
+    let total = 7 * 3600 + 8 * 60 + 9 + seconds;
+    let at = format!(
+        "2031-05-06T{:02}:{:02}:{:02}Z",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    );
+    std::fs::write(file, at).expect("write the clock");
+}
+
+/// `callgate approvals <args>` in the project.
+async fn approvals(setup: &Setup, args: &[&str]) -> std::process::Output {
+    let mut all = vec!["approvals"];
+    all.extend_from_slice(args);
+    setup
+        .command(&all)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("callgate approvals")
+}
+
+/// The one pending request: its id and its run's id.
+async fn one_pending(setup: &Setup) -> (String, String) {
+    for _ in 0..300 {
+        let listed = approvals(setup, &["list", "--json"]).await;
+        let pending: Value = serde_json::from_slice(&listed.stdout).unwrap_or(Value::Null);
+        if let Some([one]) = pending.as_array().map(Vec::as_slice) {
+            return (
+                one["id"].as_str().expect("id").to_owned(),
+                one["run_id"].as_str().expect("run_id").to_owned(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no single pending request");
+}
+
+/// `approvals watch --json`, for the next request's body.
+struct Watch {
+    child: Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Watch {
+    fn start(setup: &Setup) -> Watch {
+        let mut child = setup
+            .command(&["approvals", "watch", "--json"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("approvals watch");
+        let lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        Watch { child, lines }
+    }
+
+    async fn next(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        serde_json::from_str(&line).expect("a JSON request")
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+/// A script's kept output: its run's id and its handle.
+fn kept(answer: &Value) -> (String, String) {
+    let structured = &answer["structuredContent"];
+    (
+        structured["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no run_id: {answer}"))
+            .to_owned(),
+        structured["truncated"]["handle"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the output was not kept: {answer}"))
+            .to_owned(),
+    )
+}
+
+/// C reads `handle` and sends, and the send waits for a person: its run's
+/// read record and send decision, and the request `watch` saw.
+async fn read_in_c_asking(setup: &Setup, client: &Client, handle: &str) -> (Value, Value, Value) {
+    let mut watch = Watch::start(setup);
+    let reading = script_in(client, C, &read_then_send(handle, ", offset=0, limit=10")).await;
+    let request = watch.next().await;
+    watch.stop().await;
+    assert_eq!(
+        reading["structuredContent"]["code"], "approval_pending",
+        "C's send did not wait for a person: {reading}"
+    );
+    let run_id = reading["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {reading}"))
+        .to_owned();
+    let (read, decision) = read_and_decision(setup.path(), &run_id).await;
+    (read, decision, request)
+}
+
+/// C's run took on `untrusted` from the output and its send asked; C's own
+/// conversation stayed untainted; the request names one of `runs` and no
+/// tool.
+#[track_caller]
+fn assert_carried_and_named(read: &Value, decision: &Value, request: &Value, runs: &[&str]) {
+    assert_eq!(read["labels_added"], json!(["untrusted"]), "{read}");
+    assert_eq!(decision["verdict"], "ask", "{decision}");
+    assert_eq!(decision["run_taint"], json!(["untrusted"]), "{decision}");
+    assert_eq!(decision["conversation_taint"], json!([]), "{decision}");
+    let why = request["items"][0]["why"].as_str().unwrap_or_default();
+    assert!(
+        runs.iter().any(|run| why.contains(run)) && why.contains("untrusted content"),
+        "the request does not name the run: {request}"
+    );
+    assert!(!why.contains("(svc."), "a floor label names a tool: {why}");
+}
+
+#[rstest::rstest]
+#[case::live(false)]
+#[case::after_a_restart(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_resumed_runs_kept_output_carries_the_floor_from_its_sealed_state(
+    #[case] restart: bool,
+) {
+    // A is tainted at 0 s. At 30 s a script in A waits for a person on
+    // `svc.probe`, having read nothing, and is stored with its floor. It is
+    // approved and resumed at 200 s, past A's one-minute TTL, so A's own
+    // taint is gone and the floor can come only from the sealed state. The
+    // resumed run prints a long literal, kept. C reads it and sends: C's run
+    // takes on `untrusted`, and the request names the printing run and its
+    // conversation, and no tool.
+    let setup = Setup::new("code", Some(ASKING));
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (child, client) = setup.serve_with(&env).await;
+    taint_a(&client, "code").await;
+    set_clock(&clock, 30);
+    let waiting = script_in(&client, A, &format!("svc.probe()\n{LONG}")).await;
+    assert_eq!(
+        waiting["structuredContent"]["code"], "approval_pending",
+        "{waiting}"
+    );
+    let (probe, run_id) = one_pending(&setup).await;
+    assert!(
+        approvals(&setup, &["approve", &probe])
+            .await
+            .status
+            .success()
+    );
+    let (child, client) = if restart {
+        stop(child, client).await;
+        set_clock(&clock, 200);
+        setup.serve_with(&env).await
+    } else {
+        set_clock(&clock, 200);
+        (child, client)
+    };
+    let resumed = call_in(&client, A, "resume_run", json!({"run_id": run_id})).await;
+    let (printing, handle) = kept(&resumed);
+    assert_eq!(printing, run_id, "{resumed}");
+    let (read, decision, request) = read_in_c_asking(&setup, &client, &handle).await;
+    stop(child, client).await;
+    assert_carried_and_named(&read, &decision, &request, &[&run_id]);
+    let why = request["items"][0]["why"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("whose conversation had read untrusted content"),
+        "{request}"
+    );
+    assert_eq!(setup.sent(), 0, "the send went out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_floor_label_carries_across_two_hops() {
+    // A is tainted. R1 in A reads nothing and prints a kept output. R2 in
+    // untainted B reads it and prints a kept output of its own. R3 in
+    // untainted C reads R2's output and sends: R3 has the label, and its
+    // request names a run and no tool.
+    let setup = Setup::new("code", Some(ASKING));
+    let (child, client) = setup.serve_with(&[]).await;
+    taint_a(&client, "code").await;
+    let (r1, h1) = kept(&script_in(&client, A, LONG).await);
+    let second = format!(
+        "callgate.read_output({h1:?}, offset=0, limit=10)\nprint('A second hop. ' * 20000)\n"
+    );
+    let (r2, h2) = kept(&script_in(&client, "conv-b", &second).await);
+    let (read, decision, request) = read_in_c_asking(&setup, &client, &h2).await;
+    stop(child, client).await;
+    assert_carried_and_named(&read, &decision, &request, &[&r1, &r2]);
+    assert_eq!(setup.sent(), 0, "the send went out");
 }
