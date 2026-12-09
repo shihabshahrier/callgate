@@ -13,7 +13,10 @@
 //!
 //! Compiling and checking run on the schema threads, whose stack is sized
 //! for the bound, so an input that aborts here is a bound that does not
-//! hold. The input is the schema, then optionally the value after a NUL.
+//! hold. Time and memory are not bounded until #347: this target runs with
+//! its own `-timeout=5 -rss_limit_mb=1024` (`fuzz/flags/schema_paths`), and
+//! a timeout or an out-of-memory is a finding for #347. The input is the
+//! schema, then optionally the value after a NUL.
 #![no_main]
 
 use callgate_catalog::{ArgumentsError, InputSchemas, Normalized, check_bounds, normalize};

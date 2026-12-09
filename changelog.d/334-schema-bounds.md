@@ -5,4 +5,5 @@
   schema is compiled and checked on threads with a 256 MiB stack, never on tokio's. A schema
   built to overflow the stack (a long `$ref` chain, or nesting around each `$ref`) used to
   abort `serve`. Schemas compile once each; `callgate tools list`, `diff` and `accept` show a
-  refused schema, and a refused schema's stub says why (#334).
+  refused schema, and a refused schema's stub says why (#334). Until #347, a schema can
+  still make a compile or check take unbounded time and memory inside these bounds.
