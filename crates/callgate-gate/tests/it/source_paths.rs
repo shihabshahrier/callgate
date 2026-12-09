@@ -125,6 +125,10 @@ const CRATES_ALLOWED: &[(&str, &str)] = &[
         "hmac",
         "approval tokens and seals, and `args_mac`: HMAC-SHA256, pure computation",
     ),
+    (
+        "unicode-normalization",
+        "protected paths compare NFKC-folded text: pure computation",
+    ),
 ];
 
 /// Crates refused by name, whether or not the lockfile holds them.

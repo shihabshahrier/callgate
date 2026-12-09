@@ -6,7 +6,7 @@
 //! untrusted text.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -225,9 +225,24 @@ fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The file a command that only reads the journal at `path` opens: the
+/// default journal under its old name when only that exists, with a note on
+/// stderr that `serve` will move it (ruling Q6 on #280, on #309). Nothing
+/// is moved. `runs`, `tools diff` and `accept`, and `approvals list` use it.
+pub(crate) fn reading_path(path: &Path, output: Output) -> Result<PathBuf, String> {
+    let reading = callgate::journal_store::for_reading(path)?;
+    if let Some(note) = &reading.note
+        && !output.quiet
+    {
+        err!("note: {}", escape::line(note));
+    }
+    Ok(reading.path)
+}
+
 /// The journal `--store` or the config names, opened read-only, and its path.
 async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
     let path = journal_path(args, output)?;
+    let path = reading_path(&path, output).map_err(|error| Failure::new(code::IO_ERROR, error))?;
     if !path.exists() {
         return Err(Failure::new(
             code::JOURNAL_MISSING,

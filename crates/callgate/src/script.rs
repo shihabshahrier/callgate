@@ -233,10 +233,10 @@ impl Scripts {
         // time the run started with.
         // The conversation as the journal keeps it (GAT-005).
         let conversation = calls.run_conversation_key(&run_id);
-        let snapshot = self
-            .suspensions
-            .as_ref()
-            .map(|_| Snapshot::of(&request, LOCAL_USER, conversation.as_deref()));
+        let snapshot = self.suspensions.as_ref().map(|_| {
+            Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
+                .run_results_mb(self.limits.run_results_mb)
+        });
         let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
         let host = Host {
@@ -600,7 +600,8 @@ impl Scripts {
                 reached: std::sync::atomic::AtomicBool::new(false),
             }),
             stop: Mutex::new(None),
-            results: Results::new(self.limits.run_results_mb),
+            // The limit the run started with (M1 of the review of #323).
+            results: Results::new(snapshot.run_results_mb),
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, run_id, host, outcome).await
@@ -1185,9 +1186,8 @@ impl Results {
 
     /// Counts a result of `bytes`; `Err` with what the run ends with once
     /// the results pass the limit.
-    fn count(&self, bytes: usize, seq: u64, tool: &str) -> Result<(), String> {
+    fn count(&self, bytes: u64, seq: u64, tool: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let total = self
             .bytes
             .fetch_add(bytes, Ordering::SeqCst)
@@ -1336,6 +1336,15 @@ impl ToolHost for Host<'_> {
                 .await
             {
                 Served::Answer(outcome) => {
+                    // DAT-002 across a suspension (#311): a served result
+                    // counts toward `run_results_mb` as it did live, so the
+                    // run stops where it would have without the suspension.
+                    if let Some(size) = replay.recorded.result_size(seq)
+                        && let Err(stop) = self.results.count(size, seq, tool)
+                    {
+                        self.record(seq, tool, "ok", None);
+                        return ToolOutcome::Stop(stop);
+                    }
                     self.record_served(seq, tool, &outcome);
                     return outcome;
                 }
@@ -1515,9 +1524,9 @@ impl Host<'_> {
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
-            CallEnd::Answered(result) => {
+            CallEnd::Answered(result, size) => {
                 // DAT-002: past `run_results_mb`, the script never gets it.
-                if let Err(stop) = self.results.count(json_len(&result), seq, tool) {
+                if let Err(stop) = self.results.count(size, seq, tool) {
                     self.record(seq, tool, "ok", None);
                     return ToolOutcome::Stop(stop);
                 }

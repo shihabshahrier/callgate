@@ -27,7 +27,11 @@ pub mod doctor;
 
 pub mod grants;
 
+pub mod journal_store;
+
 pub mod policy_test;
+
+pub mod protected;
 
 pub mod review;
 
