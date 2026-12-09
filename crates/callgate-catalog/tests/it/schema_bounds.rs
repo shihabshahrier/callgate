@@ -743,3 +743,58 @@ fn typ_001_a_tool_whose_schema_is_refused_gets_any_and_its_stub_says_why() {
         "a refused schema's properties became parameters"
     );
 }
+
+#[test]
+fn gat_002_the_validation_budget_has_exact_edges() {
+    // F3 of the re-review of #338: R3's arithmetic at its edges, on both
+    // paths. Exactly the budget is checked; one container or one level over
+    // is not. A scalar is depth 0 and `{}` depth 1; a wide value is no
+    // deeper.
+    assert_eq!(MAX_VALIDATION_COST, 65_536);
+    for (count, deep, within) in [
+        (4096, 16, true),
+        (4096, 17, false),
+        (512, 128, true),
+        (513, 128, false),
+        (514, 127, true),
+        (256, 128, true),
+        (4096, 1, true),
+    ] {
+        let schema = flat(count - 2);
+        assert_eq!(containers(&schema), count);
+        let value = nested(deep);
+        assert_eq!(depth(&value), deep);
+        let arguments = check(&schema, &value);
+        let result = normalized(&schema, &value);
+        if within {
+            assert_eq!(arguments, Ok(()), "{count} x {deep}");
+            assert_eq!(result, Normalized::Value(value), "{count} x {deep}");
+        } else {
+            assert!(
+                matches!(arguments, Err(ArgumentsError::TooDeep { depth, containers })
+                    if depth == deep && containers == count),
+                "{count} x {deep}: {arguments:?}"
+            );
+            assert_eq!(
+                result,
+                Normalized::Value(json!("plain")),
+                "{count} x {deep}"
+            );
+        }
+    }
+    let schema = flat(4094);
+    for value in [json!(1), json!("s"), json!(null), json!([]), json!({})] {
+        let checked = check(&schema, &value);
+        assert!(
+            !matches!(checked, Err(ArgumentsError::TooDeep { .. })),
+            "{value}: {checked:?}"
+        );
+    }
+    let wide = Value::Object((0..10_000).map(|i| (format!("k{i}"), json!({}))).collect());
+    assert_eq!(depth(&wide), 2);
+    let checked = check(&schema, &wide);
+    assert!(
+        !matches!(checked, Err(ArgumentsError::TooDeep { .. })),
+        "{checked:?}"
+    );
+}
