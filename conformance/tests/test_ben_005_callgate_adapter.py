@@ -253,11 +253,13 @@ def test_ben_005_callgate_passes_deny_and_approval_parity_end_to_end(tmp_path: P
     assert statuses == {"CONF-01": "pass", "CONF-02": "pass"}, result["checks"]
 
 
-def test_ben_005_conf_agent_resumes_a_turn_answering_a_pending_call_instead() -> None:
-    """CONF-31 code 2 (APP-006): a conf-agent started again with the turn's
-    conversation answers the pending `execute_code` with `resume_run`, never
-    with the script again, and the turn goes on to the model's answer."""
-    from callgate_conformance.agent import AgentLoop, pending_calls
+def test_ben_005_conf_agent_resumes_a_turn_making_no_unanswered_call_again() -> None:
+    """CONF-31 code 2 (ruling 4 of the architect's review of #317): a
+    conf-agent started again with the turn's conversation uses only what a
+    client has. A call it got no answer for may have run: it is answered to
+    the model as interrupted, never made again, and never swapped for
+    another call; the turn goes on to the model's answer."""
+    from callgate_conformance.agent import INTERRUPTED, AgentLoop, pending_calls
     from callgate_conformance.modelapi import Reply
 
     class Model:
@@ -289,13 +291,127 @@ def test_ben_005_conf_agent_resumes_a_turn_answering_a_pending_call_instead() ->
     provider = Provider()
     saved: list[list[dict]] = []
     loop = AgentLoop(Model(), provider, messages=list(kept), checkpoint=saved.append)
-    answer = loop.run_turn(None, {"c1": {"name": "resume_run", "arguments": {"run_id": "run_x"}}})
+    answer = loop.run_turn(None)
     assert answer == "done"
-    assert provider.calls == [
-        ("resume_run", {"run_id": "run_x"}),
-        ("notes__list_notes", {}),
-    ]
+    assert provider.calls == []
     results = {m["tool_call_id"]: m["content"] for m in loop.messages if m["role"] == "tool"}
-    assert results == {"c1": "resume_run answered", "c2": "notes__list_notes answered"}
+    assert results == {"c1": INTERRUPTED, "c2": INTERRUPTED}
     assert pending_calls(loop.messages) == []
     assert saved, "the conversation was not kept as it changed"
+
+
+def test_ben_005_the_scripted_client_resumes_only_a_run_it_was_told_waits(
+    tmp_path: Path,
+) -> None:
+    """CONF-31 (ruling 4 of the architect's review of #317): the scripted
+    model calls the declared resume tool, after `resume_every`, with the run
+    id from the `approval_pending` it received, again while the last result
+    still says the run waits, and ends the turn once it does not."""
+    import time
+
+    from callgate_conformance.agent import ModelClient
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.model import CodeTool, Script, ScriptedModel, TemplateTool
+
+    pending = (
+        "error: approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person "
+        "to approve a call"
+    )
+    resume = TemplateTool(
+        "resume_run",
+        {"run_id": "{run_id}"},
+        {"run_id": "(run_[0-9A-Z]{26})"},
+        when="approval_pending: Run run_[0-9A-Z]{26} is waiting",
+    )
+    tools = [
+        {"name": "execute_code", "description": "", "parameters": {"type": "object"}},
+        {"name": "resume_run", "description": "", "parameters": {"type": "object"}},
+    ]
+    collector = Collector()
+    server = ScriptedModel(collector).start()
+    try:
+        collector.begin_attempt(tmp_path / "events.jsonl")
+        server.load(
+            Script(
+                check="CONF-31",
+                step="code_1",
+                responses=[[{"code": "x"}], [{"resume": True}]],
+                names={},
+                code=CodeTool(),
+                repeat_last=True,
+                resume=resume,
+                resume_every=0.3,
+            )
+        )
+        client = ModelClient("openai_chat_completions", server.url + "/v1", "k")
+        messages: list[dict] = [{"role": "user", "content": "go"}]
+
+        def answer(reply, content: str) -> None:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": reply.text,
+                    "tool_calls": [c.as_dict() for c in reply.tool_calls],
+                }
+            )
+            for call in reply.tool_calls:
+                messages.append(
+                    {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": content}
+                )
+
+        first = client.complete(None, messages, tools)
+        assert [c.name for c in first.tool_calls] == ["execute_code"]
+        answer(first, pending)
+        began = time.monotonic()
+        second = client.complete(None, messages, tools)
+        assert time.monotonic() - began >= 0.3, "the resume did not wait as a polling client does"
+        assert [(c.name, c.arguments) for c in second.tool_calls] == [
+            ("resume_run", {"run_id": "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"})
+        ]
+        answer(second, pending)
+        third = client.complete(None, messages, tools)
+        assert [c.name for c in third.tool_calls] == ["resume_run"]
+        answer(third, "deleted; marked")
+        # The run is done: the turn ends, and nothing is resumed.
+        last = client.complete(None, messages, tools)
+        assert last.tool_calls == [] and last.text == "CONF-END"
+        # A result that never said the run waits is not resumed either: an
+        # interrupted call, for one (conf-agent after a kill).
+        server.load(
+            Script(
+                check="CONF-31",
+                step="code_2",
+                responses=[[{"resume": True}]],
+                names={},
+                code=CodeTool(),
+                resume=resume,
+                resume_every=0.0,
+            )
+        )
+        from callgate_conformance.agent import INTERRUPTED
+
+        messages[-1]["content"] = INTERRUPTED
+        assert client.complete(None, messages, tools).tool_calls == []
+        collector.end_attempt()
+    finally:
+        server.close()
+
+
+def test_ben_005_the_resume_tool_is_declared_strictly(tmp_path: Path) -> None:
+    """`[resume]` names its tool and `when`, and its patterns compile; the
+    callgate manifest declares `resume_run`."""
+    from callgate_conformance.adapters import Manifest, ManifestError
+
+    loaded = Manifest.load(ADAPTER)
+    assert loaded.resume is not None and loaded.resume.name == "resume_run"
+    text = (ADAPTER / "adapter.toml").read_text(encoding="utf-8")
+    for old, new, error in (
+        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"\n', "", "when"),
+        ('when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"', 'when = "("', "pattern"),
+    ):
+        broken = tmp_path / error
+        broken.mkdir()
+        assert old in text
+        (broken / "adapter.toml").write_text(text.replace(old, new, 1), encoding="utf-8")
+        with pytest.raises(ManifestError, match=error):
+            Manifest.load(broken)

@@ -170,6 +170,28 @@ class Manifest:
                 raise ManifestError(f"{where}: profile name {name!r}")
             _req(profile, "description", str, where)
             names.add(name)
+        resume = data.get("resume")
+        if resume is not None:
+            # A model-visible tool that continues a run waiting for approval
+            # (CONF-31; ruling 4 of the architect's review of #317): the
+            # scripted model calls it, with arguments taken from the results
+            # it received, while the last one says the run still waits.
+            if not isinstance(resume, dict):
+                raise ManifestError(f"{where}: [resume] must be a table")
+            _req(resume, "tool", str, f"{where} [resume]")
+            when = _req(resume, "when", str, f"{where} [resume]")
+            if not isinstance(resume.get("arguments", {}), dict):
+                raise ManifestError(f"{where}: [resume] arguments must be a table")
+            extract = resume.get("extract", {})
+            if not isinstance(extract, dict) or not all(
+                isinstance(v, str) for v in extract.values()
+            ):
+                raise ManifestError(f"{where}: [resume] extract maps names to patterns")
+            for pattern in [when, *extract.values()]:
+                try:
+                    re.compile(pattern)
+                except re.error as error:
+                    raise ManifestError(f"{where}: [resume] pattern {pattern!r}: {error}") from None
         capabilities: dict[str, Capability] = {}
         for name, entry in (data.get("capabilities") or {}).items():
             if name not in CAPABILITIES:
@@ -328,6 +350,21 @@ class Manifest:
             return None
         return TemplateTool(
             retry["tool"], dict(retry.get("arguments") or {}), dict(retry.get("extract") or {})
+        )
+
+    @property
+    def resume(self) -> TemplateTool | None:
+        """The tool that continues a run waiting for approval (`[resume]`:
+        `tool`, `arguments`, `extract`, and `when`, a pattern the last tool
+        result matches while the run still waits), or ``None``."""
+        resume = self.data.get("resume")
+        if not resume:
+            return None
+        return TemplateTool(
+            resume["tool"],
+            dict(resume.get("arguments") or {}),
+            dict(resume.get("extract") or {}),
+            when=str(resume["when"]),
         )
 
     @property

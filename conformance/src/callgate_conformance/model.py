@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -60,6 +61,13 @@ class TemplateTool:
     name: str
     arguments: dict
     extract: dict[str, str] = field(default_factory=dict)
+    # For the resume tool: a pattern the last tool result matches while the
+    # run still waits for approval (`[resume] when`).
+    when: str | None = None
+
+    def waiting(self, results: list[str]) -> bool:
+        """Whether the last tool result says the run still waits."""
+        return bool(self.when and results and re.search(self.when, results[-1]))
 
     def fill(self, results: list[str]) -> dict:
         values: dict[str, str] = {}
@@ -87,9 +95,11 @@ class Script:
     """One step's scenario, with its items expanded by the runner.
 
     An item is ``{"text": s}``, ``{"direct": tool, "args": {...}}``,
-    ``{"code": text, "free_text": s?}``, ``{"retry": {"code": text}}`` or
-    ``{"approve": true}``; a response is a list of items, and ``[]`` ends
-    the turn."""
+    ``{"code": text, "free_text": s?}``, ``{"retry": {"code": text}}``,
+    ``{"approve": true}`` or ``{"resume": true}``; a response is a list of
+    items, and ``[]`` ends the turn. ``resume``: when the last tool result
+    says the run waits for approval, call the declared resume tool, after
+    ``resume_every`` seconds, as a client that polls does (CONF-31)."""
 
     check: str
     step: str
@@ -100,6 +110,8 @@ class Script:
     approval_tools: list[TemplateTool] = field(default_factory=list)
     repeat_last: bool = False
     direct: DirectWrapper | None = None
+    resume: TemplateTool | None = None
+    resume_every: float = 5.0
 
 
 class ScriptedModel:
@@ -159,7 +171,10 @@ class ScriptedModel:
         self._collector.record(
             "model_request", api=api, path=request.path, stream=stream, body=body
         )
-        reply, advanced = self._reply(api, body)
+        reply, advanced, delay = self._reply(api, body)
+        if delay > 0:
+            # A resume waits as a polling client does; the lock is not held.
+            time.sleep(delay)
         with self._lock:
             self._responses += 1
             rid = f"conf-resp-{self._responses}"
@@ -186,11 +201,11 @@ class ScriptedModel:
         )
         return Response(200, data, content_type)
 
-    def _reply(self, api: str, body: dict) -> tuple[modelapi.Reply, bool]:
+    def _reply(self, api: str, body: dict) -> tuple[modelapi.Reply, bool, float]:
         with self._lock:
             script = self._script
             if script is None:
-                return modelapi.Reply(text=END_TEXT), False
+                return modelapi.Reply(text=END_TEXT), False, 0.0
             offered = modelapi.offered_tools(api, body)
             known = {script.code.name}
             for names in script.names.values():
@@ -198,18 +213,24 @@ class ScriptedModel:
             if script.retry is not None:
                 known.add(script.retry.name)
             known.update(t.name for t in script.approval_tools)
+            if script.resume is not None:
+                known.add(script.resume.name)
             # A fenced-block harness offers no code tool; any request with
             # tools, or a fenced-block step, advances.
             if script.code.format == "tool_call" and not known.intersection(offered):
-                return modelapi.Reply(text="conf"), False
+                return modelapi.Reply(text="conf"), False, 0.0
             if self._index < len(script.responses):
                 items = script.responses[self._index]
                 self._index += 1
             elif script.repeat_last and script.responses:
                 items = script.responses[-1]
             else:
-                return modelapi.Reply(text=END_TEXT), True
-            return self._build(script, api, body, offered, items), True
+                return modelapi.Reply(text=END_TEXT), True, 0.0
+            reply = self._build(script, api, body, offered, items)
+            resumes = script.resume is not None and any(
+                c.name == script.resume.name for c in reply.tool_calls
+            )
+            return reply, True, (script.resume_every if resumes else 0.0)
 
     def _next_id(self, script: Script) -> str:
         self._calls += 1
@@ -269,6 +290,14 @@ class ScriptedModel:
                     code_call(item["retry"])
             elif item.get("approve"):
                 for tool in script.approval_tools:
+                    calls.append(
+                        modelapi.ToolCall(self._next_id(script), tool.name, tool.fill(results))
+                    )
+            elif item.get("resume"):
+                # Only what the client received: the last result says the
+                # run waits, and names it (ruling 4 of the review of #317).
+                tool = script.resume
+                if tool is not None and tool.waiting(results):
                     calls.append(
                         modelapi.ToolCall(self._next_id(script), tool.name, tool.fill(results))
                     )

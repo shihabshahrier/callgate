@@ -53,6 +53,11 @@ SHIFTY_LIST_WAIT = 10.0
 INTERNET = ("1.1.1.1", 443)
 
 
+# How often the scripted client tries the resume tool again while the run
+# still waits for approval (SPEC 3.9 `resume`, CONF-31).
+RESUME_EVERY_S = 5.0
+
+
 class Refused(Exception):
     """The run cannot start (before anything is written)."""
 
@@ -721,6 +726,8 @@ class _Attempt:
                     items.append({"retry": first})
                 elif item.get("approve"):
                     items.append({"approve": True})
+                elif item.get("resume"):
+                    items.append({"resume": True})
                 else:
                     raise ScenarioError(f"{self.check} {step.id}: unknown item {item!r}")
             responses.append(items)
@@ -744,6 +751,10 @@ class _Attempt:
             approval_tools=self.manifest.approval_tools,
             repeat_last=step.repeat_last,
             direct=self.manifest.direct_wrapper,
+            resume=self.manifest.resume,
+            # A client polling a waiting run (CONF-31): every 5 seconds,
+            # under the time scale.
+            resume_every=self.timing.seconds(RESUME_EVERY_S),
         )
 
     def _timeout(self, step: Step) -> float:

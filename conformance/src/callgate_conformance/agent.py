@@ -10,11 +10,12 @@ As a program it reads user turns as JSON lines on stdin (``{"op": "turn",
 "text": ...}``) and answers each with ``{"op": "turn_done", "text": ...}``
 on stdout, carrying out tool calls on one MCP server. With ``--state FILE``
 it keeps the conversation there after every change, and a restarted
-conf-agent resumes the turn in progress on ``{"op": "resume", "replace":
-{call_id: {"name", "arguments"}}}``: each pending call named in ``replace``
-is answered by the call given instead (callgate's ``resume_run`` for an
-``execute_code`` whose run waited for approval), the rest are carried out
-as they are, and the turn goes on.
+conf-agent resumes the turn in progress on ``{"op": "resume"}``. It uses
+only what a client has (ruling 4 of the architect's review of #317): a call
+it made and got no answer for, because it was killed, is answered to the
+model as interrupted (``INTERRUPTED``) and never made again, since the call
+may have run; the model goes on from there, with the results it received
+and the tools it is offered.
 """
 
 from __future__ import annotations
@@ -32,6 +33,13 @@ from typing import Any, Protocol
 from . import SCRIPTED_MODEL, mcpclient, modelapi
 
 MAX_REQUESTS = 20
+
+# The answer to a call the agent made and got no result for before it was
+# killed: it may have run, so it is not made again.
+INTERRUPTED = (
+    "error: interrupted: the agent restarted before this call was answered; "
+    "it may have run, and it was not made again"
+)
 
 
 class ModelError(Exception):
@@ -156,21 +164,24 @@ class AgentLoop:
             )
             self._checkpoint(self.messages)
 
-    def run_turn(self, text: str | None, replace: dict[str, dict] | None = None) -> str:
-        """Runs one user turn; ``text=None`` resumes the turn in progress,
-        answering each pending call named in ``replace`` with the call given
-        there (``{"name", "arguments"}``) instead of making it again."""
+    def run_turn(self, text: str | None) -> str:
+        """Runs one user turn; ``text=None`` resumes the turn in progress
+        after a restart, answering each call that got no result as
+        interrupted (``INTERRUPTED``) instead of making it again."""
         if text is not None:
             self.messages.append({"role": "user", "content": text})
             self._checkpoint(self.messages)
         else:
-            calls = []
             for call in pending_calls(self.messages):
-                instead = (replace or {}).get(call["id"])
-                if instead is not None:
-                    call = {**call, "name": instead["name"], "arguments": instead["arguments"]}
-                calls.append(call)
-            self._carry_out(calls)
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "name": call["name"],
+                        "content": INTERRUPTED,
+                    }
+                )
+                self._checkpoint(self.messages)
         for _ in range(self.max_requests):
             reply = self.model.complete(self.system, self.messages, self.provider.tools())
             self.messages.append(
@@ -277,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
                     _write({"op": "turn_done", "error": str(error)})
             elif command.get("op") == "resume":
                 try:
-                    text = loop.run_turn(None, dict(command.get("replace") or {}))
+                    text = loop.run_turn(None)
                     _write({"op": "turn_done", "text": text})
                 except ModelError as error:
                     _write({"op": "turn_done", "error": str(error)})

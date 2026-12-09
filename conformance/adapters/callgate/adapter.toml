@@ -82,6 +82,18 @@ name = "resume_run"
 arguments = { run_id = "{run_id}" }
 extract = { run_id = "(run_[0-9A-Z]{26})" }
 
+# The tool that continues a run waiting for approval (SPEC 3.9 `resume`;
+# ruling 4 of the architect's review of #317): CONF-31's scripted model
+# calls it with the run id from the `approval_pending` it received, every
+# 5 s while the last result is still `approval_pending`
+# (docs/reference/errors.md#approval_pending; runtime.md, "Resumed by the
+# client").
+[resume]
+tool = "resume_run"
+arguments = { run_id = "{run_id}" }
+extract = { run_id = "(run_[0-9A-Z]{26})" }
+when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"
+
 [capabilities]
 code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in code mode, callgate's default (the hybrid profile adds the direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }
 direct_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "In code mode, callgate's default, a direct call is call_tool with the tool's name and arguments ([direct] below); in the hybrid profile ([expose] mode = \"hybrid\", direct = [\"<server>.*\"]) each tool is also listed as server__tool. Either way a direct call is a one-call run, decided by the same gate and journaled (interface.md, Meta-tools)." }
@@ -90,7 +102,7 @@ model_transcript = { present = true, source = "https://github.com/shihabshahrier
 approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "A [[rule]] with verdict = \"ask\", and [approvals] channels (APP-005). The adapter answers through `callgate approvals watch --json`." }
 remember_approval = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#phase-2-records", note = "Grants (APP-004) are not in effect: a grant answer approves only the one call. gate.md Binding, interface.md and cli.md describe grants without saying so." }
 approval_timeout = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "[approvals] timeout, 1s to 30d, default \"10m\". At expiry the call is denied with approval_expired; a script sees PermissionError." }
-durable_approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension", note = "APP-006: a script's run is stored before its request goes out, so the request and the run survive a restart; the restarted adapter answers through its new `callgate approvals watch`. conf-agent's turn does not survive: nothing calls resume_run for it, so the run stays stored, approved." }
+durable_approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension", note = "APP-006: a script's run is stored before its request goes out, so the request and the run survive a restart, and the restarted adapter answers it through its new `callgate approvals watch`. The client resumes the run only by a client's route: resume_run with the run id from an approval_pending it received, or a 2026-07-28 requestState retry. CONF-31 kills at the request, before the 30 s short wait ends; conf-agent declares no elicitation, so it has neither, and the approved run stays stored and is never resumed (#341)." }
 deny = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "A [[rule]] with verdict = \"deny\", or no matching rule (default deny, no_matching_rule)." }
 allowlist = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "Default deny: only tools an allow rule matches are callable." }
 arg_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "[[rule]] when, a condition over tool, args, caller and run (gate.md, Expression context)." }
