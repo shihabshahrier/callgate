@@ -434,11 +434,13 @@ async fn gat_005_a_reader_is_told_the_label_came_from_the_printing_runs_conversa
         .expect("watch printed a line");
     let request: Value = serde_json::from_str(&line).expect("a JSON request");
     let id = request["id"].as_str().expect("id").to_owned();
+    // Its output read, so it never writes to a closed pipe (exit 141).
     let denied = setup
         .command(&["approvals", "deny", &id])
-        .status()
+        .output()
         .await
-        .expect("approvals deny");
+        .expect("approvals deny")
+        .status;
     let _ = reader.await;
     let _ = watch.start_kill();
     let _ = watch.wait().await;
