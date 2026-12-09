@@ -2740,3 +2740,58 @@ fn dx_001_the_readme_and_config_md_examples_check() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// --- F3 of the architect's review of #286: `check` names the presets it loaded ---------
+
+#[test]
+fn dx_001_check_names_the_presets_it_loaded() {
+    // `rules` stays the count of the operator's `[[rule]]` entries. When
+    // presets are named, the `ok` line names them in the order written, and
+    // `--json` always has `"presets"`, empty when none are named.
+    let dir = tempfile::tempdir().expect("dir");
+    for (presets, line, listed) in [
+        (
+            "[\"read-only\", \"strict\"]",
+            "callgate.toml: ok (0 servers, 0 rules, presets: read-only, strict)",
+            serde_json::json!(["read-only", "strict"]),
+        ),
+        (
+            "[\"strict\", \"read-only\"]",
+            "callgate.toml: ok (0 servers, 0 rules, presets: strict, read-only)",
+            serde_json::json!(["strict", "read-only"]),
+        ),
+        (
+            "[]",
+            "callgate.toml: ok (0 servers, 0 rules)",
+            serde_json::json!([]),
+        ),
+    ] {
+        write(
+            dir.path(),
+            "callgate.toml",
+            format!("version = 1\n\n[policy]\npresets = {presets}\n"),
+        );
+        let text = callgate(dir.path(), &["check", "callgate.toml"]);
+        assert_eq!(text.code, Some(0), "{presets}: {}", text.stderr);
+        assert_eq!(text.stdout.trim(), line, "{presets}");
+        let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
+        assert_eq!(json.code, Some(0), "{presets}: {}", json.stderr);
+        let document: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+        assert_eq!(document["presets"], listed, "{presets}: {document}");
+        assert_eq!(document["rules"], 0, "{presets}: {document}");
+    }
+    // With rules too, `rules` counts only the operator's.
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\n\n[policy]\npresets = [\"no-trifecta\"]\n\n\
+         [[rule]]\nid = \"one\"\nverdict = \"deny\"\n",
+    );
+    let text = callgate(dir.path(), &["check", "callgate.toml"]);
+    assert_eq!(
+        text.stdout.trim(),
+        "callgate.toml: ok (0 servers, 1 rule, presets: no-trifecta)",
+        "{}",
+        text.stderr
+    );
+}

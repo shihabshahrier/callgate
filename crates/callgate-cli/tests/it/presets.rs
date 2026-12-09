@@ -493,3 +493,87 @@ fn gat_006_check_warns_of_a_preset_that_asks_with_no_channel() {
         "read-only asks nothing: {document}"
     );
 }
+
+// --- the architect's review of #286 (F1): criterion 4 through the config ---------------
+//
+// Appended to crates/callgate-cli/tests/it/presets.rs. Nothing else decides a
+// call with two presets loaded, or names which rules matched when a preset
+// and the operator's rules both do: with `Checker::policy` loading only the
+// first named preset, every gat_006 test still passes.
+
+#[test]
+fn gat_006_presets_merge_with_each_other_and_with_rules_through_the_config() {
+    let decide = |presets: &str, call: Value| -> Value {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = format!(
+            "version = 1\n\n[policy]\npresets = {presets}\n\n[approvals]\nchannels = [\"terminal\"]\n\n\
+             [[label]]\ntools = [\"mail.send\"]\nadd   = [\"egress\"]\n\n\
+             [[label]]\ntools = [\"db.list\"]\nadd   = []\n\n\
+             [[label]]\ntools = [\"db.drop\"]\nadd   = [\"write\", \"destructive\"]\n\n\
+             [[rule]]\nid      = \"no-lists\"\ntools   = [\"db.list\"]\nverdict = \"deny\"\n\n\
+             [[rule]]\nid      = \"mail-ok\"\ntools   = [\"mail.*\"]\nverdict = \"allow\"\n"
+        );
+        std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
+        std::fs::write(dir.path().join("call.json"), call.to_string()).expect("call");
+        let run = callgate(dir.path(), &["policy", "explain", "call.json", "--json"]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        json_of(&run)
+    };
+    let send = json!({"tool": "mail.send", "arguments": {}});
+    let list = json!({"tool": "db.list", "arguments": {}});
+    let drop = json!({"tool": "db.drop", "arguments": {}});
+    for presets in [
+        r#"["no-trifecta", "read-only"]"#,
+        r#"["read-only", "no-trifecta"]"#,
+    ] {
+        // The second preset decides, whatever the order, and the operator's
+        // allow loosens nothing.
+        let sent = decide(presets, send.clone());
+        assert_eq!(sent["verdict"], "deny", "{presets}: {sent}");
+        assert_eq!(sent["rule"], "read-only/sinks", "{presets}: {sent}");
+        assert_eq!(
+            sent["rules"],
+            json!(["mail-ok", "no-trifecta/base", "read-only/sinks"]),
+            "{presets}: {sent}"
+        );
+        // The operator's deny holds over both presets' allows.
+        let listed = decide(presets, list.clone());
+        assert_eq!(listed["verdict"], "deny", "{presets}: {listed}");
+        assert_eq!(listed["rule"], "no-lists", "{presets}: {listed}");
+        assert_eq!(
+            listed["rules"],
+            json!(["no-lists", "no-trifecta/base", "read-only/reads"]),
+            "{presets}: {listed}"
+        );
+    }
+    // `no-trifecta` asks for a destructive call alone; with `ask-on-write` it
+    // still asks, and `strict` anywhere in the list denies it.
+    let asked = decide(r#"["ask-on-write", "no-trifecta"]"#, drop.clone());
+    assert_eq!(asked["verdict"], "ask", "{asked}");
+    assert_eq!(
+        asked["rules"],
+        json!([
+            "ask-on-write/sinks",
+            "no-trifecta/base",
+            "no-trifecta/destructive"
+        ]),
+        "{asked}"
+    );
+    let all = decide(
+        r#"["ask-on-write", "no-trifecta", "read-only", "strict"]"#,
+        drop,
+    );
+    assert_eq!(all["verdict"], "deny", "{all}");
+    assert_eq!(
+        all["rules"],
+        json!([
+            "ask-on-write/sinks",
+            "no-trifecta/base",
+            "no-trifecta/destructive",
+            "read-only/sinks",
+            "strict/destructive",
+            "strict/sinks"
+        ]),
+        "{all}"
+    );
+}
