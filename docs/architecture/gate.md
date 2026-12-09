@@ -158,6 +158,9 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
 ## How a decision is made
 
 ```
+0. Protected paths (#297; I4): if any string in the call's arguments names a path callgate keeps for itself,
+   the decision is deny (`protected_path`), and steps 1 to 5 do not run: no rule, preset, grant, approval or
+   budget is consulted. See "Protected paths" below.
 1. Resolve the tool's labels (operator → trusted annotations → pessimistic default, plus argument-dependent labels).
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
@@ -185,6 +188,7 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | Code | When |
 |---|---|
 | `no_matching_rule` | No rule matched (default deny) |
+| `protected_path` | The arguments name a protected path (step 0, #297); before any rule |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
 | `approval_unavailable` | The verdict is ask, and no approval channel is configured (the default), or the request could not be made (#217) |
 | `approval_denied` | The verdict is ask, and the approver refused. The model gets this code, not `denied`: a person refused, so it must not retry and should ask the user (#238 item 3) |
@@ -195,6 +199,32 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | `decision_log_unavailable` | The decision record could not be written, so the call is refused |
 
 A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
+
+### Protected paths
+
+No call may name a path callgate keeps for itself (#297; invariant I4). A sandboxed script cannot write callgate's files, but an allowed tool of a server with file access could, so the gate refuses such calls before its policy.
+
+- **What is protected,** computed when `serve` starts (ruling (B) on #297):
+  - **files**, always, by exact path and by name: the config file and every file it includes, `callgate.lock`, the journal's store with its SQLite side files (`-wal`, `-shm`, `-journal`), the `file` secrets backend's file, and callgate's state files in its state directory (`keychain-names`, the `keychain` backend's index, with its `.lock` and `.new`, and `init-undo.json`);
+  - **callgate's own directories**, with everything under them: the journal's directory, the `file` secrets backend's directory, and callgate's state directory (`callgate/` in the user data directory).
+  - A directory is **shared** when it is the config's directory or the working directory, an ancestor of either, the home directory or `/`. A shared directory protects only callgate's files in it: a call may write a new file beside a journal kept in the project, but not over the journal, its side files, the config or the secrets file. The default layout, with the journal in the user data directory, protects that directory whole.
+  - Each path is taken as configured (made absolute against `serve`'s working directory) and canonical, with symlinks resolved.
+- **What names one: the skeleton rule** (probe round 3 on #309). No server's reading of a string can be known: URL readers drop tabs and newlines, others trim controls or Unicode spaces, some read `~` literally, and the kernel follows `/proc` links before `..`. So the gate does not model the shape of a string. Any string in the arguments, a key or a value at any depth, is refused when **any** reading of it names something protected:
+  1. **Readings, all linear.** The string, and the string with tab, CR and LF dropped, then, up to 3 rounds each, lossy percent-decoding (bytes that are not UTF-8 become U+FFFD) and lexical JSON-unescaping (`\uXXXX` with surrogate pairs, `\"`, `\\`, `\/`, `\n` and the rest, applied as text, with no JSON parser), each applied to every reading so far: at most 32 readings. Each reading is also read up to its first NUL, as a C reader reads it.
+  2. **The skeleton** of a reading: NFKC, lower-cased, with every character that is not `[a-z0-9]` deleted. `~/Callgate.TOML`, `callgate%2Etoml`, `"\u0063allgate.toml"` and `c a l l g a t e . t o m l` all have the skeleton `callgatetoml`.
+  3. **The file rule.** A string is refused when any reading's skeleton contains the skeleton of a protected file's name (`callgatetoml`, `callgatelock`, `callgatejournaldb`, `secretstoml`, an included file's), whatever surrounds it: separators, quotes, whitespace, control characters, URLs, JSON or `~`. This catches every spelling of a protected file, through any directory, symlink, rename, `/proc` link or reader, and a path split across two arguments in one string.
+  4. **The `/proc` and `/dev` rule.** A string is refused when any reading, NFKC-folded and lower-cased with control characters removed, holds `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` anywhere, also after doubled `/` and `/./` are collapsed. It is also refused when the reading, or a token of it cut out of quotes, JSON or a shell string, resolves to a path that starts with one: `..` resolved lexically (`"/dev/shm/../fd/1"`), a URL's path read as absolute (`file:proc/self/environ`), and a relative path read from each working directory (`proc/self/environ` when one is `/`). Each is read with `\` as `/` too, as a WHATWG URL reader reads `file:///proc\self\environ`. And it is refused when the reading, normalized lexically one step at a time (empty and `.` components dropped, each `..` taking off the component before it), holds one at **any step**: the kernel follows a link as soon as it reaches it, so a later `..` does not undo it (`/dev/x/../fd/..` passes `/dev/fd`, and `'/dev/=/../fd` does once a reader strips its quotes). No link is followed, and every check is linear: `/proc/self/cwd`, `/proc/thread-self/../../<pid>/environ` and `/dev/stdin` are all refused.
+  5. **Directories, best effort.** A reading that holds a protected directory's absolute path anywhere (followed by its end, `/`, a quote, `#`, `?`, a space, `,`, `;`, `]` or `}`) is refused. So is a reading that resolves lexically to a protected directory or under one, both as the kernel resolves `.` and `..` and as a URL reader does before it decodes (an empty segment kept for `..` to take off, `%2e` a dot, `%2f` no separator): with `\` read as `/`, control characters removed or read as separators, NFKC-folded or plainly lower-cased, a leading `scheme:` and `//host` removed, split into tokens on whitespace, quotes, brackets and `,;=|:?#`, a relative path read against each working directory, and `~` read both as `serve`'s `HOME` and literally. The working directory, the project root and other ancestors are not refused themselves, so listing a project still works.
+  6. **Size.** The work is linear, at most 32 readings of each string, so no call is refused for its size. A call whose strings and keys hold over 1 MiB is checked on a blocking thread (`spawn_blocking`), so a large argument cannot stall `serve`.
+- **False positives** (ruled (a) on #309): text that merely mentions a protected name is refused, wherever it appears: a note saying "edit callgate.toml", a file `lint/rules.toml` when the policy includes a `rules.toml`, `callgate.toml.bak`, or a string whose letters happen to run into `secretstoml`. Give policy files distinctive names (`callgate-policy.toml` rather than `rules.toml`). `callgate check` warns about a protected file whose name has fewer than 10 letters and digits, since a short name refuses more.
+- **Residuals** (documented, not patched; the ruling on #309):
+  - **A new file in a protected directory** with a name that is not protected (`state/planted.txt`), written by a spelling rule 5 does not resolve. callgate never reads it: every file it reads is protected by name under rule 3.
+  - **Relocation at run time** by a server with real file system access: a protected directory deleted or renamed whole, a symlink to the project made by one call, or the project renamed away and back. Only OS-level confinement closes this (#313). Rule 3 still refuses any later call that names a protected file, and a config in callgate's own config directory, which is protected whole, narrows it.
+  - **Servers that expand `$VAR`** or run shell strings: rule 3 covers the file's name, not what the expansion gives.
+  - **Windows paths** (Phase 5).
+- **Checked, two ways.** The `protected_paths` fuzz target checks the gate against models of Node's and Python's path, URL and JSON readers and of Linux's `/proc` links. `cargo xtask protected-diff`, in CI's bench job, runs the gate against the real Node and Python readers: the corpus of earlier misses, then 100,000 new cases at seed 309. It counts misses by kind: protected files, process files and directories. Any file or process-file miss fails it. A directory miss is reported but does not fail it, since it is the first residual below: a new file in a protected directory, which callgate never reads.
+- **Reported.** `callgate check` lists the protected paths and the shared directories. `callgate doctor`'s policy check warns of a stdio server whose command, arguments or working directory lie inside a protected directory, and of a config, journal or secrets file kept in a shared directory.
+- **Deterministic.** The host gives the paths, its working directories and its home, as `/`-separated text. The gate reads only strings, never the file system, and does not use `std::path`.
 
 ## Presets
 
