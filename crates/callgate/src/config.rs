@@ -3552,9 +3552,8 @@ impl Checker {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses taint (`run.seen`, `conv.seen`), which callgate does not track until \
-                 taint and approvals arrive (Phase 2): the condition is evaluated fail-closed \
-                 until then"
+                "{ctx} uses conversation taint (`conv.seen`), which callgate does not track \
+                 until GAT-005 (Phase 2): the condition is evaluated fail-closed until then"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
