@@ -175,19 +175,45 @@ fn tru_003_a_refused_request_is_never_answered_to_a_repeated_id() {
 #[test]
 fn tru_003_a_clients_refused_answer_is_not_made_a_request() {
     // A client also sends answers: to callgate's `elicitation/create`, an
-    // approval prompt (APP-005). One that repeats a key has an id, so it is
-    // replaced by a request with that id, which the front end then answers
-    // with an error. That error carries the id of callgate's own request,
-    // in the client's id space; callgate's request is left waiting.
+    // approval prompt (APP-005). The ruling on F7 (way 1): an answer that
+    // repeats a key, whose one top-level `id` the scan read, becomes a
+    // JSON-RPC error for the request it answered, made by callgate: code
+    // -32600 and callgate's own message. No request, no result, and nothing
+    // of the refused line is passed on.
     let line =
         r#"{"jsonrpc":"2.0","id":5,"result":{"action":"accept","content":{"ok":true,"ok":false}}}"#;
     let out = String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
+    let messages: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}")))
+        .collect();
+    assert_eq!(messages.len(), 1, "{out}");
+    let error = &messages[0];
+    assert_eq!(error["id"], 5, "{error}");
+    assert_eq!(error["error"]["code"], -32600, "{error}");
     assert!(
-        !out.contains("\"method\""),
-        "a client's answer became a request, to be answered: {out}"
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "{error}"
     );
-    // Ruling F7: it is dropped; nothing with its id is passed on.
-    assert!(!out.contains("\"id\":5"), "{out}");
+    assert!(
+        error.get("method").is_none() && error.get("result").is_none(),
+        "{error}"
+    );
+    for content in ["accept", "\"ok\"", "action"] {
+        assert!(
+            !out.contains(content),
+            "the refused line's {content} was passed on: {out}"
+        );
+    }
+    // With a repeated `id`, the scan read no one id: nothing is passed on.
+    let repeated = r#"{"jsonrpc":"2.0","id":5,"id":6,"result":{"action":"accept","content":{"ok":true,"ok":false}}}"#;
+    let out = String::from_utf8(refuse_lines(repeated.as_bytes())).expect("utf-8");
+    assert!(
+        out.trim().is_empty(),
+        "a refused answer with a repeated id passed on: {out}"
+    );
 }
 
 #[test]

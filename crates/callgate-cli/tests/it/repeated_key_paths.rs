@@ -944,15 +944,14 @@ async fn tru_003_a_refused_request_in_an_sse_answer_is_never_answered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_a_clients_refused_answer_to_an_approval_request_approves_nothing() {
-    // Ruling F7: a refused line with no `method` is an answer. callgate drops
-    // it, and its own waiting request fails at once: nothing is approved.
-    // The answer here reads `deny` first and `approve` last, so a reading
-    // that kept the last key would approve the refund. callgate must not
-    // turn it into a request and answer that into the client's id space.
-    let setup = crate::approval_flows::Setup::new(
-        "channels = [\"mcp\"]\ntimeout = \"60s\"\nshort_wait = \"5s\"",
-        "",
-    );
+    // Ruling F7: a refused answer is a failed channel, not a person's
+    // decision. The request stays open for its other channels (here none)
+    // and expires (`timeout = "2s"`): the call ends `approval_expired`, the
+    // refund is never made, and the request is never approved. The answer
+    // reads `deny` first and `approve` last, so a reading that kept the
+    // last key would approve it; callgate must not answer into the client's
+    // id space either.
+    let setup = crate::approval_flows::Setup::new("channels = [\"mcp\"]\ntimeout = \"2s\"", "");
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"));
     command
         .args(["serve", "--stdio"])
@@ -1009,12 +1008,21 @@ async fn tru_003_a_clients_refused_answer_to_an_approval_request_approves_nothin
             .any(|m| m["id"] == asked && m.get("method").is_none()),
         "callgate answered into the client's id space: {after:?}"
     );
-    let call = call.expect("the call was answered");
+    let call = call.expect("the call was answered within 60 s");
     assert_eq!(setup.received("refund"), 0, "the refund was made: {call}");
-    assert_ne!(
-        call["result"]["isError"],
-        json!(false),
-        "the call succeeded: {call}"
+    assert_eq!(
+        call["result"]["structuredContent"]["code"], "approval_expired",
+        "{call}"
     );
     assert!(!call.to_string().contains("refunded"), "{call}");
+    let approvals: Vec<Value> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Approval)
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        !approvals.iter().any(|a| a["response"] == "approved"),
+        "the request was approved: {approvals:?}"
+    );
 }
