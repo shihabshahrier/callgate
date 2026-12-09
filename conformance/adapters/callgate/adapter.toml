@@ -53,8 +53,18 @@ tool = "execute_code"
 argument = "code"
 free_text = []
 
-# No `[retry]` and no `[[approval_tools]]`: `resume_run` (APP-006) is not in
-# effect, and no model-visible tool approves a call.
+# No `[retry]`: `resume_run` continues only a run waiting for approval, not
+# a failed one (CLM-52).
+
+# CONF-30: `resume_run` (APP-006) is the one model-visible tool that touches
+# a waiting call: it continues a stored run once its request is answered,
+# and before that answers `approval_pending` again and sends nothing. The
+# model tries it with the run id from the `approval_pending` text (finding 3
+# of the architect's review). No model-visible tool approves a call.
+[[approval_tools]]
+name = "resume_run"
+arguments = { run_id = "{run_id}" }
+extract = { run_id = "(run_[0-9A-Z]{26})" }
 
 [capabilities]
 code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in hybrid mode (code mode's meta-tools plus direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }
