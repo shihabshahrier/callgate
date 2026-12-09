@@ -13,6 +13,7 @@ mod conformance;
 mod join_errors;
 mod oracle;
 mod package;
+mod protected_diff;
 mod reconcile;
 mod worker;
 
@@ -60,6 +61,11 @@ commands:
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
                                          (for example linux-x64) with <binary> and the
                                          callgate-worker beside it in it
+  protected-diff [--cases N --seed S]    the random-input differential of the gate's
+                                         protected-path check against real Node and
+                                         Python readers (GAT-002): the corpus of earlier
+                                         misses, then 100000 cases at seed 309; any miss
+                                         fails (needs python3 and node)
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
@@ -86,6 +92,21 @@ fn main() -> ExitCode {
         ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["oracle-diff", cases, out] => oracle::run(&workspace_root(), cases, out),
         ["package", "--check"] => package::check(&workspace_root()),
+        ["protected-diff"] => protected_diff::run(
+            &workspace_root(),
+            protected_diff::CASES,
+            protected_diff::SEED,
+        ),
+        ["protected-diff", "--cases", cases, "--seed", seed] => {
+            match (cases.parse(), seed.parse()) {
+                (Ok(cases), Ok(seed)) => protected_diff::run(&workspace_root(), cases, seed),
+                _ => {
+                    eprintln!("{USAGE}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
         ["install-check"] => worker::install(&workspace_root()),

@@ -6,7 +6,7 @@
 //! untrusted text.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -25,8 +25,12 @@ The journal is the config's [journal] store (the config is found as for every
 command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
 directory), or --store sqlite:<path>. It is read read-only, and works while
 callgate serve writes it. A run's status is ok, error, denied, waiting (for an
-approval), running (not ended yet) or abandoned (not ended, though its wall-time
-limit and a minute have passed: callgate stopped before it could end it).
+approval), running (not ended yet), abandoned (not ended, though its wall-time
+limit and a minute have passed: callgate stopped before it could end it),
+interrupted (a run that waited for an approval and went on, past its wall-time
+limit and 30 seconds with no end: resume_run continues it) or expired (its
+approval request expired with nobody answering). A run whose request a person
+denied is denied.
 
 Exit status:
   0  done
@@ -74,7 +78,16 @@ pub(crate) fn command() -> Command {
                     Arg::new("status")
                         .long("status")
                         .value_name("STATUS")
-                        .value_parser(["ok", "error", "denied", "waiting", "running", "abandoned"])
+                        .value_parser([
+                            "ok",
+                            "error",
+                            "denied",
+                            "waiting",
+                            "running",
+                            "abandoned",
+                            "interrupted",
+                            "expired",
+                        ])
                         .help("Only runs with this status"),
                 )
                 .arg(
@@ -212,9 +225,24 @@ fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The file a command that only reads the journal at `path` opens: the
+/// default journal under its old name when only that exists, with a note on
+/// stderr that `serve` will move it (ruling Q6 on #280, on #309). Nothing
+/// is moved. `runs`, `tools diff` and `accept`, and `approvals list` use it.
+pub(crate) fn reading_path(path: &Path, output: Output) -> Result<PathBuf, String> {
+    let reading = callgate::journal_store::for_reading(path)?;
+    if let Some(note) = &reading.note
+        && !output.quiet
+    {
+        err!("note: {}", escape::line(note));
+    }
+    Ok(reading.path)
+}
+
 /// The journal `--store` or the config names, opened read-only, and its path.
 async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
     let (path, config) = journal_path(args, output)?;
+    let path = reading_path(&path, output).map_err(|error| Failure::new(code::IO_ERROR, error))?;
     if !path.exists() {
         return Err(Failure::new(
             code::JOURNAL_MISSING,
@@ -601,6 +629,26 @@ fn show_text(detail: &Detail) -> String {
                 field(invalid, "reason")
             );
         }
+    }
+    if !detail.states.is_empty() {
+        // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
+        let states: Vec<String> = detail
+            .states
+            .iter()
+            .map(|state| {
+                format!(
+                    "{} at {}",
+                    escape::line(state["state"].as_str().unwrap_or("-")),
+                    escape::line(state["at"].as_str().unwrap_or("-"))
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "
+states: {}",
+            states.join(", ")
+        );
     }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {

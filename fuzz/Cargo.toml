@@ -26,6 +26,8 @@ callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
+# The protected-path oracle's readers normalize as servers do (#309).
+unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
 # CRD-003 (#290): the redactor's numbers.
 callgate-secrets = { path = "../crates/callgate-secrets" }
@@ -136,15 +138,29 @@ doc = false
 bench = false
 
 [[bin]]
-name = "redact_json"
-path = "fuzz_targets/redact_json.rs"
+name = "protected_paths"
+path = "fuzz_targets/protected_paths.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "protected_paths"
-path = "fuzz_targets/protected_paths.rs"
+name = "policy_fixtures"
+path = "fuzz_targets/policy_fixtures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_call"
+path = "fuzz_targets/policy_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact_json"
+path = "fuzz_targets/redact_json.rs"
 test = false
 doc = false
 bench = false

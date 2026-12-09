@@ -43,6 +43,10 @@ pub(crate) enum Ended {
 #[derive(Debug, Default)]
 pub(crate) struct Oversized {
     ids: Mutex<VecDeque<(RequestId, Ended)>>,
+    /// The ids of answers whose `result` had `cacheScope: ""`, which rmcp
+    /// reads as no `cacheScope` (C4 (d) of the review of #275): the listing
+    /// that asked warns of it. At most [`KEPT`], oldest dropped.
+    empty_scopes: Mutex<VecDeque<RequestId>>,
     /// How many waits there are for each id.
     waiting: Mutex<HashMap<RequestId, usize>>,
     seen: Notify,
@@ -77,6 +81,30 @@ impl Oversized {
         }
         self.seen.notify_waiters();
         waited
+    }
+
+    /// Records that the answer to `id` had `cacheScope: ""` in its
+    /// `result`.
+    pub(crate) fn empty_cache_scope(&self, id: RequestId) {
+        let mut ids = self.empty_scopes.lock().unwrap_or_else(|p| p.into_inner());
+        if ids.len() == KEPT {
+            ids.pop_front();
+        }
+        ids.push_back(id);
+    }
+
+    /// Whether the answer to `id` had `cacheScope: ""`, taking the record.
+    /// The transport records it before rmcp reads the answer, so a request
+    /// that has its answer finds it.
+    pub(crate) fn take_empty_cache_scope(&self, id: &RequestId) -> bool {
+        let mut ids = self.empty_scopes.lock().unwrap_or_else(|p| p.into_inner());
+        match ids.iter().position(|seen| seen == id) {
+            Some(at) => {
+                ids.remove(at);
+                true
+            }
+            None => false,
+        }
     }
 
     /// The ids recorded and not taken yet, oldest first.
@@ -155,6 +183,9 @@ pub(crate) enum Seen {
     /// Something else (a notification, a request of the server's own, or
     /// no JSON-RPC message), of this many bytes.
     Dropped(usize),
+    /// Not over the bound: the answer to request `id`, whose `result` has
+    /// `cacheScope: ""`.
+    EmptyCacheScope(RequestId),
 }
 
 /// Records or logs what an oversized message was, for `server`.
@@ -180,6 +211,7 @@ pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
             bytes,
             "a message of {bytes} bytes, over the {bound} MiB bound on one message, was dropped"
         ),
+        Seen::EmptyCacheScope(id) => oversized.empty_cache_scope(id),
     }
 }
 
@@ -223,10 +255,17 @@ impl LineScan {
     pub(crate) fn byte(&mut self, byte: u8) -> (Option<u8>, Option<Seen>) {
         if byte == b'\n' {
             // rmcp ends a message at every `\n`, inside a string or not.
-            let seen = (self.cut && !self.reported).then(|| match self.message.answer() {
-                Some(id) => Seen::Answer(id.clone()),
-                None => Seen::Dropped(self.length.saturating_add(1)),
-            });
+            let seen = (self.cut && !self.reported)
+                .then(|| match self.message.answer() {
+                    Some(id) => Seen::Answer(id.clone()),
+                    None => Seen::Dropped(self.length.saturating_add(1)),
+                })
+                .or_else(|| {
+                    (!self.cut)
+                        .then(|| self.message.empty_cache_scope_answer().cloned())
+                        .flatten()
+                        .map(Seen::EmptyCacheScope)
+                });
             // A cut line had its `\n` already.
             let pass = (!self.cut).then_some(b'\n');
             *self = Self::new(self.bound);
@@ -382,6 +421,63 @@ pub(crate) struct Message {
     method: bool,
     /// A top-level `result` or `error`: an answer.
     answer: bool,
+    /// Inside the top-level `result`, when it is an object.
+    in_result: bool,
+    /// How far `"cacheScope": ""` has been matched among `result`'s members.
+    scope: Scope,
+}
+
+/// The scan of `"cacheScope": ""` among the members of an answer's
+/// `result` (C4 (d) of the review of #275): rmcp reads an empty
+/// `cacheScope` as none, so it is seen here, before rmcp. In valid JSON,
+/// `"cacheScope"` followed by `:` at that depth is a member's key, and `""`
+/// followed by `,` or `}` its whole value. An escaped spelling of the key
+/// is not matched: the scope then counts as absent, as rmcp reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Scope {
+    #[default]
+    Idle,
+    /// This many bytes of `"cacheScope"` matched.
+    Key(usize),
+    Colon,
+    Value,
+    /// The value's opening quote.
+    Open,
+    /// `""`: the value ended empty.
+    Close,
+    /// Matched: sticky for the message.
+    Found,
+}
+
+/// The key the scan looks for, with its quotes.
+const CACHE_SCOPE_KEY: &[u8] = b"\"cacheScope\"";
+
+impl Scope {
+    /// The state after `byte` among `result`'s members; `in_string` says
+    /// whether the byte is inside a string.
+    fn next(self, byte: u8, in_string: bool) -> Scope {
+        let space = matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+        match self {
+            Scope::Found => Scope::Found,
+            Scope::Key(matched) if CACHE_SCOPE_KEY.get(matched) == Some(&byte) => {
+                if matched + 1 == CACHE_SCOPE_KEY.len() {
+                    Scope::Colon
+                } else {
+                    Scope::Key(matched + 1)
+                }
+            }
+            Scope::Colon if space => Scope::Colon,
+            Scope::Colon if byte == b':' => Scope::Value,
+            Scope::Value if space => Scope::Value,
+            Scope::Value if byte == b'"' => Scope::Open,
+            Scope::Open if byte == b'"' => Scope::Close,
+            Scope::Close if space => Scope::Close,
+            Scope::Close if matches!(byte, b',' | b'}') => Scope::Found,
+            // A string that opens may be the key.
+            _ if byte == b'"' && !in_string => Scope::Key(1),
+            _ => Scope::Idle,
+        }
+    }
 }
 
 impl Message {
@@ -396,10 +492,22 @@ impl Message {
         self.id.as_ref().filter(|_| !self.method)
     }
 
+    /// The id of the answer this is, read whole, when its `result` has
+    /// `cacheScope: ""`.
+    pub(crate) fn empty_cache_scope_answer(&self) -> Option<&RequestId> {
+        self.answer().filter(|_| self.scope == Scope::Found)
+    }
+
     /// Takes the next byte of the message. A `\n` is white space here: the
     /// caller ends a message.
     pub(crate) fn byte(&mut self, byte: u8) {
+        if self.in_result && self.depth == 2 && self.expect != Expect::Unreadable {
+            self.scope = self.scope.next(byte, self.in_string);
+        }
         self.read(byte);
+        if self.depth < 2 {
+            self.in_result = false;
+        }
     }
 
     fn read(&mut self, byte: u8) {
@@ -442,7 +550,11 @@ impl Message {
                     (0, _) => return self.unreadable(),
                     // A container is no id: what an id is, is a number or a
                     // string.
-                    (1, Expect::Value) => self.value = None,
+                    (1, Expect::Value) => {
+                        self.value = None;
+                        self.in_result =
+                            byte == b'{' && self.key_name().as_deref() == Some("result");
+                    }
                     (1, _) => return self.unreadable(),
                     _ => {}
                 }
@@ -575,6 +687,71 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::{Value, json};
+
+    /// The answer `text` is, when its `result` has `cacheScope: ""`.
+    fn empty_scope(text: &str) -> Option<RequestId> {
+        let mut message = Message::default();
+        for &byte in text.as_bytes() {
+            message.byte(byte);
+        }
+        message.empty_cache_scope_answer().cloned()
+    }
+
+    /// C4 (d) of the review of #275: an answer's `result` member
+    /// `"cacheScope": ""` is seen, however it is spaced; nothing else is.
+    #[test]
+    fn con_005_an_empty_cache_scope_is_seen_only_where_it_is_one() {
+        for text in [
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[],"cacheScope":""}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"cacheScope":"","tools":[]}}"#,
+            "{\"id\":3,\"result\":{ \"cacheScope\" \t:\r\n \"\" \n},\"jsonrpc\":\"2.0\"}",
+            r#"{"result":{"tools":[{"name":"t","inputSchema":{}}],"ttlMs":5,"cacheScope":""},"id":3}"#,
+        ] {
+            assert_eq!(empty_scope(text), Some(RequestId::Number(3)), "{text}");
+        }
+        for text in [
+            // Another scope, or a value that only starts empty.
+            r#"{"id":3,"result":{"cacheScope":"private"}}"#,
+            r#"{"id":3,"result":{"cacheScope":"" "x"}}"#,
+            // Deeper than `result`'s own members, or at the top level.
+            r#"{"id":3,"result":{"tools":[{"cacheScope":""}]}}"#,
+            r#"{"id":3,"result":{"x":{"cacheScope":""}}}"#,
+            r#"{"id":3,"cacheScope":"","result":{}}"#,
+            // In a string.
+            r#"{"id":3,"result":{"x":"\"cacheScope\":\"\","}}"#,
+            // An escaped key is not matched: the scope counts as absent.
+            r#"{"id":3,"result":{"cache\u0053cope":""}}"#,
+            // Not an answer with a result.
+            r#"{"id":3,"error":{"cacheScope":""}}"#,
+            r#"{"id":3,"method":"x","params":{"cacheScope":""}}"#,
+            r#"{"method":"x","result":{"cacheScope":""}}"#,
+        ] {
+            assert_eq!(empty_scope(text), None, "{text}");
+        }
+    }
+
+    /// A stdio line with one is recorded by its id before rmcp reads it; a
+    /// line cut at the bound is not.
+    #[test]
+    fn con_005_a_stdio_answer_with_an_empty_cache_scope_is_recorded() {
+        let oversized = Oversized::default();
+        let mut scan = LineScan::new(1_024);
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[],\"cacheScope\":\"\"}}\n";
+        for &byte in line.as_bytes() {
+            if let (_, Some(seen)) = scan.byte(byte) {
+                handle("svc", &oversized, seen);
+            }
+        }
+        assert!(oversized.take_empty_cache_scope(&RequestId::Number(7)));
+        assert!(
+            !oversized.take_empty_cache_scope(&RequestId::Number(7)),
+            "taken once"
+        );
+        assert!(
+            oversized.recorded().is_empty(),
+            "nothing was over the bound"
+        );
+    }
 
     /// The bound the scans below use, so a line over it is short.
     const BOUND: usize = 200;

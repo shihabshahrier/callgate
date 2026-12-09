@@ -27,12 +27,25 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use callgate_gate::ProtectedPaths;
+use callgate_gate::{Offload, ProtectedPaths};
 
 use crate::config::{self, Loaded};
 
 /// A store's SQLite side files, as suffixes of its name.
 const SIDE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// callgate's other files in its state directory, protected by name as
+/// well as by the directory (rule 3 of the ruling on #309): the `keychain`
+/// backend's index (its `.lock` and `.new` hold the name, so they are
+/// covered too) and `init`'s undo record. None has a generic name, so none
+/// is renamed.
+const STATE_FILES: [&str; 2] = ["keychain-names", "init-undo.json"];
+
+/// Fewer letters and digits than this in a protected file's name, and
+/// `check` warns (rule 7 of the ruling on #309): the gate refuses any text
+/// whose letters and digits hold the name's, so a short name refuses more
+/// calls than a distinctive one.
+pub const SHORT_SKELETON: usize = 10;
 
 /// What callgate keeps for itself, by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -127,7 +140,9 @@ impl Protected {
             files.push(secrets);
         }
         if let Some(state) = &parts.state {
-            own.push(("state", absolute(state)));
+            let state = absolute(state);
+            files.extend(STATE_FILES.iter().map(|name| state.join(name)));
+            own.push(("state", state));
         }
         let sharing = Sharing::new(
             config.parent(),
@@ -178,6 +193,20 @@ impl Protected {
         all.into_iter().collect()
     }
 
+    /// The protected files, as configured and canonical, whose name's
+    /// skeleton (only its letters and digits, lower-cased after NFKC) is
+    /// shorter than [`SHORT_SKELETON`], each with that skeleton.
+    pub fn short_names(&self) -> Vec<(PathBuf, String)> {
+        both_forms(&self.files)
+            .into_iter()
+            .filter_map(|path| {
+                let skeleton =
+                    callgate_gate::protected::skeleton(&path.file_name()?.to_string_lossy());
+                (skeleton.len() < SHORT_SKELETON).then_some((path, skeleton))
+            })
+            .collect()
+    }
+
     /// The protected directories, each as configured and canonical.
     pub fn dirs_both(&self) -> Vec<PathBuf> {
         both_forms(&self.dirs)
@@ -195,6 +224,18 @@ impl Protected {
             home.as_deref().map(text),
         )
         .working_in([text(&canonical(cwd))])
+    }
+}
+
+/// Where the gate checks a call over 1 MiB for protected paths: tokio's
+/// blocking threads, so a large argument cannot stall `serve` (#297, rule 7
+/// in `callgate_gate::protected`).
+pub(crate) struct BlockingThreads;
+
+#[async_trait::async_trait]
+impl Offload for BlockingThreads {
+    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+        tokio::task::spawn_blocking(work).await.ok()
     }
 }
 
@@ -482,6 +523,63 @@ mod tests {
         }
     }
 
+    /// Rule 3 of the ruling on #309: callgate's state files are protected
+    /// by name, not only by their directory, so the gate refuses them in
+    /// any spelling the directory check does not resolve.
+    #[test]
+    fn gat_002_callgates_state_files_are_protected_by_name() {
+        let protected = Protected::from_parts(&parts(
+            Path::new("journal.db"),
+            Path::new("secrets.toml"),
+            Path::new("/p"),
+            Path::new("/home/u"),
+        ));
+        for file in [
+            "/data/callgate/keychain-names",
+            "/data/callgate/init-undo.json",
+        ] {
+            assert!(protected.files.contains(&PathBuf::from(file)), "{file}");
+        }
+        let gate = protected.gate_paths(Path::new("/p"), Some(PathBuf::from("/home/u")));
+        for text in [
+            "keychain-names.lock",
+            "x/KEYCHAIN_NAMES.new",
+            "../../init-undo.json",
+            "file:///elsewhere/init%2Dundo.json",
+        ] {
+            assert!(gate.names(text), "{text}");
+        }
+    }
+
+    /// Rule 7 of the ruling on #309: `check` warns about a protected file
+    /// whose name has fewer than 10 letters and digits.
+    #[test]
+    fn gat_002_short_protected_names_are_found() {
+        let protected = Protected::from_parts(&Parts {
+            config: Path::new("/p/cg.toml"),
+            ..parts(
+                Path::new("/data/callgate/callgate-journal.db"),
+                Path::new("/vault/secrets.toml"),
+                Path::new("/p"),
+                Path::new("/home/u"),
+            )
+        });
+        assert_eq!(
+            protected.short_names(),
+            [(PathBuf::from("/p/cg.toml"), "cgtoml".to_owned())]
+        );
+        let protected = Protected::from_parts(&parts(
+            Path::new("journal.db"),
+            Path::new("/vault/secrets.toml"),
+            Path::new("/p"),
+            Path::new("/home/u"),
+        ));
+        assert_eq!(
+            protected.short_names(),
+            [(PathBuf::from("/p/journal.db"), "journaldb".to_owned())]
+        );
+    }
+
     /// The default layout: the config and the `file` backend's secrets in
     /// callgate's own config directory, which is never shared, even as the
     /// config's directory or the working directory.
@@ -490,7 +588,7 @@ mod tests {
         let protected = Protected::from_parts(&Parts {
             config: Path::new("/home/u/.config/callgate/callgate.toml"),
             ..parts(
-                Path::new("/data/callgate/journal.db"),
+                Path::new("/data/callgate/callgate-journal.db"),
                 Path::new("/home/u/.config/callgate/secrets.toml"),
                 Path::new("/home/u/.config/callgate"),
                 Path::new("/home/u"),

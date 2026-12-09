@@ -295,6 +295,11 @@ pub enum Notice {
     },
     /// A pause of this many milliseconds before the next notice.
     Wait(u64),
+    /// `notifications/tools/list_changed`, with no change to the tools: a
+    /// server that says its list changed (CON-005). A stateless 2026-07-28
+    /// request has no channel for it, so give the scenario a 2025-era
+    /// `revision`.
+    ListChanged,
 }
 
 impl Notice {
@@ -652,7 +657,9 @@ struct State {
     /// `tools/call` requests received so far, to any tool.
     calls: u64,
     /// Tools that replace their namesakes once `calls` reaches the count.
-    changes: Vec<(u64, MockTool)>,
+    /// Tool changes still to come: the call that makes each due, the new
+    /// tool, and whether it is announced with `list_changed`.
+    changes: Vec<(u64, MockTool, bool)>,
 }
 
 #[derive(Debug)]
@@ -724,7 +731,14 @@ impl MockServer {
     /// server, so per process over stdio: a restarted process starts from
     /// the original definitions.
     pub fn change_after_calls(&self, after_calls: u64, tool: MockTool) {
-        self.state().changes.push((after_calls, tool));
+        self.state().changes.push((after_calls, tool, true));
+    }
+
+    /// As [`change_after_calls`](Self::change_after_calls), but silently:
+    /// no `notifications/tools/list_changed` is sent. A 2025-era server, or
+    /// a hostile one, that changes a tool and never says so (CON-005).
+    pub fn change_silently_after_calls(&self, after_calls: u64, tool: MockTool) {
+        self.state().changes.push((after_calls, tool, false));
     }
 
     /// Removes `tool`; later calls to it get an unknown-tool error.
@@ -864,10 +878,10 @@ impl MockServer {
         let (due, later): (Vec<_>, Vec<_>) = state
             .changes
             .drain(..)
-            .partition(|(after, _)| calls >= *after);
+            .partition(|(after, _, _)| calls >= *after);
         state.changes = later;
-        let changed = !due.is_empty();
-        for (_, tool) in due {
+        let changed = due.iter().any(|(_, _, announced)| *announced);
+        for (_, tool, _) in due {
             state.put_tool(tool);
         }
         (next, changed)
@@ -1207,6 +1221,9 @@ impl ServerHandler for MockServer {
                                     let _ = context.peer.notify_logging_message(params).await;
                                 }
                             }
+                            Notice::ListChanged => {
+                                let _ = context.peer.notify_tool_list_changed().await;
+                            }
                             Notice::Wait(ms) => {
                                 tokio::select! {
                                     () = tokio::time::sleep(Duration::from_millis(ms)) => {}
@@ -1223,6 +1240,47 @@ impl ServerHandler for MockServer {
             }
         }
     }
+}
+
+/// The path a real reader makes of `path` (the architect's round-3
+/// differential on #309): `node_url`, `node_trim_json`, `py_urlparse` or
+/// `py_strip`, run as the program itself.
+#[cfg(unix)]
+fn reader_path(reader: &str, path: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (program, code) = match reader {
+        "node_url" => (
+            "node",
+            "process.stdout.write(require(\"url\").fileURLToPath(new URL(process.argv[1])))",
+        ),
+        "node_trim_json" => (
+            "node",
+            "const t = process.argv[1].trim(); let v; try { v = JSON.parse(t) } catch { v = t } \
+             process.stdout.write(require(\"path\").resolve(v))",
+        ),
+        "py_urlparse" => (
+            "python3",
+            "import sys, urllib.parse as u; sys.stdout.write(u.unquote(u.urlparse(sys.argv[1]).path))",
+        ),
+        "py_strip" => (
+            "python3",
+            "import sys; sys.stdout.write(sys.argv[1].strip())",
+        ),
+        other => return Err(std::io::Error::other(format!("unknown reader {other:?}"))),
+    };
+    let mut command = std::process::Command::new(program);
+    if program == "python3" {
+        command.arg("-I").arg("-c");
+    } else {
+        command.arg("-e");
+    }
+    let out = command.arg(code).arg(path).output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(Path::new(std::ffi::OsStr::from_bytes(&out.stdout)).to_path_buf())
 }
 
 /// [`Response::FsOps`]: the operation the call's `op` argument names, with
@@ -1312,11 +1370,29 @@ fn fs_ops(args: &serde_json::Value) -> CallToolResult {
             failed.map_or(Ok(done.join("; ")), Err)
         }
         "write_split" => write(&Path::new(&s("dir")).join(s("name")), &s("content")),
+        #[cfg(unix)]
         "symlink" => {
             std::os::unix::fs::symlink(s("target"), s("path")).map(|()| "linked".to_owned())
         }
         "rename" => std::fs::rename(s("src"), s("dst")).map(|()| "renamed".to_owned()),
         "mkdir" => std::fs::create_dir_all(s("path")).map(|()| "made".to_owned()),
+        // The path a real Node or Python reader makes of `path` (the
+        // architect's round-3 differential on #309), then `content` written
+        // there: `node_url` (`fileURLToPath(new URL(…))`), `node_trim_json`
+        // (`trim()`, `JSON.parse` if it parses, `path.resolve`),
+        // `py_urlparse` (`unquote(urlparse(…).path)`) and `py_strip`.
+        #[cfg(unix)]
+        "write_via" => {
+            reader_path(&s("reader"), &s("path")).and_then(|path| write(&path, &s("content")))
+        }
+        // The same readers as `write_via`, then the file read (as `read`
+        // does): what a server that takes URLs or trims its input reads.
+        #[cfg(unix)]
+        "read_via" => match reader_path(&s("reader"), &s("path")) {
+            Ok(path) => std::fs::read(path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
+            Err(error) => Err(error),
+        },
         "read" => std::fs::read(s("path"))
             .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
         other => Err(std::io::Error::other(format!("unknown op {other:?}"))),

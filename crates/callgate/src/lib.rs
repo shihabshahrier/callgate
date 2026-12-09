@@ -25,6 +25,10 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod journal_store;
+
+pub mod policy_test;
+
 pub mod protected;
 
 pub mod review;
@@ -54,6 +58,7 @@ mod calls;
 pub mod clock;
 mod code;
 mod listing;
+mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
@@ -61,6 +66,7 @@ mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod suspend;
 mod telemetry;
 mod tool_labels;
 

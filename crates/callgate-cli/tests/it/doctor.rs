@@ -591,6 +591,12 @@ async fn app_003_doctor_checks_the_approval_key_when_approvals_are_in_use() {
         "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
         "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
     ));
+    // And the resume key, by the approval key's rule (OQ3 on #218; APP-006,
+    // Q3 on #280).
+    with_key.push((
+        "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+        "cmVzdW1lLWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+    ));
     let (code, secrets) = secrets_check_with(&setup, &with_key);
     assert_eq!(secrets["status"], "ok", "{secrets}");
     assert!(!secrets.to_string().contains(APPROVAL_KEY), "{secrets}");

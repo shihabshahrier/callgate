@@ -1,0 +1,10 @@
+file_01.txt:22
+file_02.txt:22
+file_03.txt:22
+file_04.txt:22
+file_05.txt:18
+file_06.txt:21
+file_07.txt:22
+file_08.txt:22
+file_09.txt:18
+file_10.txt:20

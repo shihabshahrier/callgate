@@ -342,6 +342,7 @@ impl Tools {
             .collect();
         let pending = match &loaded.journal.path {
             Some(path) => {
+                crate::journal_store::migrate(path).map_err(OpenError)?;
                 serve::journal_dir(path, &loaded.path).map_err(OpenError)?;
                 PendingTools::open(path).await.map_err(|error| {
                     OpenError(format!(
@@ -471,7 +472,7 @@ impl Tools {
             )));
         };
         let found = match self.listings.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Offered(found, _)) => found,
             Ok(Lookup::Quarantined(changed)) => {
                 return Err(ShowError::Quarantined(format!(
                     "`{name}` is quarantined: {changed}; review it with `callgate tools diff \

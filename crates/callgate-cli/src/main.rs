@@ -68,12 +68,11 @@ mod init;
 mod logs;
 mod output;
 mod panic;
+mod policy;
+#[cfg(unix)]
+mod reexec;
 mod runs;
 mod tools;
-// Called on macOS only; the rest of unix builds and tests it.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-mod reexec;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -261,6 +260,7 @@ fn cli() -> Command {
         .subcommand(runs::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
+        .subcommand(policy::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -364,6 +364,7 @@ fn main() -> ExitCode {
         Some(("runs", args)) => runs::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
+        Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -465,17 +466,39 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     };
     match config::check(path, &bytes) {
         Ok(summary) => {
-            for warning in &summary.warnings {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let home = config::home();
+            let protected = config::load(path, &bytes)
+                .ok()
+                .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
+            let mut warnings = summary.warnings.clone();
+            // Rule 7 of the ruling on #309: a short protected name refuses
+            // every call whose text holds its letters and digits.
+            for (file, skeleton) in protected.iter().flat_map(|p| p.short_names()) {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: format!(
+                        "the protected file `{}` has a short name: callgate refuses every \
+                         call whose text holds `{skeleton}` once punctuation, spaces and case \
+                         are removed, such as a note that mentions it",
+                        file.display()
+                    ),
+                    hint: Some(format!(
+                        "give it a name with at least {} letters and digits, such as one that \
+                         starts with `callgate-`",
+                        callgate::protected::SHORT_SKELETON
+                    )),
+                });
+            }
+            for warning in &warnings {
                 err!("{}", render(&name, warning, "warning", output));
             }
             // #297 criterion 3: the paths `serve` refuses every call that
             // names, so an operator knows why one was refused.
-            if let Ok(loaded) = config::load(path, &bytes)
+            if let Some(protected) = &protected
                 && !output.quiet
             {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                let home = config::home();
-                let protected = callgate::protected::Protected::of(&loaded, &cwd, home.as_deref());
                 errln!(
                     "{name}: {}: protected paths: callgate refuses every call that names one \
                      of these files or directories, or a path under such a directory (its \
@@ -501,7 +524,7 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
                 }
             }
             if output.json {
-                print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
+                print_check_json(&name, Some(&summary), &[], &warnings, None);
             } else if !output.quiet {
                 outln!(
                     "{name}: ok ({}, {})",
@@ -595,8 +618,9 @@ fn serve(
 ) -> ExitCode {
     let error = output.label("error");
     // Before anything starts: no env-backend secret stays in serve's
-    // exec-time environment, where another process could read it (#111).
-    #[cfg(target_os = "macos")]
+    // exec-time environment, where another process of the same user could
+    // read it (#111 on macOS, #312 on Linux).
+    #[cfg(unix)]
     if let Err(message) = reexec::without_env_secrets() {
         errln!("callgate serve: {error}: {message}");
         return ExitCode::FAILURE;

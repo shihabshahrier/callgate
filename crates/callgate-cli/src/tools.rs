@@ -167,6 +167,12 @@ impl Failure {
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let (name, sub) = args.subcommand().expect("clap requires a subcommand");
     let what = format!("callgate tools {name}");
+    // It starts the servers: no env-backend secret stays in its exec-time
+    // environment, where they could read it (#312).
+    #[cfg(unix)]
+    if let Err(message) = crate::reexec::without_env_secrets() {
+        return fail(&what, &Failure::new(code::IO_ERROR, message), output);
+    }
     let loaded = match load(args, output) {
         Ok(loaded) => loaded,
         Err(failure) => return fail(&what, &failure, output),
@@ -188,6 +194,15 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // are in process groups of their own, so the signal does not reach
     // them: every group is ended before it exits 130 (143 on SIGTERM).
     if matches!(name, "diff" | "accept") {
+        // Both only read the journal: an old default one is read where it
+        // is (ruling Q6 on #280, on #309).
+        let mut loaded = loaded;
+        if let Some(path) = &loaded.journal.path {
+            match crate::runs::reading_path(path, output) {
+                Ok(path) => loaded.journal.path = Some(path),
+                Err(error) => return fail(&what, &Failure::new(code::IO_ERROR, error), output),
+            }
+        }
         let review = Review::new(&loaded);
         let done = runtime.block_on(async {
             if name == "diff" {
