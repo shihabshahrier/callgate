@@ -661,14 +661,16 @@ async fn pause_between_reads() {
 /// Each stored run's requests, from the `suspended`, `suspended_requests`
 /// and `approvals` tables, as one state (Q6 on #280; K4 of the review of
 /// #285): `pending` while any is open at `?1`; else `approved` when any
-/// was, since a resume replays the run; else `denied` when any was; else
-/// `expired`. A run with one request reads as that request.
+/// approval can still be used at `?1`, since a resume replays the run; else
+/// `denied` when any was; else `expired`, an approval past its expiry
+/// included (F3 of the re-check of #285). A run with one request reads as
+/// that request.
 macro_rules! stored_requests {
     () => {
         "LEFT JOIN (SELECT r.run_id,
                 CASE
                     WHEN SUM(a.state = 'pending' AND a.expires_at_ms > ?1) > 0 THEN 'pending'
-                    WHEN SUM(a.state = 'approved') > 0 THEN 'approved'
+                    WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'
                     WHEN SUM(a.state = 'denied') > 0 THEN 'denied'
                     ELSE 'expired'
                 END AS request_state,
@@ -690,7 +692,10 @@ const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!());
 /// several requests: each stored run's one request.
 const RUNS_ALL_SINGLE: &str = runs_query!(
     "",
-    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+    "LEFT JOIN (SELECT s.run_id,
+                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                            ELSE a.state END AS request_state,
+                       a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id"
 );
@@ -698,7 +703,10 @@ const RUNS_ALL_SINGLE: &str = runs_query!(
 /// several requests.
 const RUNS_ONE_SINGLE: &str = runs_query!(
     "WHERE run_id = ?7",
-    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+    "LEFT JOIN (SELECT s.run_id,
+                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                            ELSE a.state END AS request_state,
+                       a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id"
 );
@@ -978,7 +986,8 @@ impl JournalReader {
 
     /// How many runs are suspended for approval and not claimed yet, with
     /// their request still open at `now_ms` (APP-006): stored runs a
-    /// `resume_run` could still continue. A run whose request expired ends
+    /// `resume_run` could still continue. A run whose request expired, or
+    /// was approved and expired unused (F3 of the re-check of #285), ends
     /// when `serve` next sees it (A8 of the review of #280), so it is not
     /// one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
@@ -991,7 +1000,9 @@ impl JournalReader {
                  LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
                  WHERE s.taken = 0
                    AND NOT COALESCE(
-                       a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1), 0)"
+                       a.state = 'expired'
+                           OR (a.state IN ('pending', 'approved') AND a.expires_at_ms <= ?1),
+                       0)"
             }
             StoredRuns::Several => {
                 "SELECT COUNT(*) FROM suspended AS s
@@ -1001,7 +1012,8 @@ impl JournalReader {
                                               WHERE run_id = s.run_id) AS r
                      LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
                      WHERE NOT COALESCE(
-                         a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1),
+                         a.state = 'expired'
+                             OR (a.state IN ('pending', 'approved') AND a.expires_at_ms <= ?1),
                          0))"
             }
         };

@@ -51,6 +51,12 @@ A stored run (APP-006) whose every request expired with nobody answering ends th
 approval_expired: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which expired before anyone answered it, so the run ended. Pending approvals fail closed: none of the calls the run waited on was made; calls gathered with them may have run, and nothing after them did. Do not retry on your own; ask the user to approve the calls or to make them, then run the script again.
 ```
 
+An approval is used only when the run resumes, before the request expires. A stored run whose request was approved, but not resumed before the approval expired, ends the same way, unreplayed, and its text says so, so whoever approved it can see their answer was not lost (F3 of the re-check of #285). With several requests, an approval that expired unused is named before one nobody answered:
+
+```text
+approval_expired: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which was approved, but the run was not resumed before the approval expired, so the run ended. An approval is used only when the run resumes, and this one expired first: the call that asked was not made, and nothing after it ran. Do not retry on your own; ask the user to approve the call again or to make it, then run the script again, and call `resume_run` as soon as it is approved.
+```
+
 ### approval_denied
 
 The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.

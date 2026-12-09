@@ -2505,3 +2505,117 @@ async fn exe_006_a_gather_with_two_asks_resumes_across_a_restart_between_its_ans
     assert!(output(&done).contains("done"), "{done}");
     assert_eq!(refunded(&setup), ["a", "b"]);
 }
+
+// --- F3 of the architect's re-check of #285: an approval nobody used in time (builder) ---------
+
+/// The message a run ends with when its approval was given but not used
+/// before it expired.
+const UNUSED: &str = "which was approved, but the run was not resumed before the approval expired";
+
+/// The ids of the requests `waiting`, an `approval_pending` answer, lists,
+/// by their calls' `seq`.
+fn by_seq(waiting: &Value) -> Vec<String> {
+    let details = pending_details(waiting).unwrap_or_else(|| panic!("not pending: {waiting}"));
+    let mut open: Vec<(u64, String)> = details["approvals"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no approvals: {waiting}"))
+        .iter()
+        .map(|one| {
+            (
+                one["seq"].as_u64().expect("seq"),
+                one["approval_id"].as_str().expect("id").to_owned(),
+            )
+        })
+        .collect();
+    open.sort();
+    open.into_iter().map(|(_, id)| id).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_approval_unused_before_it_expires_ends_the_run_unreplayed() {
+    // F3 (a): a person approves, but nobody resumes the run before the
+    // approval expires. The approval can no longer be used, so the run
+    // ends as one whose request expired (A8): `runs list` shows `expired`,
+    // a `serve` start ends it unreplayed with `approval_expired`, and its
+    // message says the request was approved. The refund is never sent.
+    let setup = Setup::new("0s", false, "");
+    let (approval, run_id) = suspended(&setup).await;
+    setup.approve(&approval);
+    setup.set_clock("2031-05-06T09:08:09Z");
+    assert_eq!(setup.listed(&run_id)["status"], "expired");
+
+    let (child, client) = setup.serve(&[]).await;
+    stop(child, client).await;
+    let finished = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    )
+    .await;
+    assert!(
+        finished.iter().any(|f| f["cause"] == "approval_expired"),
+        "serve's start did not end the run: {finished:?}"
+    );
+    assert_eq!(suspended_rows(setup.path(), &run_id).await, 0);
+    assert_eq!(setup.listed(&run_id)["status"], "expired");
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(
+        resumed["structuredContent"]["code"], "approval_expired",
+        "{resumed}"
+    );
+    assert_eq!(
+        resumed["structuredContent"]["details"]["approval_id"],
+        approval.as_str()
+    );
+    assert!(text(&resumed).contains(UNUSED), "{resumed}");
+    assert_eq!(setup.received("refund"), 0);
+    let states = run_states(setup.path(), &run_id).await;
+    assert_eq!(replays(&states), 0, "the run was replayed: {states:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_one_approved_and_the_other_expired_ends_the_run_unreplayed() {
+    // F3 (a) with a batch: one request approved in time, the other never
+    // answered. Within the hour the run still waits for the other. Once
+    // both have expired, the approval was never usable by a resume, so the
+    // run ends unreplayed with `approval_expired`, naming the approved
+    // request and saying it was approved. Neither refund is sent.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let (waiting, run_id) = two_asks_suspended(&client).await;
+    stop(child, client).await;
+    let ids = by_seq(&waiting);
+    assert_eq!(ids.len(), 2, "{waiting}");
+    setup.approve(&ids[0]);
+
+    setup.set_clock(T2);
+    let (child, client) = setup.serve(&[]).await;
+    let half = resume(&client, &run_id).await;
+    stop(child, client).await;
+    still_waits_for(&half, &ids[1]);
+    assert!(refunded(&setup).is_empty());
+
+    setup.set_clock("2031-05-06T09:08:09Z");
+    assert_eq!(setup.listed(&run_id)["status"], "expired");
+    let (child, client) = setup.serve(&[]).await;
+    assert_eq!(
+        suspended_rows(setup.path(), &run_id).await,
+        0,
+        "serve's start did not end the run"
+    );
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(
+        resumed["structuredContent"]["code"], "approval_expired",
+        "{resumed}"
+    );
+    assert_eq!(
+        resumed["structuredContent"]["details"]["approval_id"],
+        ids[0].as_str()
+    );
+    assert!(text(&resumed).contains(UNUSED), "{resumed}");
+    assert!(refunded(&setup).is_empty(), "{:?}", refunded(&setup));
+}

@@ -441,12 +441,20 @@ impl Scripts {
             .iter()
             .rev()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)?;
+        let approval_id = finished.data["approval_id"].as_str().unwrap_or_default();
+        // An approval nobody used in time is journaled as approved when the
+        // run ends (F3 of the re-check of #285).
+        let approved = entries.iter().any(|entry| {
+            entry.kind == callgate_journal::EntryKind::Approval
+                && entry.data["approval_id"] == approval_id
+                && entry.data["response"] == "approved"
+        });
         let refusal = match finished.data["cause"].as_str()? {
             "approval_denied" => Refusal::Denied,
+            "approval_expired" if approved => Refusal::Unused,
             "approval_expired" => Refusal::Expired,
             _ => return None,
         };
-        let approval_id = finished.data["approval_id"].as_str().unwrap_or_default();
         // The calls it waited on: each asked, and has no result.
         let of = |kind| {
             entries
@@ -1010,6 +1018,10 @@ enum Refusal {
     Denied,
     /// It expired with nobody answering.
     Expired,
+    /// A person approved it, but the run was not resumed before the
+    /// approval expired: an approval is used only when the run resumes, so
+    /// it can no longer be (F3 of the re-check of #285).
+    Unused,
 }
 
 impl Refusal {
@@ -1017,18 +1029,21 @@ impl Refusal {
     fn code(self) -> ErrorCode {
         match self {
             Refusal::Denied => ErrorCode::ApprovalDenied,
-            Refusal::Expired => ErrorCode::ApprovalExpired,
+            Refusal::Expired | Refusal::Unused => ErrorCode::ApprovalExpired,
         }
     }
 }
 
-/// `request`'s refusal by `now_ms`, if it refused: denied, expired, or
-/// pending past its expiry.
+/// `request`'s refusal by `now_ms`, if it refused: denied, expired, pending
+/// past its expiry, or approved past its expiry, unused (F3 of the
+/// re-check of #285: an approval whose token expired is no approval).
 fn refusal_of(request: &callgate_journal::ApprovalRow, now_ms: u64) -> Option<Refusal> {
+    let past = now_ms >= request.expires_at_ms;
     match request.state {
         ApprovalState::Denied => Some(Refusal::Denied),
         ApprovalState::Expired => Some(Refusal::Expired),
-        ApprovalState::Pending if now_ms >= request.expires_at_ms => Some(Refusal::Expired),
+        ApprovalState::Pending if past => Some(Refusal::Expired),
+        ApprovalState::Approved if past => Some(Refusal::Unused),
         ApprovalState::Pending | ApprovalState::Approved => None,
     }
 }
@@ -1077,6 +1092,7 @@ async fn standing(
     let mut open = Vec::new();
     let mut denied = None;
     let mut expired = None;
+    let mut unused = None;
     let mut answered = false;
     for Waits {
         approval_id,
@@ -1095,6 +1111,9 @@ async fn standing(
             Some(Refusal::Expired) => {
                 expired.get_or_insert_with(|| approval_id.to_owned());
             }
+            Some(Refusal::Unused) => {
+                unused.get_or_insert_with(|| approval_id.to_owned());
+            }
             None if request.state == ApprovalState::Pending => open.push(Open {
                 approval_id: approval_id.to_owned(),
                 sequence,
@@ -1109,6 +1128,10 @@ async fn standing(
         Standing::Answered
     } else if let Some(approval_id) = denied {
         Standing::Refused(approval_id, Refusal::Denied)
+    } else if let Some(approval_id) = unused {
+        // Named before an unanswered one, so whoever approved it sees why
+        // their answer was not used (F3 of the re-check of #285).
+        Standing::Refused(approval_id, Refusal::Unused)
     } else if let Some(approval_id) = expired {
         Standing::Refused(approval_id, Refusal::Expired)
     } else {
@@ -1209,6 +1232,21 @@ fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal, several: bool)
              gathered with them may have run, and nothing after them did.",
             "Do not retry on your own; ask the user to approve the calls or to make them, then \
              run the script again.",
+        ),
+        (Refusal::Unused, false) => (
+            "which was approved, but the run was not resumed before the approval expired",
+            "An approval is used only when the run resumes, and this one expired first: the call \
+             that asked was not made, and nothing after it ran.",
+            "Do not retry on your own; ask the user to approve the call again or to make it, \
+             then run the script again, and call `resume_run` as soon as it is approved.",
+        ),
+        (Refusal::Unused, true) => (
+            "which was approved, but the run was not resumed before the approval expired",
+            "An approval is used only when the run resumes, and every request the run waited on \
+             expired, answered or not, before it did: none of those calls was made; calls \
+             gathered with them may have run, and nothing after them did.",
+            "Do not retry on your own; ask the user to approve the calls again or to make them, \
+             then run the script again, and call `resume_run` as soon as all are approved.",
         ),
     };
     ModelError::new(
@@ -2870,6 +2908,18 @@ mod tests {
             eprintln!("GOLDEN {code}\n{text}");
             assert_eq!(text, crate::suspend::errors_md_example(code, 2), "{code}");
         }
+        // F3: an approval nobody used before it expired, one request.
+        let text = run_refused(
+            "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+            "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P",
+            Refusal::Unused,
+            false,
+        )
+        .text();
+        assert_eq!(
+            text,
+            crate::suspend::errors_md_example("approval_expired", 3)
+        );
     }
 
     /// Tester's review of #271: results that add up to exactly
