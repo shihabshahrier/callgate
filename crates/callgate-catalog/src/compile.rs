@@ -150,12 +150,58 @@ pub(crate) enum CompileError {
     Callgate(String),
 }
 
+/// Test hooks, by schema key: how many compile jobs ran, and which
+/// schemas' next job panics (the architect's ruling on #338: the cache's
+/// seams are tested inside the crate).
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+
+    fn compiled() -> &'static Mutex<HashMap<[u8; 32], usize>> {
+        static COMPILED: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+        COMPILED.get_or_init(Mutex::default)
+    }
+
+    fn panicking() -> &'static Mutex<HashSet<[u8; 32]>> {
+        static PANICKING: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
+        PANICKING.get_or_init(Mutex::default)
+    }
+
+    /// How many compile jobs ran for the schema of `key`.
+    pub(crate) fn compiles(key: &[u8; 32]) -> usize {
+        compiled()
+            .lock()
+            .expect("hook")
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Makes the next compile job of the schema of `key` panic.
+    pub(crate) fn panic_next(key: [u8; 32]) {
+        panicking().lock().expect("hook").insert(key);
+    }
+
+    /// Run by each compile job: counts it, and panics when asked.
+    pub(crate) fn job(key: &[u8; 32]) {
+        *compiled().lock().expect("hook").entry(*key).or_default() += 1;
+        if panicking().lock().expect("hook").remove(key) {
+            panic!("a compile job made to fail");
+        }
+    }
+}
+
 /// `schema` compiled on a schema thread, or why it does not compile.
 pub(crate) fn compile(schema: &Value, formats: Formats) -> Result<Compiled, CompileError> {
     check_bounds(schema).map_err(|over| CompileError::Schema(over.to_string()))?;
     let containers = count_containers(schema, MAX_SCHEMA_CONTAINERS);
+    #[cfg(test)]
+    let key = key_of(schema);
     let schema = schema.clone();
     let built = on_schema_thread(move || {
+        #[cfg(test)]
+        hooks::job(&key);
         let mut options = jsonschema::options().with_pattern_options(
             jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
         );
@@ -314,6 +360,55 @@ mod tests {
         let validator = compiled.validator.clone();
         let value = nested(at);
         on_schema_thread(move || validator.is_valid(&value)).expect("checked");
+    }
+
+    /// A schema of its own for one test: the hooks count by schema.
+    fn own_schema(test: &str) -> Value {
+        json!({"title": test, "type": "object", "properties": {"n": {"type": "integer"}}})
+    }
+
+    /// The ruling on #338: an output schema compiles once; a second check
+    /// of the same schema compiles nothing.
+    #[test]
+    fn gat_002_the_output_cache_keeps_a_compiled_schema() {
+        let schema = own_schema("the output cache keeps it");
+        assert!(output_valid(&schema, &json!({"n": 1})));
+        assert!(!output_valid(&schema, &json!({"n": "x"})));
+        assert_eq!(hooks::compiles(&key_of(&schema)), 1);
+    }
+
+    /// The ruling on #338 (finding 8): a compile job that panics vouches
+    /// for nothing and is not kept, so the next check compiles again; the
+    /// same holds for an input schema.
+    #[test]
+    fn gat_002_a_compile_that_panics_is_not_cached() {
+        let schema = own_schema("a panic is not kept");
+        let key = key_of(&schema);
+        hooks::panic_next(key);
+        assert!(
+            !output_valid(&schema, &json!({"n": 1})),
+            "a failed compile vouched"
+        );
+        assert!(
+            output_valid(&schema, &json!({"n": 1})),
+            "the failure was kept"
+        );
+        assert_eq!(hooks::compiles(&key), 2);
+
+        let schema = own_schema("an input schema's panic is not kept");
+        let Value::Object(object) = schema.clone() else {
+            unreachable!()
+        };
+        let key = key_of(&schema);
+        let schemas = crate::InputSchemas::new();
+        hooks::panic_next(key);
+        assert!(matches!(
+            schemas.check(&object, &json!({"n": 1})),
+            Err(crate::ArgumentsError::SchemaInvalid { .. })
+        ));
+        assert_eq!(schemas.check(&object, &json!({"n": 1})), Ok(()));
+        assert_eq!(schemas.check(&object, &json!({"n": 2})), Ok(()));
+        assert_eq!(hooks::compiles(&key), 2, "compiled again once, then kept");
     }
 
     /// Finding 8: a job that panics answers that job, and the threads go on.
