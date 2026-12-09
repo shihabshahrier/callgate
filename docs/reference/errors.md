@@ -73,6 +73,20 @@ budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h an
 budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
 ```
 
+### taint_unavailable
+
+The store could not return the conversation's taint, so the call was refused before it was sent, whatever the policy says: a call is decided with everything its conversation read, and callgate fails closed without it (GAT-005). The decision is recorded with this code. A script sees it as a `PermissionError`.
+
+```text
+taint_unavailable: callgate could not read what this conversation has seen, so it did not make `svc.probe`. Each call is decided with everything the conversation read before it, and the store could not return that. Try again later; if it keeps failing, tell the user the store is unavailable.
+```
+
+The same code ends a run whose taint the store could not add to its conversation: its calls were made, but its answer is withheld, so nothing reaches the model that its conversation does not record.
+
+```text
+taint_unavailable: callgate could not record what this conversation read, so it withheld the answer. Everything that reaches the model is added to its conversation first, and the store could not take it. The calls were made. Do not repeat the calls; tell the user the store is unavailable.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).

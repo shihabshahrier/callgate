@@ -317,6 +317,9 @@ pub struct RunState {
     calls: u64,
     /// The run's taint, sorted and without repeats.
     taint: Vec<String>,
+    /// The conversation's taint, sorted and without repeats; `None` when
+    /// the host could not read it (GAT-005).
+    conversation_taint: Option<Vec<String>>,
 }
 
 impl RunState {
@@ -326,6 +329,7 @@ impl RunState {
             run_id: run_id.into(),
             calls: 0,
             taint: Vec::new(),
+            conversation_taint: Some(Vec::new()),
         }
     }
 
@@ -342,6 +346,28 @@ impl RunState {
     pub fn taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
         self.taint = labels.into_iter().collect();
+        self
+    }
+
+    /// The conversation's taint (GAT-005): the source labels of everything
+    /// that reached the model in the call's conversation, which the host
+    /// reads from the store with its expiry worked out by its own clock
+    /// (`conv.seen` in conditions). The gate decides with it and records
+    /// it, sorted, in the decision; it reads no clock and no store.
+    pub fn conversation_taint(
+        mut self,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
+        self.conversation_taint = Some(labels.into_iter().collect());
+        self
+    }
+
+    /// The host could not read the conversation's taint (GAT-005, ruling 2
+    /// on #209): the call is denied with `taint_unavailable`, fail-closed,
+    /// before any rule is evaluated.
+    pub fn conversation_taint_unavailable(mut self) -> Self {
+        self.conversation_taint = None;
         self
     }
 
@@ -367,7 +393,8 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable`, `budget_exceeded` or `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable` or
+    /// `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -380,6 +407,10 @@ pub struct Decision {
     /// The run taint it decided with, sorted (GAT-004; data.md, "Phase 2
     /// records").
     pub run_taint: Vec<String>,
+    /// The conversation taint it decided with, sorted, labels only
+    /// (GAT-005; ruling 6 on the testability review of #209). Empty for a
+    /// call denied with `taint_unavailable`, which read none.
+    pub conversation_taint: Vec<String>,
     /// The call's sequence in its run, as the host gave it
     /// ([`Call::sequence`]): the call record the journal writes this
     /// decision at.
@@ -714,9 +745,23 @@ impl Gate {
             .sources(sources)
             .sinks(sinks)
             .run_calls(run.calls)
-            .run_taint(run.taint.iter().cloned());
-        let evaluation = self.policy.evaluate(&facts);
+            .run_taint(run.taint.iter().cloned())
+            .conversation_taint(run.conversation_taint.iter().flatten().cloned());
+        // GAT-005, ruling 2 on #209: a conversation whose taint the host
+        // could not read is decided by no rule. The call is denied, and
+        // the denial is recorded like any other.
+        let evaluation = match &run.conversation_taint {
+            Some(_) => self.policy.evaluate(&facts),
+            None => callgate_policy::Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: None,
+                rule: None,
+            },
+        };
         let code = match (evaluation.verdict, evaluation.code) {
+            (_, None) if run.conversation_taint.is_none() => Some("taint_unavailable"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
@@ -737,6 +782,7 @@ impl Gate {
             reason: evaluation.reason,
             labels: used,
             run_taint: run.taint.clone(),
+            conversation_taint: run.conversation_taint.clone().unwrap_or_default(),
             sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),

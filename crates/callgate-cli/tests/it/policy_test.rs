@@ -285,9 +285,9 @@ fn gat_008_unreadable_input_exits_1_with_its_code() {
 #[test]
 fn gat_008_fixtures_carry_taint_and_calls_as_input() {
     // Criterion 2: run taint, `run.calls` and conversation taint come from
-    // the fixture. Conversation taint is fail-closed until GAT-005, so a
-    // deny on it holds whatever the fixture gives; `conv-private` names its
-    // tool, so before GAT-005 it denies that tool only.
+    // the fixture. The gate decides with the fixture's conversation taint
+    // (GAT-005), so `conv-private` denies a send after private data in the
+    // conversation.
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(
         dir.path().join("callgate.toml"),

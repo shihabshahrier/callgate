@@ -1070,9 +1070,16 @@ impl Decider {
         let request = Call::new(&call.tool, arguments)
             .caller(call.caller)
             .labels(uses);
+        // The conversation's taint is the fixture's, as `serve` reads it
+        // from the store for a live call (GAT-005).
         let run = RunState::new(FIXTURE_RUN)
             .calls(call.run_calls)
-            .taint(call.run_taint.iter().map(|placed| placed.name.clone()));
+            .taint(call.run_taint.iter().map(|placed| placed.name.clone()))
+            .conversation_taint(
+                call.conversation_taint
+                    .iter()
+                    .map(|placed| placed.name.clone()),
+            );
         let _turn = self.turn.lock().await;
         self.ledger
             .set(call.over_budget.iter().map(|placed| placed.name.clone()));

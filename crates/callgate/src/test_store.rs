@@ -1,0 +1,106 @@
+//! `CALLGATE_TEST_STORE=fail:<operation>` (builds with the `test-hooks`
+//! feature only; ruling 2 on #206): the store method named by its Rust name
+//! fails, on its first call and every later one, so a test can show what a
+//! failing store does. Several are separated by commas
+//! (`fail:conversation_taint,fail:add_conversation_taint`).
+//!
+//! The conversation store's methods can fail this way (GAT-005):
+//! `touch_conversation`, `conversation_taint` and `add_conversation_taint`.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use callgate_journal::{Conversations, StoreError};
+
+/// The variable that names the operations to fail.
+const VARIABLE: &str = "CALLGATE_TEST_STORE";
+
+/// The operations this hook can fail.
+const OPERATIONS: &[&str] = &[
+    "touch_conversation",
+    "conversation_taint",
+    "add_conversation_taint",
+];
+
+/// `store`, with the operations `CALLGATE_TEST_STORE` names failing. An
+/// operation this hook cannot fail is warned of, so a typo in a test is
+/// seen.
+pub(crate) fn from_env(store: Arc<dyn Conversations>) -> Arc<dyn Conversations> {
+    let Some(value) = std::env::var_os(VARIABLE) else {
+        return store;
+    };
+    let value = value.to_string_lossy();
+    let mut failing = Vec::new();
+    for item in value.split(',').filter(|item| !item.is_empty()) {
+        match item.strip_prefix("fail:") {
+            Some(operation) if OPERATIONS.contains(&operation) => {
+                failing.push(operation.to_owned())
+            }
+            _ => tracing::warn!(
+                item = %item,
+                "{VARIABLE}: not `fail:<operation>` with an operation this hook can fail",
+            ),
+        }
+    }
+    if failing.is_empty() {
+        return store;
+    }
+    Arc::new(Failing {
+        inner: store,
+        failing,
+    })
+}
+
+/// A conversation store whose named operations fail.
+struct Failing {
+    inner: Arc<dyn Conversations>,
+    failing: Vec<String>,
+}
+
+impl Failing {
+    /// An error when `operation` is one to fail.
+    fn check(&self, operation: &str) -> Result<(), StoreError> {
+        if self.failing.iter().any(|failing| failing == operation) {
+            return Err(StoreError::new(format!(
+                "{operation} failed: {VARIABLE} says so"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Conversations for Failing {
+    async fn touch_conversation(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.check("touch_conversation")?;
+        self.inner.touch_conversation(key, now_ms, ttl_ms).await
+    }
+
+    async fn conversation_taint(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        self.check("conversation_taint")?;
+        self.inner.conversation_taint(key, now_ms, ttl_ms).await
+    }
+
+    async fn add_conversation_taint(
+        &self,
+        key: &str,
+        labels: &[String],
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.check("add_conversation_taint")?;
+        self.inner
+            .add_conversation_taint(key, labels, now_ms, ttl_ms)
+            .await
+    }
+}

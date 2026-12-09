@@ -54,6 +54,7 @@ mod calls;
 pub mod clock;
 mod code;
 mod listing;
+mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
@@ -63,6 +64,8 @@ mod script;
 mod sizes;
 mod suspend;
 mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_store;
 mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
