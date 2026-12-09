@@ -14,7 +14,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
+use callgate_journal::{
+    Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
+};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -380,6 +382,11 @@ pub(crate) async fn open(
     let approvals = loaded.needs_approval_key();
     let sealing = loaded.needs_result_key();
     let recording = loaded.records_results();
+    // #297 (I4): the paths no call may name, from where `serve` runs.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected =
+        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -407,10 +414,12 @@ pub(crate) async fn open(
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
-    if let (Some(store), true) = (&secrets, redaction) {
-        config = config
-            .mac_key(journal_mac_key(store.as_ref()).await?)
-            .secret_values(secrets_loaded.clone());
+    let mac_key = match (&secrets, redaction) {
+        (Some(store), true) => Some(journal_mac_key(store.as_ref()).await?),
+        _ => None,
+    };
+    if let Some(key) = mac_key {
+        config = config.mac_key(key).secret_values(secrets_loaded.clone());
     }
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
@@ -538,10 +547,17 @@ pub(crate) async fn open(
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
-    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Conversation taint (GAT-005) is kept in the same store, so it outlives
+    // a restart and every replica on the store shares it.
+    let conversations: Arc<dyn Conversations> = store;
+    #[cfg(feature = "test-hooks")]
+    let conversations = crate::test_store::from_env(conversations);
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .protecting(protected)
+        .offloading(Arc::new(crate::protected::BlockingThreads));
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
@@ -568,6 +584,7 @@ pub(crate) async fn open(
     .listing_cache(clock.clone(), listing_ttl_max)
     .sizes(resolved.sizes)
     .excluding(excluded)
+    .conversations(conversations, loaded.conversation_ttl, mac_key)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());
@@ -725,12 +742,14 @@ pub(crate) fn worker_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Opens the journal database at `path`. Missing directories are created,
+/// Opens the journal database at `path`, the default one moved to its new
+/// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
+    crate::journal_store::migrate(path).map_err(ServeError)?;
     journal_dir(path).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await

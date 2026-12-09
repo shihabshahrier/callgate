@@ -194,6 +194,15 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // are in process groups of their own, so the signal does not reach
     // them: every group is ended before it exits 130 (143 on SIGTERM).
     if matches!(name, "diff" | "accept") {
+        // Both only read the journal: an old default one is read where it
+        // is (ruling Q6 on #280, on #309).
+        let mut loaded = loaded;
+        if let Some(path) = &loaded.journal.path {
+            match crate::runs::reading_path(path, output) {
+                Ok(path) => loaded.journal.path = Some(path),
+                Err(error) => return fail(&what, &Failure::new(code::IO_ERROR, error), output),
+            }
+        }
         let review = Review::new(&loaded);
         let done = runtime.block_on(async {
             if name == "diff" {

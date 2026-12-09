@@ -11,7 +11,9 @@
 //! typed by rmcp as a server's result, or, when its `ttlMs` or `cacheScope`
 //! is not one rmcp types, by callgate's own fallback (`callgate_mcp::
 //! page_of`). A hint never panics, and a `ttlMs` read as milliseconds was
-//! an integer.
+//! a whole number written as one: of either sign, past `i64` and `u64`
+//! included (C4 of the review of #275 reads one below zero as 0 and one
+//! past the cap as the cap), never a fraction, an exponent or a string.
 #![no_main]
 
 use callgate_mcp::{ListingLimits, Tally, TtlHint, page_of};
@@ -41,9 +43,17 @@ fuzz_target!(|data: &[u8]| {
         };
         if let (TtlHint::Ms(_), Some(raw)) = (read.ttl, &raw) {
             let ttl = &raw["ttlMs"];
+            // With `arbitrary_precision` a number keeps the text it was
+            // written as, so a whole number past `i64` or `u64` is
+            // neither `is_i64` nor `is_u64`, and C4 still reads it.
+            let whole = ttl.as_number().is_some_and(|number| {
+                let text = number.to_string();
+                let digits = text.strip_prefix('-').unwrap_or(&text);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
             assert!(
-                ttl.is_i64() || ttl.is_u64(),
-                "a ttlMs that is no integer was read as milliseconds: {ttl}"
+                whole,
+                "a ttlMs that is no whole number was read as milliseconds: {ttl}"
             );
         }
         let page = read.page;

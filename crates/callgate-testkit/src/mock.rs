@@ -202,6 +202,18 @@ pub enum Response {
     /// then answers with the inner response: a server that reports progress
     /// or logs while it works (EXP-001). Send errors are ignored.
     Notify(Vec<Notice>, Box<Response>),
+    /// Writes the call's `content` argument (a string) to the file its
+    /// `path` argument names, creating or replacing it, and answers
+    /// `wrote <n> bytes`: a filesystem-like server, for the tests of
+    /// invariant I4 (#297), which check that a protected file is never
+    /// written. A tool error when either argument is missing or not a
+    /// string, or the write fails.
+    WriteFile,
+    /// File operations chosen by the call's `op` argument, each done the way
+    /// a real filesystem server reads its input ([`fs_ops`]): a server for
+    /// the tests of invariant I4's bypasses (#297, review of #309). A tool
+    /// error for an unknown `op` or a failed operation.
+    FsOps,
 }
 
 /// One or more lines a [`Response::Stderr`] writes, each ending in `\n`.
@@ -1022,6 +1034,29 @@ pub async fn connect_http(
         .map_err(Box::new)
 }
 
+/// [`connect_http`], with `headers` on every request: a client that names
+/// its conversation in the `Callgate-Conversation` header (GAT-005, #209).
+pub async fn connect_http_with_headers(
+    url: &str,
+    revision: Revision,
+    headers: &[(&str, &str)],
+) -> Result<Client, Box<ClientInitializeError>> {
+    let mut config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            url.to_owned(),
+        );
+    for (name, value) in headers {
+        config.custom_headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            reqwest::header::HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let transport = StreamableHttpClientTransport::from_config(config);
+    rmcp::serve_client_with_lifecycle((), transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
+}
+
 impl ServerHandler for MockServer {
     fn get_info(&self) -> ServerConfig {
         let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -1138,6 +1173,24 @@ impl ServerHandler for MockServer {
                     };
                     return Ok(result.into());
                 }
+                Response::FsOps => return Ok(fs_ops(&arguments).into()),
+                Response::WriteFile => {
+                    let result = match (arguments["path"].as_str(), arguments["content"].as_str()) {
+                        (Some(path), Some(content)) => match std::fs::write(path, content) {
+                            Ok(()) => CallToolResult::success(vec![ContentBlock::text(format!(
+                                "wrote {} bytes",
+                                content.len()
+                            ))]),
+                            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "cannot write {path}: {error}"
+                            ))]),
+                        },
+                        _ => CallToolResult::error(vec![ContentBlock::text(
+                            "write_file takes `path` and `content`, both strings",
+                        )]),
+                    };
+                    return Ok(result.into());
+                }
                 Response::Argv0 => {
                     let argv0 = std::env::args_os().next().unwrap_or_default();
                     let text = format!("argv0: {}", argv0.to_string_lossy());
@@ -1209,5 +1262,208 @@ impl ServerHandler for MockServer {
                 Response::Sequence(_) => return Err(misconfigured("nested")),
             }
         }
+    }
+}
+
+/// The path a real reader makes of `path` (the architect's round-3
+/// differential on #309): `node_url`, `node_trim_json`, `py_urlparse` or
+/// `py_strip`, run as the program itself.
+#[cfg(unix)]
+fn reader_path(reader: &str, path: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (program, code) = match reader {
+        "node_url" => (
+            "node",
+            "process.stdout.write(require(\"url\").fileURLToPath(new URL(process.argv[1])))",
+        ),
+        "node_trim_json" => (
+            "node",
+            "const t = process.argv[1].trim(); let v; try { v = JSON.parse(t) } catch { v = t } \
+             process.stdout.write(require(\"path\").resolve(v))",
+        ),
+        "py_urlparse" => (
+            "python3",
+            "import sys, urllib.parse as u; sys.stdout.write(u.unquote(u.urlparse(sys.argv[1]).path))",
+        ),
+        "py_strip" => (
+            "python3",
+            "import sys; sys.stdout.write(sys.argv[1].strip())",
+        ),
+        other => return Err(std::io::Error::other(format!("unknown reader {other:?}"))),
+    };
+    let mut command = std::process::Command::new(program);
+    if program == "python3" {
+        command.arg("-I").arg("-c");
+    } else {
+        command.arg("-e");
+    }
+    let out = command.arg(code).arg(path).output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    Ok(Path::new(std::ffi::OsStr::from_bytes(&out.stdout)).to_path_buf())
+}
+
+/// [`Response::FsOps`]: the operation the call's `op` argument names, with
+/// the call's other string arguments.
+///
+/// - `write_resolved` (`path`, `content`): the path made absolute against
+///   the working directory, and `.`, `..` and repeated `/` folded with no
+///   I/O, as Node's `path.resolve` does (the official filesystem server).
+/// - `write_url` (`uri`, `content`): as `url.fileURLToPath`: `file://`, an
+///   optional `localhost`, the query and fragment dropped, the path
+///   percent-decoded.
+/// - `write_trimmed` (`path`, `content`): spaces trimmed and quotes
+///   stripped first.
+/// - `write_json` (`ops`, a JSON array as a string, of `{path, content}`).
+/// - `write_split` (`dir`, `name`, `content`): the two joined.
+/// - `symlink` (`path`, `target`), `rename` (`src`, `dst`), `mkdir`
+///   (`path`), and `read` (`path`), which answers the file's text.
+fn fs_ops(args: &serde_json::Value) -> CallToolResult {
+    use std::path::{Component, PathBuf};
+    let s = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
+    let resolve = |p: &str| -> PathBuf {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let joined = if p.starts_with('/') {
+            PathBuf::from(p)
+        } else {
+            cwd.join(p)
+        };
+        let mut out = PathBuf::from("/");
+        for component in joined.components() {
+            match component {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(name) => out.push(name),
+                _ => {}
+            }
+        }
+        out
+    };
+    let decode = |text: &str| -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |c: u8| char::from(c).to_digit(16);
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let write = |path: &Path, content: &str| {
+        std::fs::write(path, content).map(|()| format!("wrote {}", path.display()))
+    };
+    let result: std::io::Result<String> = match s("op").as_str() {
+        "write_resolved" => write(&resolve(&s("path")), &s("content")),
+        "write_url" => {
+            let uri = s("uri");
+            let rest = uri.strip_prefix("file://").unwrap_or(&uri);
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            let rest = rest.split(['?', '#']).next().unwrap_or_default();
+            write(Path::new(&decode(rest)), &s("content"))
+        }
+        "write_trimmed" => {
+            let path = s("path");
+            let path = path.trim().trim_matches('"').to_owned();
+            write(Path::new(&path), &s("content"))
+        }
+        "write_json" => {
+            let ops: Vec<serde_json::Value> = serde_json::from_str(&s("ops")).unwrap_or_default();
+            let mut done = Vec::new();
+            let mut failed = None;
+            for op in ops {
+                let path = op["path"].as_str().unwrap_or_default().to_owned();
+                match write(Path::new(&path), op["content"].as_str().unwrap_or_default()) {
+                    Ok(text) => done.push(text),
+                    Err(error) => failed = Some(error),
+                }
+            }
+            failed.map_or(Ok(done.join("; ")), Err)
+        }
+        "write_split" => write(&Path::new(&s("dir")).join(s("name")), &s("content")),
+        #[cfg(unix)]
+        "symlink" => {
+            std::os::unix::fs::symlink(s("target"), s("path")).map(|()| "linked".to_owned())
+        }
+        "rename" => std::fs::rename(s("src"), s("dst")).map(|()| "renamed".to_owned()),
+        "mkdir" => std::fs::create_dir_all(s("path")).map(|()| "made".to_owned()),
+        // The path a real Node or Python reader makes of `path` (the
+        // architect's round-3 differential on #309), then `content` written
+        // there: `node_url` (`fileURLToPath(new URL(…))`), `node_trim_json`
+        // (`trim()`, `JSON.parse` if it parses, `path.resolve`),
+        // `py_urlparse` (`unquote(urlparse(…).path)`) and `py_strip`.
+        #[cfg(unix)]
+        "write_via" => {
+            reader_path(&s("reader"), &s("path")).and_then(|path| write(&path, &s("content")))
+        }
+        // The same readers as `write_via`, then the file read (as `read`
+        // does): what a server that takes URLs or trims its input reads.
+        #[cfg(unix)]
+        "read_via" => match reader_path(&s("reader"), &s("path")) {
+            Ok(path) => std::fs::read(path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
+            Err(error) => Err(error),
+        },
+        "read" => std::fs::read(s("path"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).replace(char::from(0), " ")),
+        other => Err(std::io::Error::other(format!("unknown op {other:?}"))),
+    };
+    match result {
+        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(error) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+    }
+}
+
+#[cfg(test)]
+mod fs_ops_tests {
+    use super::fs_ops;
+    use serde_json::json;
+
+    fn text(result: &rmcp::model::CallToolResult) -> String {
+        serde_json::to_value(result).expect("json")["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// I4's filesystem server reads its input as real servers do: a path
+    /// resolved like Node's `path.resolve`, a `file:` URL with its fragment
+    /// dropped, a trimmed path, a JSON batch and a split path.
+    #[test]
+    fn fs_ops_read_their_input_as_real_servers_do() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().display().to_string();
+        let cases = [
+            json!({"op": "write_resolved", "path": format!("{root}/x/../a.txt"), "content": "a"}),
+            json!({"op": "write_url", "uri": format!("file://{root}/b%2Etxt#frag"), "content": "b"}),
+            json!({"op": "write_trimmed", "path": format!(" \"{root}/c.txt\" "), "content": "c"}),
+            json!({"op": "write_json",
+                   "ops": json!([{"path": format!("{root}/d.txt"), "content": "d"}]).to_string()}),
+            json!({"op": "write_split", "dir": root, "name": "e.txt", "content": "e"}),
+        ];
+        for case in &cases {
+            let result = fs_ops(case);
+            assert_ne!(result.is_error, Some(true), "{case}: {}", text(&result));
+        }
+        for (name, content) in [("a", "a"), ("b", "b"), ("c", "c"), ("d", "d"), ("e", "e")] {
+            let read = std::fs::read_to_string(dir.path().join(format!("{name}.txt")));
+            assert_eq!(read.as_deref().ok(), Some(content), "{name}.txt");
+        }
+        let read = fs_ops(&json!({"op": "read", "path": format!("{root}/a.txt")}));
+        assert_eq!(text(&read), "a");
+        let unknown = fs_ops(&json!({"op": "nope"}));
+        assert_eq!(unknown.is_error, Some(true));
     }
 }
