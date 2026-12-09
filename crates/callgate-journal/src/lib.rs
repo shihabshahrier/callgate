@@ -544,7 +544,7 @@ pub struct RunFinished {
     end: RunEnd,
     output_size: Option<u64>,
     output: Option<String>,
-    output_bytes: Option<u64>,
+    printed_bytes: Option<u64>,
     limit: Option<String>,
     code: Option<String>,
     cause: Option<String>,
@@ -560,7 +560,7 @@ impl RunFinished {
             end,
             output_size: None,
             output: None,
-            output_bytes: None,
+            printed_bytes: None,
             limit: None,
             code: None,
             cause: None,
@@ -607,9 +607,10 @@ impl RunFinished {
 
     /// How many bytes the script printed in all, before `output` was cut
     /// at `output_kb` (JRN-005, OQ3 on #222): a replay compares the output
-    /// as shown and this size.
-    pub fn output_bytes(mut self, bytes: u64) -> Self {
-        self.output_bytes = Some(bytes);
+    /// as shown and this size. Not `output_size`, the answer's size (the
+    /// architect's ruling on #277).
+    pub fn printed_bytes(mut self, bytes: u64) -> Self {
+        self.printed_bytes = Some(bytes);
         self
     }
 
@@ -2029,8 +2030,8 @@ impl Writer {
                     if let Some(output) = &finished.output {
                         fields.insert("output".into(), json!(self.redact_text(output)));
                     }
-                    if let Some(bytes) = finished.output_bytes {
-                        fields.insert("output_bytes".into(), json!(bytes));
+                    if let Some(bytes) = finished.printed_bytes {
+                        fields.insert("printed_bytes".into(), json!(bytes));
                     }
                 }
                 (EntryKind::RunFinished, data, None)

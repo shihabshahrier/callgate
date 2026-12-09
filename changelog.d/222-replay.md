@@ -11,7 +11,7 @@
 - A script's `run_started` records its `seed`, `clock_ms`, `stubs_hash` and every limit in
   effect (`cpu_ms`, `memory_mb`, `output_kb`, `recursion`, `calls_per_run`, beside `wall_ms`),
   and `script_redacted` when redaction changed the script. Its `run_finished` records
-  `output_bytes`, the bytes it printed in all. A run that records results also records the stubs
+  `printed_bytes`, the bytes it printed in all. A run that records results also records the stubs
   it started with, sealed beside its results.
 - `callgate_testkit::replay::Recorded::from_store` reads a recorded run back (its script, stubs,
   one outcome per call and its output), so a regression test can be built from a real run.

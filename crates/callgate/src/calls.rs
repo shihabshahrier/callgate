@@ -1166,7 +1166,7 @@ impl Calls {
         if let Some(output) = output {
             record = record
                 .output(output)
-                .output_bytes(printed_bytes(answer, output));
+                .printed_bytes(printed_bytes(answer, output));
         }
         if let Some(limit) = limit {
             record = record.limit(limit);

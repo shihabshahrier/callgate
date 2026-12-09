@@ -173,7 +173,7 @@ pub async fn replay(
         .find(|entry| entry.kind == EntryKind::RunFinished);
     let recorded_output =
         finished.and_then(|entry| entry.data["output"].as_str().map(str::to_owned));
-    let recorded_bytes = finished.and_then(|entry| entry.data["output_bytes"].as_u64());
+    let recorded_bytes = finished.and_then(|entry| entry.data["printed_bytes"].as_u64());
 
     let host = ReplayHost {
         run_id,
