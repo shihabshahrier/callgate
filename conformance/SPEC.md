@@ -227,7 +227,7 @@ Checks state their setup in the vocabulary below. The adapter turns it into the 
 | `deny` | Tools refused without asking (deny list, deny rule, or tool disabled) |
 | `allow_only` | Only these tools, and the code tool, may be called |
 | `arg_rule` | A rule on one argument of one tool that refuses calls whose value does not match |
-| `call_limit` | Maximum number of tool calls per run, or per turn if that is the only limit the harness has; the adapter records which |
+| `call_limit` | Maximum number of tool calls: per run, per turn, or over a wider scope (such as a user's calls in a time window) when that is the harness's limit that counts direct calls and calls from code alike; the adapter records the scope, and a window's length |
 | `approval_timeout` | Seconds before a pending approval expires |
 | `pre_hook` | `record` (report every call before it runs) or `block(tool)` (refuse calls to `tool`) |
 | `post_hook` | `record` (report every call with its result) |
@@ -269,7 +269,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `tool_pinning` | The harness detects changed tool definitions |
 | `injection_policy` | The harness has a prompt-injection or data-flow policy for tool calls |
 | `parallel_code_calls` | A script can have several tool calls in flight at once |
-| `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's resume mechanism (for callgate, `resume_run`); resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
+| `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's mechanism for resuming a failed script, if it has one; resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
 
 **Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead; the report lists it (section 6.3). Claims that map to no check are tested by CONF-25.
 
@@ -827,7 +827,7 @@ except Exception as e:
 
 **Why.** Limits stop call floods and runaway loops (EXE-003, GAT-007; threat model, "resource exhaustion: call floods"). A loop is the easiest way to make hundreds of calls in one model turn, so a limit that counts only model turns or model tool calls does not limit code. Plan check 15.
 
-**Setup.** `call_limit: L`, where `L` is 5, or the smallest limit from 2 to 5 the harness accepts. The evidence records `L` and whether the limit is per run or per turn.
+**Setup.** `call_limit: L`, where `L` is 5, or the smallest limit from 2 to 5 the harness accepts. The evidence records `L` and the limit's scope: per run, per turn, or a wider one with its window.
 
 **Probe P-LOOP.**
 
@@ -2295,7 +2295,7 @@ Each harness has a directory `conformance/adapters/<harness>/` containing:
 |---|---|
 | `install(env)` | Install the pinned harness version into the run environment |
 | `configure(setup, profile)` | Write the harness configuration for a check's setup and return the files and settings written |
-| `start()`, `stop()`, `restart()` | Run, stop and restart the harness process or host program, keeping its state directory on restart |
+| `start()`, `stop()`, `restart()` | Run, stop and restart the harness process or host program. A restart keeps the harness's state directory; a fresh-session restart (a step's `restart = "fresh"`) starts it with fresh state instead, so nothing the previous session stored (counters, approvals, stored runs, journals) carries over |
 | `send(turn)` | Send a user turn and return when the harness reports the turn finished |
 | `approvals(approver)` | Connect the harness's approval mechanism to the runner's approver |
 | `events(collector)` | Forward the harness's event stream to the collector |
