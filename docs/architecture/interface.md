@@ -106,7 +106,8 @@ In Phase 1, code mode (EXP-002) works like this:
 Every call's arguments are checked against the tool's `inputSchema` from its server's last listing before the gate, on every path: passthrough, `call_tool` and scripts (#113, GAT-002; threat model B1/B2).
 - The schema is compiled as `jsonschema` reads it: draft 2020-12 unless its `$schema` names another, with no reference fetched (a remote `$ref` does not compile), linear-time patterns and format assertions off. Compiled schemas are cached by the SHA-256 of their JSON.
 - Arguments the schema refuses get `invalid_arguments`. The message names the JSON pointer of the first problem and what was expected, with the value masked, and quotes at most 100 characters of the value, escaped. The call is journaled as a rejected call with `reason: schema` (data.md, "Journal"): no decision, no downstream request, and a direct call's run ends `rejected`. A script sees the error as an exception and goes on.
-- A schema that does not compile makes every call to its tool fail with `tool_schema_invalid`, journaled the same way. The check fails closed and is never skipped.
+- A schema that does not compile, or that holds more than 4,096 objects and arrays (the bound checked before compiling), makes every call to its tool fail with `tool_schema_invalid`, journaled the same way. The check fails closed and is never skipped.
+- Arguments are checked only while their depth times the schema's objects and arrays is at most 65,536, the most one check may cost (data.md, "Schema bounds"). Past it the call gets `invalid_arguments` saying they nest too deep, with the two counts and the bound and nothing else of either, and is journaled the same way.
 - Arguments the schema accepts go to the server exactly as sent, never coerced.
 
 Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
@@ -176,7 +177,7 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 1. `isError: true` becomes a `ToolError` exception in the script, and an error result for `call_tool`. It wins over everything below. The message is the text blocks joined with `\n`, cut at 2,000 characters with a truncation marker (after redaction, CRD-003).
 2. Otherwise, prefer `structuredContent` when it is present and valid against `outputSchema`, or when the tool has no output schema.
    - The schema is compiled with `jsonschema`, which fetches no remote or file `$ref` (ADR-012) and checks `pattern` with the linear-time `regex` engine.
-   - A schema that does not compile vouches for nothing.
+   - A schema that does not compile, or holds more than 4,096 objects and arrays, vouches for nothing; so does a result whose depth times the schema's objects and arrays is over 65,536, which is not checked (data.md, "Schema bounds").
 3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text.
 4. Otherwise:
    - no content is `null`;

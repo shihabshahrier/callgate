@@ -16,10 +16,15 @@
 //!   least stack each needs, at the bound): compiling a chain of `$ref`s
 //!   at 4,096 containers needs 95 KiB bare and 21.6 MiB with each hop
 //!   inside 30 `allOf` and `unevaluatedProperties: false`, `#` and `/#`
-//!   references alike; validating at a cost of 65,450 needs 18.6 MiB
-//!   through `anyOf` and 51.1 MiB through `oneOf`, the deepest measured
-//!   (about 820 bytes per unit; `not`, `allOf` and `if` take about 160).
-//!   256 MiB is five times that;
+//!   references alike. Checking a call's arguments is the deepest: a ring
+//!   of definitions whose every hop is wrapped 58 times in
+//!   `{"oneOf": [<next>, false]}`, against arguments 16 deep ending in a
+//!   scalar that fails, needs 79.5 MiB at a cost of 63,728, linear at
+//!   about 1.3 KiB per unit, so about 82 MiB at the budget (F1 of the
+//!   re-review of #338). Checking a result of that shape (`is_valid`)
+//!   needs 7.9 MiB; `oneOf` with a second branch that is a schema object
+//!   51.1 MiB, `anyOf` 18.6 MiB, and `not`, `allOf` and `if` about 160
+//!   bytes per unit. 256 MiB is 3.1 times the deepest;
 //! - a job that panics answers that job alone (the thread goes on), and
 //!   the failure is never cached: only a schema's own error is.
 //!
@@ -39,8 +44,10 @@ use sha2::{Digest, Sha256};
 use crate::bounds::{MAX_SCHEMA_CONTAINERS, check_bounds, count_containers, value_depth};
 use crate::normalize::MAX_PATTERN_BYTES;
 
-/// The stack of each schema thread: five times the deepest work measured
-/// within the bounds in a debug build (see the module's docs).
+/// The stack of each schema thread: at least twice, and 3.1 times, the
+/// deepest work measured within the bounds in a debug build, checking a
+/// call's arguments against a ring of `oneOf` wrappers (see the module's
+/// docs).
 pub const SCHEMA_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Most validation work one value may take: its depth times its schema's
