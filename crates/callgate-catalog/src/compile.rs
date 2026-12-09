@@ -62,6 +62,67 @@ const SCHEMA_THREADS: usize = 2;
 /// Most compiled schemas one cache keeps before it starts again.
 pub(crate) const MAX_CACHED: usize = 4096;
 
+/// Most objects and arrays the schemas one cache keeps compiled may hold
+/// together before it starts again (ruling on F2b of the re-review of
+/// #338). A compiled schema takes 0.3 to 2.2 MiB of memory for each schema
+/// at the bound, so this keeps a cache near 150 MiB, where 4,096 schemas at
+/// the bound would hold 8 to 10 GB.
+pub(crate) const MAX_CACHED_CONTAINERS: usize = 262_144;
+
+/// A cache of schemas by [`key_of`], bounded twice: at most [`MAX_CACHED`]
+/// entries, and at most [`MAX_CACHED_CONTAINERS`] objects and arrays in the
+/// schemas it keeps compiled (an entry for a schema that does not compile
+/// holds no compiled schema, and weighs nothing). An entry that would pass
+/// either bound empties the cache first, so it starts again; a schema
+/// dropped that way compiles again, to the same verdict, when it is next
+/// used.
+pub(crate) struct SchemaCache<V> {
+    entries: HashMap<[u8; 32], V>,
+    containers: usize,
+}
+
+impl<V> Default for SchemaCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            containers: 0,
+        }
+    }
+}
+
+impl<V: Clone> SchemaCache<V> {
+    /// The entry for `key`, if the cache keeps one.
+    pub(crate) fn get(&self, key: &[u8; 32]) -> Option<V> {
+        self.entries.get(key).cloned()
+    }
+
+    /// Keeps `value` for `key`, a compiled schema of `containers` objects
+    /// and arrays (0 for one that does not compile), starting again first
+    /// when either bound would be passed.
+    pub(crate) fn insert(&mut self, key: [u8; 32], value: V, containers: usize) {
+        // Two threads compiled the same schema: it is kept, and counted,
+        // once, and passes no bound it did not pass already.
+        if let Some(kept) = self.entries.get_mut(&key) {
+            *kept = value;
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED
+            || self.containers.saturating_add(containers) > MAX_CACHED_CONTAINERS
+        {
+            self.entries.clear();
+            self.containers = 0;
+        }
+        self.entries.insert(key, value);
+        self.containers = self.containers.saturating_add(containers);
+    }
+
+    /// How many entries it keeps.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// What a job that failed inside callgate answers.
 pub(crate) const FAILED: &str = "checking it failed inside callgate";
 
@@ -246,34 +307,32 @@ pub(crate) fn key_of(schema: &Value) -> [u8; 32] {
 
 /// Compiled output schemas by [`key_of`]; `None` for one that does not
 /// compile by its own fault.
-type Cache = HashMap<[u8; 32], Option<Arc<Compiled>>>;
+type Cache = SchemaCache<Option<Arc<Compiled>>>;
 
 /// Output schemas, compiled once each: a result is checked against its
 /// tool's output schema on every call (TYP-003), so compiling stays off
 /// that path after the first. A failure that is callgate's is not kept.
 pub(crate) fn output_validator(schema: &Value) -> Option<Arc<Compiled>> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
     let key = key_of(schema);
     if let Some(compiled) = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
     {
-        return compiled.clone();
+        return compiled;
     }
     let compiled = match compile(schema, Formats::Default) {
         Ok(compiled) => Some(Arc::new(compiled)),
         Err(CompileError::Schema(_)) => None,
         Err(CompileError::Callgate(_)) => return None,
     };
-    let mut cache = cache
+    let containers = compiled.as_ref().map_or(0, |c| c.containers);
+    cache
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= MAX_CACHED {
-        cache.clear();
-    }
-    cache.insert(key, compiled.clone());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, compiled.clone(), containers);
     compiled
 }
 
@@ -504,6 +563,49 @@ mod tests {
     /// (280,070) pass the sum, so the first is dropped and compiles again,
     /// with the same verdict; the last, added after the cache started
     /// again, is kept. On the output path and the input path.
+    #[test]
+    fn gat_002_a_schema_cache_counts_each_schema_once_and_failures_as_nothing() {
+        // F2b of the re-review of #338: the sum is of the schemas the cache
+        // keeps compiled. The same key kept twice (two threads compiled it)
+        // counts once, and an entry for a schema that does not compile
+        // holds nothing compiled.
+        let mut cache: SchemaCache<u8> = SchemaCache::default();
+        let per = MAX_CACHED_CONTAINERS / 4;
+        for key in 0..4u8 {
+            cache.insert([key; 32], 0, per);
+        }
+        // Full to the sum: one schema kept again neither empties it nor
+        // counts twice.
+        cache.insert([0; 32], 1, per);
+        assert_eq!(cache.len(), 4, "kept again, it started again");
+        assert_eq!(cache.get(&[0; 32]), Some(1), "the later value is kept");
+        assert_eq!(cache.get(&[3; 32]), Some(0));
+        // At the sum exactly: an entry that weighs nothing still fits, so
+        // nothing was counted twice.
+        for key in 4..=200u8 {
+            cache.insert([key; 32], 0, 0);
+        }
+        assert_eq!(
+            cache.len(),
+            201,
+            "counted twice, or a failure weighed something"
+        );
+        cache.insert([201; 32], 0, 1);
+        assert_eq!(cache.len(), 1, "it did not start again past the sum");
+        assert_eq!(cache.get(&[201; 32]), Some(0));
+        assert_eq!(cache.get(&[0; 32]), None);
+        let mut cache: SchemaCache<u8> = SchemaCache::default();
+        for key in 0..MAX_CACHED {
+            let key = u16::try_from(key).expect("fits").to_be_bytes();
+            let mut full = [0u8; 32];
+            full[..2].copy_from_slice(&key);
+            cache.insert(full, 0, 0);
+        }
+        assert_eq!(cache.len(), MAX_CACHED);
+        cache.insert([0xff; 32], 0, 0);
+        assert_eq!(cache.len(), 1, "it did not start again past the entries");
+    }
+
     #[test]
     fn gat_002_a_schema_cache_holds_at_most_262144_containers() {
         let schemas = sized("the output cache's sum", 70);
