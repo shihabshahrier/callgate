@@ -168,6 +168,7 @@ fn report(replayed: &Replayed, output: Output) -> ExitCode {
                 "sequence": diverged.sequence,
                 "tool": diverged.tool,
                 "args_hash": diverged.args_hash,
+                "redacted": diverged.redacted,
             });
         }
         outln!("{}", escape::json(&document.to_string()));
@@ -183,6 +184,16 @@ fn report(replayed: &Replayed, output: Output) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let text = match &replayed.divergence {
+        // L1 of the review of #277: the record holds this call, but cannot
+        // be matched without the key it was bound by.
+        Some(diverged) if diverged.redacted => format!(
+            "run {}: the replay stopped at call #{} to `{}`: the record's arguments for that call \
+             are redacted, bound by their MAC under the journal MAC key, which replay never \
+             loads, so it cannot match them",
+            replayed.run_id,
+            diverged.sequence,
+            escape::line(&diverged.tool),
+        ),
         Some(diverged) => format!(
             "run {}: the replay made call #{} to `{}` (arguments hash {}), which the record does \
              not hold, and stopped there",

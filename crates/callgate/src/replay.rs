@@ -99,6 +99,12 @@ pub struct Divergence {
     /// The SHA-256 of its arguments' canonical JSON, as the journal hashes
     /// them.
     pub args_hash: String,
+    /// Whether the record holds a call to the same tool at this sequence
+    /// whose arguments were redacted (L1 of the review of #277): they are
+    /// bound by their MAC under the journal MAC key, which `replay` never
+    /// loads, so it cannot tell whether the replay's call is the one
+    /// recorded.
+    pub redacted: bool,
 }
 
 /// What a replay gave, against the recording.
@@ -458,6 +464,15 @@ async fn recorded<'e>(
     Ok((served, outcomes))
 }
 
+/// Whether `entry` records a call of run `run_id` to `tool` whose
+/// arguments were redacted, so only the journal MAC key could match them.
+fn recorded_redacted(entry: &Entry, run_id: &str, tool: &str) -> bool {
+    entry.kind == EntryKind::Call
+        && entry.run_id == run_id
+        && entry.data["tool"].as_str() == Some(tool)
+        && (entry.data.get("args_mac").is_some() || entry.data["redacted"] == Value::Bool(true))
+}
+
 /// The replay's side of the worker: every call and read answered from the
 /// record, nothing sent or written.
 struct ReplayHost<'a> {
@@ -490,6 +505,10 @@ impl ReplayHost<'_> {
             return outcome;
         }
         let args_hash = callgate_gate::args_hash(arguments).to_string();
+        let redacted = self
+            .served
+            .get(&seq)
+            .is_some_and(|entry| recorded_redacted(entry, self.run_id, tool));
         *self
             .divergence
             .lock()
@@ -497,6 +516,7 @@ impl ReplayHost<'_> {
             sequence: seq,
             tool: tool.to_owned(),
             args_hash,
+            redacted,
         });
         // The host keeps why: the worker gets nothing, and the run ends
         // `Stopped` at this call.
@@ -535,5 +555,72 @@ impl ToolHost for ReplayHost<'_> {
                 read.limit,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_entry(tool: &str, data: Value) -> Entry {
+        let mut data = data;
+        data["tool"] = json!(tool);
+        data["sequence"] = json!(1);
+        Entry {
+            run_id: "run_1".to_owned(),
+            index: 2,
+            kind: EntryKind::Call,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        }
+    }
+
+    /// L1 of the review of #277: a call recorded with redacted arguments
+    /// stops the replay as one it cannot match, not as one the record
+    /// lacks; any other unmatched call is one the record lacks.
+    #[test]
+    fn jrn_005_a_call_recorded_redacted_is_named_as_unmatchable() {
+        let cases = [
+            (
+                call_entry("svc.ping", json!({"args_mac": "ab", "redacted": true})),
+                "svc.ping",
+                true,
+            ),
+            (
+                call_entry("svc.ping", json!({"args_hash": "cd"})),
+                "svc.ping",
+                false,
+            ),
+            (
+                call_entry("svc.other", json!({"args_mac": "ab", "redacted": true})),
+                "svc.ping",
+                false,
+            ),
+        ];
+        for (entry, tool, redacted) in cases {
+            let served = BTreeMap::from([(1, &entry)]);
+            let outcomes = BTreeMap::new();
+            let host = ReplayHost {
+                run_id: "run_1",
+                served: &served,
+                outcomes: &outcomes,
+                config: JournalConfig::default(),
+                divergence: Mutex::new(None),
+            };
+            let arguments = json!({"x": "svc-token-jrn-005"});
+            let outcome = host.answer(1, tool, &arguments, |entry| {
+                records_call(&host.config, entry, host.run_id, 1, tool, &arguments)
+            });
+            assert!(matches!(outcome, ToolOutcome::Halt), "{entry:?}");
+            let diverged = host
+                .divergence
+                .into_inner()
+                .expect("lock")
+                .expect("a divergence");
+            assert_eq!(diverged.sequence, 1);
+            assert_eq!(diverged.tool, tool);
+            assert_eq!(diverged.redacted, redacted, "{entry:?}");
+        }
     }
 }
