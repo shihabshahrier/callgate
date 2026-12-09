@@ -320,6 +320,41 @@ pub struct RunState {
     /// The conversation's taint, sorted and without repeats; `None` when
     /// the host could not read it (GAT-005).
     conversation_taint: Option<Vec<String>>,
+    /// The grants live for the call: of its tool, for its run or one of
+    /// its conversations, not revoked and not expired (APP-004). The host
+    /// reads them; the gate only matches them.
+    grants: Vec<LiveGrant>,
+}
+
+/// A grant the host found live for a call (APP-004; gate.md, "Grants"): it
+/// turns the call's ask into an allow when the call's arguments equal its
+/// constraints and every rule asking is among the rules it answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveGrant {
+    /// Its id, which the decision it allows names.
+    pub grant_id: String,
+    /// The one tool it names, `server.tool`.
+    pub tool: String,
+    /// Equalities on top-level arguments, compared as canonical JSON.
+    pub constraints: serde_json::Map<String, Value>,
+    /// The ids of the rules whose ask it answered.
+    pub rules: Vec<String>,
+}
+
+impl LiveGrant {
+    /// Whether this grant covers a call to `tool` with `args` that asks
+    /// under `asking`: its tool, every constraint equal to the call's
+    /// argument, and every asking rule among its rules (ruling 4 on #216).
+    fn covers(&self, tool: &str, args: &Value, asking: &[&str]) -> bool {
+        self.tool == tool
+            && self.constraints.iter().all(|(key, value)| {
+                args.get(key)
+                    .is_some_and(|given| canonical_json(given) == canonical_json(value))
+            })
+            && asking
+                .iter()
+                .all(|rule| self.rules.iter().any(|own| own == rule))
+    }
 }
 
 impl RunState {
@@ -330,7 +365,15 @@ impl RunState {
             calls: 0,
             taint: Vec::new(),
             conversation_taint: Some(Vec::new()),
+            grants: Vec::new(),
         }
+    }
+
+    /// The grants live for the call (APP-004): the host chose them, by
+    /// tool, scope, expiry and revocation.
+    pub fn grants(mut self, grants: impl IntoIterator<Item = LiveGrant>) -> Self {
+        self.grants = grants.into_iter().collect();
+        self
     }
 
     /// Calls already made in this run (`run.calls` in conditions).
@@ -431,6 +474,9 @@ pub struct Decision {
     /// The approval that answered this call's ask: approved, denied or
     /// expired.
     pub approval_id: Option<String>,
+    /// The grant that allowed this call's ask (APP-004), beside
+    /// `allowed_by: "grant"`.
+    pub grant_id: Option<String>,
     /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
     /// journal writes the answer at the call the ask was about.
     pub answers: Option<DecisionId>,
@@ -721,6 +767,11 @@ impl Gate {
         }
     }
 
+    /// The policy this gate decides with.
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     /// The hash of the policy this gate decides with, as each of its
     /// decisions records it (`callgate policy explain`, GAT-008).
     pub fn policy_hash(&self) -> PolicyHash {
@@ -790,8 +841,30 @@ impl Gate {
             budgets: Vec::new(),
             allowed_by: None,
             approval_id: None,
+            grant_id: None,
             answers: None,
         };
+        // Step 4 (APP-004): an ask a live grant covers is an allow, named by
+        // the grant. Only an ask: a deny is never loosened, and a person's
+        // refusal below still stands.
+        if decision.verdict == Verdict::Ask && call.refused.is_none() {
+            let asking: Vec<&str> = decision
+                .rules
+                .iter()
+                .map(String::as_str)
+                .filter(|rule| self.policy.verdict_of(rule) == Some(Verdict::Ask))
+                .collect();
+            if let Some(grant) = run
+                .grants
+                .iter()
+                .find(|grant| grant.covers(&call.tool, &call.args, &asking))
+            {
+                decision.verdict = Verdict::Allow;
+                decision.code = None;
+                decision.allowed_by = Some("grant".to_owned());
+                decision.grant_id = Some(grant.grant_id.clone());
+            }
+        }
         // A person's refusal before the run was suspended stands: the
         // policy now can make the call stricter, never looser (A3 of the
         // review of #280). A deny keeps its own code.

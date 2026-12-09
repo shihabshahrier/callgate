@@ -48,7 +48,9 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict, offer};
+#[cfg(test)]
+use super::answer::CONVERSATION_TTL;
+use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Verdict, offer};
 use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 
@@ -571,21 +573,21 @@ impl Approver {
                 return Err(refusal("callgate cannot read the request"));
             }
         };
-        let answer = match object.get("action").and_then(Value::as_str) {
+        let (answer, grants) = match object.get("action").and_then(Value::as_str) {
             Some("accept") => {
                 let content = object
                     .get("content")
                     .and_then(Value::as_object)
                     .ok_or_else(|| refusal("an accepted answer has no content"))?;
                 let form = form(&row, content).map_err(|message| refusal(&message))?;
-                form.check(&row, CONVERSATION_TTL)
+                form.check(&row, engine.grant_cap())
                     .map_err(|refused| refusal(refused.message()))?;
                 match form.verdict {
-                    Verdict::Approve(_) => Answer::Approve,
-                    Verdict::Deny => Answer::Deny,
+                    Verdict::Approve(grants) => (Answer::Approve, grants),
+                    Verdict::Deny => (Answer::Deny, Vec::new()),
                 }
             }
-            Some("decline") => Answer::Deny,
+            Some("decline") => (Answer::Deny, Vec::new()),
             // Left to the other channels, until the timeout (ruling 2).
             Some("cancel") => return Ok(Took::Left),
             _ => {
@@ -595,7 +597,7 @@ impl Approver {
             }
         };
         match engine
-            .answer(id, answer, APPROVER, CHANNEL, engine.now_ms())
+            .answer_with_grants(id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
             .await
         {
             Ok(()) => {

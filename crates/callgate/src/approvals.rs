@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, approve, check,
-    check_seal, render, seal, sign,
+    check_seal, render_with_offers, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
@@ -100,6 +100,9 @@ pub(crate) struct Asked {
     pub(crate) verdict: String,
     /// The rules that matched.
     pub(crate) rules: Vec<String>,
+    /// The matching rules that ask, which a grant of this item answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) asking: Vec<String>,
     /// The deciding rule.
     pub(crate) rule: Option<String>,
     /// The deciding rule's reason.
@@ -244,6 +247,9 @@ pub(crate) struct Approvals {
     timeout_ms: u64,
     /// The host's clock, which dates every request and answer (#266).
     clock: Arc<dyn Clock>,
+    /// `[taint] conversation_ttl`: the longest a conversation grant may
+    /// last (APP-004, ruling 2 on #216).
+    conversation_ttl: Duration,
 }
 
 impl fmt::Debug for Approvals {
@@ -271,6 +277,7 @@ impl Approvals {
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             clock: Arc::new(SystemClock),
+            conversation_ttl: answer::CONVERSATION_TTL,
         }
     }
 
@@ -284,7 +291,20 @@ impl Approvals {
             journal: None,
             timeout_ms: 0,
             clock: Arc::new(SystemClock),
+            conversation_ttl: answer::CONVERSATION_TTL,
         }
+    }
+
+    /// The engine, capping a conversation grant at `ttl`, the config's
+    /// `[taint] conversation_ttl` (APP-004, ruling 2 on #216).
+    pub(crate) fn conversation_ttl(mut self, ttl: Duration) -> Self {
+        self.conversation_ttl = ttl;
+        self
+    }
+
+    /// The longest a conversation grant may last.
+    pub(crate) fn grant_cap(&self) -> Duration {
+        self.conversation_ttl
     }
 
     /// The engine, reading the time from `clock` (#266): `serve`'s one
@@ -415,7 +435,20 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = render(&request, now_ms);
+        // APP-004: each item that asks offers a grant, from the call's
+        // literal arguments that redaction left alone, answering its asking
+        // rules.
+        let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
+            .iter()
+            .zip(&request.items)
+            .map(|(asked, shown)| {
+                (asked.verdict == "ask").then(|| callgate_gate::approvals::Offer {
+                    constraints: answer::offer(&detail(asked, &shown.arguments)),
+                    rules: asked.asking.clone(),
+                })
+            })
+            .collect();
+        let text = render_with_offers(&request, &offers, now_ms);
         let mut row = ApprovalRow {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -474,10 +507,31 @@ impl Approvals {
     /// Takes `answer` to request `approval_id` from `approver` through
     /// `channel`, at `now_ms`: once, while it is pending and unexpired. It
     /// is only stored: the wait of the call that asked journals it.
+    #[cfg(test)]
     pub(crate) async fn answer(
         &self,
         approval_id: &str,
         answer: Answer,
+        approver: &str,
+        channel: &str,
+        now_ms: u64,
+    ) -> Result<(), AnswerError> {
+        self.answer_with_grants(approval_id, answer, &[], approver, channel, now_ms)
+            .await
+    }
+
+    /// [`answer`](Self::answer), with the grants an approval carries
+    /// (APP-004): each is kept with the item it answers, in the decided
+    /// request (`detail.granted`: its scope, its constraints with the
+    /// call's own value for each key the approver kept, and how long it
+    /// lasts), and the run that asked makes it when it sees the answer.
+    /// The answer was checked against the request first
+    /// ([`AnswerForm::check`]).
+    pub(crate) async fn answer_with_grants(
+        &self,
+        approval_id: &str,
+        answer: Answer,
+        grants: &[AnswerGrant],
         approver: &str,
         channel: &str,
         now_ms: u64,
@@ -501,6 +555,38 @@ impl Approvals {
         if answer == Answer::Approve {
             for bound in &bindings {
                 decided.tokens.insert(bound.item, sign(&self.keys, bound));
+            }
+            for grant in grants {
+                let Some(item) = decided
+                    .items
+                    .iter_mut()
+                    .find(|item| item.item == grant.item)
+                else {
+                    continue;
+                };
+                // By key: the value is the call's own (finding 6 of the
+                // review of #273).
+                let offered = answer::offer(&item.detail);
+                let constraints: serde_json::Map<String, Value> = grant
+                    .constraints
+                    .keys()
+                    .filter_map(|key| offered.get(key).map(|value| (key.clone(), value.clone())))
+                    .collect();
+                item.detail["granted"] = json!({
+                    "scope": match grant.scope {
+                        AnswerScope::Run => "run",
+                        AnswerScope::Conversation => "conversation",
+                    },
+                    "constraints": constraints,
+                    "expires_ms": grant
+                        .expires
+                        .map(|expires| u64::try_from(expires.as_millis()).unwrap_or(u64::MAX)),
+                });
+                // The grant is sealed with the item, so whoever can write
+                // the store cannot widen it (APP-004; R7.1 on #241).
+                if let Some(bound) = bindings.iter().find(|bound| bound.item == item.item) {
+                    item.seal = seal(&self.keys, bound, &row.text, &item.detail);
+                }
             }
         }
         decided.state = match answer {
@@ -617,9 +703,35 @@ impl Approvals {
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
     /// `approval_invalid`.
+    /// Request `approval_id`, approved, with its seals checked (APP-004):
+    /// what the run that asked makes its grants from. `None` for a request
+    /// that is not approved, or whose seals do not verify; the wait that
+    /// took the answer journals that refusal, so this journals nothing.
+    pub(crate) async fn approved(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let Some(row) = self.store.approval(approval_id).await? else {
+            return Ok(None);
+        };
+        if row.state != ApprovalState::Approved {
+            return Ok(None);
+        }
+        Ok(self.check_seals(&row, now_ms).is_ok().then_some(row))
+    }
+
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
-        let checked = row
-            .items
+        let checked = self.check_seals(row, now_ms);
+        if let Err(invalid) = checked {
+            self.invalid(row, invalid).await;
+        }
+        checked
+    }
+
+    /// Every item's binding of `row`, when each item's seal verifies.
+    fn check_seals(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        row.items
             .iter()
             .map(|item| {
                 let bound = stored_binding(row, item).map_err(|_| Invalid::Tampered)?;
@@ -633,11 +745,7 @@ impl Approvals {
                 )?;
                 Ok(bound)
             })
-            .collect::<Result<Vec<_>, Invalid>>();
-        if let Err(invalid) = checked {
-            self.invalid(row, invalid).await;
-        }
-        checked
+            .collect::<Result<Vec<_>, Invalid>>()
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
@@ -735,6 +843,7 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
         "labels": asked.labels,
         "verdict": asked.verdict,
         "rules": asked.rules,
+        "asking": asked.asking,
         "rule": asked.rule,
         "reason": asked.reason,
         "why": asked.why.iter().map(|taint| json!({"label": taint.label, "tool": taint.tool, "run_id": taint.run_id})).collect::<Vec<_>>(),
@@ -949,6 +1058,7 @@ mod tests {
             labels: vec!["write".to_owned()],
             verdict: "ask".to_owned(),
             rules: vec!["needs-a-person".to_owned()],
+            asking: vec!["needs-a-person".to_owned()],
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
             why: vec![Taint {
@@ -1064,6 +1174,63 @@ mod tests {
             assert_eq!(approval["items"][0]["sequence"], 3, "{name}");
             assert_eq!(records[1].0, EntryKind::ApprovalInvalid, "{name}");
             assert_eq!(records[1].1["reason"], "already_used", "{name}");
+        }
+    }
+
+    /// APP-004: an approval's grant is sealed with its item, with the
+    /// call's own value for each key kept. The answered request still
+    /// verifies, so its `approval` record is journaled, not
+    /// `approval_invalid`; and a grant changed in the store makes none.
+    #[tokio::test]
+    async fn app_004_a_grant_is_sealed_with_its_item() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            let grant = AnswerGrant {
+                item: 1,
+                scope: AnswerScope::Run,
+                constraints: [("owner".to_owned(), json!("other"))].into_iter().collect(),
+                expires: None,
+            };
+            assert_eq!(
+                engine
+                    .answer_with_grants(
+                        id,
+                        Answer::Approve,
+                        &[grant],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000
+                    )
+                    .await,
+                Ok(()),
+                "{name}"
+            );
+            let approved = engine
+                .approved(id, NOW_MS + 1_000)
+                .await
+                .expect("read")
+                .expect("approved, and its seals verify");
+            assert_eq!(
+                approved.items[0].detail["granted"],
+                json!({"scope": "run", "constraints": {"owner": "acme"}, "expires_ms": null}),
+                "{name}: the call's own value"
+            );
+            journal_decided(&fixture, id, NOW_MS + 1_000).await;
+            let records = fixture.records("run_1").await;
+            let kinds: Vec<EntryKind> = records.iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(kinds, [EntryKind::Approval], "{name}: {records:?}");
+            fixture.store.detail.store(true, Ordering::SeqCst);
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 2_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a grant changed in the store makes none"
+            );
+            fixture.store.detail.store(false, Ordering::SeqCst);
         }
     }
 

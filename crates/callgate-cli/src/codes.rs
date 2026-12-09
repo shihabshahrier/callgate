@@ -38,6 +38,8 @@ pub(crate) const CHECKS_FAILED: &str = "checks_failed";
 pub(crate) const JOURNAL_MISSING: &str = "journal_missing";
 /// `runs show`: no run starts with the id.
 pub(crate) const RUN_NOT_FOUND: &str = "run_not_found";
+/// `grants revoke`: no live grant has the id (APP-004).
+pub(crate) const UNKNOWN_GRANT: &str = "unknown_grant";
 /// `runs show`: several runs start with the prefix.
 pub(crate) const AMBIGUOUS_RUN: &str = "ambiguous_run";
 
@@ -105,6 +107,7 @@ pub(crate) const ALL: &[&str] = &[
     CHECKS_FAILED,
     JOURNAL_MISSING,
     RUN_NOT_FOUND,
+    UNKNOWN_GRANT,
     AMBIGUOUS_RUN,
     INTERRUPTED,
     LISTING_FAILED,

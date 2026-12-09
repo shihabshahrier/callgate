@@ -25,6 +25,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod grants;
+
 pub mod policy_test;
 
 pub mod review;

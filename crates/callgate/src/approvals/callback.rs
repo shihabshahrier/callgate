@@ -35,7 +35,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
-use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict};
+use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Verdict};
 use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 use crate::clock::Clock;
@@ -336,15 +336,22 @@ async fn answer(
     if row.state != ApprovalState::Pending || row.expires_at_ms <= now {
         return decided(&row, now);
     }
-    if let Err(error) = form.check(&row, CONVERSATION_TTL) {
+    if let Err(error) = form.check(&row, engine.grant_cap()) {
         return invalid(error.message());
     }
-    let answer = match form.verdict {
-        Verdict::Approve(_) => Answer::Approve,
-        Verdict::Deny => Answer::Deny,
+    let (answer, grants) = match &form.verdict {
+        Verdict::Approve(grants) => (Answer::Approve, grants.as_slice()),
+        Verdict::Deny => (Answer::Deny, &[][..]),
     };
     match engine
-        .answer(&id, answer, APPROVER, CHANNEL, listener.callback.now_ms())
+        .answer_with_grants(
+            &id,
+            answer,
+            grants,
+            APPROVER,
+            CHANNEL,
+            listener.callback.now_ms(),
+        )
         .await
     {
         Ok(()) => {

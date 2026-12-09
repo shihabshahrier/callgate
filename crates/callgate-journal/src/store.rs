@@ -190,6 +190,7 @@ pub struct MemoryStore {
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
+    grants: Mutex<crate::grants::MemoryGrants>,
 }
 
 #[async_trait]
@@ -227,6 +228,10 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
         self.conversations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn grants(&self) -> std::sync::MutexGuard<'_, crate::grants::MemoryGrants> {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn observed_rows(
@@ -337,6 +342,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::suspended::SCHEMA)
         .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
+        .chain(crate::grants::SCHEMA)
         .copied()
 }
 
@@ -582,6 +588,8 @@ macro_rules! runs_query {
            MAX(CASE WHEN kind = 'run_state' THEN idx END) AS state_idx
     FROM scoped
     GROUP BY run_id
+    -- A chain with no start is no run: a grant's revocation (APP-004).
+    HAVING MAX(kind = 'run_started')
 ), stated AS (
     SELECT runs.*,
            COALESCE(denied.denials, 0) AS denials,

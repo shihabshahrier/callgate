@@ -19,10 +19,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
-use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
+use callgate_gate::{Answered, Call, Decision, Gate, LiveGrant, Outcome, RunState, args_hash};
 use callgate_journal::{
-    CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
-    ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
+    CallRecord, CallStatus, Conversations, GrantRecord, GrantRow, GrantStore, Journal, MemoryStore,
+    OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
+    idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -97,6 +98,9 @@ pub(crate) struct Calls {
     /// Conversation taint (GAT-005), in the journal's store, so it outlives
     /// a restart and every replica on the store shares it.
     conversations: Arc<dyn Conversations>,
+    /// Scoped grants (APP-004), in the journal's store, so a conversation
+    /// grant outlives a restart and applies on every replica.
+    grants: Arc<dyn GrantStore>,
     /// `[taint] conversation_ttl`, in milliseconds.
     conversation_ttl_ms: i64,
     /// The key a client's conversation id that holds a loaded secret is
@@ -134,6 +138,17 @@ impl crate::approvals::Joins for Calls {
     async fn join(&self, run_id: &str, from: &CallContext) -> Result<(), ()> {
         self.join_retry(run_id, from).await
     }
+}
+
+/// How long a conversation grant lasts when the answer does not say: `1h`
+/// (APP-004, ruling 2 on #216), at most `[taint] conversation_ttl`.
+const DEFAULT_CONVERSATION_GRANT: Duration = Duration::from_secs(60 * 60);
+
+/// The id of the grant item `item` of request `approval_id` made: the same
+/// in every process that makes it.
+fn grant_id(approval_id: &str, item: u32) -> String {
+    let id = approval_id.strip_prefix("apr_").unwrap_or(approval_id);
+    format!("grt_{id}_{item}")
 }
 
 /// How a run ended (GAT-005): what the model receives now, and what a
@@ -200,6 +215,7 @@ impl Calls {
             sizes: SizeLimits::default(),
             taints: Mutex::default(),
             conversations: Arc::new(MemoryStore::new()),
+            grants: Arc::new(MemoryStore::new()),
             conversation_ttl_ms: i64::try_from(crate::config::DEFAULT_CONVERSATION_TTL.as_millis())
                 .unwrap_or(i64::MAX),
             conversation_mac_key: random_key(),
@@ -317,6 +333,144 @@ impl Calls {
                 self.conversation_ttl_ms,
             )
             .await
+    }
+
+    /// Calls whose scoped grants (APP-004) are kept in `store`.
+    pub(crate) fn grants(mut self, store: Arc<dyn GrantStore>) -> Self {
+        self.grants = store;
+        self
+    }
+
+    /// The grants live for a call of run `run_id` to `tool` now (APP-004):
+    /// of that tool, neither revoked nor expired, and for the run or for one
+    /// of the conversations it belongs to. A store that cannot be read gives
+    /// none, so the call asks as it would without them.
+    async fn live_grants(&self, run_id: &str, tool: &str) -> Vec<LiveGrant> {
+        let keys = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.keys.clone())
+            .unwrap_or_default();
+        let found = match self.grants.grants_for(tool, self.now_ms()).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "the grants cannot be read; the call asks");
+                return Vec::new();
+            }
+        };
+        found
+            .into_iter()
+            .filter(|grant| match grant.scope.as_str() {
+                "run" => grant.keys.iter().any(|key| key == run_id),
+                _ => grant.keys.iter().any(|key| keys.contains(key)),
+            })
+            .map(|grant| LiveGrant {
+                grant_id: grant.grant_id,
+                tool: grant.tool,
+                constraints: grant.constraints,
+                rules: grant.rules,
+            })
+            .collect()
+    }
+
+    /// Makes the grants an approved answer to request `approval_id`
+    /// carries (APP-004): one per item it granted, for run `run_id` or the
+    /// conversations it belongs to, kept in the store and journaled in the
+    /// run (`grant`). A grant's id is made from the request and its item,
+    /// so a grant another process made first stays as it is, and is
+    /// journaled once. A grant lasts from now, as long as the answer says:
+    /// by default a conversation grant [`DEFAULT_CONVERSATION_GRANT`], a
+    /// run grant until its run ends.
+    async fn make_grants(&self, run_id: &str, approval_id: &str) {
+        let Some(approver) = &self.approver else {
+            return;
+        };
+        let now = self.now_ms();
+        // Only from a request approved and sealed as it was answered.
+        let row = match approver.engine().approved(approval_id, now).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "an approved request's grants cannot be read");
+                return;
+            }
+        };
+        let keys = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.keys.clone())
+            .unwrap_or_default();
+        for item in &row.items {
+            let granted = &item.detail["granted"];
+            let Some(scope) = granted["scope"].as_str() else {
+                continue;
+            };
+            // The rules whose ask it answered (ruling 4 on #216), as the
+            // request offered it.
+            let rules: Vec<String> = item.detail["asking"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            // A run grant ends with its run unless the answer says sooner;
+            // a conversation grant lasts what the answer says, else
+            // [`DEFAULT_CONVERSATION_GRANT`] (the answer was held to each
+            // scope's cap).
+            let lasts = granted["expires_ms"].as_u64();
+            let (grant_keys, expires_at_ms) = if scope == "run" {
+                (
+                    vec![run_id.to_owned()],
+                    lasts.map(|ms| now.saturating_add(ms)),
+                )
+            } else {
+                let lasts = lasts.unwrap_or(
+                    u64::try_from(DEFAULT_CONVERSATION_GRANT.as_millis()).unwrap_or(u64::MAX),
+                );
+                (keys.clone(), Some(now.saturating_add(lasts)))
+            };
+            let grant = GrantRow {
+                grant_id: grant_id(approval_id, item.item),
+                approval_id: approval_id.to_owned(),
+                item: item.item,
+                run_id: run_id.to_owned(),
+                tool: item.tool.clone(),
+                constraints: granted["constraints"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+                rules,
+                scope: scope.to_owned(),
+                keys: grant_keys,
+                expires_at_ms,
+                approver: row.approver.clone().unwrap_or_default(),
+                channel: row.channel.clone().unwrap_or_default(),
+                created_ms: now,
+                revoked_ms: None,
+                revoker: None,
+            };
+            match self.grants.insert_grant(&grant).await {
+                Ok(true) => {
+                    self.journal
+                        .grant(GrantRecord {
+                            run_id: run_id.to_owned(),
+                            grant_id: grant.grant_id.clone(),
+                            tool: grant.tool.clone(),
+                            constraints: grant.constraints.clone(),
+                            scope: grant.scope.clone(),
+                            expires_at_ms: grant.expires_at_ms,
+                            approver: grant.approver.clone(),
+                            channel: grant.channel.clone(),
+                            rules: grant.rules.clone(),
+                            at_ms: now,
+                        })
+                        .await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(run_id = %run_id, error = %error, "a grant could not be kept; later calls ask");
+                }
+            }
+        }
     }
 
     /// Now on `serve`'s clock, for the conversation store.
@@ -1345,6 +1499,9 @@ impl Calls {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
+        // APP-004: the grants live for this call, which may turn its ask
+        // into an allow.
+        let state = state.grants(self.live_grants(run_id, &namespaced).await);
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
@@ -1378,6 +1535,16 @@ impl Calls {
                                 tool: &namespaced,
                                 arguments: call.args(),
                                 decision: ticket.decision(),
+                                asking: ticket
+                                    .decision()
+                                    .rules
+                                    .iter()
+                                    .filter(|rule| {
+                                        self.gate.policy().verdict_of(rule)
+                                            == Some(callgate_policy::Verdict::Ask)
+                                    })
+                                    .cloned()
+                                    .collect(),
                                 why: self.run_why(run_id),
                                 pause,
                                 client,
@@ -1389,7 +1556,14 @@ impl Calls {
                     None => Waited::Answered(Answered::Unavailable),
                 };
                 let answered = match waited {
-                    Waited::Answered(answered) => answered,
+                    Waited::Answered(answered) => {
+                        // APP-004: an approval's grants are made by the run
+                        // that asked, once it sees the answer.
+                        if let Answered::Approved(approval) = &answered {
+                            self.make_grants(run_id, approval.approval_id()).await;
+                        }
+                        answered
+                    }
                     // APP-006: the run is stored and stops here; the call
                     // is decided again when it resumes.
                     Waited::Suspended {

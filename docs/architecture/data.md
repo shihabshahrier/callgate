@@ -314,6 +314,15 @@ A key in only one result is stored as the first 16 bytes of `SHA-256(salt ‖ ke
 
 Observed field names, and the count of results, are shared by every run and principal that uses the tool, and carry no GAT-004 labels (R2 in the review of #278); callgate has one local user until team mode. **Phase 4:** team mode scopes observed types per principal, or does not sample tools whose results carry confidentiality labels.
 
+### Scoped grants (APP-004)
+
+The store's `grants` table holds one row per grant (gate.md, "Grants"; rulings on #216), keyed by its id, `grt_<request>_<item>`:
+- **Columns.** The id, the tool, `expires_at_ms` (`NULL` for a run grant that ends with its run) and `revoked_ms`, by which the live grants of a tool are found, and the grant as JSON: the request and item it answered, the run that asked, its constraints and rules, its scope and the keys it covers (the run's id, or the conversations' store keys, as GAT-005 keys them), its approver and channel, when it was made, and, once revoked, by whom.
+- **Made once.** The run that asked makes the grant when it sees the approved answer: the request's item keeps the grant the approver chose (`granted`: the scope, the constraints kept, with the values callgate offered, and `expires`), sealed with the item's detail. The insert keeps the first row with the id, so a grant two processes make is one row, and journaled once, as a `grant` record in the asking run.
+- **Read per call.** Each call that the gate decides reads the live grants of its tool, then keeps those for its run or one of its conversations. A store that cannot be read gives none: the call asks.
+- **Revoked** through the store, by compare-and-set on `revoked_ms`, so a revoked grant matches no later call on any replica. `callgate grants revoke` journals a `grant_revoked` record in a chain of its own, keyed by the grant's id; `runs list` does not show it as a run.
+- The rows are not journal entries: a grant's `grant` record is the audit, and the row is what calls read.
+
 ## Storage
 
 ```rust
@@ -337,7 +346,7 @@ pub trait Store: Send + Sync {
 | Postgres | `sqlx` 0.9 | Team mode |
 | Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
 
-**Approvals (APP-003).** Approval requests are rows of the `approvals` table, in the same store as the journal, one per request. Each row holds the request text, every item's binding (tool, arguments, run, user, expiry) and detail (its arguments redacted, labels, rules, `why`), each item's seal, and the request's state: `pending`, `approved`, `denied` or `expired`.
+**Approvals (APP-003).** Approval requests are rows of the `approvals` table, in the same store as the journal, one per request. Each row holds the request text, every item's binding (tool, arguments, run, user, expiry) and detail (its arguments redacted, labels, rules, the rules that ask, `why`, and once approved with one, the grant it was given), each item's seal, and the request's state: `pending`, `approved`, `denied` or `expired`.
 - **Binding the arguments (R7.2 on #241).** An item binds its call's arguments as the call's record does: by `args_hash` when nothing in them is redacted, else by `args_mac` under the journal MAC key. The request text, the row, the `approval` record and the token all use that one value, and a permit binds the real call's arguments again the same way. So no plain hash of a redacted value is shown, stored or journaled. Without a MAC key, a call with anything to redact gets no request.
 - **Sealing (R7.1 on #241).** When the request is made, each item is sealed under `callgate.approval-key`'s signing key. The seal is an HMAC-SHA256 over the canonical JSON of the binding's seven fields, `"purpose": "seal"`, and the SHA-256 of the request text and of the item's detail. A token has no `purpose`, so a seal is never a token. Before a request is shown, answered or journaled as expired, every seal is checked against the row. A request whose binding, text or detail was changed in the store is refused, and journaled as `approval_invalid` with reason `tampered`, never with the changed text.
 - **Deciding.** A request is decided once, by compare-and-set: the update applies only while it is `pending` and unexpired. An approval stores a token per item.

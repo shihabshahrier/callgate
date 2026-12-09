@@ -492,6 +492,15 @@ impl Policy {
             .map(|rule| rule.needs)
     }
 
+    /// The verdict of rule `id`, if the policy has such a rule: which of a
+    /// call's matching rules asked, for a grant (APP-004, ruling 4 on #216).
+    pub fn verdict_of(&self, id: &str) -> Option<Verdict> {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.verdict)
+    }
+
     /// Whether a decision can be an ask: some rule's verdict is `ask`. It
     /// is static, read from the rules alone and never from a tool, so
     /// every command that asks it of one config gets the same answer

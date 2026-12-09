@@ -491,7 +491,8 @@ pub(crate) async fn open(
             journal.clone(),
             loaded.approvals.timeout,
         )
-        .clocked(clock.clone());
+        .clocked(clock.clone())
+        .conversation_ttl(loaded.conversation_ttl);
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
             approver = approver.resuming(resume_ring.clone());
@@ -539,6 +540,9 @@ pub(crate) async fn open(
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
     let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Scoped grants (APP-004) are kept in the same store, so a conversation
+    // grant outlives a restart and applies on every replica.
+    let grants: Arc<dyn callgate_journal::GrantStore> = store.clone();
     // Conversation taint (GAT-005) is kept in the same store, so it outlives
     // a restart and every replica on the store shares it.
     let conversations: Arc<dyn Conversations> = store;
@@ -574,6 +578,7 @@ pub(crate) async fn open(
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .grants(grants)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());

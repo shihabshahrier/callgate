@@ -97,6 +97,9 @@ pub(crate) struct Ask<'a> {
     pub(crate) arguments: &'a Value,
     /// The gate's decision to ask.
     pub(crate) decision: &'a Decision,
+    /// The ids of the matching rules that ask, which a grant answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) asking: Vec<String>,
     /// For each label of the run's taint, the call that first added it
     /// (GAT-004; ruling 5 on #215).
     pub(crate) why: Vec<Taint>,
@@ -252,6 +255,7 @@ impl Approver {
             labels,
             verdict: "ask".to_owned(),
             rules: ask.decision.rules.clone(),
+            asking: ask.asking,
             rule: ask.decision.rule.clone(),
             reason: ask.decision.reason.clone(),
             why: ask.why,

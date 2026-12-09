@@ -328,7 +328,7 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   1  github.create_pull_request   owner=acme repo=public-docs title="Sync notes" ...
      labels: write, public · rule: no-public-after-untrusted
      why: this run read untrusted content (github.get_issue) and private content (github.get_file)
-  [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
+  [approve] [deny] [grant: allow github.create_pull_request where owner==acme and repo==public-docs and title="Sync notes" for this run or conversation, answering no-public-after-untrusted]
 ```
 
 Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
@@ -342,7 +342,17 @@ Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate:
 
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything ("Grants").
+
+### Grants
+
+A grant (APP-004; rulings on #216) lets later calls that would ask go ahead without asking, within limits an approver chose from what callgate offered:
+- **The offer.** Each item of a request that asks offers one grant, as a last choice on the request's last line: `[grant: allow <tool> where <key>==<value> and … for this run or conversation, answering <rules>]`, numbered (`grant 2:`) when the request has several items. The equalities are the call's top-level arguments, shown as the item's arguments are; an argument that redaction touched is never offered (finding 6 of the review of #273). With none to offer, it reads `with any arguments`. `answering` names the ids of the matching rules that ask, the rules whose ask the grant answers. The callback's and `watch --json`'s body carry the same as each item's `offer` and `rules`.
+- **The answer** names the item, the scope, the constraints kept (any subset of those offered, including none) and an optional `expires` (APP-005's answer form, ruling 3 on #216). A constraint or value not offered, or an `expires` past the scope's cap, is refused with `invalid_answer`, and the request stays pending.
+- **What it is.** One tool, never a pattern; equalities on top-level arguments, compared as canonical JSON; the ids of the rules whose ask it answered; a scope and an expiry. A `run` grant covers the run that asked, and ends with it, or sooner when the answer says. A `conversation` grant covers every run of the conversations the asking run belongs to (GAT-005), on every replica on the store, for `1h` by default and at most `[taint] conversation_ttl`.
+- **Matching (step 4).** An ask becomes an allow when a live grant names the call's tool, each of its constraints equals the call's argument, and every rule asking for the call is among the grant's rules, so a new reason to ask asks again. The decision has `allowed_by: "grant"` and the grant's `grant_id`. A grant never changes a deny, a budget's refusal, or a verdict for another tool; it is never consulted for a call refused before the gate.
+- **Made by people only.** A grant is made from a person's answer, by the run that asked, once it sees the answer: never from anything the model, a script or a tool sends. Its id comes from the request and the item, so two processes that see the same answer make one grant.
+- **Kept and revoked.** Grants are rows of the store's `grants` table (data.md, "Scoped grants"); each is journaled as a `grant` record in the run that asked. `callgate grants list` shows the live ones and `callgate grants revoke <id>` ends one, journaled as `grant_revoked` with its revoker; a revoked grant matches no later call, on any replica.
 
 ### Channels
 

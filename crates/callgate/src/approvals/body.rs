@@ -42,6 +42,8 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             }
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
+            // APP-004: the rules a grant of this item answers.
+            fields.insert("rules".into(), detail["asking"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
             fields.insert("why".into(), why_text(&detail["why"], &row.run_id));
             fields.insert(

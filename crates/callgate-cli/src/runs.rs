@@ -610,6 +610,43 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
+    if !detail.grants.is_empty() {
+        let _ = writeln!(out, "\ngrants:");
+        let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
+        for grant in &detail.grants {
+            let constraints = grant["constraints"]
+                .as_object()
+                .filter(|constraints| !constraints.is_empty())
+                .map_or_else(
+                    || "any arguments".to_owned(),
+                    |constraints| {
+                        constraints
+                            .iter()
+                            .map(|(key, value)| {
+                                format!(
+                                    "{}=={}",
+                                    escape::line(key),
+                                    escape::line(&value.to_string())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    },
+                );
+            let _ = writeln!(
+                out,
+                "  {}  allow {} where {constraints}, for this {}, until {}, by {} via {}",
+                field(grant, "grant_id"),
+                field(grant, "tool"),
+                field(grant, "scope"),
+                grant["expires_at"]
+                    .as_str()
+                    .map_or_else(|| "the run's end".to_owned(), escape::line),
+                field(grant, "approver"),
+                field(grant, "channel"),
+            );
+        }
+    }
     if !detail.states.is_empty() {
         // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
         let states: Vec<String> = detail

@@ -112,7 +112,9 @@ impl Terminal {
     /// store, no request), and its approval key ring, read from its
     /// secrets backend.
     pub async fn open(loaded: &Loaded) -> Result<Terminal, Refusal> {
-        let conversation_ttl = super::answer::CONVERSATION_TTL;
+        // A conversation grant lasts at most the config's
+        // `[taint] conversation_ttl` (APP-004, ruling 2 on #216).
+        let conversation_ttl = loaded.conversation_ttl;
         let clock = crate::clock::from_env();
         let path: Option<PathBuf> = loaded.journal.path.clone();
         let Some(path) = path.filter(|path| path.exists()) else {
@@ -133,7 +135,9 @@ impl Terminal {
             .map_err(|error| Refusal::new("io_error", error.to_string()))?;
         Ok(Terminal {
             engine: Some(
-                Approvals::answering(Arc::new(ring), Arc::new(store)).clocked(clock.clone()),
+                Approvals::answering(Arc::new(ring), Arc::new(store))
+                    .clocked(clock.clone())
+                    .conversation_ttl(conversation_ttl),
             ),
             conversation_ttl,
             clock,
@@ -182,7 +186,7 @@ impl Terminal {
 
     /// Takes `form`, an answer, for its request: through the terminal, by
     /// `local`. A grant is checked against the request and approves it; the
-    /// grant itself is APP-004's.
+    /// request keeps it, and the run that asked makes it (APP-004).
     pub async fn answer(&self, form: &AnswerForm) -> Result<(), Refusal> {
         let engine = self.engine.as_ref().ok_or_else(|| unknown(&form.id))?;
         let row = engine
@@ -194,12 +198,12 @@ impl Terminal {
         };
         form.check(&row, self.conversation_ttl)
             .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
-        let answer = match form.verdict {
-            Verdict::Approve(_) => Answer::Approve,
-            Verdict::Deny => Answer::Deny,
+        let (answer, grants) = match &form.verdict {
+            Verdict::Approve(grants) => (Answer::Approve, grants.as_slice()),
+            Verdict::Deny => (Answer::Deny, &[][..]),
         };
         match engine
-            .answer(&form.id, answer, APPROVER, CHANNEL, self.now_ms())
+            .answer_with_grants(&form.id, answer, grants, APPROVER, CHANNEL, self.now_ms())
             .await
         {
             Ok(()) => Ok(()),

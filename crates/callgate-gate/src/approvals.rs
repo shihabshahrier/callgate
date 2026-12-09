@@ -656,6 +656,18 @@ pub struct Taint {
     pub run_id: Option<String>,
 }
 
+/// A grant a request offers for one of its items (APP-004; gate.md,
+/// "Binding"): the equalities callgate offers, from the call's literal
+/// arguments that redaction left alone, and the ids of the rules whose ask
+/// it would answer. The approver keeps any subset of the equalities.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Offer {
+    /// The equalities offered, on top-level arguments.
+    pub constraints: Map<String, Value>,
+    /// The rules whose ask a grant would answer.
+    pub rules: Vec<String>,
+}
+
 /// The request as a person sees it, in gate.md's layout, at `now_ms`:
 ///
 /// ```text
@@ -674,6 +686,17 @@ pub struct Taint {
 /// Every part is built from the request, and every text in it is escaped,
 /// so each item has exactly these lines whatever its arguments hold.
 pub fn render(request: &Request, now_ms: u64) -> String {
+    render_with_offers(request, &[], now_ms)
+}
+
+/// [`render`], with the grant each item offers (APP-004): `offers` holds
+/// one entry per item, in order, `None` for an item that offers none. Each
+/// offer is one more choice on the last line, as gate.md shows it:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, `with any arguments` when it offers
+/// no equality, and numbered (`grant 2:`) when the request has several
+/// items. Every text in it is escaped as the rest is.
+pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u64) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -716,7 +739,46 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             }
         }
     }
-    out.push_str("  [approve] [deny]\n");
+    out.push_str("  [approve] [deny]");
+    let numbered = request.items.len() > 1;
+    for (index, (item, offer)) in request.items.iter().zip(offers).enumerate() {
+        let Some(offer) = offer else {
+            continue;
+        };
+        let mut keys: Vec<&String> = offer.constraints.keys().collect();
+        keys.sort_unstable();
+        let constraints = if keys.is_empty() {
+            "with any arguments".to_owned()
+        } else {
+            let parts: Vec<String> = keys
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{}=={}",
+                        cut(key, !is_word(key), &request.approval_id),
+                        value_text(&offer.constraints[key.as_str()], &request.approval_id)
+                    )
+                })
+                .collect();
+            format!("where {}", parts.join(" and "))
+        };
+        let rules = if offer.rules.is_empty() {
+            "-".to_owned()
+        } else {
+            line_text(&offer.rules.join(", "))
+        };
+        let label = if numbered {
+            format!("grant {}", index + 1)
+        } else {
+            "grant".to_owned()
+        };
+        let _ = write!(
+            out,
+            " [{label}: allow {} {constraints} for this run or conversation, answering {rules}]",
+            line_text(&item.tool)
+        );
+    }
+    out.push('\n');
     out
 }
 

@@ -1,0 +1,125 @@
+//! `callgate grants list` and `callgate grants revoke <id>` (APP-004,
+//! ruling 5 on #216): the scoped grants live in the journal's store,
+//! listed, and revoked through the store so a revoked grant matches no
+//! later call on any replica. A revocation is journaled with its revoker
+//! (`grant_revoked`), in a chain of its own keyed by the grant's id: this
+//! process never writes a run's chain, which `serve` writes.
+
+use std::path::Path;
+use std::sync::Arc;
+
+pub use callgate_journal::GrantRow;
+use callgate_journal::{GrantRevoked, GrantStore as _, Journal, JournalConfig, SqliteStore};
+use serde_json::{Value, json};
+
+use crate::calls::LOCAL_USER;
+use crate::config::Loaded;
+
+/// Why a `grants` command failed: a CLI code (cli.md, "callgate grants")
+/// and what to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantsError {
+    /// `journal_missing`, `unknown_grant` or `io_error`.
+    pub code: &'static str,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl GrantsError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// A grant as `grants list` shows it.
+pub fn view(grant: &GrantRow) -> Value {
+    json!({
+        "grant_id": grant.grant_id,
+        "tool": grant.tool,
+        "scope": grant.scope,
+        "constraints": grant.constraints,
+        "rules": grant.rules,
+        "expires_at": grant.expires_at_ms.and_then(crate::runs::rfc3339),
+        "approver": grant.approver,
+        "channel": grant.channel,
+        "run_id": grant.run_id,
+        "approval_id": grant.approval_id,
+    })
+}
+
+/// The journal's store of `loaded`, which must exist: `grants` never
+/// creates one.
+async fn store(loaded: &Loaded) -> Result<Arc<SqliteStore>, GrantsError> {
+    let path = loaded
+        .journal
+        .path
+        .clone()
+        .filter(|path| Path::new(path).exists())
+        .ok_or_else(|| {
+            GrantsError::new(
+                "journal_missing",
+                "there is no journal, so there are no grants; callgate serve writes it",
+            )
+        })?;
+    SqliteStore::open(&path)
+        .await
+        .map(Arc::new)
+        .map_err(|error| {
+            GrantsError::new(
+                "io_error",
+                format!("cannot open the journal at {}: {error}", path.display()),
+            )
+        })
+}
+
+/// Now on the host's clock (the test clock in test builds; #266).
+fn now_ms() -> u64 {
+    crate::clock::now_ms(crate::clock::from_env().as_ref())
+}
+
+/// Every grant live now in `loaded`'s store: neither revoked nor expired.
+pub async fn list(loaded: &Loaded) -> Result<Vec<GrantRow>, GrantsError> {
+    let store = store(loaded).await?;
+    store
+        .live_grants(now_ms())
+        .await
+        .map_err(|error| GrantsError::new("io_error", error.to_string()))
+}
+
+/// Revokes live grant `grant_id` in `loaded`'s store, by the local user,
+/// and journals it: the grant as revoked.
+pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<GrantRow, GrantsError> {
+    let store = store(loaded).await?;
+    let now = now_ms();
+    let revoked = store
+        .revoke_grant(grant_id, LOCAL_USER, now)
+        .await
+        .map_err(|error| GrantsError::new("io_error", error.to_string()))?
+        .ok_or_else(|| {
+            GrantsError::new(
+                "unknown_grant",
+                "no live grant has that id: `callgate grants list` shows them",
+            )
+        })?;
+    let journal = Journal::new(
+        store,
+        JournalConfig::default().clock(crate::clock::from_env()),
+    );
+    journal
+        .grant_revoked(GrantRevoked {
+            grant_id: revoked.grant_id.clone(),
+            revoker: LOCAL_USER.to_owned(),
+            at_ms: now,
+        })
+        .await;
+    journal.flush().await.map_err(|error| {
+        GrantsError::new(
+            "io_error",
+            format!("the grant is revoked, and its revocation could not be journaled: {error}"),
+        )
+    })?;
+    Ok(revoked)
+}

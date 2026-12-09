@@ -26,6 +26,7 @@
 mod approvals;
 mod chain;
 mod conversations;
+mod grants;
 mod observed;
 mod pending;
 mod results;
@@ -56,6 +57,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use conversations::Conversations;
+pub use grants::{GrantRow, GrantStore};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
@@ -587,6 +589,47 @@ impl RunFinished {
     }
 }
 
+/// A grant made (APP-004; data.md, "Phase 2 records"): one `grant` record
+/// in the run that asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRecord {
+    /// The run that asked.
+    pub run_id: String,
+    /// The grant's id.
+    pub grant_id: String,
+    /// The one tool it names.
+    pub tool: String,
+    /// Equalities on top-level arguments (redacted when stored).
+    pub constraints: serde_json::Map<String, Value>,
+    /// `run` or `conversation`.
+    pub scope: String,
+    /// When it expires; `None` for a run grant, which ends with its run.
+    pub expires_at_ms: Option<u64>,
+    /// Who gave it.
+    pub approver: String,
+    /// The channel it came through.
+    pub channel: String,
+    /// The ids of the rules whose ask it answered.
+    pub rules: Vec<String>,
+    /// When it was made, which its expiry counts from: the record's
+    /// `at_ms`.
+    pub at_ms: u64,
+}
+
+/// A grant revoked (APP-004; data.md, "Phase 2 records"):
+/// `grant_revoked`, in a chain of its own keyed by the grant's id, since
+/// `callgate grants revoke` writes it from a process that does not write
+/// the run's chain. A chain with no `run_started` is no run to `runs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRevoked {
+    /// The grant revoked.
+    pub grant_id: String,
+    /// Who revoked it.
+    pub revoker: String,
+    /// When.
+    pub at_ms: u64,
+}
+
 /// An approval request, decided or expired (APP-003; data.md, "Phase 2
 /// records"): one `approval` record in the run that asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -816,12 +859,17 @@ pub enum EntryKind {
     Replayed,
     /// A change of a run's state (APP-006).
     RunState,
+    /// A grant made (APP-004).
+    Grant,
+    /// A grant revoked (APP-004).
+    GrantRevoked,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed` or `run_state`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
+    /// `grant_revoked`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -835,6 +883,8 @@ impl EntryKind {
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
             Self::RunState => "run_state",
+            Self::Grant => "grant",
+            Self::GrantRevoked => "grant_revoked",
         }
     }
 }
@@ -855,6 +905,8 @@ impl FromStr for EntryKind {
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
             "run_state" => Self::RunState,
+            "grant" => Self::Grant,
+            "grant_revoked" => Self::GrantRevoked,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1089,6 +1141,8 @@ enum Body {
     /// A call the run's chain already holds, admitted to one more decision:
     /// not an entry (a resumed run's call that asked; APP-006).
     Readmit(Box<CallRecord>),
+    Grant(Box<GrantRecord>),
+    GrantRevoked(GrantRevoked),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1214,6 +1268,20 @@ impl Journal {
     pub async fn approval(&self, record: ApprovalRecord) {
         let run_id = record.run_id.clone();
         self.enqueue(run_id, Body::Approval(Box::new(record))).await;
+    }
+
+    /// Records a grant made (APP-004). Does not wait for the store; waits
+    /// only while the queue is full.
+    pub async fn grant(&self, record: GrantRecord) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::Grant(Box::new(record))).await;
+    }
+
+    /// Records a grant revoked (APP-004), in the chain keyed by the grant's
+    /// id. Does not wait for the store; waits only while the queue is full.
+    pub async fn grant_revoked(&self, record: GrantRevoked) {
+        let run_id = record.grant_id.clone();
+        self.enqueue(run_id, Body::GrantRevoked(record)).await;
     }
 
     /// Records an answer whose token authorized nothing. Does not wait for
@@ -1924,6 +1992,34 @@ impl Writer {
                 self.approval_data(&record, at_ms),
                 None,
             ),
+            Body::Grant(record) => {
+                let (constraints, _) =
+                    self.redact_arguments(&Value::Object(record.constraints.clone()));
+                (
+                    EntryKind::Grant,
+                    json!({
+                        "grant_id": record.grant_id,
+                        "tool": record.tool,
+                        "constraints": constraints,
+                        "scope": record.scope,
+                        "expires_at_ms": record.expires_at_ms,
+                        "approver": self.redact_text(&record.approver),
+                        "channel": record.channel,
+                        "rules": record.rules,
+                        "at_ms": record.at_ms,
+                    }),
+                    None,
+                )
+            }
+            Body::GrantRevoked(record) => (
+                EntryKind::GrantRevoked,
+                json!({
+                    "grant_id": record.grant_id,
+                    "revoker": self.redact_text(&record.revoker),
+                    "at_ms": record.at_ms,
+                }),
+                None,
+            ),
             Body::ApprovalInvalid(invalid) => (
                 EntryKind::ApprovalInvalid,
                 json!({
@@ -2288,6 +2384,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     }
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
+    }
+    // An ask a grant covered (APP-004): the grant.
+    if let Some(grant_id) = &decision.grant_id {
+        data["grant_id"] = json!(grant_id);
     }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.

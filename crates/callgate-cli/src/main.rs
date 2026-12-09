@@ -64,6 +64,7 @@ mod approvals;
 mod codes;
 mod doctor;
 mod escape;
+mod grants;
 mod init;
 mod logs;
 mod output;
@@ -259,6 +260,7 @@ fn cli() -> Command {
         .subcommand(doctor::command())
         .subcommand(runs::command())
         .subcommand(approvals::command())
+        .subcommand(grants::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
         .subcommand(
@@ -363,6 +365,7 @@ fn main() -> ExitCode {
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
+        Some(("grants", args)) => grants::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
         Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
