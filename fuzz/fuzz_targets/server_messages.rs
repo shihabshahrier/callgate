@@ -1,4 +1,5 @@
 //! fuzzes: callgate_mcp::ServerJsonRpcMessage
+//! fuzzes: callgate_mcp::KeyScan
 //!
 //! TRU-003 (#232): every JSON-RPC message a server sends callgate is read
 //! as rmcp's `ServerJsonRpcMessage`, a downstream server's answers,

@@ -1,4 +1,5 @@
 //! fuzzes: callgate_mcp::ClientJsonRpcMessage
+//! fuzzes: callgate_mcp::KeyScan
 //!
 //! TRU-003 (#232): every JSON-RPC message a client sends callgate is read
 //! as rmcp's `ClientJsonRpcMessage`, a client's requests and
