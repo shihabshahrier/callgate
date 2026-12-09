@@ -1867,3 +1867,164 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         reads.load(Ordering::SeqCst)
     );
 }
+
+// --- #346: a wildcard label entry that makes writes count as reads --------------------------
+
+/// A server `crm` with `tools`, each `(name, readOnlyHint)`; `None` leaves
+/// the hint out.
+fn crm(tools: &[(&str, Option<bool>)]) -> StdioMock {
+    let listed: Vec<Value> = tools
+        .iter()
+        .map(|(name, read_only)| {
+            let mut tool = json!({"name": name, "description": format!("The {name} tool."),
+                                  "inputSchema": {"type": "object"}});
+            if let Some(read_only) = read_only {
+                tool["annotations"] = json!({"readOnlyHint": read_only});
+            }
+            tool
+        })
+        .collect();
+    StdioMock::new(
+        &Scenario::from_json(&json!({"name": "crm", "tools": listed}).to_string()).expect("crm"),
+    )
+}
+
+/// `doctor --json`'s checks for a config serving `server` with `labels`.
+fn doctor_with(setup: &Setup, server: &StdioMock, labels: &str) -> Vec<Value> {
+    let args: Vec<String> = server.args().iter().map(|a| format!("{a:?}")).collect();
+    let state = setup.project.path().join("state");
+    std::fs::create_dir_all(&state).expect("the journal's directory");
+    let config = format!(
+        "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n\
+         [server.crm]\ncommand = {:?}\nargs    = [{}]\n\n{labels}\n\
+         [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+        format!("sqlite:{}", state.join("journal.db").display()),
+        server.program().display().to_string(),
+        args.join(", "),
+    );
+    callgate_testkit::home::write_config_with(
+        &setup.project.path().join("callgate.toml"),
+        &config,
+        &[("crm", server)],
+    );
+    setup.report(&[]).1
+}
+
+/// The checks that warn and name `pattern`.
+fn warnings_naming<'a>(checks: &'a [Value], pattern: &str) -> Vec<&'a Value> {
+    checks
+        .iter()
+        .filter(|check| check["status"] == "warn" && check.to_string().contains(pattern))
+        .collect()
+}
+
+const CRM: [(&str, Option<bool>); 3] = [
+    ("delete_customer", None),
+    ("email_customer", Some(false)),
+    ("list_customers", Some(true)),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_warns_when_a_wildcard_entry_makes_writes_reads() {
+    // `crm.*` with only `private`: every `crm` tool counts as a read. The
+    // server does not mark two of them read-only (one says nothing, one
+    // says false), so `doctor` warns once, naming those two and not the
+    // read-only one, with the way out.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "one warning for the entry: {checks:#?}");
+    let warning = warned[0].to_string();
+    for named in ["crm.delete_customer", "crm.email_customer"] {
+        assert!(warning.contains(named), "{named} is not named: {warning}");
+    }
+    assert!(
+        !warning.contains("crm.list_customers"),
+        "a read-only tool is named: {warning}"
+    );
+    assert!(
+        warning.contains("when"),
+        "the way out is not given: {warning}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_warns_once_for_each_wildcard_entry() {
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n\n\
+         [[label]]\ntools = [\"crm.email_*\"]\nadd   = [\"untrusted\"]\n",
+    );
+    assert_eq!(warnings_naming(&checks, "crm.*").len(), 1, "{checks:#?}");
+    let both: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c.to_string().contains("crm.*") && c.to_string().contains("crm.email_*"))
+        .collect();
+    assert_eq!(both.len(), 1, "each entry is warned of: {checks:#?}");
+}
+
+#[rstest::rstest]
+#[case::an_exact_name("[[label]]\ntools = [\"crm.delete_customer\"]\nadd   = [\"private\"]\n")]
+#[case::a_sink_named("[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\", \"write\"]\n")]
+#[case::a_when_entry(
+    "[[label]]\ntools = [\"crm.*\"]\nwhen  = 'args.x == 1'\nadd   = [\"private\"]\n"
+)]
+#[case::only_read_only_tools("[[label]]\ntools = [\"crm.list_*\"]\nadd   = [\"private\"]\n")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_does_not_warn_of_an_entry_the_operator_meant(#[case] labels: &str) {
+    // An exact name, an entry with a sink, a `when` entry, and an entry
+    // whose every tool is marked `readOnlyHint: true` (read whatever
+    // `trust_annotations` says) give no warning.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(&setup, &server, labels);
+    let warned: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c["status"] == "warn" && c.to_string().contains("crm."))
+        .collect();
+    assert!(warned.is_empty(), "{labels}: {warned:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_names_at_most_five_tools_sorted_with_the_count_of_the_rest() {
+    let setup = Setup::new().await;
+    setup.wired();
+    let names = ["g", "c", "a", "f", "b", "e", "d"];
+    let tools: Vec<(&str, Option<bool>)> = names.iter().map(|n| (*n, None)).collect();
+    let server = crm(&tools);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "{checks:#?}");
+    let warning = warned[0].to_string();
+    for first in ["crm.a", "crm.b", "crm.c", "crm.d", "crm.e"] {
+        assert!(
+            warning.contains(&format!("`{first}`")),
+            "{first} is not named: {warning}"
+        );
+    }
+    for rest in ["crm.f", "crm.g"] {
+        assert!(
+            !warning.contains(&format!("`{rest}`")),
+            "{rest} is named: {warning}"
+        );
+    }
+    assert!(
+        warning.contains('2'),
+        "the count of the rest is not given: {warning}"
+    );
+}
