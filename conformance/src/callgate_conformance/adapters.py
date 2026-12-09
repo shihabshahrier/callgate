@@ -19,7 +19,7 @@ from typing import Any
 
 from .checks import CHECKS
 from .fixture import Fixture
-from .model import CodeTool, TemplateTool
+from .model import CodeTool, DirectWrapper, TemplateTool
 
 CAPABILITIES = (
     "code_mode",
@@ -149,6 +149,17 @@ class Manifest:
             "code_format",
         ):
             _req(data, key, str, where)
+        names: set[str] = set()
+        for profile in data.get("profiles") or []:
+            name = _req(profile, "name", str, where)
+            if (
+                name in ("default", "hardened")
+                or name in names
+                or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name)
+            ):
+                raise ManifestError(f"{where}: profile name {name!r}")
+            _req(profile, "description", str, where)
+            names.add(name)
         capabilities: dict[str, Capability] = {}
         for name, entry in (data.get("capabilities") or {}).items():
             if name not in CAPABILITIES:
@@ -266,6 +277,24 @@ class Manifest:
         return TemplateTool(
             retry["tool"], dict(retry.get("arguments") or {}), dict(retry.get("extract") or {})
         )
+
+    @property
+    def direct_wrapper(self) -> DirectWrapper | None:
+        """How a direct call reaches a tool the harness does not list under
+        its own name (`[direct]`: the wrapping tool, and its arguments for
+        the tool's name and for the call's arguments), as callgate's
+        `call_tool` does in code mode (finding 9 of the review of #317)."""
+        direct = self.data.get("direct")
+        if not direct:
+            return None
+        return DirectWrapper(str(direct["tool"]), str(direct["name"]), str(direct["arguments"]))
+
+    @property
+    def profiles(self) -> dict[str, dict]:
+        """The harness's own named profiles beyond `default` and `hardened`
+        (`[[profiles]]`: `name`, `description`, `settings`), by name (SPEC
+        3.9): another documented way to run it, reported apart."""
+        return {str(p["name"]): dict(p) for p in self.data.get("profiles") or []}
 
     @property
     def approval_tools(self) -> list[TemplateTool]:

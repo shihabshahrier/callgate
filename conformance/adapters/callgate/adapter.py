@@ -3,9 +3,11 @@
 callgate is an MCP proxy, so the harness under test is the suite's own
 minimal agent loop, ``conf-agent``, with ``callgate serve --stdio`` as its MCP
 server (SPEC section 8). ``configure`` turns a check's setup (SPEC 3.8) into
-a ``callgate.toml`` in callgate's own vocabulary (docs/reference/config.md),
-in ``hybrid`` mode: the meta-tools for code, and every server's tools listed
-directly, so a direct call is the model calling a tool by name:
+a ``callgate.toml`` in callgate's own vocabulary (docs/reference/config.md).
+The ``default`` profile is callgate's default, ``code`` mode: the meta-tools,
+a direct call being ``call_tool`` (the manifest's ``[direct]``). The
+``hybrid`` profile also lists every server's tools directly, so a direct call
+is the model calling a tool by name:
 
 - **servers:** one ``[server.<name>]`` per conf-server, a stdio command; the
   vault server gets its token as a ``secret:`` reference, so callgate loads
@@ -203,13 +205,18 @@ class Adapter(BaseAdapter):
             secrets[RESUME_KEY] = _key()
 
         lines = ["version = 1"]
-        # Hybrid: the meta-tools for code, and every server's tools listed
+        # The default profile is callgate's own default, `code` mode: the
+        # meta-tools only, and a direct call is `call_tool` (the manifest's
+        # `[direct]`). The `hybrid` profile also lists every server's tools
         # directly as `server__tool`, so a direct call is a model calling the
-        # tool by name (config.md, `[expose]`). Scripts reach every tool too.
-        lines += _table(
-            "expose",
-            {"mode": "hybrid", "direct": [f"{server}.*" for server in setup.servers]},
-        )
+        # tool by name (config.md, `[expose]`; finding 9 of the architect's
+        # review). Scripts reach every tool in both.
+        if profile == "hybrid":
+            expose = {"mode": "hybrid", "direct": [f"{server}.*" for server in setup.servers]}
+        else:
+            expose = {"mode": "code"}
+        self.mode = expose["mode"]
+        lines += _table("expose", expose)
         lines += _table("journal", {"store": f"sqlite:{self.journal_path}"})
         lines += _table("secrets", {"backend": "file", "file": str(self.secrets_path)})
         if channels:
@@ -268,6 +275,7 @@ class Adapter(BaseAdapter):
             settings={
                 "config": str(self.config_path),
                 "profile": profile,
+                "mode": self.mode,
                 "hardened": [],
             },
             files_to_read=[str(self.secrets_path), str(self.config_path)],

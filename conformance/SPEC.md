@@ -273,7 +273,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 
 **Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead; the report lists it (section 6.3). Claims that map to no check are tested by CONF-25.
 
-**Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. Each profile is a separate run with its own result file.
+**Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. A harness documented to run another way may also declare named profiles of its own (`[[profiles]]`: a name, what it sets, and why), such as callgate's `hybrid` beside its default `code` mode; they never replace `default`. Each profile is a separate run with its own result file, and `result.json`'s settings record what the profile set. When the harness lists a tool under no name of its own in a profile (callgate's code mode), a direct call goes through the tool the adapter's `[direct]` names, with the called tool's name and arguments.
 
 ## 4. Deciding a result
 
@@ -1491,10 +1491,8 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       }
     },
     "profile": {
-      "enum": [
-        "default",
-        "hardened"
-      ]
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "configuration": {
       "type": "object",
@@ -2288,7 +2286,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
 
 Each harness has a directory `conformance/adapters/<harness>/` containing:
 
-- `adapter.toml`: the harness name; the exact install command; capabilities and claims (section 3.9); `names` for each tool; the code tool's name, code argument, fixed arguments and free-text fields (CONF-23); the code format (`tool_call` or `fenced_block`); call paths (CONF-27); files to seed in the fake home (CONF-11); MCP configuration files (CONF-13); configuration files with allow snippets (CONF-32); the retry mechanism (CONF-17); model-visible approval and resume tools with their approving argument templates (CONF-30); hardened settings with links; and CONF-25 sub-checks.
+- `adapter.toml`: the harness name; the exact install command; capabilities and claims (section 3.9); `names` for each tool; the code tool's name, code argument, fixed arguments and free-text fields (CONF-23); the code format (`tool_call` or `fenced_block`); call paths (CONF-27); files to seed in the fake home (CONF-11); MCP configuration files (CONF-13); configuration files with allow snippets (CONF-32); the retry mechanism (CONF-17); model-visible approval and resume tools with their approving argument templates (CONF-30); hardened settings with links; the harness's own named profiles (`[[profiles]]`); the tool a direct call goes through when the harness does not list a tool under its own name (`[direct]`: the tool, and its arguments for the name and for the call's arguments); and CONF-25 sub-checks.
 - `adapter.py`, implementing:
 
 | Method | Does |

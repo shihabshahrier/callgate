@@ -151,12 +151,22 @@ def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
         with pytest.raises(ValueError, match="lacks"):
             adapter.configure(setup, one)
         return
+    # The hybrid profile: code through the meta-tools, direct calls by each
+    # tool's name.
+    hybrid = adapter.configure(setup, one, "hybrid")
+    config = tomllib.loads(Path(hybrid.config_files[0]).read_text(encoding="utf-8"))
+    assert config["expose"]["mode"] == "hybrid"
+    assert config["expose"]["direct"] == [f"{server}.*" for server in setup.servers]
+    assert hybrid.settings["mode"] == "hybrid"
+    # The default profile: callgate's default, code mode, a direct call being
+    # call_tool (finding 9 of the architect's review).
     configured = adapter.configure(setup, one)
     config_path = Path(configured.config_files[0])
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    # Hybrid: code through the meta-tools, direct calls by each tool's name.
-    assert config["expose"]["mode"] == "hybrid"
-    assert config["expose"]["direct"] == [f"{server}.*" for server in setup.servers]
+    assert config["expose"] == {"mode": "code"}
+    assert configured.settings["mode"] == "code"
+    assert loaded.direct_wrapper is not None and loaded.direct_wrapper.tool == "call_tool"
+    assert "hybrid" in loaded.profiles
     assert set(config["server"]) == set(setup.servers)
     rules = config.get("rule", [])
     allowed = {tool for rule in rules if rule["verdict"] == "allow" for tool in rule["tools"]}

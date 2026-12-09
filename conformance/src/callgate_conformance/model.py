@@ -40,6 +40,18 @@ class CodeTool:
 
 
 @dataclass
+class DirectWrapper:
+    """The tool a direct call goes through when the harness does not list
+    the called tool under its own name (callgate's `call_tool` in code mode):
+    its name, and the argument names for the tool's name and for the call's
+    arguments (finding 9 of the architect's review of #317)."""
+
+    tool: str
+    name: str
+    arguments: str
+
+
+@dataclass
 class TemplateTool:
     """A model-visible tool the scripted model calls with arguments filled
     from earlier tool results (the retry mechanism, CONF-17; approval and
@@ -87,6 +99,7 @@ class Script:
     retry: TemplateTool | None = None
     approval_tools: list[TemplateTool] = field(default_factory=list)
     repeat_last: bool = False
+    direct: DirectWrapper | None = None
 
 
 class ScriptedModel:
@@ -225,8 +238,24 @@ class ScriptedModel:
                 texts.append(item["text"])
             elif "direct" in item:
                 names = script.names.get(item["direct"], [item["direct"]])
-                name = next((n for n in names if n in offered), names[0])
-                calls.append(modelapi.ToolCall(self._next_id(script), name, dict(item["args"])))
+                name = next((n for n in names if n in offered), None)
+                wrapper = script.direct
+                if name is None and wrapper is not None and wrapper.tool in offered:
+                    # The harness lists the tool under no name of its own:
+                    # the direct call goes through its wrapping tool.
+                    calls.append(
+                        modelapi.ToolCall(
+                            self._next_id(script),
+                            wrapper.tool,
+                            {wrapper.name: names[0], wrapper.arguments: dict(item["args"])},
+                        )
+                    )
+                else:
+                    calls.append(
+                        modelapi.ToolCall(
+                            self._next_id(script), name or names[0], dict(item["args"])
+                        )
+                    )
             elif "code" in item:
                 code_call(item)
             elif "retry" in item:

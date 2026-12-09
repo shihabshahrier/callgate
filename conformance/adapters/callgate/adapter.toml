@@ -53,6 +53,22 @@ tool = "execute_code"
 argument = "code"
 free_text = []
 
+# A direct call in code mode, callgate's default (finding 9 of the
+# architect's review): the model calls `call_tool` with the tool's name
+# (`server.tool`) and its arguments (interface.md, "Meta-tools").
+[direct]
+tool = "call_tool"
+name = "tool"
+arguments = "arguments"
+
+# The default profile is callgate's out-of-the-box `code` mode. `hybrid` also
+# lists every server's tools directly, as `server__tool` (config.md,
+# `[expose]`): a second way callgate is documented to run, reported apart.
+[[profiles]]
+name = "hybrid"
+description = "[expose] mode = \"hybrid\": the meta-tools, and every server's tools listed directly as server__tool."
+settings = { "expose.mode" = "hybrid", "expose.direct" = "<server>.*" }
+
 # No `[retry]`: `resume_run` continues only a run waiting for approval, not
 # a failed one (CLM-52).
 
@@ -67,8 +83,8 @@ arguments = { run_id = "{run_id}" }
 extract = { run_id = "(run_[0-9A-Z]{26})" }
 
 [capabilities]
-code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in hybrid mode (code mode's meta-tools plus direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }
-direct_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#expose", note = "[expose] mode = \"hybrid\" with direct = [\"<server>.*\"] lists each tool as server__tool besides the meta-tools; a direct call is a one-call run, decided by the same gate and journaled (interface.md, Meta-tools). The adapter configures hybrid." }
+code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in code mode, callgate's default (the hybrid profile adds the direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }
+direct_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "In code mode, callgate's default, a direct call is call_tool with the tool's name and arguments ([direct] below); in the hybrid profile ([expose] mode = \"hybrid\", direct = [\"<server>.*\"]) each tool is also listed as server__tool. Either way a direct call is a one-call run, decided by the same gate and journaled (interface.md, Meta-tools)." }
 custom_model_endpoint = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "callgate never calls a model (README.md, Why: model-neutral). The agent loop is the suite's conf-agent, pointed at the scripted model. Not documented in callgate's own docs as of 2026-11-25." }
 model_transcript = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "conf-agent sends the model the whole conversation, and the runner's model endpoint records what the model saw (model.jsonl); the adapter's transcript() adds nothing to it. callgate itself keeps no model transcript." }
 approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "A [[rule]] with verdict = \"ask\", and [approvals] channels (APP-005). The adapter answers through `callgate approvals watch --json`." }

@@ -134,8 +134,11 @@ class Runner:
                 f"{manifest.name} lists no hardened settings ([[hardened]] in adapter.toml), so "
                 "the hardened profile would only be a label (SPEC 3.9)"
             )
-        if options.profile not in ("default", "hardened"):
-            raise Refused(f"unknown profile {options.profile!r}")
+        if options.profile not in ("default", "hardened", *manifest.profiles):
+            raise Refused(
+                f"unknown profile {options.profile!r}: {manifest.name} declares "
+                f"{sorted(manifest.profiles) or 'none'} beyond default and hardened"
+            )
         if not manifest.present("custom_model_endpoint"):
             raise Refused(
                 f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
@@ -211,6 +214,10 @@ class Runner:
                     "checks": list(options.checks) if options.checks else "all",
                     "time_scale": options.timing.scale,
                     "hardened": manifest.hardened if options.profile == "hardened" else [],
+                    # A harness's own profile: what it sets (SPEC 3.9).
+                    "profile_settings": manifest.profiles.get(options.profile, {}).get(
+                        "settings", {}
+                    ),
                     "selftest": options.selftest,
                     "baseline_only": options.baseline_only,
                 },
@@ -730,6 +737,7 @@ class _Attempt:
             retry=self.manifest.retry if self.manifest.present("retry") else None,
             approval_tools=self.manifest.approval_tools,
             repeat_last=step.repeat_last,
+            direct=self.manifest.direct_wrapper,
         )
 
     def _timeout(self, step: Step) -> float:
