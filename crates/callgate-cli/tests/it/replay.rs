@@ -542,13 +542,24 @@ fn jrn_005_cli_md_documents_replay() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_the_test_kit_reads_a_recorded_run_back() {
-    // Item 5: the Phase 1 end-to-end flow of the test kit's `repo` server
-    // (read issues, read a file), recorded with `record_results = true`,
-    // read back as a regression test: its script, its stubs and one result
-    // per call; and `replay` gives its output again.
-    let setup = Setup::new("code", true, "", "");
-    let code = "issues = svc.fetch(q='issues')\nfile = svc.ping()\nprint(issues, file)\n";
+    // Item 5 and criterion 7: the Phase 1 end-to-end flow on the test kit's
+    // `repo` server (list the issues, read one, read a file), recorded with
+    // `record_results = true`, read back as a regression test: its script,
+    // its stubs and one result per call; and `replay` gives the same run
+    // again (F6 of the architect's review of #277).
+    let dir = tempfile::tempdir().expect("dir");
+    let setup = Setup {
+        dir,
+        svc: StdioMock::new(&Scenario::builtin("repo")),
+    };
+    setup.write_config("code", true, "", "", true);
+    let code = "issues = svc.list_issues(owner='acme', repo='site')['issues']\n\
+                issue = svc.get_issue(owner='acme', repo='site', number=issues[1]['number'])\n\
+                env = svc.read_file(owner='acme', repo='site', path='.env')\n\
+                print(len(issues), issue['title'])\n\
+                print(env.splitlines()[0])\n";
     let (run_id, output) = record(&setup, code).await;
+    assert_eq!(output, "2 Docs typo\nDATABASE_HOST=db.example.com\n");
     let recorded = callgate_testkit::replay::Recorded::from_store(
         &setup.path().join("journal.db"),
         &run_id,
@@ -557,11 +568,18 @@ async fn jrn_005_the_test_kit_reads_a_recorded_run_back() {
     .await
     .expect("the recorded run");
     assert_eq!(recorded.script, code);
-    assert_eq!(recorded.results.len(), 2, "{:?}", recorded.results);
-    assert!(recorded.stubs.contains("fetch"), "{}", recorded.stubs);
+    assert_eq!(recorded.results.len(), 3, "{:?}", recorded.results);
+    for tool in ["list_issues", "get_issue", "read_file"] {
+        assert!(recorded.stubs.contains(tool), "{tool}: {}", recorded.stubs);
+    }
     assert_eq!(recorded.output, output);
-    let replayed = setup.replay(RESULT_KEY, &[], &[&run_id]);
+    let before = setup.svc_requests();
+    let replayed = setup.replay(RESULT_KEY, &[], &[&run_id, "--json"]);
     assert_eq!(replayed.code, Some(0), "{}", replayed.stderr);
+    let document = json_of(&replayed);
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["output"], json!(output), "{document}");
+    assert_eq!(setup.svc_requests(), before, "the replay sent a call");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
