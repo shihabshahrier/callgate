@@ -1400,3 +1400,38 @@ async fn exe_006_a_call_cut_by_the_wall_time_before_it_was_decided_has_no_result
         "the report lists calls that were never made: {listed:?}\n{answer}"
     );
 }
+
+/// F1 of the architect's re-check of #285 (fail-fast and what was sent):
+/// a gather of a denied call and an allowed one, whose error the script
+/// catches before it ends. The allowed call is sent in every one of 30
+/// rounds, as an approved call is (`durable_resume.rs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_an_allowed_call_gathered_after_a_denied_one_is_sent_every_time() {
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut shapes = std::collections::BTreeMap::<String, usize>::new();
+    let rounds = 30;
+    for _ in 0..rounds {
+        let before = setup.received("ping").len();
+        let answer = run(
+            &client,
+            "import asyncio\ntry:\n    await asyncio.gather(svc.blocked(), svc.ping(n=1))\n\
+             except PermissionError:\n    print('denied')\nprint('done')\n",
+        )
+        .await;
+        let sent = setup.received("ping").len() - before;
+        *shapes
+            .entry(format!(
+                "sent now={sent} calls={}",
+                answer["structuredContent"]["calls"]
+            ))
+            .or_default() += 1;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let total = setup.received("ping").len();
+    stop(child, client).await;
+    assert_eq!(
+        total, rounds,
+        "the allowed call was not sent in every round: {shapes:#?}"
+    );
+}
