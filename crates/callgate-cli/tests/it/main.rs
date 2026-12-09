@@ -52,6 +52,7 @@ mod run_taint;
 mod runs;
 mod schema;
 mod schema_serve;
+mod schema_worker;
 mod secrets;
 mod serve;
 mod serve_logs;
