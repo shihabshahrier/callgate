@@ -127,11 +127,7 @@ fn app_003_an_item_line_shows_at_most_50_arguments() {
 }
 
 fn taint(label: &str, tool: &str, run_id: Option<&str>) -> Taint {
-    Taint {
-        label: label.to_owned(),
-        tool: tool.to_owned(),
-        run_id: run_id.map(str::to_owned),
-    }
+    Taint::call(label, tool, run_id.map(str::to_owned))
 }
 
 /// Finding 13 on #241: `why` names the run that read each label. This

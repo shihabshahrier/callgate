@@ -2130,8 +2130,13 @@ impl Writer {
                     "arguments": arguments,
                     "verdict": item.verdict,
                     "rules": item.rules,
+                    // A call's label names its tool; a conversation's has
+                    // `from: "conversation"` and no tool (#332).
                     "why": item.why.iter().map(|taint| {
-                        let mut why = json!({"label": taint.label, "tool": taint.tool});
+                        let mut why = match taint.tool() {
+                            Some(tool) => json!({"label": taint.label, "tool": tool}),
+                            None => json!({"label": taint.label, "from": "conversation"}),
+                        };
                         if let Some(run_id) = &taint.run_id {
                             why["run_id"] = json!(run_id);
                         }

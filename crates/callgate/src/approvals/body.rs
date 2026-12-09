@@ -66,17 +66,7 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
 fn why_text(why: &Value, run_id: &str) -> Value {
     let taints: Vec<Taint> = why
         .as_array()
-        .map(|why| {
-            why.iter()
-                .filter_map(|taint| {
-                    Some(Taint {
-                        label: taint["label"].as_str()?.to_owned(),
-                        tool: taint["tool"].as_str()?.to_owned(),
-                        run_id: taint["run_id"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
+        .map(|why| why.iter().filter_map(Taint::from_json).collect())
         .unwrap_or_default();
     if taints.is_empty() {
         Value::Null
