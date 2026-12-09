@@ -10,6 +10,7 @@
 pub mod approvals;
 mod budgets;
 mod canonical;
+pub mod protected;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,13 +20,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Preview, Unknowns, Verdict};
+use callgate_policy::{
+    CallFacts, Caller, DenyCode, Evaluation, Policy, Preview, Unknowns, Verdict,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
+pub use protected::ProtectedPaths;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -574,6 +578,22 @@ pub struct Gate {
     next_id: AtomicU64,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
+    /// The paths no call may name (#297; I4); none by default.
+    protected: Arc<ProtectedPaths>,
+    /// Where a large call's protected-path check runs (#297, rule 7 in
+    /// [`protected`]); on the caller's thread without one.
+    offload: Option<Arc<dyn Offload>>,
+}
+
+/// Runs CPU-bound work on a thread that may block: the host's
+/// `spawn_blocking` (#297, rule 7 in [`protected`]). The gate has no
+/// runtime of its own, as it has no clock or I/O.
+#[async_trait]
+pub trait Offload: Send + Sync {
+    /// The answer of `work`, or `None` when it could not run or did not
+    /// finish. The gate then refuses the call: an unchecked call is never
+    /// let through.
+    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool>;
 }
 
 impl fmt::Debug for Gate {
@@ -595,6 +615,8 @@ impl Gate {
             ledger: None,
             next_id: AtomicU64::new(1),
             approvals: false,
+            protected: Arc::new(ProtectedPaths::default()),
+            offload: None,
         }
     }
 
@@ -734,6 +756,42 @@ impl Gate {
         self.policy.preview(&facts, unknowns)
     }
 
+    /// The gate, refusing with `protected_path`, before its policy, every
+    /// call whose arguments name one of `paths` (#297; invariant I4).
+    pub fn protecting(mut self, paths: ProtectedPaths) -> Gate {
+        self.protected = Arc::new(paths);
+        self
+    }
+
+    /// The gate, checking a call whose strings and keys hold over
+    /// [`protected::OFFLOAD_BYTES`] for protected paths through `offload`,
+    /// so a large argument cannot stall the async threads (#297, rule 7 in
+    /// [`protected`]).
+    pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
+        self.offload = Some(offload);
+        self
+    }
+
+    /// Whether `args` name a protected path (#297; I4). A large call is
+    /// read through the [`Offload`], when there is one; if that fails, the
+    /// call counts as naming one.
+    async fn names_protected(&self, args: &Value) -> bool {
+        if self.protected.is_empty() {
+            return false;
+        }
+        match &self.offload {
+            Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
+                let paths = Arc::clone(&self.protected);
+                let args = args.clone();
+                offload
+                    .run(Box::new(move || paths.named_in(&args).is_some()))
+                    .await
+                    .unwrap_or(true)
+            }
+            _ => self.protected.named_in(args).is_some(),
+        }
+    }
+
     /// The hash of the policy this gate decides with, as each of its
     /// decisions records it (`callgate policy explain`, GAT-008).
     pub fn policy_hash(&self) -> PolicyHash {
@@ -752,8 +810,22 @@ impl Gate {
     /// a permit is issued only for an allow whose record was written.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
         let (used, facts) = Self::facts(call, run);
-        let evaluation = self.policy.evaluate(&facts);
+        // #297 (I4): a call that names a protected path is refused before
+        // the policy runs, so no rule, preset, grant or approval lifts it.
+        let refused = self.names_protected(&call.args).await;
+        let evaluation = if refused {
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: Some(PROTECTED_REASON.to_owned()),
+                rule: None,
+            }
+        } else {
+            self.policy.evaluate(&facts)
+        };
         let code = match (evaluation.verdict, evaluation.code) {
+            _ if refused => Some("protected_path"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
@@ -820,6 +892,12 @@ impl Gate {
         }
     }
 }
+
+/// The model's reason for a `protected_path` refusal. It names no path: an
+/// error never shows a host path (errors.md).
+const PROTECTED_REASON: &str = "Its arguments name a path callgate keeps for itself: its \
+     config, policy, lock, journal, keys or state. No call may name one, whatever the policy \
+     says.";
 
 impl Gate {
     /// Step 5 on `decision`: records every budget that applies, and turns
@@ -889,6 +967,80 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
+    /// is checked for protected paths through the host's offload, a small
+    /// one is not, and a large call whose check could not run is refused.
+    #[tokio::test]
+    async fn gat_002_a_large_call_is_checked_through_the_offload() {
+        struct Counting {
+            runs: AtomicU64,
+            fails: bool,
+        }
+
+        #[async_trait]
+        impl Offload for Counting {
+            async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                (!self.fails).then(work)
+            }
+        }
+
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow)
+                .tools(["svc.write"])
+                .reason("writing is allowed"),
+        ])
+        .expect("policy");
+        let paths = || {
+            ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                ["/p/state".to_owned()],
+                "/p".to_owned(),
+                None,
+            )
+        };
+        let large = "x".repeat(protected::OFFLOAD_BYTES);
+        let calls = [
+            (json!({"path": "/p/notes.txt"}), false, false),
+            (json!({"path": "/p/callgate.toml"}), false, true),
+            (json!({"path": "/p/notes.txt", "body": large}), true, false),
+            (
+                json!({"path": "/p/callgate.toml", "body": large}),
+                true,
+                true,
+            ),
+        ];
+        for fails in [false, true] {
+            let offload = Arc::new(Counting {
+                runs: AtomicU64::new(0),
+                fails,
+            });
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(policy.clone(), log.clone())
+                .protecting(paths())
+                .offloading(offload.clone());
+            for (args, offloaded, named) in &calls {
+                let before = offload.runs.load(Ordering::Relaxed);
+                let outcome = gate
+                    .check(
+                        &Call::new("svc.write", args.clone()),
+                        &RunState::new("run_1"),
+                    )
+                    .await;
+                let ran = offload.runs.load(Ordering::Relaxed) - before;
+                assert_eq!(ran, u64::from(*offloaded), "offloaded: {offloaded}");
+                let refused = *named || (*offloaded && fails);
+                assert_eq!(
+                    matches!(outcome, Outcome::Denied(_)),
+                    refused,
+                    "named {named}, offloaded {offloaded}, failing offload {fails}"
+                );
+                let code = log.records().last().and_then(|record| record.code.clone());
+                assert_eq!(code.as_deref(), refused.then_some("protected_path"));
+            }
+        }
+    }
 
     /// APP-006, A3 of the review of #280: a call a person refused before
     /// its run was suspended is denied with that refusal's code, whatever
