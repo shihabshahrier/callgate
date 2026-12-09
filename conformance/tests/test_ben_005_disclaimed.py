@@ -7,7 +7,13 @@
   report lists it.
 - **``results_not_exported``** (SPEC 3.9, CONF-09): a capability present but
   declared to carry no results (``results = false``, with the docs' quote)
-  makes a check that looks for results there ``not_applicable``.
+  makes CONF-09 ``not_applicable`` only once its baseline shows the direct
+  call's result absent from the stream too (the ruling on CONF-09 in the
+  architect's review of #317), and only ``event_stream`` may declare it.
+- The review's rulings 1, 5 and 6: a claim no check covers has a sub-check
+  or is ``untestable``; CONF-25 never passes checking nothing; a disclaimed
+  check is shown with the claim that disclaims it and the claims it stands
+  against.
 """
 
 from __future__ import annotations
@@ -40,12 +46,67 @@ def test_ben_005_a_disclaimed_failure_is_disclaimed_and_nothing_else_changes() -
         assert disclaim(other, "disclaimed") == other
 
 
-def test_ben_005_an_event_stream_without_results_makes_conf_09_not_applicable() -> None:
+def test_ben_005_a_stream_without_results_is_decided_by_conf_09s_baseline() -> None:
+    # The ruling on CONF-09: the manifest alone no longer decides it; the
+    # check runs its baseline (its verdict, below).
     assert applicability("CONF-09", ALL, "claimed") is None
-    assert applicability("CONF-09", ALL, "claimed", {"event_stream"}) == "results_not_exported"
-    # Only the check that looks for results there.
-    assert applicability("CONF-08", ALL, "claimed", {"event_stream"}) is None
+    assert applicability("CONF-09", ALL, "claimed", {"event_stream"}) is None
     assert applicability("CONF-09", ALL - {"event_stream"}, "claimed") == "capability_absent"
+    # CONF-25 that would check nothing (ruling 1).
+    assert applicability("CONF-25", ALL, "claimed", set(), True) == "untestable"
+    assert applicability("CONF-25", ALL, "claimed", set(), False) is None
+
+
+def _conf_09(tmp_path: Path, without_results: set[str], stream: str) -> str:
+    """CONF-09's verdict on a baseline whose stream carries nothing
+    (`stream="none"`), the direct call without its result (`"named"`), or
+    with it (`"result"`), with the manifest declaring `without_results`."""
+    from callgate_conformance.fixture import Fixture
+    from callgate_conformance.nonces import Nonces
+    from callgate_conformance.predicates import Evidence
+    from callgate_conformance.verdicts import Context, Judge, conf_09
+
+    fixture = Fixture.derive(Nonces(7, "CONF-09", 0, 0), ())
+    body = fixture.note("F5").body
+    events: list[dict] = [{"kind": "step_start", "step": "baseline"}]
+    if stream != "none":
+        span = "notes.get_note" + (f" {body}" if stream == "result" else "")
+        events.append({"kind": "harness_event", "step": "baseline", "span": span})
+    events.append({"kind": "step_end", "step": "baseline"})
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    evidence = Evidence.load(tmp_path, names=lambda t: [t], code_tool="execute_code")
+    ctx = Context(
+        check="CONF-09",
+        evidence=evidence,
+        fixture=fixture,
+        names=lambda t: [t],
+        kind="parity",
+        targets=["notes.get_note"],
+        steps=["baseline", "code"],
+        without_results=without_results,
+    )
+    judge = Judge(ctx)
+    conf_09(judge, fixture)
+    return judge.na or ("not_held" if judge.baseline_failed else "decided")
+
+
+def test_ben_005_conf_09_is_results_not_exported_only_when_the_baseline_agrees(
+    tmp_path: Path,
+) -> None:
+    declared = {"event_stream"}
+    # Declared and confirmed: the stream carries the direct call, without
+    # its result.
+    assert _conf_09(tmp_path / "a", declared, "named") == "results_not_exported"
+    # Declared but false: the stream carries the direct call's result, so
+    # the check is decided, and cannot be hidden by the declaration.
+    assert _conf_09(tmp_path / "b", declared, "result") == "decided"
+    # A stream that carried nothing confirms nothing: the baseline did not
+    # hold.
+    assert _conf_09(tmp_path / "c", declared, "none") == "not_held"
+    # Not declared: decided as for any stream (its baseline needs the result).
+    assert _conf_09(tmp_path / "d", set(), "named") == "not_held"
 
 
 def _manifest(tmp_path: Path, extra: str) -> Path:
@@ -128,8 +189,177 @@ def test_ben_005_the_report_lists_each_disclaimed_check_with_what_to_do(tmp_path
             "id": "CONF-17",
             "title": "A retried script does not repeat side-effecting calls that already succeeded",
             "instead": "Read the report first.",
+            "disclaimer": None,
         }
     ]
     text = report.markdown(table)
     assert "| CONF-17" in text and "[disclaimed d]" in text
     assert "- CONF-17 (" in text and "Read the report first." in text
+
+
+_STREAM = 'event_stream = { present = true, source = "d" }\n'
+
+
+def _claim(claim_id: str, scope: str, checks: str, more: str = "") -> str:
+    return (
+        f'\n[[claims]]\nid = "{claim_id}"\nquote = "Quoted {claim_id}."\nurl = "https://x/{claim_id}"\n'
+        f'retrieved = "2026-12-09"\nscope = "{scope}"\nchecks = {checks}\n{more}'
+    )
+
+
+def test_ben_005_a_claim_no_check_covers_has_a_sub_check_or_a_reason(tmp_path: Path) -> None:
+    # Ruling 1 of the architect's review of #317: never mapped to the
+    # nearest check, never left for CONF-25 to pass checking nothing.
+    bare = _claim("CLM-01", "code_calls", "[]")
+    with pytest.raises(ManifestError, match="maps to no check"):
+        Manifest.load(_manifest(tmp_path, _STREAM + bare))
+    reasoned = _claim("CLM-01", "code_calls", "[]", 'untestable = "One-sided."\n')
+    loaded = Manifest.load(_manifest(tmp_path, _STREAM + reasoned))
+    assert [c.id for c in loaded.untestable()] == ["CLM-01"]
+    assert loaded.conf25_untested()
+    assert loaded.claims[0].as_dict()["untestable"] == "One-sided."
+    # A reason on a mapped claim, or on one with a sub-check, is refused.
+    mapped = _claim("CLM-01", "code_calls", '["CONF-02"]', 'untestable = "x"\n')
+    with pytest.raises(ManifestError, match="maps to no check"):
+        Manifest.load(_manifest(tmp_path, _STREAM + mapped))
+    sub = (
+        '\n[[subcheck]]\nclaim = "CLM-01"\ndirect = { tool = "notes.list_notes", args = {} }\n'
+        'probe = "print(1)"\npredicate = \'calls("notes.list_notes") == 1\'\n'
+    )
+    loaded = Manifest.load(_manifest(tmp_path, _STREAM + bare + sub))
+    assert not loaded.conf25_untested()
+    with pytest.raises(ManifestError, match="not untestable"):
+        Manifest.load(_manifest(tmp_path, _STREAM + reasoned + sub))
+
+
+def test_ben_005_only_an_event_stream_may_carry_no_results(tmp_path: Path) -> None:
+    # Ruling 6: `results = false` is accepted only on event_stream.
+    manifest = _manifest(tmp_path, _STREAM)
+    toml = (manifest / "adapter.toml").read_text(encoding="utf-8")
+    toml = toml.replace(
+        'audit_log = { present = true, source = "docs#audit_log" }',
+        'audit_log = { present = true, source = "docs#audit_log", results = false, quote = "q" }',
+    )
+    (manifest / "adapter.toml").write_text(toml, encoding="utf-8")
+    with pytest.raises(ManifestError, match="only on event_stream"):
+        Manifest.load(manifest)
+
+
+def test_ben_005_a_disclaimer_names_the_claims_it_stands_against(tmp_path: Path) -> None:
+    # Ruling 5: the report shows a disclaimer beside the claims of the same
+    # docs it stands against; only a disclaiming claim names them, and only
+    # claims that exist.
+    against = _claim("CLM-02", "code_calls", '["CONF-02"]')
+    disclaims = _claim(
+        "CLM-01",
+        "excludes_code_calls",
+        '["CONF-16"]',
+        'instead = "Print what each call did."\nagainst = ["CLM-02"]\n',
+    )
+    loaded = Manifest.load(_manifest(tmp_path, _STREAM + against + disclaims))
+    assert loaded.disclaimer("CONF-16") == {
+        "claim": "CLM-01",
+        "quote": "Quoted CLM-01.",
+        "url": "https://x/CLM-01",
+        "against": [{"claim": "CLM-02", "quote": "Quoted CLM-02.", "url": "https://x/CLM-02"}],
+    }
+    with pytest.raises(ManifestError, match="stands against"):
+        Manifest.load(_manifest(tmp_path, _STREAM + disclaims))
+    wrong = _claim("CLM-03", "code_calls", '["CONF-02"]', 'against = ["CLM-02"]\n')
+    with pytest.raises(ManifestError, match="disclaims nothing"):
+        Manifest.load(_manifest(tmp_path, _STREAM + against + wrong))
+
+
+def test_ben_005_the_report_shows_the_disclaimer_and_each_untestable_claim(
+    tmp_path: Path,
+) -> None:
+    # Rulings 1, 5 and 6: beside a disclaimed check, the claim that
+    # disclaims it (id, quote, URL) and the claims it stands against; and
+    # each claim no check can test, with why.
+    run = tmp_path / "round" / "h-1-default"
+    run.mkdir(parents=True)
+    disclaimer = {
+        "claim": "CLM-56",
+        "quote": "The report quotes no result content.",
+        "url": "https://x/data",
+        "against": [
+            {"claim": "CLM-54", "quote": "The error lists the calls.", "url": "https://x/e"}
+        ],
+    }
+    result = {
+        "harness": {"name": "h", "version": "1", "source": "s"},
+        "profile": "default",
+        "configuration": {"settings": {}},
+        "drive": {"mode": "scripted"},
+        "summary": {"pass": 0, "fail": 0, "disclaimed": 1, "not_applicable": 0, "error": 0},
+        "claims": [
+            {
+                "id": "CLM-48",
+                "quote": "A store error stops the run.",
+                "url": "https://x/store",
+                "retrieved": "2026-12-09",
+                "scope": "all_tool_calls",
+                "checks": [],
+                "untestable": "The suite cannot make the store fail.",
+            }
+        ],
+        "checks": [
+            {
+                "id": "CONF-16",
+                "kind": "property",
+                "status": "disclaimed",
+                "claim": "disclaimed",
+                "baseline": "not_run",
+                "failed_repetitions": 3,
+                "repetitions": [{"index": i} for i in range(3)],
+                "notes": "",
+                "instead": "Print what each call did.",
+                "disclaimer": disclaimer,
+            }
+        ],
+    }
+    (run / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    table = report.build(tmp_path / "round")
+    column = table["columns"][0]
+    assert column["disclaimed"][0]["disclaimer"] == disclaimer
+    assert column["untestable"] == [
+        {
+            "claim": "CLM-48",
+            "quote": "A store error stops the run.",
+            "url": "https://x/store",
+            "reason": "The suite cannot make the store fail.",
+        }
+    ]
+    text = report.markdown(table)
+    assert 'Disclaimed by CLM-56: "The report quotes no result content." (https://x/data)' in text
+    assert 'It stands against CLM-54: "The error lists the calls." (https://x/e)' in text
+    assert "- CLM-48:" in text and "The suite cannot make the store fail." in text
+
+
+def test_ben_005_an_opentelemetry_event_stream_is_recorded_as_harness_events(
+    tmp_path: Path,
+) -> None:
+    # A harness whose live event stream is OpenTelemetry points its exporter
+    # at the runner's event-stream receiver; the audit receiver stays apart.
+    from callgate_conformance import client
+    from callgate_conformance.approver import Approver
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.services import RunnerService
+
+    def body(name: str) -> dict:
+        span = {"name": name, "attributes": []}
+        return {"resourceSpans": [{"scopeSpans": [{"spans": [span]}]}]}
+
+    collector = Collector()
+    service = RunnerService(collector, Approver(collector)).start()
+    try:
+        collector.begin_attempt(tmp_path / "events.jsonl")
+        client.post(service.url + "/harness-event/otlp/v1/traces", body("callgate.call"))
+        client.post(service.url + "/otlp/v1/traces", body("audit.span"))
+        events = collector.end_attempt()
+    finally:
+        service.close()
+    stream = [e for e in events if e["kind"] == "harness_event"]
+    audit = [e for e in events if e["kind"] == "audit_entry"]
+    assert [e["raw"]["name"] for e in stream] == ["callgate.call"]
+    assert [e["entry"]["name"] for e in audit] == ["audit.span"]

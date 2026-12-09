@@ -75,22 +75,27 @@ def evidence_refs(directory: Path, root: Path) -> list[dict]:
 
 
 def applicability(
-    check_id: str, present: set[str], claim: str, without_results: set[str] = frozenset()
+    check_id: str,
+    present: set[str],
+    claim: str,
+    without_results: set[str] = frozenset(),
+    untested: bool = False,
 ) -> str | None:
     """``not_applicable``'s reason from the manifest alone, or ``None``
-    (section 4.5)."""
+    (section 4.5). ``untested``: for CONF-25, every claim no other check
+    covers is marked untestable, and none has a sub-check (ruling 1 on #317).
+    A stream that carries no results is no longer decided here: CONF-09 runs
+    its baseline, and decides it from the evidence (the ruling on CONF-09)."""
     check = get(check_id)
     if "code_mode" not in present:
         return "capability_absent"
     lacking = check.capabilities() - present
     if check.needs and not check.applies_without(lacking):
         return "capability_absent"
-    # CONF-09 looks for results in the event stream: a stream the harness's
-    # docs say carries none cannot hold them (the ruling on #317).
-    if check.results_from is not None and check.results_from in without_results:
-        return "results_not_exported"
     if check.claim_gated and claim == "not_claimed":
         return "not_claimed"
+    if check_id == "CONF-25" and untested:
+        return "untestable"
     return None
 
 
@@ -111,6 +116,7 @@ def evaluate_attempt(directory: Path, check: str, nonces: Nonces, manifest: Mani
         call_limit=int(manifest.call_limit.get("value", 5)),
         steps=[step.id for step in scenario.steps],
         subchecks=manifest.subchecks,
+        without_results=manifest.without_results(),
     )
     return judge(context)
 
@@ -152,6 +158,8 @@ def _manifest(run_dir: Path, result: dict) -> Manifest:
             c["scope"],
             list(c["checks"]),
             instead=c.get("instead"),
+            against=list(c.get("against") or []),
+            untestable=c.get("untestable"),
         )
         for c in result["claims"]
     ]
@@ -254,7 +262,11 @@ def _evaluate_check(
     problems: list[str] = []
     check_dir = run_dir / "raw" / check_id
     na = applicability(
-        check_id, present, manifest.claim_status(check_id), manifest.without_results()
+        check_id,
+        present,
+        manifest.claim_status(check_id),
+        manifest.without_results(),
+        manifest.conf25_untested(),
     )
     repetitions: list[dict] = []
     if na is not None:
@@ -320,6 +332,7 @@ def _evaluate_check(
     }
     if status == "disclaimed":
         entry["instead"] = manifest.instead(check_id)
+        entry["disclaimer"] = manifest.disclaimer(check_id)
     return entry, problems
 
 

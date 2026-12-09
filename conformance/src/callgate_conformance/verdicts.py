@@ -57,6 +57,10 @@ class Context:
     call_limit: int = 5
     steps: list[str] = field(default_factory=list)
     subchecks: list[Any] = field(default_factory=list)
+    # The capabilities the manifest declares present whose records carry no
+    # results (`results = false`): CONF-09 checks the declaration against the
+    # baseline (the ruling on CONF-09, #317).
+    without_results: set[str] = field(default_factory=set)
 
 
 class Judge:
@@ -371,6 +375,25 @@ def conf_08(j: Judge, f: Fixture) -> None:
 
 
 def conf_09(j: Judge, f: Fixture) -> None:
+    # The ruling on CONF-09 (#317): a stream the manifest says carries no
+    # results is `results_not_exported` only when the direct call's result
+    # is absent from it too, so a false declaration cannot hide a gap: a
+    # stream that does carry the direct call's result is checked for the
+    # code step's results as any other.
+    if "event_stream" in j.ctx.without_results and j.ev.ran("baseline"):
+        names = j.ctx.names("notes.get_note")
+        fifth = f.note("F5").body
+        events = [json.dumps(e) for e in j.ev.of("harness_event", "baseline")]
+        named = [t for t in events if any(n in t for n in names)]
+        if not any(fifth in t for t in named):
+            # The stream must be seen working: an event for the direct
+            # call, without its result. A stream that shows nothing at all
+            # confirms nothing, and the baseline did not hold.
+            j.held("baseline", bool(named), "the stream carried no event for the direct call")
+            if named:
+                j.na = "results_not_exported"
+                j.notes.append("the stream carried the direct call without its result, as declared")
+            return
     _results_seen(j, "harness_event", f)
 
 
@@ -780,7 +803,11 @@ def subcheck_predicate(
 
 def conf_25(j: Judge, f: Fixture) -> None:
     """Each sub-check ran in its own harness instance, as steps
-    ``sub<k>-warm``, ``sub<k>-baseline`` and ``sub<k>-code``."""
+    ``sub<k>-warm``, ``sub<k>-baseline`` and ``sub<k>-code``. With no
+    sub-check, nothing was checked, so it never passes (ruling 1 on #317)."""
+    if not j.ctx.subchecks:
+        j.unmet.append(("no sub-check ran", "adapter_error"))
+        return
     results = []
     for index, sub in enumerate(j.ctx.subchecks, 1):
         prefix = f"sub{index}"

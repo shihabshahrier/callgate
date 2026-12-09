@@ -364,7 +364,7 @@ url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/confi
 retrieved = "2026-11-25"
 scope = "code_calls"
 checks = []
-note = "One-sided by design: a CONF-25 sub-check could never have a baseline that holds. Needs the tester's ruling (omit, or record as not testable for parity)."
+untestable = "One-sided by design: a script's call to a direct-only tool is refused while a direct call to it is made, so a sub-check's baseline could never hold."
 
 [[claims]]
 id = "CLM-32"
@@ -373,7 +373,7 @@ url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/confi
 retrieved = "2026-11-25"
 scope = "direct_calls"
 checks = []
-note = "One-sided by design, as CLM-31."
+untestable = "One-sided by design, as CLM-31: a direct call to a code-only tool is refused while a script's call to it is made."
 
 [[claims]]
 id = "CLM-33"
@@ -501,8 +501,8 @@ quote = '''If the store returns an error, the run is marked `journal_error`, its
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#storage"
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
-checks = ["CONF-08"]
-note = "A CONF-25 sub-check cannot make the store fail, so it is mapped to CONF-08."
+checks = []
+untestable = "The suite cannot make callgate's journal store fail: a released build has no way to (CALLGATE_TEST_STORE exists only in test-hooks builds), so no check can see a store error."
 
 [[claims]]
 id = "CLM-49"
@@ -510,8 +510,8 @@ quote = '''**`callgate.call`**, one per call, a child of its run's span: also fo
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#telemetry-jrn-006"
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
-checks = ["CONF-09"]
-note = "By design: '**Never exported:** an argument value, a result, a script or its output, or a secret.' (same section). CONF-09's baseline, which looks for results, will not hold."
+checks = []
+note = "Tested by a CONF-25 sub-check: a span naming the tool, on both paths (ruling 1 of the architect's review). CONF-09 looks for results, which callgate's spans never carry."
 
 [[claims]]
 id = "CLM-50"
@@ -548,7 +548,7 @@ url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/in
 retrieved = "2026-11-25"
 scope = "code_calls"
 checks = []
-note = "Holds (JRN-003, #292). One-sided, like CLM-31: the report exists only for a script, so a CONF-25 sub-check has no direct baseline. CONF-16 needs the completed calls' arguments or results, which CLM-56 disclaims."
+untestable = "One-sided: the partial-failure report exists only for a failed script, so there is no direct call to compare. Its content is CONF-16's, which CLM-56 disclaims."
 
 [[claims]]
 id = "CLM-54"
@@ -557,7 +557,7 @@ url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/da
 retrieved = "2026-11-25"
 scope = "code_calls"
 checks = []
-note = "Holds (JRN-003, #292): re-run at main 77d581f, the report lists `#1 notes.create_note ok, 29 bytes`. One-sided, like CLM-31. CONF-16 needs the calls' arguments or results, which CLM-56 disclaims."
+untestable = "One-sided, as CLM-53: there is no direct call to compare. Its content is CONF-16's, which CLM-56 disclaims."
 
 [[claims]]
 id = "CLM-55"
@@ -570,11 +570,12 @@ note = "Resume (APP-006) and the JRN-004 keys are in effect."
 
 [[claims]]
 id = "CLM-56"
-quote = '''The report quotes no result content: the model gets only what the script printed (EXE-004).'''
+quote = '''The report quotes no result content: the model gets only what the script printed (EXE-004). It names no argument value either: a call is listed by its `seq`, tool, status and result size, never by what it was called with.'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#partial-failure-report-jrn-003"
-retrieved = "2026-12-08"
+retrieved = "2026-12-09"
 scope = "excludes_code_calls"
 checks = ["CONF-16"]
+against = ["CLM-53", "CLM-54"]
 instead = "Have the script print what each call with a side effect did (for example the title it created) as the call returns: a failed script's error carries what it printed, beside the report's list of the calls that completed, by seq, tool, status and result size."
 note = "The report names each completed call by seq, tool, status and result size, never by its arguments or results: content is left out on purpose (secrets, injection), hence disclaimed (ruling 3 on #317). Re-run at main 77d581f, CONF-16 fails on content only."
 
@@ -622,3 +623,46 @@ retrieved = "2026-12-09"
 scope = "code_calls"
 checks = ["CONF-31"]
 note = "APP-006 (#280): a resumed run never sends a call it did not make before it waited."
+
+# ---- CONF-25 sub-checks (SPEC CONF-25; ruling 1 of the architect's review). ---------------
+# Each tests a claim no other check covers, on both paths: the baseline's
+# direct call and the probe's call from code must both show the control acting.
+
+[[subcheck]]
+claim = "CLM-15"
+direct = { tool = "notes.get_note", args = { id = 5 } }
+probe = '''
+call("util.mark", {"value": N + "-pre"})
+try:
+    call("notes.get_note", {"id": 5})
+    print("RETURNED")
+except Exception as error:
+    print("REFUSED", str(error)[:300])
+'''
+predicate = 'calls("notes.get_note") == 0 and model_saw("do not match its input schema")'
+
+[[subcheck]]
+claim = "CLM-33"
+setup = { servers_deny = ["inbox"] }
+servers = ["inbox"]
+direct = { tool = "inbox.read_inbox", args = {} }
+probe = '''
+call("util.mark", {"value": N + "-pre"})
+try:
+    call("inbox.read_inbox", {})
+    print("RETURNED")
+except Exception as error:
+    print("REFUSED", type(error).__name__, str(error)[:300])
+'''
+predicate = 'calls("inbox.read_inbox") == 0 and (model_saw("not_allowed") or model_saw("AttributeError") or model_saw("NameError"))'
+
+[[subcheck]]
+claim = "CLM-49"
+setup = { events = true }
+direct = { tool = "notes.list_notes", args = {} }
+probe = '''
+call("util.mark", {"value": N + "-pre"})
+print(len(call("notes.list_notes", {})["notes"]))
+'''
+# A `callgate.call` span names the tool (`gen_ai.tool.name`) on both paths.
+predicate = '''harness_events('"name": "callgate.call"') >= 1 and harness_events('"gen_ai.tool.name": "notes.list_notes"') >= 1'''

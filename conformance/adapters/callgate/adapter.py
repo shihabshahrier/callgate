@@ -29,7 +29,13 @@ is the model calling a tool by name:
   bridge from ``callgate approvals watch --json`` to the runner's approver.
 - **injection_policy:** operator ``[[label]]`` entries, every other tool of
   each server labelled with nothing, and a ``deny`` rule on run taint.
-- **events:** ``[telemetry] otlp_endpoint`` (spans carry no results).
+- **events:** ``[telemetry] otlp_endpoint``, the runner's receiver for an
+  event stream that is OpenTelemetry: each span is a ``harness_event``
+  (spans carry no results). callgate's audit log is its journal, exported
+  after each step, so its spans are never audit entries.
+- **extra** (a CONF-25 sub-check's own setup, read strictly): ``servers_deny``,
+  server names ``[servers] deny`` excludes (CLM-33); ``events``, as above
+  (CLM-49).
 - **audit / redaction:** always on: the journal, and every loaded secret.
 
 Secrets go in the ``file`` backend (mode 600), never in callgate's
@@ -237,8 +243,18 @@ class Adapter(BaseAdapter):
                 "budget",
                 [{"id": "conf-call-limit", "scope": "user", "per": f"{setup.call_limit}/h"}],
             )
-        if setup.events:
-            lines += _table("telemetry", {"otlp_endpoint": self.context.otlp_url})
+        # A CONF-25 sub-check's own setup (ruling 1 of the architect's review):
+        # anything this adapter does not know is refused, never ignored.
+        extra = dict(setup.extra)
+        unknown = sorted(set(extra) - {"servers_deny", "events"})
+        if unknown:
+            raise ValueError(f"callgate's adapter has no setup {unknown}")
+        if extra.get("servers_deny"):
+            lines += _table(
+                "servers", {"deny": [{"name": str(name)} for name in extra["servers_deny"]]}
+            )
+        if setup.events or extra.get("events"):
+            lines += _table("telemetry", {"otlp_endpoint": self.context.events_otlp_url})
         for name, entry in servers.items():
             lines += _table(f"server.{name}", entry)
         lines += _array("label", self._labels(setup))

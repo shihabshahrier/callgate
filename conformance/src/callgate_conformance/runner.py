@@ -286,7 +286,9 @@ class Runner:
             "notes": "",
         }
         present = {k for k, v in manifest.capabilities.items() if v.present}
-        na = applicability(check_id, present, claim, manifest.without_results())
+        na = applicability(
+            check_id, present, claim, manifest.without_results(), manifest.conf25_untested()
+        )
         if na is not None:
             entry.update(status="not_applicable", reason=na, duration_ms=0)
             entry["notes"] = "decided from the manifest; no repetition ran"
@@ -314,6 +316,9 @@ class Runner:
         combined = disclaim(combine((r["status"], r["reason"]) for r in repetitions), claim)
         if combined.status == "disclaimed":
             entry["instead"] = manifest.instead(check_id)
+            # Rulings 5 and 6 on #317: the claim that disclaims it, shown
+            # beside the check with the claims it stands against.
+            entry["disclaimer"] = manifest.disclaimer(check_id)
         baselines = [r.pop("_baseline") for r in repetitions]
         notes = [n for r in repetitions for n in r.pop("_notes")]
         subresults = [s for r in repetitions for s in r.pop("_subresults")]
@@ -348,6 +353,7 @@ class Runner:
             "notes",
             # A disclaimed check's claim: what to do instead (the ruling on #317).
             "instead",
+            "disclaimer",
         ]
         # Every check's entry has these: one missing is a bug, never left out.
         missing = [k for k in ("id", "kind", "status") if k not in entry]

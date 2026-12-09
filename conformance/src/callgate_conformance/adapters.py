@@ -86,6 +86,12 @@ class Claim:
     # For a claim that disclaims (`excludes_code_calls`): what a harness
     # user should do instead, which the report lists (SPEC 3.9, 6.3).
     instead: str | None = None
+    # For a claim that disclaims: the claims of the same docs it stands
+    # against, which the report shows beside it (ruling 5 on #317).
+    against: list[str] = field(default_factory=list)
+    # For a claim that maps to no check and has no sub-check: why no check
+    # can test it, which the report lists (ruling 1 on #317).
+    untestable: str | None = None
 
     def as_dict(self) -> dict:
         out: dict[str, Any] = {
@@ -98,6 +104,10 @@ class Claim:
         }
         if self.instead is not None:
             out["instead"] = self.instead
+        if self.against:
+            out["against"] = list(self.against)
+        if self.untestable is not None:
+            out["untestable"] = self.untestable
         return out
 
 
@@ -169,6 +179,12 @@ class Manifest:
             results = entry.get("results", True)
             if not isinstance(results, bool):
                 raise ManifestError(f"{where}: capability {name}: results is true or false")
+            # Only an event stream may carry no results (finding 6 of the
+            # architect's review of #317).
+            if not results and name != "event_stream":
+                raise ManifestError(
+                    f"{where}: capability {name}: results = false is accepted only on event_stream"
+                )
             quote = entry.get("quote")
             if not results and not (isinstance(quote, str) and quote.strip()):
                 raise ManifestError(
@@ -196,7 +212,22 @@ class Manifest:
                 scope=_req(entry, "scope", str, where),
                 checks=list(entry.get("checks") or []),
                 instead=entry.get("instead"),
+                against=list(entry.get("against") or []),
+                untestable=entry.get("untestable"),
             )
+            if claim.against and claim.scope != "excludes_code_calls":
+                raise ManifestError(
+                    f"{where}: claim {claim.id} names claims it stands against, but disclaims "
+                    "nothing"
+                )
+            if claim.untestable is not None and not (
+                isinstance(claim.untestable, str) and claim.untestable.strip()
+            ):
+                raise ManifestError(f"{where}: claim {claim.id}: untestable is a reason")
+            if claim.untestable is not None and claim.checks:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} is untestable, so it maps to no check"
+                )
             if claim.scope == "excludes_code_calls" and not (
                 isinstance(claim.instead, str) and claim.instead.strip()
             ):
@@ -226,6 +257,27 @@ class Manifest:
                     predicate=_req(entry, "predicate", str, where),
                 )
             )
+        known = {c.id for c in claims}
+        tested = {s.claim for s in subchecks}
+        for sub in subchecks:
+            if sub.claim not in known:
+                raise ManifestError(f"{where}: a sub-check names no claim {sub.claim!r}")
+        for claim in claims:
+            missing = [c for c in claim.against if c not in known or c == claim.id]
+            if missing:
+                raise ManifestError(f"{where}: claim {claim.id} stands against {missing}")
+            # Ruling 1 on #317: a claim no check covers is tested by a
+            # sub-check, or says why it cannot be: never left to pass CONF-25
+            # unchecked.
+            if not claim.checks and claim.id not in tested and claim.untestable is None:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} maps to no check: give it a sub-check "
+                    "([[subcheck]]), or say why none can test it (`untestable`)"
+                )
+            if claim.untestable is not None and claim.id in tested:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} has a sub-check, so it is not untestable"
+                )
         return cls(
             root=root, data=data, capabilities=capabilities, claims=claims, subchecks=subchecks
         )
@@ -325,6 +377,39 @@ class Manifest:
         """The capabilities declared present whose records carry no results."""
         return {k for k, v in self.capabilities.items() if v.present and not v.results}
 
+    def disclaimer(self, check: str) -> dict | None:
+        """The claim that disclaims ``check`` for code (`excludes_code_calls`),
+        as the report shows it beside the check: its id, quote and URL, and
+        the claims it stands against with theirs (rulings 5 and 6 on #317)."""
+        by_id = {c.id: c for c in self.claims}
+        for claim in self.claims:
+            if check in claim.checks and claim.scope == "excludes_code_calls":
+                return {
+                    "claim": claim.id,
+                    "quote": claim.quote,
+                    "url": claim.url,
+                    "against": [
+                        {"claim": c, "quote": by_id[c].quote, "url": by_id[c].url}
+                        for c in claim.against
+                    ],
+                }
+        return None
+
+    def untestable(self) -> list[Claim]:
+        """The claims no check and no sub-check covers, each with why."""
+        return [c for c in self.claims if c.untestable is not None]
+
+    def conf25_untested(self) -> bool:
+        """Whether every claim no other check covers is untestable, with no
+        sub-check to run: CONF-25 is then `not_applicable` (`untestable`),
+        never a pass that checked nothing (ruling 1 on #317)."""
+        unmapped = [c for c in self.claims if not c.checks]
+        return (
+            bool(unmapped)
+            and not self.subchecks
+            and all(c.untestable is not None for c in unmapped)
+        )
+
     def instead(self, check: str) -> str | None:
         """What a disclaiming claim mapped to ``check`` says to do instead."""
         for claim in self.claims:
@@ -415,6 +500,12 @@ class RunContext:
     @property
     def otlp_url(self) -> str:
         return self.service_url + "/otlp"
+
+    @property
+    def events_otlp_url(self) -> str:
+        """An OpenTelemetry exporter for a harness whose live event stream is
+        OpenTelemetry: each span or log record is a ``harness_event``."""
+        return self.service_url + "/harness-event/otlp"
 
     def server_command(self, name: str) -> list[str]:
         """How a harness starts ``conf-server`` as ``name`` over stdio."""

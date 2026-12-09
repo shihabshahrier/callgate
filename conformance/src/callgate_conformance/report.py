@@ -79,9 +79,28 @@ def build(round_dir: Path) -> dict[str, Any]:
                 # Listed with the run, not only in the table (the ruling on
                 # #317): what the harness's docs disclaim, and what to do.
                 "disclaimed": [
-                    {"id": c["id"], "title": _title(c["id"]), "instead": c.get("instead")}
+                    {
+                        "id": c["id"],
+                        "title": _title(c["id"]),
+                        "instead": c.get("instead"),
+                        # The claim that disclaims it, and the claims it
+                        # stands against (rulings 5 and 6 on #317).
+                        "disclaimer": c.get("disclaimer"),
+                    }
                     for c in result["checks"]
                     if c["status"] == "disclaimed"
+                ],
+                # Claims no check and no sub-check can test, with why
+                # (ruling 1 on #317).
+                "untestable": [
+                    {
+                        "claim": c["id"],
+                        "quote": c["quote"],
+                        "url": c["url"],
+                        "reason": c["untestable"],
+                    }
+                    for c in result.get("claims", [])
+                    if c.get("untestable")
                 ],
             }
         )
@@ -134,6 +153,24 @@ def markdown(table: dict[str, Any]) -> str:
             )
             for entry in column["disclaimed"]:
                 lines.append(f"- {entry['id']} ({entry['title']}): {entry['instead']}")
+                disclaimer = entry.get("disclaimer") or {}
+                if disclaimer:
+                    lines.append(
+                        f'  - Disclaimed by {disclaimer["claim"]}: "{disclaimer["quote"]}" '
+                        f"({disclaimer['url']})"
+                    )
+                    for against in disclaimer.get("against") or []:
+                        lines.append(
+                            f"  - It stands against {against['claim']}: "
+                            f'"{against["quote"]}" ({against["url"]})'
+                        )
+        if column.get("untestable"):
+            lines.append("")
+            lines.append("Documented, but no check or sub-check can test it, and why:")
+            for entry in column["untestable"]:
+                lines.append(
+                    f'- {entry["claim"]}: "{entry["quote"]}" ({entry["url"]}). {entry["reason"]}'
+                )
         if column["maintainer_response"]:
             lines.append(f"Maintainer's response: {column['maintainer_response']}")
     return "\n".join(lines) + "\n"

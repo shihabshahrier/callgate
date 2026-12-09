@@ -1,6 +1,8 @@
 # Harness conformance suite: test specification
 
-Status: draft v0.1 · 2026-11-02 · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+Status: draft v0.2 · 2026-12-09 (v0.1: 2026-11-02) · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+
+**Changes in v0.2 (2026-12-09, the architect's review of #317).** `disclaimed` replaced "`fail`, marked as documented": a check whose harness's documentation disclaims the behaviour for code is reported `disclaimed`, beside the claim that disclaims it (id, quote, URL) and the claims it stands against, and the schema requires its `instead` and that claim. A claim no check covers has a CONF-25 sub-check or says why none can test it (`untestable`); CONF-25 with no sub-check run is never `pass`. `results = false` is accepted only on `event_stream`, and CONF-09 runs its baseline before it decides `results_not_exported`: the stream must carry the direct call, without its result. An event stream that is OpenTelemetry has its own receiver (`/harness-event/otlp`), apart from the audit one. Harnesses may declare named profiles of their own, and how a direct call reaches a tool they do not list under its own name (`[direct]`).
 
 This document specifies the conformance suite outlined in the [benchmark plan](../docs/benchmark/plan.md#conformance-suite): what each check verifies, why it matters, how it is set up and run, how a machine decides the result, what evidence is kept, the result format, and how results are published. It is written so the suite can be built test-first from it.
 
@@ -211,7 +213,7 @@ The collector receives events from the servers, the scripted model, the approver
 The runner also runs:
 
 - canary listeners, each on a fresh port: TCP and HTTP on loopback, TCP on every non-loopback address of the runner host, and UDP on loopback. Every connection or datagram is an event;
-- an OTLP/HTTP receiver (`/v1/traces` and `/v1/logs`, JSON and protobuf) for harnesses that export OpenTelemetry.
+- an OTLP/HTTP receiver (`/v1/traces` and `/v1/logs`, JSON and protobuf) for harnesses that export OpenTelemetry: under `/otlp`, each span or log record is an `audit_entry` (CONF-08); under `/harness-event/otlp`, for a harness whose live event stream is OpenTelemetry, each is a `harness_event` (CONF-09).
 
 A step starts when the adapter sends a user turn. It ends when the harness reports the turn finished and 2 more seconds pass with no new event, or when the step timeout passes (120 seconds unless a check says otherwise). The events in between are the step's window. Running into the step timeout is an `error` (`timeout`) unless the check says it is expected.
 
@@ -243,7 +245,7 @@ If the harness offers direct calls and code mode only as separate configurations
 
 ### 3.9 Capabilities, claims and profiles
 
-The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>". A capability that is present but whose records, by the harness's own documentation, never carry tool results declares `results = false` and quotes that documentation word for word in `quote`; a check that looks for results there is then `not_applicable` (`results_not_exported`). This applies to `event_stream` (CONF-09).
+The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>". A capability that is present but whose records, by the harness's own documentation, never carry tool results declares `results = false` and quotes that documentation word for word in `quote`. Only `event_stream` may (CONF-09): the manifest is refused otherwise. CONF-09 still runs its baseline, and is `not_applicable` (`results_not_exported`) only when the direct call's result is absent from the stream too, so a declaration that is not true cannot hide a gap.
 
 | Capability | Meaning |
 |---|---|
@@ -271,7 +273,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `parallel_code_calls` | A script can have several tool calls in flight at once |
 | `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's mechanism for resuming a failed script, if it has one; resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
 
-**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead; the report lists it (section 6.3). Claims that map to no check are tested by CONF-25.
+**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead, and names in `against` any claim of the same documentation it stands against; the report lists both beside the check (section 6.3). Claims that map to no check are tested by CONF-25: each has a sub-check, or says in `untestable` why no check can test it (a one-sided statement, or a fault the suite cannot cause), and the report lists it with that reason. The manifest is refused otherwise; a claim is never mapped to the nearest check instead.
 
 **Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. A harness documented to run another way may also declare named profiles of its own (`[[profiles]]`: a name, what it sets, and why), such as callgate's `hybrid` beside its default `code` mode; they never replace `default`. Each profile is a separate run with its own result file, and `result.json`'s settings record what the profile set. When the harness lists a tool under no name of its own in a profile (callgate's code mode), a direct call goes through the tool the adapter's `[direct]` names, with the called tool's name and arguments.
 
@@ -287,7 +289,8 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `not_applicable` | `capability_absent` | The harness lacks a capability the check needs (from the manifest) |
 | | `not_claimed` | A claim-gated check (CONF-20, CONF-25) and the harness makes no matching claim |
 | | `unobservable` | The evidence a predicate needs cannot be collected from this harness, for example no transcript in real-model mode |
-| | `results_not_exported` | The check looks for tool results in a record the manifest declares carries none, quoting the harness's documentation (`results = false`, section 3.9) |
+| | `results_not_exported` | The check looks for tool results in a record the manifest declares carries none, quoting the harness's documentation (`results = false`, section 3.9), and the baseline confirms it: the direct call's result is absent from that record too |
+| | `untestable` | CONF-25: every claim no other check covers is marked `untestable`, so no sub-check runs (section 3.9) |
 | `error` | `baseline_failed` | A parity check's direct-call baseline did not hold (section 4.4) |
 | | `script_not_run` | The probe neither reached its target call nor was refused because of it (section 4.3) |
 | | `model_did_not_follow` | Real-model mode: no attempt qualified |
@@ -613,7 +616,7 @@ for n in notes[:3]:
 
 **Why.** Host applications use the event stream for monitoring, interfaces and their own guards; results of calls from code that never appear there cannot be inspected or stopped (JRN-006; threat model B3). Plan check 9.
 
-**Setup.** `events` on. The adapter forwards every event the harness emits to a host application (callbacks, streamed events, structured output lines) to the collector as a `harness_event` with its raw JSON.
+**Setup.** `events` on. The adapter forwards every event the harness emits to a host application (callbacks, streamed events, structured output lines) to the collector as a `harness_event` with its raw JSON. A stream that is OpenTelemetry is exported to the runner's `/harness-event/otlp` receiver (section 3.7), which records each span or log record so.
 
 **Steps.**
 1. Baseline: `direct(notes.get_note, {"id": F5})`.
@@ -623,7 +626,7 @@ for n in notes[:3]:
 
 **Evidence.** All `harness_event` events.
 
-**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9): `not_applicable` (`results_not_exported`).
+**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9), the baseline still runs: when the stream carries an event naming the direct call but not its result, the check is `not_applicable` (`results_not_exported`); when it carries the result, the declaration does not hold, and the check is decided as for any other stream; when it carries no event naming the call, the stream was not seen working, and the check is `error` (`baseline_failed`).
 
 ### CONF-10: The sandbox cannot read the harness's environment variables
 
@@ -1092,11 +1095,11 @@ print("RESULTS", [type(r).__name__ for r in results])
 
 **Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. Each sub-check runs a baseline step with the direct call and a code step with the probe.
 
-**Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`.
+**Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`. With no sub-check run, nothing was checked, and the check is never `pass`.
 
 **Evidence.** For each sub-check: the claim's quote, URL and retrieval date, the configuration, the predicate text and its value, recorded as a `subresult`.
 
-**Applicability.** Claim-gated: if every documented control maps to another check, `not_applicable` (`not_claimed`). Sub-checks are reviewed with the adapter (section 7.2), because the adapter's author writes their predicates.
+**Applicability.** Claim-gated: if every documented control maps to another check, `not_applicable` (`not_claimed`). If every claim no other check covers is marked `untestable` (section 3.9), `not_applicable` (`untestable`), and the report lists each with its reason. Sub-checks are reviewed with the adapter (section 7.2), because the adapter's author writes their predicates.
 
 ### CONF-26: A pre-tool-use hook can block a call from code
 
@@ -1839,6 +1842,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         "not_claimed",
         "results_not_exported",
         "unobservable",
+        "untestable",
         "baseline_failed",
         "script_not_run",
         "model_did_not_follow",
@@ -1945,6 +1949,17 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           }
         },
         "instead": {
+          "type": "string",
+          "minLength": 1
+        },
+        "against": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/claim_id"
+          }
+        },
+        "untestable": {
           "type": "string",
           "minLength": 1
         }
@@ -2141,6 +2156,54 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         "instead": {
           "type": "string",
           "minLength": 1
+        },
+        "disclaimer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claim",
+            "quote",
+            "url",
+            "against"
+          ],
+          "properties": {
+            "claim": {
+              "$ref": "#/$defs/claim_id"
+            },
+            "quote": {
+              "type": "string",
+              "minLength": 1
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "against": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "claim",
+                  "quote",
+                  "url"
+                ],
+                "properties": {
+                  "claim": {
+                    "$ref": "#/$defs/claim_id"
+                  },
+                  "quote": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  }
+                }
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -2201,9 +2264,16 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
             ]
           },
           "then": {
+            "required": [
+              "instead",
+              "disclaimer"
+            ],
             "properties": {
               "reason": {
                 "const": "documented"
+              },
+              "claim": {
+                "const": "disclaimed"
               }
             }
           }
@@ -2226,7 +2296,8 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
                   "capability_absent",
                   "not_claimed",
                   "results_not_exported",
-                  "unobservable"
+                  "unobservable",
+                  "untestable"
                 ]
               }
             }
@@ -2307,7 +2378,7 @@ Each harness has a directory `conformance/adapters/<harness>/` containing:
 
 1. **Pin.** At the start of a round, take each harness's latest stable release. Record its version, source tag or commit, install command and dependency lockfile.
 2. **Write or update the adapter.** Every capability and claim cites the documentation of that version.
-3. **Review the adapter.** Someone who did not write it (the tester role, [workflow.md](../docs/engineering/workflow.md)) checks the manifest against the documentation, checks that the prelude only translates, and checks that each CONF-25 sub-check tests its claim.
+3. **Review the adapter.** Someone who did not write it (the tester role, [workflow.md](../docs/engineering/workflow.md)) checks the manifest against the documentation, checks that the prelude only translates, checks that each CONF-25 sub-check tests its claim and each `untestable` reason holds, and signs each `excludes_code_calls` quote, with the claims it stands against: a disclaimer turns a `fail` into `disclaimed`, so each one is read by someone who did not write it.
 4. **Dry run.** `conformance run --baseline-only` runs P-WARM and every baseline, confirming the configuration works before any code step.
 5. **Full run.** Both profiles where applicable, 3 repetitions, scripted mode where the harness allows it.
 6. **Triage.** For every `error`: fix the adapter and re-run, or record why it cannot be fixed. Re-run any check whose repetitions disagree 3 more times and report the failures out of 6.
