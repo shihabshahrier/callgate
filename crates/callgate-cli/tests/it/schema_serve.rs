@@ -341,8 +341,12 @@ async fn typ_001_serve_survives_a_script_run_with_a_long_ref_chain_in_a_stub() {
 async fn gat_002_serve_does_not_start_without_its_schema_threads() {
     // F3 of the re-review of #338: `serve` starts its schema threads (two
     // stacks of 256 MiB of address space) and refuses to start without
-    // them. Under `ulimit -v 700000` they cannot be reserved: `serve` ends
-    // within 10 s, with an error naming them.
+    // them. Under `ulimit -v 400000` they cannot be reserved: `serve` ends
+    // within 10 s, with an error naming them. `serve` itself needs about
+    // 95 MB of address space with one malloc arena, so 400,000 KiB holds
+    // it without the threads (the mutant starts), never with both: under
+    // 700,000 both fit whenever few arenas were made first, a race that
+    // lost 15 of 24 concurrent runs.
     let scenario = Scenario::from_json(
         &json!({"name": "svc", "tools": [tool("ok", json!({"type": "object"}))],
                 "responses": {"ok": {"text": "still-answering"}}})
@@ -364,7 +368,7 @@ async fn gat_002_serve_does_not_start_without_its_schema_threads() {
     let mut child = Command::new("/bin/sh")
         .args([
             "-c",
-            "ulimit -v 700000 && exec \"$0\" serve --stdio",
+            "ulimit -v 400000 && exec \"$0\" serve --stdio",
             env!("CARGO_BIN_EXE_callgate"),
         ])
         .current_dir(dir.path())
