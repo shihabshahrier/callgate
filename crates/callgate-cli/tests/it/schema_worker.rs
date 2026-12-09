@@ -344,3 +344,140 @@ async fn typ_003_an_output_schema_that_grows_vouches_for_nothing_and_serve_goes_
         grew / (1024 * 1024)
     );
 }
+
+// --- criterion 5: a schema worker killed from outside -------------------------------------
+
+/// The pids of `serve`'s schema workers: its children named
+/// `callgate-schema-worker` (`comm` holds its first 15 bytes).
+fn schema_workers(serve: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let field = |name: &str| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            field("PPid:") == serve.to_string() && field("Name:").starts_with("callgate-schema")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_schema_worker_killed_during_a_check_fails_closed_and_the_next_call_works() {
+    // While a check runs (a doubling of 16 levels, about 0.4 s), the test
+    // kills every schema worker of `serve` with SIGKILL. The call fails
+    // closed and is never sent; the next call is answered by a fresh child.
+    let setup = Setup::new(
+        "passthrough",
+        &doubling("anyOf", 16),
+        &json!({"type": "object"}),
+    );
+    let (mut child, client) = setup.serve().await;
+    let pid = child.id().expect("serve's pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while schema_workers(pid).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "serve started no `callgate-schema-worker`"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let peer = client.peer().clone();
+    let checked = tokio::spawn(async move {
+        tokio::time::timeout(DEADLINE, peer.call_tool(params("svc__evil", json!({})))).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for worker in schema_workers(pid) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &worker.to_string()])
+            .status();
+    }
+    let answer = checked.await.expect("the call's task");
+    let next = call(&client, "svc__ping", json!({})).await;
+    let running = child.try_wait().expect("status").is_none();
+    drop(client);
+    let _ = child.start_kill();
+    assert!(running, "serve ended");
+    let answer = match answer {
+        Ok(Ok(answer)) => serde_json::to_value(answer).expect("json"),
+        Ok(Err(error)) => panic!("the call gave an error: {error}"),
+        Err(_) => panic!("no answer within {DEADLINE:?}"),
+    };
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "tool_schema_invalid",
+        "{answer}"
+    );
+    assert_eq!(setup.called("evil"), 0, "the server received the call");
+    let next = next.unwrap_or_else(|why| panic!("the next call: {why}"));
+    assert!(next.to_string().contains("pong"), "{next}");
+}
+
+// --- criterion 11: no schema worker, no `serve` ------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_why() {
+    // Every mode needs the schema worker. A `callgate` with no
+    // `callgate-schema-worker` beside it refuses to `serve`, even in
+    // passthrough, with the reason; `doctor` fails a check naming it.
+    let setup = Setup::new(
+        "passthrough",
+        &json!({"type": "object"}),
+        &json!({"type": "object"}),
+    );
+    let bin = setup.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let alone = bin.join("callgate");
+    std::fs::copy(env!("CARGO_BIN_EXE_callgate"), &alone).expect("copy callgate");
+    let worker = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-worker");
+    let run = |args: &[&str]| {
+        let dir = setup.path();
+        std::process::Command::new("timeout")
+            .arg("20")
+            .arg(&alone)
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_WORKER", &worker)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run callgate")
+    };
+    let served = run(&["serve", "--stdio"]);
+    let said = String::from_utf8_lossy(&served.stderr);
+    assert!(
+        !served.status.success() && served.status.code() != Some(124),
+        "serve did not refuse to start: {:?}\n{said}",
+        served.status
+    );
+    assert!(said.contains("callgate-schema-worker"), "{said}");
+    let doctor = run(&["doctor", "--json", "--timeout", "10s"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap_or(Value::Null);
+    let failing: Vec<&Value> = report["checks"]
+        .as_array()
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|check| check["status"] == "fail")
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        failing
+            .iter()
+            .any(|check| check.to_string().contains("callgate-schema-worker")),
+        "no failing check names the schema worker: {report}"
+    );
+}
