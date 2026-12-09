@@ -56,6 +56,7 @@ mod resume_key;
 mod run_taint;
 mod runs;
 mod schema;
+mod schema_serve;
 mod secrets;
 mod serve;
 mod serve_logs;

@@ -243,6 +243,10 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        // Every schema is compiled and checked on these threads, with their
+        // fixed stack (R2 of the review of #338): `serve` does not start
+        // without them.
+        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
