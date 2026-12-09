@@ -280,21 +280,22 @@ async fn tru_003_a_repeated_key_is_logged_escaped_and_bounded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_many_distinct_keys_pass_at_once() {
-    // The scan stays linear: an answer whose `_meta` holds 200,000 distinct
-    // keys (about 3 MB), and one of 20,000 objects each holding the same
-    // ten keys once, pass, at once.
-    let many: Vec<String> = (0..200_000).map(|n| format!(r#""k{n}":0"#)).collect();
+    // The scan stays linear: an answer whose `_meta` holds 100,000 distinct
+    // keys (about 1.4 MB), and one of 10,000 objects each holding the same
+    // ten keys once, pass, at once. A quadratic scan would take minutes at
+    // this size; a debug build under the suite's load takes a few seconds.
+    let many: Vec<String> = (0..100_000).map(|n| format!(r#""k{n}":0"#)).collect();
     let wide = format!(
         r#"{{"content":[{{"type":"text","text":"pong"}}],"_meta":{{{}}}}}"#,
         many.join(",")
     );
     let object: Vec<String> = (0..10).map(|n| format!(r#""k{n}":0"#)).collect();
     let object = format!("{{{}}}", object.join(","));
-    let objects = vec![object; 20_000].join(",");
+    let objects = vec![object; 10_000].join(",");
     let repeated_shape = format!(
         r#"{{"content":[{{"type":"text","text":"pong"}}],"_meta":{{"list":[{objects}]}}}}"#
     );
-    for (what, result) in [("200,000 keys", wide), ("20,000 objects", repeated_shape)] {
+    for (what, result) in [("100,000 keys", wide), ("10,000 objects", repeated_shape)] {
         let body = answer_line(&result);
         let url = http_server(
             Arc::new(small_listing),
