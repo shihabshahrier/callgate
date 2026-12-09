@@ -18,3 +18,6 @@
   `[[rule]]` id. `/` is reserved for preset rule ids, whether or not a preset is loaded, so a
   preset added later never collides with a rule of yours. Rename such a rule, for example
   with `-`.
+- `callgate check` names the presets it loaded, in the order written:
+  `ok (0 servers, 2 rules, presets: no-trifecta)`, and `--json` has `"presets"` (an empty
+  array when none). `rules` stays the count of the config's own `[[rule]]` entries.

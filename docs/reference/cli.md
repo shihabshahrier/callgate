@@ -27,7 +27,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 Validates a config without starting servers or resolving secrets. `FILE` defaults to `./callgate.toml`. `check` never uses the discovery order: an explicit file, or `./callgate.toml`.
 
-Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
+Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, or `<file>: ok (<n> servers, <m> rules, presets: <name>, <name>)` when `[policy] presets` names any, in the order written; `rules` counts the config's own `[[rule]]` entries, never a preset's, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
 
 Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149), and a preset named twice. The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict` (GAT-006). It refuses `/` in a `[[rule]]` id, since `/` is reserved for preset rule ids. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 (#181). A valid config still warns:
 - for each condition that calls `seen()` on anything but `run` and `conv`, which reads no taint and is evaluated fail-closed;
@@ -38,8 +38,8 @@ Besides what [interface.md](../architecture/interface.md) and [gate.md](../archi
 With `--json`:
 
 ```json
-{"file": "callgate.toml", "valid": true, "servers": 2, "rules": 3, "errors": [], "warnings": []}
-{"file": "callgate.toml", "valid": false, "servers": null, "rules": null,
+{"file": "callgate.toml", "valid": true, "servers": 2, "rules": 3, "presets": ["no-trifecta"], "errors": [], "warnings": []}
+{"file": "callgate.toml", "valid": false, "servers": null, "rules": null, "presets": [],
  "errors": [{"file": "callgate.toml", "line": 6, "column": 1, "message": "unknown key `arg` in [server.github]", "hint": "did you mean `args`? ..."}],
  "warnings": []}
 ```

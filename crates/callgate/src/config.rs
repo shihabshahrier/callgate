@@ -340,8 +340,12 @@ const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 pub struct Summary {
     /// Downstream servers in `[server.*]`.
     pub servers: usize,
-    /// `[[rule]]` entries in the main file and every included file.
+    /// `[[rule]]` entries in the main file and every included file: the
+    /// operator's own, never a preset's.
     pub rules: usize,
+    /// The presets `[policy] presets` names, in the order written (GAT-006;
+    /// F3 of the review of #286).
+    pub presets: Vec<String>,
     /// Problems that do not make the config invalid, such as a rule whose
     /// condition reads taint, which evaluates fail-closed until taint
     /// arrives.
@@ -692,10 +696,16 @@ fn analyze(
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
+    let presets = checker
+        .presets
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     checker.finish().map(|()| {
         (
             Summary {
                 warnings,
+                presets,
                 ..summary
             },
             policy,
@@ -1900,6 +1910,7 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            presets: Vec::new(),
             warnings: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
