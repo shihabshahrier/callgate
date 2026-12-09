@@ -1058,3 +1058,62 @@ fn app_004_a_grant_never_loosens_a_deny_or_another_tools_verdict() {
     let run = callgate(dir.path(), &["policy", "test", "grants.toml", "--json"]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_matches_only_its_exact_constraint_values() {
+    // A run grant on `owner == "acme"` covers a call whose `owner` is
+    // exactly "acme", and no near miss: a call without `owner`, one with
+    // "ACME", " acme", ["acme"] or null each asks again (denied here), and
+    // only the exact one goes out on the grant.
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        "pr = gh.create_pull_request\n\
+         pr(owner='acme', title='first')\n\
+         for name, kw in [('no-owner', {'title': 'no-owner'}), \
+         ('upper', {'owner': 'ACME', 'title': 'upper'}), \
+         ('space', {'owner': ' acme', 'title': 'space'}), \
+         ('list', {'owner': ['acme'], 'title': 'list'}), \
+         ('null', {'owner': None, 'title': 'null'}), \
+         ('exact', {'owner': 'acme', 'title': 'exact'})]:\n\
+         \x20   try:\n\
+         \x20       pr(**kw)\n\
+         \x20       print(name, 'sent')\n\
+         \x20   except PermissionError:\n\
+         \x20       print(name, 'refused')\n",
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let mut asked = Vec::new();
+    while let Some(request) = watch.another(Duration::from_secs(8)).await {
+        asked.push(request["items"][0]["arguments"]["title"].clone());
+        watch.deny(&request).await;
+    }
+    let answer = script.await.expect("the script's task");
+    stop(child, client).await;
+
+    assert_eq!(
+        asked,
+        ["no-owner", "upper", "space", "list", "null"].map(|t| json!(t)),
+        "a near miss went out on the grant"
+    );
+    let printed = text(&answer);
+    for line in [
+        "no-owner refused",
+        "upper refused",
+        "space refused",
+        "list refused",
+        "null refused",
+        "exact sent",
+    ] {
+        assert!(printed.contains(line), "{line:?} missing: {printed}");
+    }
+    let titles: Vec<Value> = setup
+        .received("create_pull_request")
+        .iter()
+        .map(|a| a["title"].clone())
+        .collect();
+    assert_eq!(titles, [json!("first"), json!("exact")]);
+}
