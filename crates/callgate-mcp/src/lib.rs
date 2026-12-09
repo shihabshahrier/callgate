@@ -38,7 +38,7 @@ pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 #[doc(hidden)]
 pub use http::BoundedBody;
 #[doc(hidden)]
-pub use keys::{KeyScan, MAX_NAMED_KEY_BYTES, repeated_key};
+pub use keys::{KeyScan, MAX_NAMED_KEY_BYTES, refuse_lines, repeated_key};
 pub use line::scan_lines as scan_stdio_lines;
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 // TRU-003's fuzz target `tools_list_pages` counts pages as listings do.

@@ -49,6 +49,9 @@ pub struct KeyScan {
     pending: Vec<u8>,
     /// The first repeated key, named, once found.
     repeated: Option<String>,
+    /// How many objects and arrays were open around it: 1 for a key of the
+    /// message's top-level object.
+    repeated_depth: usize,
 }
 
 /// A message read before rmcp parses it.
@@ -70,7 +73,16 @@ impl KeyScan {
             key: Vec::new(),
             pending: Vec::new(),
             repeated: None,
+            repeated_depth: 0,
         }
+    }
+
+    /// The repeated key and its depth (1: the top-level object's), once
+    /// one is found.
+    pub fn repeated_at(&self) -> Option<(&str, usize)> {
+        self.repeated
+            .as_deref()
+            .map(|key| (key, self.repeated_depth))
     }
 
     /// The first repeated key, named escaped and bounded, once one is found.
@@ -205,10 +217,12 @@ impl KeyScan {
 
     fn end_key(&mut self) {
         let key = std::mem::take(&mut self.key);
+        let depth = self.frames.len();
         if let Some(Frame::Object { keys, .. }) = self.frames.last_mut()
             && let Some(repeated) = keys.replace(key)
         {
             self.repeated = Some(named(&repeated));
+            self.repeated_depth = depth;
         }
     }
 }
@@ -279,14 +293,14 @@ impl<R> RefusingLines<R> {
     /// One whole line, without its `\n`, as rmcp is to read it.
     fn finish_line(&mut self, newline: bool) {
         let line = std::mem::take(&mut self.line);
-        match repeated_key(&line) {
+        match refused_line(&line) {
             None => {
                 self.pending.extend(line);
                 if newline {
                     self.pending.push_back(b'\n');
                 }
             }
-            Some(key) => {
+            Some((key, instead)) => {
                 if !self.logged {
                     self.logged = true;
                     tracing::warn!(
@@ -297,18 +311,8 @@ impl<R> RefusingLines<R> {
                 } else {
                     tracing::debug!("another client message with a repeated key was refused");
                 }
-                let id = serde_json::from_slice::<serde_json::Value>(&line)
-                    .ok()
-                    .and_then(|message| message.get("id").cloned())
-                    .filter(|id| id.is_string() || id.is_number());
-                if let Some(id) = id {
-                    let refused = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "method": REFUSED_METHOD,
-                        "params": {"key": key},
-                    });
-                    self.pending.extend(refused.to_string().into_bytes());
+                if let Some(instead) = instead {
+                    self.pending.extend(instead);
                     self.pending.push_back(b'\n');
                 }
             }
@@ -316,8 +320,75 @@ impl<R> RefusingLines<R> {
     }
 }
 
-// No `UntrustedParser` of its own: what it parses is [`KeyScan`]'s, fuzzed
-// by `server_messages` and `client_messages`, and serde_json's.
+// No `UntrustedParser` of its own: what it parses is [`KeyScan`]'s and
+// serde_json's, and [`refuse_lines`], which the `repeated_keys` fuzz target
+// drives, runs the same per-line rule.
+
+/// What a client's line that repeats a key becomes: `None` when it repeats
+/// none; else the key, and the line rmcp gets instead, if any (#336):
+/// - a request (an object with a string or number `id`): a request for
+///   [`REFUSED_METHOD`] with that id, which the front end refuses with
+///   `-32600`;
+/// - a batch, or a message whose own `id` repeats at the top level: `[]`,
+///   which rmcp answers with `-32600` and no id, as it answers any batch,
+///   since an id that cannot be told must not be guessed (F1 and F2 of the
+///   tester's review of #339);
+/// - anything else (a notification): nothing, dropped.
+fn refused_line(line: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
+    let mut scan = KeyScan::new();
+    for &byte in line {
+        if scan.byte(byte).is_some() {
+            break;
+        }
+    }
+    let (key, depth) = scan.repeated_at()?;
+    let key = key.to_owned();
+    let batch = line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
+    if batch || (depth == 1 && key == "id") {
+        return Some((key, Some(b"[]".to_vec())));
+    }
+    let id = serde_json::from_slice::<serde_json::Value>(line)
+        .ok()
+        .and_then(|message| message.get("id").cloned())
+        .filter(|id| id.is_string() || id.is_number());
+    let instead = id.map(|id| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": REFUSED_METHOD,
+            "params": {"key": key},
+        })
+        .to_string()
+        .into_bytes()
+    });
+    Some((key, instead))
+}
+
+/// What [`RefusingLines`] passes on for `input`, a client's stdio input,
+/// read whole: each line that repeats a key replaced or dropped
+/// ([`refused_line`]), every other line as it is. For the `repeated_keys`
+/// fuzz target.
+pub fn refuse_lines(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut lines = input.split(|b| *b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        let newline = lines.peek().is_some();
+        match refused_line(line) {
+            None => {
+                out.extend_from_slice(line);
+                if newline {
+                    out.push(b'\n');
+                }
+            }
+            Some((_, Some(instead))) => {
+                out.extend(instead);
+                out.push(b'\n');
+            }
+            Some((_, None)) => {}
+        }
+    }
+    out
+}
 
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> {
     fn poll_read(
@@ -369,6 +440,40 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tru_003_a_clients_refused_line_is_answered_by_its_id_or_none() {
+        let refused = |line: &str| String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
+        // A request: the refusal method, with its id.
+        let request =
+            refused(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}"#);
+        assert!(
+            request.contains(REFUSED_METHOD) && request.contains(r#""id":7"#),
+            "{request}"
+        );
+        // F1: its own id repeated at the top: answered with no id, never the last.
+        assert_eq!(
+            refused(r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"x"}"#),
+            "[]\n"
+        );
+        // An `id` repeated deeper is just a key: the request keeps its id.
+        let deep = refused(r#"{"jsonrpc":"2.0","id":9,"method":"x","params":{"id":1,"id":2}}"#);
+        assert!(deep.contains(r#""id":9"#), "{deep}");
+        // F2: a batch, answered as any batch is.
+        assert_eq!(
+            refused(r#"[{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}]"#),
+            "[]\n"
+        );
+        // A notification: dropped.
+        assert_eq!(
+            refused(r#"{"jsonrpc":"2.0","method":"x","params":{"a":1,"a":2}}"#),
+            ""
+        );
+        // Clean lines pass byte for byte, around a refused one.
+        let clean = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}";
+        let input = format!("{clean}\n{{\"a\":1,\"a\":2}}\n{clean}");
+        assert_eq!(refused(&input), format!("{clean}\n{clean}"));
+    }
 
     #[test]
     fn tru_003_keys_compare_after_unescaping_and_utf8() {
