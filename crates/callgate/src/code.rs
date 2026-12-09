@@ -15,12 +15,13 @@
 //! here, so a mistake comes back as a DX-002 `invalid_arguments` result the
 //! model can read, not as a protocol error.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_with,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -120,7 +121,23 @@ impl CodeMode {
             )));
         }
         let names: Vec<&str> = hits.iter().map(|hit| hit.tool.as_str()).collect();
-        Ok(text_result(catalog.describe(&names, detail)))
+        // TYP-004: the hits' observed types, read before the stubs are
+        // written; `name` shows no type.
+        let mut observed = HashMap::new();
+        if detail != Detail::Name {
+            for full in &names {
+                if let Some((_, tool)) = catalog.tool(full)
+                    && let Some(found) = self.calls.observed(tool, full).await
+                {
+                    observed.insert((*full).to_owned(), found);
+                }
+            }
+        }
+        Ok(text_result(catalog.describe_observed(
+            &names,
+            detail,
+            &|full: &str| observed.get(full).cloned(),
+        )))
     }
 
     async fn get_tool(&self, name: &str) -> Result<CallToolResult, ModelError> {
@@ -138,19 +155,28 @@ impl CodeMode {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
             // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found, _)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub_with(
-                    server,
-                    &shown,
-                    self.calls.note(server, tool).as_ref(),
-                    self.calls.lock_hash().as_deref(),
-                ))),
-                None => Err(unknown_tool(
-                    name,
-                    &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
-                    NEXT,
-                )),
-            },
+            Ok(Lookup::Offered(found, _)) => {
+                // TYP-004: a tool without an `outputSchema` shows the type
+                // its results gave, marked as observed.
+                let observed = self
+                    .calls
+                    .observed(&found, &format!("{server}.{tool}"))
+                    .await;
+                let note = with_observed(self.calls.note(server, tool), observed);
+                match self.calls.secrets().tools(vec![found]).pop() {
+                    Some(shown) => Ok(text_result(python_tool_stub_with(
+                        server,
+                        &shown,
+                        note.as_ref(),
+                        self.calls.lock_hash().as_deref(),
+                    ))),
+                    None => Err(unknown_tool(
+                        name,
+                        &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
+                        NEXT,
+                    )),
+                }
+            }
             Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
             Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
@@ -344,6 +370,17 @@ impl CodeMode {
         // error), a loaded secret in it does not reach the model (CRD-003).
         let answer = answer.unwrap_or_else(|error| error_result(&error));
         self.calls.secrets().result(answer)
+    }
+}
+
+/// `note`, with `observed` as the tool's observed return type (TYP-004).
+fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<Note> {
+    match observed {
+        None => note,
+        Some(observed) => Some(Note {
+            observed: Some(observed),
+            ..note.unwrap_or_default()
+        }),
     }
 }
 

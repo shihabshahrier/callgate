@@ -20,12 +20,46 @@ pub const READ_OUTPUT: &str = "callgate.read_output";
 pub const READ_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// Python's keywords (soft keywords such as `type` and `match` are valid
-/// names).
+/// names), and `__debug__`, which is no keyword but can be neither assigned
+/// nor a parameter or a class field ("cannot assign to __debug__"; H3 in
+/// the review of #278).
 pub const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
+    "False",
+    "None",
+    "True",
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+    "__debug__",
 ];
 
 /// A Python identifier for `name`: ASCII letters, digits and `_` (anything
@@ -50,4 +84,20 @@ pub fn identifier(name: &str) -> String {
         out.push('_');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H3 in the review of #278: `__debug__` passes the character rule but
+    /// is no Python name, so it gets a `_` like a keyword; soft keywords
+    /// stay as they are.
+    #[test]
+    fn typ_004_keywords_and_debug_are_no_names() {
+        assert_eq!(identifier("__debug__"), "__debug___");
+        assert_eq!(identifier("from"), "from_");
+        assert_eq!(identifier("type"), "type");
+        assert_eq!(identifier("__debug"), "__debug");
+    }
 }
