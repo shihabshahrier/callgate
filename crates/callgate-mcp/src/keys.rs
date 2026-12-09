@@ -316,8 +316,8 @@ impl<R> RefusingLines<R> {
     }
 }
 
-/// A client's messages, scanned before rmcp parses them.
-impl<R> callgate_proto::UntrustedParser for RefusingLines<R> {}
+// No `UntrustedParser` of its own: what it parses is [`KeyScan`]'s, fuzzed
+// by `server_messages` and `client_messages`, and serde_json's.
 
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RefusingLines<R> {
     fn poll_read(
