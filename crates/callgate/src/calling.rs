@@ -63,6 +63,7 @@ impl CallingMode {
         Some(Note {
             sentence: sentence.to_owned(),
             tag: tag.to_owned(),
+            observed: None,
         })
     }
 }

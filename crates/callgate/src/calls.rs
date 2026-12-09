@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
+use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
@@ -34,11 +34,12 @@ use crate::approvals::{Approver, Ask, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
+use crate::observed::{MAX_SAMPLE_BYTES, Observations};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
 use crate::suspend::Suspend;
-use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
+use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
 use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
@@ -78,6 +79,9 @@ pub(crate) struct Calls {
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
     recording: bool,
+    /// Where results of tools without an `outputSchema` are learned from
+    /// (TYP-004); none, and no type is observed.
+    observations: Option<Arc<Observations>>,
     /// `[limits] result_kb` and `run_results_mb` (DAT-002).
     sizes: SizeLimits,
     /// Each running run's taint (GAT-004; ruling 3 on #208): the source
@@ -122,9 +126,33 @@ impl Calls {
             labels: ToolLabels::default(),
             approver: None,
             recording: false,
+            observations: None,
             sizes: SizeLimits::default(),
             taints: Mutex::default(),
         }
+    }
+
+    /// Calls whose successful results of tools without an `outputSchema`
+    /// are samples for `observations` (TYP-004).
+    pub(crate) fn observing(mut self, observations: Arc<Observations>) -> Self {
+        self.observations = Some(observations);
+        self
+    }
+
+    /// `tool`'s (`server.tool`) observed return type, when it has no
+    /// `outputSchema` and its results have been sampled (TYP-004).
+    pub(crate) async fn observed(&self, tool: &Tool, full: &str) -> Option<ObservedType> {
+        if tool.output_schema.is_some() {
+            return None;
+        }
+        let observations = self.observations.as_ref()?;
+        let pin = self.listings.pins().lock().get(full)?.pin.clone();
+        let mut observed = observations.observed(full, &pin).await?;
+        // Its keys were redacted when sampled; a secret loaded since is
+        // redacted too (CRD-003).
+        observed.schema =
+            callgate_journal::SecretValues::redact(self.secrets.as_ref(), &observed.schema);
+        Some(observed)
     }
 
     /// The calls, their results bounded by `sizes` (DAT-002).
@@ -532,7 +560,7 @@ impl Calls {
         };
         let shape = |result| answer(&run_id, result);
         let (shown, end) = match self.call_shaped(call, arguments, shape).await {
-            CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
@@ -957,7 +985,7 @@ impl Calls {
                     status,
                     recorded,
                     code,
-                    CallEnd::Answered(shaped.result),
+                    CallEnd::Answered(shaped.result, 0),
                     shaped.truncated,
                 )
             }
@@ -973,16 +1001,23 @@ impl Calls {
                 )
             }
         };
-        let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
-        // The size the journal records: of the result's canonical JSON. It
-        // is computed once, and only when the span records: the journal
-        // takes it, and computes it itself otherwise (finding 3 of the
-        // review of #252).
-        let canonical = recorded_canonical(&span, &recorded);
+        // The size the journal records: of the result's canonical JSON,
+        // computed once and handed to the journal (finding 3 of the review
+        // of #252). A script's run adds it up (DAT-002), and a replay counts
+        // the same size again from the record (#311).
+        let canonical = callgate_gate::canonical_json(&recorded);
+        let result_bytes = canonical.len();
+        let end = match end {
+            CallEnd::Answered(result, _) => {
+                CallEnd::Answered(result, u64::try_from(result_bytes).unwrap_or(u64::MAX))
+            }
+            other => other,
+        };
+        let recording = span.recording();
         span.end(SpanEnd {
             verdict: Some("allow"),
             rules: rules.clone(),
-            result_bytes: canonical.as_ref().map(String::len),
+            result_bytes: recording.then_some(result_bytes),
             error_code: code.map(ErrorCode::as_str),
         });
         let mut record = ResultRecord::new(run_id, seq, status, recorded)
@@ -991,13 +1026,24 @@ impl Calls {
         if let Some(code) = code {
             record = record.error_code(code.as_str());
         }
-        if let Some(canonical) = canonical {
-            record = record.canonical(canonical);
-        }
+        record = record.canonical(canonical);
+        let was_cut = truncated.is_some();
         if let Some(truncated) = truncated {
             record = record.truncated(truncated);
         }
         self.journal.result(record).await;
+        // TYP-004: a successful result of a tool without an `outputSchema`
+        // is a sample; queued, never waited for. One that DAT-002 cut is
+        // not what the tool returns, so it is none.
+        if let (Some(observations), CallEnd::Answered(result, _)) = (&self.observations, &end)
+            && status == CallStatus::Ok
+            && !was_cut
+            && tool.output_schema.is_none()
+            && result_bytes <= MAX_SAMPLE_BYTES
+            && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
+        {
+            observations.sample(&namespaced, &pinned.pin, result, result_bytes);
+        }
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
         // Sizes only, never values (data.md, "Telemetry").
         tracing::debug!(
@@ -1132,11 +1178,6 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
 /// records: the one serialization of it the call makes, for the span's
 /// size and the journal's record. `None` with telemetry off, and the
 /// journal makes its own (finding 3 of the review of #252).
-fn recorded_canonical(span: &OpenCall, recorded: &Value) -> Option<String> {
-    span.recording()
-        .then(|| callgate_gate::canonical_json(recorded))
-}
-
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
@@ -1203,8 +1244,11 @@ pub(crate) struct Dispatch<'a> {
 /// How one call ended.
 #[derive(Debug)]
 pub(crate) enum CallEnd {
-    /// The tool answered (perhaps with `isError`).
-    Answered(CallToolResult),
+    /// The tool answered (perhaps with `isError`), with the size its result
+    /// record holds: the bytes of the server's result as canonical JSON,
+    /// which a script's run adds up (DAT-002, `run_results_mb`) and a
+    /// replay counts again from the record (#311).
+    Answered(CallToolResult, u64),
     /// Refused before the gate: its arguments do not match its tool's
     /// input schema, or the schema does not compile.
     Rejected(ModelError),
@@ -1719,38 +1763,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Finding 3 of the review of #252: with telemetry off, a call's path
-    /// serializes no result canonically (the journal's writer does, once);
-    /// with it on, the path serializes it once, and hands that text on.
-    #[tokio::test]
-    async fn jrn_006_a_call_serializes_its_result_canonically_only_for_a_span() {
-        let recorded = json!({"rows": [{"b": 2, "a": 1}], "isError": false});
-        let off = Telemetry::off();
-        off.run_started("run_1", "direct", None, None);
-        let span = off.call_started("run_1", 1, "svc.echo");
-        assert_eq!(recorded_canonical(&span, &recorded), None);
-        span.end(SpanEnd::default());
-
-        #[cfg(feature = "telemetry")]
-        {
-            let on = Telemetry::start(
-                "http://127.0.0.1:9",
-                reqwest::header::HeaderMap::new(),
-                Arc::new(LoadedSecrets::default()),
-                Arc::new(crate::clock::SystemClock),
-            )
-            .expect("start");
-            on.run_started("run_1", "direct", None, None);
-            let span = on.call_started("run_1", 1, "svc.echo");
-            assert_eq!(
-                recorded_canonical(&span, &recorded),
-                Some(callgate_gate::canonical_json(&recorded))
-            );
-            span.end(SpanEnd::default());
-            on.stop().await;
-        }
-    }
 
     /// #146: a client's name is redacted before it is cut, at the front
     /// end's cut and at the run's.

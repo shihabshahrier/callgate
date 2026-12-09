@@ -107,7 +107,7 @@ impl Bench {
         let end = self.calls.call(dispatch, arguments).await;
         let took = begun.elapsed();
         let (answer, end) = match end {
-            CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
