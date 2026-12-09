@@ -1879,7 +1879,13 @@ async fn dx_005_each_keychain_secret_is_read_once() {
 async fn gat_006_doctor_takes_a_preset_without_a_warning() {
     let setup = Setup::new().await;
     setup.wired();
-    setup.config(
+    // Where `callgate init` puts it, callgate's own config directory: one
+    // beside the project shares its directory, which `doctor` warns of
+    // (the ruling on #309), as `healthy_default` does.
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
         &setup.svc(),
         "[policy]\npresets = [\"no-trifecta\"]\n\n[approvals]\nchannels = [\"terminal\"]\n",
     );
