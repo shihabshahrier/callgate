@@ -47,7 +47,7 @@ pub const SCHEMA_STACK_BYTES: usize = 256 * 1024 * 1024;
 /// containers. It lets a schema of 512 containers check a value 128 deep
 /// (R3 of the review of #338 asks for 256), and one at the bound of 4,096
 /// a value 16 deep.
-pub const MAX_VALIDATION_COST: usize = 65_536;
+pub const MAX_VALIDATION_COST: u64 = 65_536;
 
 /// How many schema threads run.
 const SCHEMA_THREADS: usize = 2;
@@ -176,7 +176,10 @@ pub(crate) fn compile(schema: &Value, formats: Formats) -> Result<Compiled, Comp
 /// [`MAX_VALIDATION_COST`]: `Err` holds the value's depth when it is not.
 pub(crate) fn within_cost(value: &Value, containers: usize) -> Result<(), usize> {
     let depth = value_depth(value);
-    if depth.max(1).saturating_mul(containers) > MAX_VALIDATION_COST {
+    let cost = u64::try_from(depth.max(1))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(containers).unwrap_or(u64::MAX));
+    if cost > MAX_VALIDATION_COST {
         Err(depth)
     } else {
         Ok(())
@@ -295,7 +298,7 @@ mod tests {
             "$ref": "#/$defs/r0",
         });
         let compiled = compile(&schema, Formats::Off).expect("compiles");
-        let at = MAX_VALIDATION_COST / compiled.containers;
+        let at = usize::try_from(MAX_VALIDATION_COST).expect("small") / compiled.containers;
         let nested = |depth: usize| {
             let mut value = json!(1);
             for _ in 1..depth {
