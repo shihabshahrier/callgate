@@ -781,6 +781,7 @@ dependencies = [
  "callgate-secrets",
  "callgate-testkit",
  "futures-util",
+ "getrandom 0.4.3",
  "http",
  "libc",
  "proptest",

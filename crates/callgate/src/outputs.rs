@@ -22,8 +22,6 @@ use std::time::{Duration, Instant};
 use callgate_gate::approvals::Taint;
 use callgate_mcp::{CallContext, Session};
 
-use crate::calls::CROCKFORD;
-
 /// Most bytes of outputs one session keeps.
 pub(crate) const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 
@@ -355,17 +353,9 @@ fn new_handle() -> Option<String> {
 
 /// `prefix` and 128 bits from the operating system's random source, in 26
 /// Crockford base32 digits: an output handle, an approval id.
+/// The front end mints conversation ids the same way (GAT-005).
 pub(crate) fn random_id(prefix: &str) -> Option<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    let value = u128::from_be_bytes(bytes);
-    let mut id = String::with_capacity(prefix.len() + 26);
-    id.push_str(prefix);
-    for digit in (0..26).rev() {
-        let index = ((value >> (digit * 5)) & 0x1f) as usize;
-        id.push(char::from(CROCKFORD[index]));
-    }
-    Some(id)
+    callgate_mcp::random_id(prefix)
 }
 
 #[cfg(test)]
@@ -373,6 +363,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::calls::CROCKFORD;
 
     /// A clock the test moves, in seconds from its start.
     fn clock() -> (Arc<AtomicU64>, Outputs) {

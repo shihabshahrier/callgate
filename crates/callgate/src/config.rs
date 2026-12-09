@@ -205,7 +205,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
-    later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
@@ -315,8 +314,14 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
+/// lasts 24 hours with no activity.
+pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
 pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
+
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -848,6 +853,9 @@ pub struct Loaded {
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
     pub approvals: ApprovalSettings,
+    /// `[taint] conversation_ttl` (GAT-005): how long a conversation's taint
+    /// lasts with no activity.
+    pub conversation_ttl: Duration,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -1087,6 +1095,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "approvals.short_wait".into(),
         toml_duration(approvals.short_wait),
+    );
+    map.insert(
+        "taint.conversation_ttl".into(),
+        toml_duration(loaded.conversation_ttl),
     );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
@@ -1457,6 +1469,9 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
+        conversation_ttl: table(root, "taint")
+            .and_then(|t| duration(t, "conversation_ttl"))
+            .unwrap_or(DEFAULT_CONVERSATION_TTL),
         approvals: ApprovalSettings {
             channels: table(root, "approvals")
                 .map(|t| strings(t, "channels"))
@@ -3572,15 +3587,16 @@ impl Checker {
         }
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
+    /// Warns that the condition at `span` calls `seen()` on something that
+    /// holds no taint, so the gate evaluates it fail-closed (#31). Run and
+    /// conversation taint are tracked (GAT-004, GAT-005).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses conversation taint (`conv.seen`), which callgate does not track \
-                 until GAT-005 (Phase 2): the condition is evaluated fail-closed until then"
+                "{ctx} calls `seen()` on something other than `run` or `conv`, which holds no \
+                 taint: the condition is evaluated fail-closed"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -4777,14 +4793,11 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
-        // Conversation taint, until GAT-005. Run taint is tracked since
-        // GAT-004, so its conditions give no warning (#208 criterion 8).
-        for when in [
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
-            "has(conv.seen)",
-            r#"conv.seen("pii")"#,
-        ] {
+        // What is left fail-closed: `seen()` on anything but `run` and
+        // `conv`. Run taint is tracked since GAT-004 (#208 criterion 8) and
+        // conversation taint since GAT-005 (#209, criterion 13), so their
+        // conditions give no warning.
+        for when in [r#"args.seen("pii")"#, r#"tool.seen("pii")"#] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert_eq!(summary.warnings.len(), 1, "{when}: {:?}", summary.warnings);
@@ -4803,6 +4816,10 @@ mod tests {
             "run.seen.size() > 0",
             "has(run.seen)",
             r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");

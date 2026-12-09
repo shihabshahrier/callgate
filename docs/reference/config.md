@@ -143,7 +143,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 |---|---|---|---|---|
 | `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
 | `tools` | array of tool patterns | every tool | non-empty | |
-| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004). A condition that reads conversation taint (`conv`) is evaluated fail-closed until GAT-005 (Phase 2), and `check` warns for it. |
+| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
@@ -181,7 +181,7 @@ per = "20/h"
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | **Not in effect yet**: GAT-005 (Phase 2). How long a conversation's taint lasts. |
+| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | How long a conversation's taint lasts with no activity (GAT-005). Any MCP request or notification in the conversation is activity. |
 
 ## `[limits]`
 
