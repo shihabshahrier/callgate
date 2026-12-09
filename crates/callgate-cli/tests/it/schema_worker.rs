@@ -246,8 +246,12 @@ async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
         "{answer}"
     );
     let text = answer.to_string();
+    // B of the ruling at 06:56: CPU time where the platform gives it, a wall
+    // ceiling of ten times that, and memory, each named as hit.
     assert!(
-        text.contains("1 s") || text.contains("512 MiB") || text.contains("5 s"),
+        ["1 s", "5 s", "10 s", "50 s", "512 MiB"]
+            .iter()
+            .any(|limit| text.contains(limit)),
         "the refusal names no limit: {answer}"
     );
     assert!(took < DEADLINE, "took {took:?}");
