@@ -343,6 +343,10 @@ pub(crate) struct Suspend<'a> {
     /// Whether the run has a row: set once it is stored (or, resumed, from
     /// the start), so only such a run keeps its answer.
     pub(crate) stored: &'a AtomicBool,
+    /// A resumed run's requests, as its sealed state lists them; empty for
+    /// a run not resumed. One still open when its call is decided again
+    /// stores the run waiting on all of them again ([`Suspend::store_again`]).
+    pub(crate) waited: &'a [Waits],
 }
 
 impl Suspend<'_> {
@@ -355,6 +359,23 @@ impl Suspend<'_> {
             sequence,
         }])
         .await
+    }
+
+    /// Stores a resumed run again, its call's request `approval_id` found
+    /// still open: waiting on every request it waited on, never on that
+    /// one alone, so a run waiting on a batch's requests loses none (F7 of
+    /// the re-check of #285). A run not resumed waits on `approval_id` at
+    /// `sequence`.
+    pub(crate) async fn store_again(
+        &self,
+        approval_id: &str,
+        sequence: u64,
+    ) -> Result<(), ModelError> {
+        if self.waited.iter().any(|w| w.approval_id == approval_id) {
+            self.store_all(self.waited).await
+        } else {
+            self.store(approval_id, sequence).await
+        }
     }
 
     /// Stores the run once, waiting on every call of `waits`, by sequence:
@@ -508,10 +529,19 @@ pub(crate) fn waiting(run_id: &str, approval_id: &str, expires_at_ms: u64) -> Ca
     callgate_mcp::error_result(&pending(run_id, approval_id, expires_at_ms))
 }
 
+/// The most open requests [`pending_all`] lists in its `details`: with
+/// their ids and expiries, they stay well inside
+/// [`MAX_DETAILS_BYTES`](callgate_proto::errors::MAX_DETAILS_BYTES), however
+/// many calls a batch asks (F2 of the re-check of #285).
+pub(crate) const MAX_LISTED_REQUESTS: usize = 16;
+
 /// `approval_pending` for a run that waits on `open`, by sequence: [`pending`]
 /// for one request; for several (a batch's asking calls, K4 of the review of
-/// #285), the same `details` for the first, and `approvals` listing each
-/// with its call's `seq` and expiry.
+/// #285), the same `details` for the first, `approvals` listing the first
+/// [`MAX_LISTED_REQUESTS`] with their calls' `seq` and expiries, and
+/// `approvals_total`. The text names no id, so it always ends with what to
+/// do, and says that every request must be answered before the earliest
+/// expiry (F2 and F3 of the re-check of #285).
 pub(crate) fn pending_all(run_id: &str, open: &[Open]) -> ModelError {
     let first = match open {
         [] => return pending(run_id, "", 0),
@@ -519,21 +549,36 @@ pub(crate) fn pending_all(run_id: &str, open: &[Open]) -> ModelError {
         [first, ..] => first,
     };
     let rfc3339 = |ms| crate::runs::rfc3339(ms).unwrap_or_default();
-    let ids: Vec<&str> = open.iter().map(|one| one.approval_id.as_str()).collect();
+    let total = open.len();
+    let earliest = open
+        .iter()
+        .map(|one| one.expires_at_ms)
+        .min()
+        .unwrap_or(first.expires_at_ms);
+    let listed = if total > MAX_LISTED_REQUESTS {
+        format!(
+            "`details.approvals` lists the first {MAX_LISTED_REQUESTS} of the {total}, and \
+             `callgate approvals list` lists them all"
+        )
+    } else {
+        "`details.approvals` lists them".to_owned()
+    };
     ModelError::new(
         ErrorCode::ApprovalPending,
         format!(
-            "Run {run_id} is waiting for a person to approve {} calls (approvals {}), and \
-             nothing more was sent.",
-            open.len(),
-            ids.join(", ")
+            "Run {run_id} is waiting for a person to approve {total} calls, and nothing more \
+             was sent."
         ),
-        "The policy asks a person before each of these calls and not all of them are answered \
-         yet, so the run is stored without its worker until every request is answered or \
-         expires.",
         format!(
-            "Ask the user to answer each one (`callgate approvals approve <id>` or \
-             `callgate approvals deny <id>`), then call `resume_run` with run_id \
+            "The policy asks a person before each of these calls, and the run is stored \
+             without its worker until every request is answered. It resumes only once all \
+             are, so answer each before the first of them expires, at {}: an approval not \
+             used by then expires with it.",
+            rfc3339(earliest)
+        ),
+        format!(
+            "Ask the user to answer each request (`callgate approvals approve <id>` or \
+             `callgate approvals deny <id>`; {listed}), then call `resume_run` with run_id \
              \"{run_id}\"; calls the run already made are not made again."
         ),
     )
@@ -543,13 +588,34 @@ pub(crate) fn pending_all(run_id: &str, open: &[Open]) -> ModelError {
         "expires_at": rfc3339(first.expires_at_ms),
         "approvals": open
             .iter()
+            .take(MAX_LISTED_REQUESTS)
             .map(|one| json!({
                 "approval_id": one.approval_id,
                 "seq": one.sequence,
                 "expires_at": rfc3339(one.expires_at_ms),
             }))
             .collect::<Vec<_>>(),
+        "approvals_total": total,
     }))
+}
+
+/// Example `n` (from 1) of errors.md's section on `code`, for golden tests.
+#[cfg(test)]
+pub(crate) fn errors_md_example(code: &str, n: usize) -> String {
+    let errors = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+    )
+    .expect("errors.md");
+    let section = errors
+        .split("\n### ")
+        .find(|section| section.starts_with(&format!("{code}\n")))
+        .unwrap_or_else(|| panic!("errors.md has a {code} section"));
+    section
+        .split("```text\n")
+        .nth(n)
+        .and_then(|example| example.split("\n```").next())
+        .unwrap_or_else(|| panic!("errors.md's {code} has example {n}"))
+        .to_owned()
 }
 
 /// [`pending_all`] as the tool result a client gets.
@@ -618,6 +684,69 @@ mod tests {
 
     use super::*;
 
+    /// F5 of the re-check of #285: a run waiting on several requests
+    /// answers errors.md's second `approval_pending` example, to the byte.
+    #[test]
+    fn exe_006_approval_pending_for_several_requests_is_errors_md_golden() {
+        let open = [
+            Open {
+                approval_id: "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P".to_owned(),
+                sequence: 1,
+                expires_at_ms: 1_795_524_000_000,
+            },
+            Open {
+                approval_id: "apr_3C5E7G9J2L4N6Q8S1U3W5Y7A9B".to_owned(),
+                sequence: 2,
+                expires_at_ms: 1_795_524_000_050,
+            },
+        ];
+        let text = pending_all("run_01JDA8Z0J5V3Q2F6K9M4N7P1R8", &open).text();
+        eprintln!("GOLDEN approval_pending\n{text}");
+        assert_eq!(text, errors_md_example("approval_pending", 2));
+    }
+
+    /// F2 and F3 of the re-check of #285: however many requests a batch
+    /// raised, `approval_pending` keeps its details an object and its text
+    /// whole, with what to do and the earliest expiry.
+    #[test]
+    fn exe_006_approval_pending_for_64_requests_stays_whole() {
+        let run_id = "run_01JF3Z9K8Q7W6E5R4T3Y2U1I0P";
+        for total in [2, 16, 17, 64] {
+            let open: Vec<Open> = (0..total)
+                .map(|n| Open {
+                    // As long as a real id: `ap_` and a ULID.
+                    approval_id: format!("ap_01JF3Z9K8Q7W6E5R4T3Y2U{n:04}"),
+                    sequence: u64::try_from(n).expect("small") + 1,
+                    expires_at_ms: 1_800_000_000_000 + u64::try_from(n).expect("small"),
+                })
+                .collect();
+            let error = pending_all(run_id, &open);
+            let text = error.text();
+            assert!(
+                !text.ends_with(callgate_proto::errors::TRUNCATED),
+                "{total}: the text was cut: {text}"
+            );
+            assert!(text.contains("resume_run"), "{total}: {text}");
+            assert!(text.contains("2027-01-15T08:00:00.000Z"), "{total}: {text}");
+            assert_eq!(
+                text.contains("`callgate approvals list` lists them all"),
+                total > MAX_LISTED_REQUESTS,
+                "{total}: {text}"
+            );
+            let details = error.details_value().expect("details");
+            assert!(details.is_object(), "{total}: {details}");
+            assert!(
+                details.to_string().len() <= callgate_proto::errors::MAX_DETAILS_BYTES,
+                "{total}"
+            );
+            let listed = details["approvals"].as_array().expect("approvals");
+            assert_eq!(listed.len(), total.min(MAX_LISTED_REQUESTS), "{total}");
+            assert_eq!(listed[0]["seq"], 1, "{total}");
+            assert_eq!(details["approvals_total"], total, "{total}");
+            assert_eq!(details["approval_id"], open[0].approval_id, "{total}");
+        }
+    }
+
     fn snapshot() -> Snapshot {
         let request = RunRequest::new("run_01", Language::Python, "print(1)\n")
             .tools(
@@ -647,6 +776,7 @@ mod tests {
             suspensions: &suspensions,
             snapshot: &snapshot,
             stored: &stored,
+            waited: &[],
         };
         suspend.store("apr_1", 2).await.expect("stored");
         let row = suspensions
@@ -691,6 +821,64 @@ mod tests {
         swapped = row;
         swapped.user = "someone".to_owned();
         assert!(suspensions.open(&swapped).is_err());
+    }
+
+    /// F7 of the re-check of #285: a resumed run whose call finds its
+    /// request still open is stored again waiting on every request it
+    /// waited on, never on that one alone; a run not resumed, on the one.
+    #[tokio::test]
+    async fn exe_006_a_resumed_run_is_stored_again_with_all_its_requests() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        let snapshot = snapshot();
+        let stored = AtomicBool::new(true);
+        let waited = [
+            Waits {
+                approval_id: "apr_1".to_owned(),
+                sequence: 2,
+            },
+            Waits {
+                approval_id: "apr_2".to_owned(),
+                sequence: 3,
+            },
+        ];
+        let resumed = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &waited,
+        };
+        resumed.store_again("apr_2", 3).await.expect("stored");
+        let row = suspensions
+            .peek("run_01")
+            .await
+            .expect("peek")
+            .expect("row");
+        assert_eq!(suspensions.open(&row).expect("opens").waits(), waited);
+        let fresh = Suspend {
+            waited: &[],
+            ..resumed
+        };
+        fresh.store_again("apr_9", 4).await.expect("stored");
+        let row = suspensions
+            .peek("run_01")
+            .await
+            .expect("peek")
+            .expect("row");
+        let waits = suspensions.open(&row).expect("opens").waits();
+        assert_eq!(
+            waits,
+            [Waits {
+                approval_id: "apr_9".to_owned(),
+                sequence: 4,
+            }]
+        );
     }
 
     /// A2 of the review of #280: a run another process is resuming answers

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
-use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
+use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
     RunRecord, RunStateKind, idempotency_key,
@@ -840,6 +840,7 @@ impl Calls {
             pause,
             client,
             sources,
+            sampled: tool.output_schema.is_none(),
             why,
             suspend,
             resume,
@@ -847,22 +848,32 @@ impl Calls {
         }))
     }
 
-    /// The second half of [`call`](Self::call): an ask answered, by `answered`
-    /// when the batch asked already, else by asking now; then, for an allowed
-    /// call, the journal's check, the call made with the gate's permit (the
-    /// only way to the dispatcher), and its result journaled.
-    pub(crate) async fn complete(&self, begun: Begun<'_>, answered: Option<Waited>) -> CallEnd {
-        self.complete_shaped(begun, answered, Shaped::whole).await
-    }
-
-    /// [`complete`](Self::complete), with `shape` as
-    /// [`call`](Self::call) takes it (DAT-002).
+    /// The second half of [`call`](Self::call), with `shape` as it takes it
+    /// (DAT-002): [`resolve`](Self::resolve), then, for an allowed call,
+    /// [`send_shaped`](Self::send_shaped).
     pub(crate) async fn complete_shaped(
         &self,
         begun: Begun<'_>,
         answered: Option<Waited>,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
+        match self.resolve(begun, answered).await {
+            Resolved::Ended(end) => end,
+            Resolved::Ready(ready) => self.send_shaped(*ready, shape, None).await,
+        }
+    }
+
+    /// The first part of [`complete_shaped`](Self::complete_shaped): a begun call's final
+    /// decision, its ask answered (by `answered`, when its batch asked
+    /// already, else by asking now), and the journal's check. It ends here,
+    /// unsent, or is ready to send ([`send_shaped`](Self::send_shaped)).
+    /// A script's batch sends each of its ready calls before it delivers
+    /// any call that ended here (F1 of the re-check of #285).
+    pub(crate) async fn resolve<'a>(
+        &self,
+        begun: Begun<'a>,
+        answered: Option<Waited>,
+    ) -> Resolved<'a> {
         let Begun {
             run_id,
             seq,
@@ -876,21 +887,31 @@ impl Calls {
             pause,
             client,
             sources,
+            sampled,
             why,
             suspend,
             resume,
             outcome,
         } = begun;
+        let ended = Resolved::Ended;
         let permit = match outcome {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
-                return denied_end(run_id, &namespaced, name, &decision, begun, span);
+                return ended(denied_end(
+                    run_id,
+                    &namespaced,
+                    name,
+                    &decision,
+                    begun,
+                    span,
+                ));
             }
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                // A batch's asking calls were asked together already
-                // (EXE-006); a lone one asks here, and its run can suspend.
+                // A batch's asking calls each asked a request of their own
+                // already (EXE-006, `Approver::ask_each`); a lone one asks
+                // here, and its run can suspend.
                 let waited = match (answered, &self.approver) {
                     (Some(waited), _) => waited,
                     (None, Some(approver)) => {
@@ -932,10 +953,10 @@ impl Calls {
                             rules: ticket.decision().rules.clone(),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Suspended {
+                        return ended(CallEnd::Suspended {
                             approval_id,
                             expires_at_ms,
-                        };
+                        });
                     }
                     Waited::Failed(error) => {
                         log_call(
@@ -952,13 +973,20 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Stopped(error);
+                        return ended(CallEnd::Stopped(error));
                     }
                 };
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
-                        return denied_end(run_id, &namespaced, name, &decision, begun, span);
+                        return ended(denied_end(
+                            run_id,
+                            &namespaced,
+                            name,
+                            &decision,
+                            begun,
+                            span,
+                        ));
                     }
                     // `answer` decides once: it never asks again.
                     Outcome::NeedsApproval(ticket) => {
@@ -970,7 +998,7 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Denied(error);
+                        return ended(CallEnd::Denied(error));
                     }
                 }
             }
@@ -986,16 +1014,70 @@ impl Calls {
                 error_code: Some(ErrorCode::JournalError.as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Failed(ModelError::new(
+            return ended(CallEnd::Failed(ModelError::new(
                 ErrorCode::JournalError,
                 format!("callgate could not record the call to `{name}`, so it did not make it."),
                 "No call is made without its record in the journal.",
                 "Try again later; if it keeps failing, tell the user the journal is unavailable.",
-            ));
+            )));
         }
+        Resolved::Ready(Box::new(Ready {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            sources,
+            sampled,
+            permit,
+            rules,
+        }))
+    }
 
+    /// [`send_shaped`](Self::send_shaped), the whole result kept.
+    pub(crate) async fn send(
+        &self,
+        ready: Ready<'_>,
+        sent: tokio::sync::oneshot::Sender<()>,
+    ) -> CallEnd {
+        self.send_shaped(ready, Shaped::whole, Some(sent)).await
+    }
+
+    /// The second part of [`complete_shaped`](Self::complete_shaped): a call
+    /// [`resolve`](Self::resolve) left ready, made with the gate's permit
+    /// (the only way to the dispatcher), and its result journaled, with
+    /// `shape` as [`call`](Self::call) takes it (DAT-002). `sent` is told
+    /// once the request is out ([`Dispatcher::call_sending`]).
+    pub(crate) async fn send_shaped(
+        &self,
+        ready: Ready<'_>,
+        shape: impl FnOnce(CallToolResult) -> Shaped + Send,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> CallEnd {
+        let Ready {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            sources,
+            sampled,
+            permit,
+            rules,
+        } = ready;
         let started = Instant::now();
-        let outcome = self.dispatcher.call_reporting(permit, call, progress).await;
+        let outcome = self
+            .dispatcher
+            .call_sending(permit, call, progress, sent)
+            .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // GAT-004 criterion 4: a result carries the server's content, as an
         // answer, an `isError` result or a JSON-RPC error with the server's
@@ -1077,7 +1159,7 @@ impl Calls {
         if let (Some(observations), CallEnd::Answered(result)) = (&self.observations, &end)
             && status == CallStatus::Ok
             && !was_cut
-            && tool.output_schema.is_none()
+            && sampled
             && result_bytes <= MAX_SAMPLE_BYTES
             && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
         {
@@ -1251,7 +1333,8 @@ fn log_call(
 }
 
 /// A call past its checks and the gate's first decision ([`Calls::begin`]),
-/// to finish with [`Calls::complete`].
+/// to finish with [`Calls::complete_shaped`], or [`Calls::resolve`] and
+/// [`Calls::send`].
 pub(crate) struct Begun<'a> {
     run_id: &'a str,
     seq: u64,
@@ -1266,6 +1349,9 @@ pub(crate) struct Begun<'a> {
     client: Option<&'a CallContext>,
     /// The source labels this call's result adds to the run's taint.
     sources: Vec<String>,
+    /// Whether its tool has no `outputSchema`, so a successful result is a
+    /// sample of its observed type (TYP-004).
+    sampled: bool,
     /// For an ask, the call that first added each label of the run's taint
     /// when the gate decided.
     why: Vec<Taint>,
@@ -1295,15 +1381,41 @@ impl Begun<'_> {
                 why: self.why.clone(),
                 pause: self.pause,
                 client: self.client,
-                // A batch's calls asked together are stored and suspended
-                // together (`Approver::ask_each`), or share one request that
-                // waits live: none suspends its run on its own.
+                // A batch's asking calls each ask a request of their own, and
+                // their run is stored and suspended once for all of them
+                // (`Approver::ask_each`): none suspends it on its own.
                 suspend: None,
                 resume: None,
             }),
             _ => None,
         }
     }
+}
+
+/// How [`Calls::resolve`] left a begun call.
+pub(crate) enum Resolved<'a> {
+    /// It ends unsent: denied, suspended, stopped, or refused by the
+    /// journal's check.
+    Ended(CallEnd),
+    /// Allowed, by the policy or by its approval: to send.
+    Ready(Box<Ready<'a>>),
+}
+
+/// A call allowed and checked, to send ([`Calls::send_shaped`]).
+pub(crate) struct Ready<'a> {
+    run_id: &'a str,
+    seq: u64,
+    name: &'a str,
+    namespaced: String,
+    call: Call,
+    span: OpenCall,
+    begun: Instant,
+    argument_bytes: usize,
+    progress: Option<&'a dyn ProgressSink>,
+    sources: Vec<String>,
+    sampled: bool,
+    permit: Permit,
+    rules: Vec<String>,
 }
 
 /// How [`Calls::begin`] left a call.

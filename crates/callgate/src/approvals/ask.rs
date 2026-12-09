@@ -349,70 +349,6 @@ impl Approver {
         Waited::Answered(waited)
     }
 
-    /// The answers to `asks`, the asking calls of one run's batch (EXE-006,
-    /// ruling 6 on #229), when there are two or more: one request lists
-    /// them all, each item bound on its own (APP-003), and the run waits
-    /// for it once, live, keeping its worker. A stored run resumes at one
-    /// pending call (APP-006), so a batch's lone asking call asks through
-    /// [`ask`](Self::ask), which can suspend the run, and these never do.
-    /// Approving the request permits each call by its own item, spent on
-    /// its own; a denial or an expiry answers every call alike. One answer
-    /// per ask, in order. A request that cannot be made or read is
-    /// [`Answered::Unavailable`] for each.
-    pub(crate) async fn ask_many(self: &Arc<Self>, asks: Vec<Ask<'_>>) -> Vec<Answered> {
-        let Some(first) = asks.first() else {
-            return Vec::new();
-        };
-        let (run_id, pause, client) = (first.run_id, first.pause, first.client);
-        let unavailable = || {
-            asks.iter()
-                .map(|_| Answered::Unavailable)
-                .collect::<Vec<_>>()
-        };
-        let items = asks.iter().map(asked).collect();
-        let pending = match self
-            .engine
-            .prepare(run_id, Kind::Call, items, self.engine.now_ms())
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be made");
-                return unavailable();
-            }
-        };
-        if let Err(error) = self.engine.insert(&pending).await {
-            tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be stored");
-            return unavailable();
-        }
-        let approval_id = pending.approval_id.clone();
-        let _paused = pause.map(PauseClock::start);
-        // Nothing is stored: a retry cannot resume this run.
-        let (delivery, elicitation) = self.send_out(&pending, client, false);
-        let end = self.waited(&approval_id, None).await;
-        let calls: Vec<Called<'_>> = asks
-            .iter()
-            .map(|ask| Called {
-                run_id,
-                tool: ask.tool,
-                arguments: ask.arguments,
-            })
-            .collect();
-        let answers = match end {
-            WaitEnd::Decided(row) => self.act_each(&row, &calls).await,
-            WaitEnd::ExpiredHere => calls
-                .iter()
-                .map(|_| Answered::Expired {
-                    approval_id: approval_id.clone(),
-                })
-                .collect(),
-            // Without a short wait, the wait never ends at one.
-            WaitEnd::ShortWaitOver | WaitEnd::Unavailable => unavailable(),
-        };
-        drop(delivery);
-        drop(elicitation);
-        answers
-    }
-
     /// The answers to `asks`, the asking calls of one batch of a run that
     /// can be stored, when there are two or more (EXE-006, K4 of the review
     /// of #285): each call asks its own request, so each is answered on its
@@ -422,7 +358,8 @@ impl Approver {
     /// with its own answer; else it is suspended, waiting on those still
     /// open, and `resume_run` replays it once none is. A request that
     /// cannot be made or stored makes every ask [`Answered::Unavailable`]:
-    /// no call is asked about with a request missing.
+    /// no call is asked about with a request missing, and the requests
+    /// stored before it are withdrawn (F7 of the re-check of #285).
     pub(crate) async fn ask_each(
         self: &Arc<Self>,
         asks: Vec<Ask<'_>>,
@@ -460,12 +397,25 @@ impl Approver {
         if let Err(error) = suspend.store_all(&waits).await {
             return EachWaited::Failed(error);
         }
-        for pending in &pendings {
+        for (index, pending) in pendings.iter().enumerate() {
             if let Err(error) = self.engine.insert(pending).await {
                 tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be stored");
                 // The stored run waits on a request that does not exist:
                 // claim it, so no resume ever starts from it.
                 suspend.claim(&waits[0].approval_id).await;
+                // Those stored already are withdrawn: every call of the
+                // batch is `approval_unavailable`, so none may be asked.
+                let now = self.engine.now_ms();
+                for stored in &pendings[..index] {
+                    if let Err(error) = self.engine.withdraw(stored, now).await {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            approval_id = %stored.approval_id,
+                            error = %error,
+                            "an approval request could not be withdrawn"
+                        );
+                    }
+                }
                 return unavailable();
             }
         }
@@ -625,7 +575,8 @@ impl Approver {
     /// asked before it was suspended (ruling 6 on #218): its approval
     /// applies only if the gate still asks, which it does by asking again.
     /// The resume claimed the stored run already. A request still pending
-    /// stores the run again, waiting for the same request.
+    /// stores the run again, waiting on every request it waited on
+    /// ([`Suspend::store_again`]).
     async fn resumed(
         &self,
         approval_id: &str,
@@ -644,7 +595,7 @@ impl Approver {
         };
         if row.state == ApprovalState::Pending && now < row.expires_at_ms {
             if let Some(suspend) = &suspend {
-                if let Err(error) = suspend.store(approval_id, seq).await {
+                if let Err(error) = suspend.store_again(approval_id, seq).await {
                     return Waited::Failed(error);
                 }
                 return Waited::Suspended {

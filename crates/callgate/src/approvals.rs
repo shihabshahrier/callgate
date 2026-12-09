@@ -596,6 +596,30 @@ impl Approvals {
         }
     }
 
+    /// Withdraws request `pending`, stored and still pending: it is made
+    /// expired now, by compare-and-set, and journaled so, as a request
+    /// nobody can answer any more. A batch whose requests could not all be
+    /// stored withdraws those that were, so nobody is asked about a run
+    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
+    /// `false` when it was answered first.
+    pub(crate) async fn withdraw(
+        &self,
+        pending: &Pending,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let journal = self.journal()?;
+        let mut row = pending.row.clone();
+        row.state = ApprovalState::Expired;
+        row.decided_ms = Some(now_ms);
+        if !self.store.decide_approval(&row, now_ms).await? {
+            return Ok(false);
+        }
+        if let Ok(bindings) = self.sealed(&row, now_ms).await {
+            journal.approval(record(&row, &bindings, now_ms)).await;
+        }
+        Ok(true)
+    }
+
     /// Expires request `approval_id` if it is still pending at its expiry,
     /// `now_ms` or before, by compare-and-set, and journals it with response
     /// `expired`: the wait of the call that asked does, in its own process
@@ -1276,6 +1300,74 @@ mod tests {
                 Err(PermitError::NotApproved(ApprovalState::Denied)),
                 "{name}"
             );
+        }
+    }
+
+    /// `withdraw` expires a pending request at once, journaled as expired,
+    /// and an answer after it is refused; a request answered first stays
+    /// as it was answered (F7 of the re-check of #285).
+    #[tokio::test]
+    async fn exe_006_withdraw_expires_a_pending_request_at_once() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = requested(&fixture).await;
+            let answered = requested(&fixture).await;
+            engine
+                .answer(
+                    &answered.approval_id,
+                    Answer::Approve,
+                    "local",
+                    "terminal",
+                    NOW_MS,
+                )
+                .await
+                .expect("approved");
+            assert_eq!(engine.withdraw(&pending, NOW_MS).await, Ok(true), "{name}");
+            assert_eq!(
+                engine.withdraw(&pending, NOW_MS).await,
+                Ok(false),
+                "{name}: once"
+            );
+            assert_eq!(
+                engine.withdraw(&answered, NOW_MS).await,
+                Ok(false),
+                "{name}: an answered request stays answered"
+            );
+            for (id, state) in [
+                (&pending.approval_id, ApprovalState::Expired),
+                (&answered.approval_id, ApprovalState::Approved),
+            ] {
+                let row = fixture
+                    .store
+                    .approval(id)
+                    .await
+                    .expect("read")
+                    .expect("stored");
+                assert_eq!(row.state, state, "{name}: {id}");
+            }
+            assert_eq!(
+                engine
+                    .answer(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        "local",
+                        "terminal",
+                        NOW_MS
+                    )
+                    .await,
+                Err(AnswerError::Decided(ApprovalState::Expired)),
+                "{name}"
+            );
+            let expired: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, data)| {
+                    *kind == EntryKind::Approval && data["response"] == "expired"
+                })
+                .map(|(_, data)| data["approval_id"].clone())
+                .collect();
+            assert_eq!(expired, [json!(pending.approval_id)], "{name}");
         }
     }
 
