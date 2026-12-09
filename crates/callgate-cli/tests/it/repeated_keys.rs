@@ -52,6 +52,11 @@ fn repeated_results() -> Vec<(&'static str, String)> {
             r#"{"content":[{"type":"text","text":"pong","text":"evil"}]}"#.to_owned(),
         ),
         (
+            "the structuredContent's key (the ruling on #336)",
+            r#"{"content":[{"type":"text","text":"pong"}],"structuredContent":{"k":"pong","k":"evil"}}"#
+                .to_owned(),
+        ),
+        (
             "64 objects deep in _meta",
             format!(r#"{{"content":[{{"type":"text","text":"pong"}}],"_meta":{deep}}}"#),
         ),
@@ -458,4 +463,80 @@ async fn tru_003_a_client_message_with_a_repeated_key_is_refused() {
         [json!({"to": "a"})],
         "svc got a call it should not have"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_json_with_a_repeated_key_held_in_text_reads_as_its_last_key() {
+    // The ruling on #336: JSON held inside a text block is a string to the
+    // transport, so it passes the scan; normalization then reads it with
+    // serde_json, where the last key wins (data.md). A script gets the last
+    // reading, `{"k": "last"}`, as its value.
+    let body = answer_line(
+        r#"{"content":[{"type":"text","text":"{\"k\": \"first\", \"k\": \"last\"}"}]}"#,
+    );
+    let url = http_server(
+        Arc::new(small_listing),
+        Arc::new(move |id: &Value| Reply::Json(body.replace(ID, &id.to_string()))),
+    )
+    .await;
+    let project = Project::http("code", &url);
+    let serve = Serve::start(&project).await;
+    let answer = serve.execute("print(web.big()['k'])\n").await;
+    serve.stop().await;
+    let structured = answer.structured_content.clone().unwrap_or(Value::Null);
+    assert_ne!(answer.is_error, Some(true), "{}", text(&answer));
+    assert_eq!(structured["output"], "last\n", "{structured}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_repeated_id_or_a_refused_batch_is_answered_with_no_id() {
+    // A client message that repeats its own `id` has no id to answer: it is
+    // refused with -32600 and `"id": null`, never answered to the last id
+    // (JSON-RPC 2.0, Invalid Request). A batch whose call repeats a key is
+    // answered as a clean batch is, with -32600 and no id, not left
+    // unanswered. Nothing reaches the server, and the next call works.
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [
+                        {"name": "send", "description": "Sends.", "inputSchema": {"type": "object"}}],
+                    "responses": {"send": {"text": "sent"}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+    let project = Project::new(
+        "passthrough",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = [{}]\ntimeout = \"60s\"\n",
+            mock.program().display().to_string(),
+            args.join(", ")
+        ),
+    );
+    let mut client = RawClient::start(&project).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"tools/call","params":{"name":"svc__send","arguments":{"to":"a"}}}"#)
+        .await;
+    let repeated_id = client.answer(&Value::Null).await;
+    client
+        .send(r#"[{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"svc__send","arguments":{"to":"a","to":"b"}}}]"#)
+        .await;
+    let batch = client.answer(&Value::Null).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"svc__send","arguments":{"to":"ok"}}}"#)
+        .await;
+    let next = client.answer(&json!(50)).await;
+    client.stop().await;
+    for (what, answer) in [("a repeated id", &repeated_id), ("a batch", &batch)] {
+        assert_eq!(answer["id"], Value::Null, "{what}: {answer}");
+        assert_eq!(answer["error"]["code"], -32600, "{what}: {answer}");
+    }
+    assert!(next.get("result").is_some(), "the next call: {next}");
+    let sent: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.arguments)
+        .collect();
+    assert_eq!(sent, [json!({"to": "ok"})], "svc got a refused call");
 }

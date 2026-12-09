@@ -459,6 +459,19 @@ impl Serve {
         (answer, began.elapsed())
     }
 
+    /// Runs `code` with `execute_code` (code mode).
+    pub(crate) async fn execute(&self, code: &str) -> rmcp::model::CallToolResult {
+        let serde_json::Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        let request =
+            rmcp::model::CallToolRequestParams::new("execute_code").with_arguments(arguments);
+        tokio::time::timeout(CALL_LIMIT, self.client.call_tool(request))
+            .await
+            .unwrap_or_else(|_| panic!("execute_code: no answer within {CALL_LIMIT:?}"))
+            .expect("an answer")
+    }
+
     /// Ends the session; serve's stderr.
     pub(crate) async fn stop(self) -> String {
         drop(self.client);
