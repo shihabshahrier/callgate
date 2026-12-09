@@ -20,8 +20,8 @@ mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
-pub use bounds::{MAX_DEFS, MAX_REF_CHAIN, MAX_REFS, OverBound, check_bounds};
-pub use compile::COMPILE_STACK_BYTES;
+pub use bounds::{MAX_SCHEMA_CONTAINERS, OverBound, check_bounds};
+pub use compile::{MAX_VALIDATION_COST, SCHEMA_STACK_BYTES, start_schema_threads};
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted, parse_structure};
 pub use observed::Observed;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};

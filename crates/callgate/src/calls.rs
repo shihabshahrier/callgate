@@ -476,6 +476,21 @@ impl Calls {
                 ),
                 Some(self.secrets.as_ref()),
             ),
+            // R3 of the review of #338: no outside text, only two counts.
+            ArgumentsError::TooDeep { depth, containers } => ModelError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "`{name}` was not called: its arguments nest {depth} deep, too deep to check \
+                     against its input schema."
+                ),
+                format!(
+                    "callgate checks a call's arguments only while their depth times the schema's \
+                     objects and arrays ({containers}) is at most {}.",
+                    callgate_catalog::MAX_VALIDATION_COST
+                ),
+                "Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows \
+                 them, and call it again.",
+            ),
         }
     }
 

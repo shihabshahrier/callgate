@@ -1,26 +1,62 @@
-//! Compiling a server's schema (#334, ruling 2 on #334). A tool's schemas
-//! are its server's text: each is checked against its structural bounds
-//! first ([`check_bounds`]), then compiled on a thread of its own with a
-//! fixed stack of [`COMPILE_STACK_BYTES`], never on the caller's (tokio's
-//! worker threads have 2 MiB), so the margin above the bounds does not
-//! depend on the build profile or the runtime. Every pattern compiles with
-//! the linear `regex` engine and its size limit, and no reference is ever
-//! fetched (the `jsonschema` build has no retrieval).
+//! Schema work (#334; R2 and R3 of the review of #338). A tool's schemas
+//! are its server's text, and `jsonschema` compiles and validates them by
+//! recursion. So all of it, compiling, checking a call's arguments and
+//! checking a result, runs on a few long-lived threads with a fixed, large
+//! stack ([`SCHEMA_STACK_BYTES`]), never on the caller's (tokio's worker
+//! threads have 2 MiB):
+//!
+//! - a schema is within [`MAX_SCHEMA_CONTAINERS`] before it compiles
+//!   ([`check_bounds`]), so compiling nests at most that deep;
+//! - a value is validated only when its depth times the schema's container
+//!   count is within [`MAX_VALIDATION_COST`], so validating nests at most
+//!   that deep;
+//! - the stack is at least twice what the deepest schema and value within
+//!   those bounds need in a debug build; it is reserved, not committed, so
+//!   its size costs nothing until used. Measured in a debug build (the
+//!   least stack each needs, at the bound): compiling a chain of `$ref`s
+//!   at 4,096 containers needs 95 KiB bare and 21.6 MiB with each hop
+//!   inside 30 `allOf` and `unevaluatedProperties: false`, `#` and `/#`
+//!   references alike; validating at a cost of 65,450 needs 18.6 MiB
+//!   through `anyOf` and 51.1 MiB through `oneOf`, the deepest measured
+//!   (about 820 bytes per unit; `not`, `allOf` and `if` take about 160).
+//!   256 MiB is five times that;
+//! - a job that panics answers that job alone (the thread goes on), and
+//!   the failure is never cached: only a schema's own error is.
+//!
+//! Every pattern compiles with the linear `regex` engine and its size
+//! limit, and no reference is ever fetched (the `jsonschema` build has no
+//! retrieval). `serve` starts the threads ([`start_schema_threads`]) and
+//! does not start without them; anything else starts them on first use.
 
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::bounds::check_bounds;
+use crate::bounds::{MAX_SCHEMA_CONTAINERS, check_bounds, count_containers, value_depth};
 use crate::normalize::MAX_PATTERN_BYTES;
 
-/// The stack a schema compiles on.
-pub const COMPILE_STACK_BYTES: usize = 8 * 1024 * 1024;
+/// The stack of each schema thread: five times the deepest work measured
+/// within the bounds in a debug build (see the module's docs).
+pub const SCHEMA_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Most validation work one value may take: its depth times its schema's
+/// containers. It lets a schema of 512 containers check a value 128 deep
+/// (R3 of the review of #338 asks for 256), and one at the bound of 4,096
+/// a value 16 deep.
+pub const MAX_VALIDATION_COST: usize = 65_536;
+
+/// How many schema threads run.
+const SCHEMA_THREADS: usize = 2;
 
 /// Most compiled schemas one cache keeps before it starts again.
 pub(crate) const MAX_CACHED: usize = 4096;
+
+/// What a job that failed inside callgate answers.
+pub(crate) const FAILED: &str = "checking it failed inside callgate";
 
 /// Whether `format` asserts: off for a call's arguments, the draft's
 /// default for a result's output schema.
@@ -30,29 +66,121 @@ pub(crate) enum Formats {
     Default,
 }
 
-/// `schema` compiled, or why it does not compile: a bound it passes, or
-/// the validator's own error.
-pub(crate) fn compile(schema: &Value, formats: Formats) -> Result<jsonschema::Validator, String> {
-    check_bounds(schema).map_err(|over| over.to_string())?;
+/// A job for a schema thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The schema threads' queue.
+struct Pool(Mutex<Sender<Job>>);
+
+static POOL: OnceLock<Result<Pool, String>> = OnceLock::new();
+
+/// Starts the schema threads, once: `serve` calls it as it starts, and
+/// does not start when it fails.
+pub fn start_schema_threads() -> Result<(), String> {
+    pool().map(|_| ())
+}
+
+fn pool() -> Result<&'static Pool, String> {
+    POOL.get_or_init(start).as_ref().map_err(Clone::clone)
+}
+
+fn start() -> Result<Pool, String> {
+    let (jobs, queue) = channel::<Job>();
+    let queue = Arc::new(Mutex::new(queue));
+    for n in 0..SCHEMA_THREADS {
+        let queue = queue.clone();
+        std::thread::Builder::new()
+            .name(format!("callgate-schema-{n}"))
+            .stack_size(SCHEMA_STACK_BYTES)
+            .spawn(move || {
+                loop {
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .recv();
+                    match next {
+                        Ok(job) => job(),
+                        Err(_) => return,
+                    }
+                }
+            })
+            .map_err(|error| {
+                format!("callgate could not start the threads that check schemas: {error}")
+            })?;
+    }
+    Ok(Pool(Mutex::new(jobs)))
+}
+
+/// `work`'s answer, from a schema thread; an error when it panicked, or
+/// the threads cannot run it. The caller waits: the work is what it would
+/// do itself, on a stack that fits it.
+pub(crate) fn on_schema_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let pool = pool()?;
+    let (answer, answered) = sync_channel(1);
+    let job: Job = Box::new(move || {
+        let _ = answer.send(catch_unwind(AssertUnwindSafe(work)));
+    });
+    pool.0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .send(job)
+        .map_err(|_| FAILED.to_owned())?;
+    match answered.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) | Err(_) => Err(FAILED.to_owned()),
+    }
+}
+
+/// A schema compiled, and its container count.
+pub(crate) struct Compiled {
+    pub(crate) validator: Arc<jsonschema::Validator>,
+    pub(crate) containers: usize,
+}
+
+/// Why a schema did not compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CompileError {
+    /// The schema's own fault, its bound or the validator's error: kept.
+    Schema(String),
+    /// callgate's: a schema thread that cannot run it, or a panic. Never
+    /// kept, so the next call tries again (finding 8 of the review of
+    /// #338).
+    Callgate(String),
+}
+
+/// `schema` compiled on a schema thread, or why it does not compile.
+pub(crate) fn compile(schema: &Value, formats: Formats) -> Result<Compiled, CompileError> {
+    check_bounds(schema).map_err(|over| CompileError::Schema(over.to_string()))?;
+    let containers = count_containers(schema, MAX_SCHEMA_CONTAINERS);
     let schema = schema.clone();
-    let compiler = std::thread::Builder::new()
-        .name("callgate-schema".to_owned())
-        .stack_size(COMPILE_STACK_BYTES)
-        .spawn(move || {
-            let mut options = jsonschema::options().with_pattern_options(
-                jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
-            );
-            if formats == Formats::Off {
-                options = options.should_validate_formats(false);
-            }
-            options.build(&schema).map_err(|error| error.to_string())
-        })
-        .map_err(|error| {
-            format!("callgate could not start the thread that compiles schemas: {error}")
-        })?;
-    compiler
-        .join()
-        .unwrap_or_else(|_| Err("compiling it failed inside callgate".to_owned()))
+    let built = on_schema_thread(move || {
+        let mut options = jsonschema::options().with_pattern_options(
+            jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
+        );
+        if formats == Formats::Off {
+            options = options.should_validate_formats(false);
+        }
+        options.build(&schema).map_err(|error| error.to_string())
+    })
+    .map_err(CompileError::Callgate)?;
+    let validator = built.map_err(CompileError::Schema)?;
+    Ok(Compiled {
+        validator: Arc::new(validator),
+        containers,
+    })
+}
+
+/// Whether validating `value` against a schema of `containers` is within
+/// [`MAX_VALIDATION_COST`]: `Err` holds the value's depth when it is not.
+pub(crate) fn within_cost(value: &Value, containers: usize) -> Result<(), usize> {
+    let depth = value_depth(value);
+    if depth.max(1).saturating_mul(containers) > MAX_VALIDATION_COST {
+        Err(depth)
+    } else {
+        Ok(())
+    }
 }
 
 /// A schema's key in a cache: the SHA-256 of its JSON.
@@ -61,14 +189,14 @@ pub(crate) fn key_of(schema: &Value) -> [u8; 32] {
 }
 
 /// Compiled output schemas by [`key_of`]; `None` for one that does not
-/// compile.
-type Compiled = HashMap<[u8; 32], Option<Arc<jsonschema::Validator>>>;
+/// compile by its own fault.
+type Cache = HashMap<[u8; 32], Option<Arc<Compiled>>>;
 
 /// Output schemas, compiled once each: a result is checked against its
 /// tool's output schema on every call (TYP-003), so compiling stays off
-/// that path after the first.
-pub(crate) fn output_validator(schema: &Value) -> Option<Arc<jsonschema::Validator>> {
-    static CACHE: OnceLock<Mutex<Compiled>> = OnceLock::new();
+/// that path after the first. A failure that is callgate's is not kept.
+pub(crate) fn output_validator(schema: &Value) -> Option<Arc<Compiled>> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = key_of(schema);
     if let Some(compiled) = cache
@@ -78,7 +206,11 @@ pub(crate) fn output_validator(schema: &Value) -> Option<Arc<jsonschema::Validat
     {
         return compiled.clone();
     }
-    let compiled = compile(schema, Formats::Default).ok().map(Arc::new);
+    let compiled = match compile(schema, Formats::Default) {
+        Ok(compiled) => Some(Arc::new(compiled)),
+        Err(CompileError::Schema(_)) => None,
+        Err(CompileError::Callgate(_)) => return None,
+    };
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -87,4 +219,107 @@ pub(crate) fn output_validator(schema: &Value) -> Option<Arc<jsonschema::Validat
     }
     cache.insert(key, compiled.clone());
     compiled
+}
+
+/// Whether `instance` is valid against output schema `schema`: compiled
+/// (once), within [`MAX_VALIDATION_COST`], and checked on a schema thread.
+/// Anything else vouches for nothing.
+pub(crate) fn output_valid(schema: &Value, instance: &Value) -> bool {
+    let Some(compiled) = output_validator(schema) else {
+        return false;
+    };
+    if within_cost(instance, compiled.containers).is_err() {
+        return false;
+    }
+    let validator = compiled.validator.clone();
+    let instance = instance.clone();
+    on_schema_thread(move || validator.is_valid(&instance)).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, json};
+
+    use super::*;
+
+    /// A chain of `$ref`s at the bound, each hop inside `levels` `allOf`,
+    /// written with `prefix` (`#`, or `/#`, which the library resolves in
+    /// the document too), `unevaluatedProperties: false` at the root.
+    fn chain_at_the_bound(levels: usize, prefix: &str) -> Value {
+        let per = 2 * levels + 1;
+        let n = (MAX_SCHEMA_CONTAINERS - 3) / per;
+        let mut defs = Map::new();
+        for i in 0..n {
+            let mut def = if i + 1 == n {
+                json!({"type": "object"})
+            } else {
+                json!({"$ref": format!("{prefix}/$defs/a{}", i + 1)})
+            };
+            for _ in 0..levels {
+                def = json!({"allOf": [def]});
+            }
+            defs.insert(format!("a{i}"), def);
+        }
+        let schema = json!({
+            "$defs": defs,
+            "$ref": format!("{prefix}/$defs/a0"),
+            "unevaluatedProperties": false,
+        });
+        assert!(count_containers(&schema, usize::MAX) <= MAX_SCHEMA_CONTAINERS);
+        schema
+    }
+
+    /// R2 of the review of #338: the deepest chains measured at the bound
+    /// compile on the schema threads, through plain and `/#` references.
+    #[test]
+    fn gat_002_a_chain_at_the_bound_compiles_on_the_schema_threads() {
+        for (levels, prefix) in [(0, "#"), (1, "#"), (30, "#"), (5, "/#")] {
+            let schema = chain_at_the_bound(levels, prefix);
+            let compiled = compile(&schema, Formats::Off)
+                .unwrap_or_else(|error| panic!("{levels} {prefix}: {error:?}"));
+            assert!(compiled.containers <= MAX_SCHEMA_CONTAINERS);
+        }
+    }
+
+    /// R3: a ring through `properties.c`, each hop inside `oneOf`, the
+    /// deepest validation measured, is checked at the budget on the schema
+    /// threads; one level more is past it, and not checked.
+    #[test]
+    fn gat_002_validation_at_the_budget_runs_and_past_it_is_refused() {
+        let mut hop = json!({"$ref": "#/$defs/r0"});
+        for _ in 0..255 {
+            hop = json!({"oneOf": [hop, {"type": "string"}]});
+        }
+        let schema = json!({
+            "$defs": {"r0": {"type": "object", "properties": {"c": hop}}},
+            "$ref": "#/$defs/r0",
+        });
+        let compiled = compile(&schema, Formats::Off).expect("compiles");
+        let at = MAX_VALIDATION_COST / compiled.containers;
+        let nested = |depth: usize| {
+            let mut value = json!(1);
+            for _ in 1..depth {
+                value = json!({"c": value});
+            }
+            json!({"c": value})
+        };
+        assert_eq!(within_cost(&nested(at), compiled.containers), Ok(()));
+        assert_eq!(
+            within_cost(&nested(at + 1), compiled.containers),
+            Err(at + 1)
+        );
+        let validator = compiled.validator.clone();
+        let value = nested(at);
+        on_schema_thread(move || validator.is_valid(&value)).expect("checked");
+    }
+
+    /// Finding 8: a job that panics answers that job, and the threads go on.
+    #[test]
+    fn gat_002_a_panic_answers_its_job_alone() {
+        assert_eq!(
+            on_schema_thread(|| -> u8 { panic!("a job that fails") }),
+            Err(FAILED.to_owned())
+        );
+        assert_eq!(on_schema_thread(|| 7), Ok(7));
+    }
 }
