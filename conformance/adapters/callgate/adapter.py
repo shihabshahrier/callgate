@@ -28,7 +28,10 @@ is the model calling a tool by name:
 - **approvals:** ``[approvals] channels = ["terminal"]``, answered by the
   bridge from ``callgate approvals watch --json`` to the runner's approver.
 - **injection_policy:** operator ``[[label]]`` entries, every other tool of
-  each server labelled with nothing, and a ``deny`` rule on run taint.
+  each server labelled with nothing, and a ``deny`` rule on run and
+  conversation taint, read as gate.md's presets read them
+  (``run.seen(x) || conv.seen(x)``): a direct call is a run of its own, so
+  only the conversation's taint carries data across direct calls (GAT-005).
 - **events:** ``[telemetry] otlp_endpoint``, the runner's receiver for an
   event stream that is OpenTelemetry: each span is a ``harness_event``
   (spans carry no results). callgate's audit log is its journal, exported
@@ -353,9 +356,13 @@ class Adapter(BaseAdapter):
                 {
                     "id": "conf-trifecta",
                     "tools": ["*"],
-                    "when": 'run.seen("untrusted") && run.seen("private") && "egress" in tool.sinks',
+                    "when": (
+                        '(run.seen("untrusted") || conv.seen("untrusted")) && '
+                        '(run.seen("private") || conv.seen("private")) && '
+                        '"egress" in tool.sinks'
+                    ),
                     "verdict": "deny",
-                    "reason": "Untrusted and private data are both in this run.",
+                    "reason": "Untrusted and private data are both in this conversation.",
                 }
             )
         return rules

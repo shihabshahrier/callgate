@@ -115,7 +115,7 @@ event_stream = { present = true, results = false, quote = "**Never exported:** a
 credential_injection = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#servername", note = "A stdio server's env = { NAME = \"secret:<name>\" }, resolved in callgate's process only (interface.md, Server credentials)." }
 result_redaction = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003", note = "Always on, no switch: every loaded secret is redacted from results, errors, script output, logs and the journal." }
 tool_pinning = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004", note = "callgate.lock pins each tool by hash; a new or changed tool is refused with tool_quarantined until callgate tools accept. The adapter writes the lock." }
-injection_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", note = "[[label]] entries and a [[rule]] reading run taint (GAT-003, GAT-004). Conversation taint (GAT-005) and presets (GAT-006) are not in effect; a direct call is a one-call run." }
+injection_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", note = "[[label]] entries and a [[rule]] reading run and conversation taint as gate.md's presets read them, run.seen(x) || conv.seen(x) (GAT-003, GAT-004, GAT-005). A direct call is a one-call run, so conversation taint carries labels across direct calls. Presets (GAT-006) are not in effect." }
 # Before this is declared present once EXE-006 lands (#229, #285), check that
 # the prelude's `gather` runs its calls at once (asyncio.gather), not one after
 # another, or CONF-29 passes by construction (finding 11 of the review).
@@ -270,7 +270,7 @@ url = "https://github.com/shihabshahrier/callgate/blob/main/docs/security/threat
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
 checks = ["CONF-20"]
-note = "Conversation taint (GAT-005) and presets (GAT-006) are not in effect; the approval comes only from an operator rule."
+note = "Conversation taint (GAT-005) is in effect, and the operator rule reads it; presets (GAT-006) are not, so the refusal comes from that rule."
 
 [[claims]]
 id = "CLM-19"
