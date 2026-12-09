@@ -1117,3 +1117,59 @@ async fn app_004_a_grant_matches_only_its_exact_constraint_values() {
         .collect();
     assert_eq!(titles, [json!("first"), json!("exact")]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_never_lifts_a_protected_path() {
+    // #297 (invariant I4): a call that names one of callgate's own paths is
+    // refused before the policy runs, so nothing lifts it. A run grant on
+    // `owner == "acme"` covers the next pull request; one whose `title`
+    // names the project's `callgate.toml` matches the grant's constraint
+    // and is still refused as `protected_path`, asks nobody, and never
+    // reaches the server.
+    let setup = Setup::new("code", "");
+    let protected = setup.path().join("callgate.toml").display().to_string();
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        &format!(
+            "pr = gh.create_pull_request\n\
+             pr(owner='acme', title='first')\n\
+             try:\n\
+             \x20   pr(owner='acme', title={protected:?})\n\
+             \x20   print('protected sent')\n\
+             except PermissionError:\n\
+             \x20   print('protected refused')\n\
+             pr(owner='acme', title='after')\n\
+             print('after sent')\n"
+        ),
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let another = watch.another(Duration::from_secs(8)).await;
+    let answer = script.await.expect("the script's task");
+    stop(child, client).await;
+    assert!(another.is_none(), "a request was raised: {another:?}");
+    let printed = text(&answer);
+    assert!(printed.contains("protected refused"), "{printed}");
+    assert!(
+        printed.contains("after sent"),
+        "the grant stopped covering: {printed}"
+    );
+    let titles: Vec<Value> = setup
+        .received("create_pull_request")
+        .iter()
+        .map(|a| a["title"].clone())
+        .collect();
+    assert_eq!(titles, [json!("first"), json!("after")]);
+    let entries = journal_entries(setup.path()).await;
+    let refused = decisions(
+        &entries,
+        "gh.create_pull_request",
+        "title",
+        &json!(protected),
+    );
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert_eq!(refused[0]["verdict"], "deny", "{}", refused[0]);
+    assert_eq!(refused[0]["code"], "protected_path", "{}", refused[0]);
+}
