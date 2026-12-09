@@ -563,3 +563,44 @@ async fn jrn_005_the_test_kit_reads_a_recorded_run_back() {
     let replayed = setup.replay(RESULT_KEY, &[], &[&run_id]);
     assert_eq!(replayed.code, Some(0), "{}", replayed.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_call_whose_arguments_were_recorded_redacted_is_named_unmatchable() {
+    // L1 of the tester's review of #277: a script that builds `svc`'s loaded
+    // secret at run time has no whole secret in its text, so the script is
+    // not `script_redacted`, but its call's arguments are recorded redacted,
+    // bound by their MAC under the journal MAC key, which replay never
+    // loads. Replay exits 1 and says the record's arguments are redacted;
+    // it does not say the record lacks the call.
+    let setup = Setup::new("code", true, "", "");
+    let script = "t = 'svc-token-' + 'jrn-005-8c41d2'\nprint(svc.ping(x=t))\n";
+    let (run_id, output) = record(&setup, script).await;
+    assert!(output.contains("pong"), "{output}");
+    let replayed = setup.replay(RESULT_KEY, &[], &[&run_id]);
+    assert_eq!(
+        replayed.code,
+        Some(1),
+        "{}\n{}",
+        replayed.stdout,
+        replayed.stderr
+    );
+    assert!(
+        replayed.stdout.contains("redacted"),
+        "the message does not say the arguments are redacted: {}",
+        replayed.stdout
+    );
+    assert!(
+        !replayed.stdout.contains("does not hold"),
+        "the message blames the record: {}",
+        replayed.stdout
+    );
+    let json = setup.replay(RESULT_KEY, &[], &[&run_id, "--json"]);
+    let document = json_of(&json);
+    assert_eq!(document["matched"], json!(false), "{document}");
+    assert_eq!(
+        document["divergence"]["redacted"],
+        json!(true),
+        "{document}"
+    );
+    assert_eq!(document["divergence"]["sequence"], json!(1), "{document}");
+}
