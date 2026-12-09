@@ -50,6 +50,10 @@ pub enum ErrorCode {
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
+    /// The call's arguments name a path callgate keeps for itself (its
+    /// config, policy, lock, journal, keys or state), so the gate refused it
+    /// before its policy, and nothing can allow it (#297; invariant I4).
+    ProtectedPath,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -132,6 +136,7 @@ impl ErrorCode {
         ErrorCode::ApprovalDenied,
         ErrorCode::ApprovalPending,
         ErrorCode::BudgetExceeded,
+        ErrorCode::ProtectedPath,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -168,6 +173,7 @@ impl ErrorCode {
             ErrorCode::ApprovalDenied => "approval_denied",
             ErrorCode::ApprovalPending => "approval_pending",
             ErrorCode::BudgetExceeded => "budget_exceeded",
+            ErrorCode::ProtectedPath => "protected_path",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",

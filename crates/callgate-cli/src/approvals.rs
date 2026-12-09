@@ -127,7 +127,18 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
     };
     let result = runtime.block_on(async {
-        let loaded = load(args, output)?;
+        let mut loaded = load(args, output)?;
+        // `list` only reads the journal: an old default one is read where it
+        // is (ruling Q6 on #280, on #309). `approve` and `deny` write it, so
+        // `Terminal::open` moves it first.
+        if name == "list"
+            && let Some(path) = &loaded.journal.path
+        {
+            loaded.journal.path = Some(
+                crate::runs::reading_path(path, output)
+                    .map_err(|error| refusal(code::IO_ERROR, error))?,
+            );
+        }
         let terminal = Terminal::open(&loaded).await?;
         match name {
             "list" => list(&terminal, output).await,
