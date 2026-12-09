@@ -54,6 +54,10 @@ pub enum ErrorCode {
     /// call was refused before it was sent; or what a run read could not be
     /// added to it, so its answer was withheld (GAT-005; fail closed).
     TaintUnavailable,
+    /// The call's arguments name a path callgate keeps for itself (its
+    /// config, policy, lock, journal, keys or state), so the gate refused it
+    /// before its policy, and nothing can allow it (#297; invariant I4).
+    ProtectedPath,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -137,6 +141,7 @@ impl ErrorCode {
         ErrorCode::ApprovalPending,
         ErrorCode::BudgetExceeded,
         ErrorCode::TaintUnavailable,
+        ErrorCode::ProtectedPath,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -174,6 +179,7 @@ impl ErrorCode {
             ErrorCode::ApprovalPending => "approval_pending",
             ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::TaintUnavailable => "taint_unavailable",
+            ErrorCode::ProtectedPath => "protected_path",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
