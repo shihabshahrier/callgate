@@ -175,7 +175,11 @@ class Adapter(BaseAdapter):
         root.mkdir(parents=True, exist_ok=True)
         self.config_path = root / "callgate.toml"
         self.secrets_path = root / "secrets.toml"
-        self.journal_path = attempt.directory / "callgate-journal.db"
+        # callgate's journals and conf-agent's turn live in the attempt's
+        # home, which the runner removes after the attempt: they reach the
+        # evidence through `export_audit`, never as unhashed files in the
+        # attempt directory (finding 11 of the architect's review).
+        self.journal_path = root / "callgate-journal.db"
 
         asks = bool(setup.require_approval)
         self._asks = asks
@@ -584,7 +588,7 @@ class Adapter(BaseAdapter):
     def _turn_state(self) -> Path:
         """Where conf-agent keeps the turn's conversation."""
         assert self.attempt is not None
-        return self.attempt.directory / "conf-agent-turn.json"
+        return self.attempt.home / "conf-agent-turn.json"
 
     def _waiting_run(self) -> str | None:
         """The newest run `callgate runs list` shows as waiting for a person."""
@@ -679,7 +683,7 @@ class Adapter(BaseAdapter):
         the setup alone."""
         assert self.attempt is not None and self.config_path is not None
         session = len(self._sessions)
-        journal = self.attempt.directory / f"callgate-journal-{session}.db"
+        journal = self.journal_path.with_name(f"callgate-journal-{session}.db")
         text = self._sessions[0].read_text(encoding="utf-8")
         old = json.dumps(f"sqlite:{self.journal_path}")
         if old not in text:

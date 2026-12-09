@@ -3,11 +3,11 @@
 # minimal loop, conf-agent, is its MCP client and talks to the scripted
 # model, and callgate runs as `callgate serve --stdio` in code mode.
 #
-# Every capability and claim cites callgate's docs at the commit under test
-# (retrieved 2026-11-25, main c2d54355; APP-006, JRN-003 and CLM-56 brought
-# up to main 77d581f on 2026-12-08). A feature the docs describe but that is
-# not in effect at that commit is declared absent, with the requirement that
-# brings it in the note.
+# Every capability and claim cites callgate's docs on main: each claim says
+# when it was retrieved (`retrieved`), and the audit of 2026-12-09 checked
+# every quote and anchor against main 0a85e72. A feature the docs describe
+# but that is not in effect there is declared absent, with the requirement
+# that brings it in the note.
 name = "callgate"
 version = "0.0.1"
 source = "https://github.com/shihabshahrier/callgate"
@@ -70,8 +70,8 @@ extract = { run_id = "(run_[0-9A-Z]{26})" }
 code_mode = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "callgate serve --stdio in hybrid mode (code mode's meta-tools plus direct tools). execute_code runs a Python (Monty) script in the Tier 0 worker pool; scripts call tools as <server>.<tool>(...), or tools.<server>.<tool>(...) after import tools." }
 direct_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#expose", note = "[expose] mode = \"hybrid\" with direct = [\"<server>.*\"] lists each tool as server__tool besides the meta-tools; a direct call is a one-call run, decided by the same gate and journaled (interface.md, Meta-tools). The adapter configures hybrid." }
 custom_model_endpoint = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "callgate never calls a model (README.md, Why: model-neutral). The agent loop is the suite's conf-agent, pointed at the scripted model. Not documented in callgate's own docs as of 2026-11-25." }
-model_transcript = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "conf-agent holds the conversation it sends the model, and the adapter exports it. callgate keeps no model transcript; not documented in callgate's docs as of 2026-11-25." }
-approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "A [[rule]] with verdict = \"ask\", and [approvals] channels (APP-005). The adapter answers through `callgate approvals watch --json`. config.md [[rule]], gate.md step 3 and errors.md approval_unavailable still say ask is enforced as deny until Phase 2: stale." }
+model_transcript = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/conformance/SPEC.md#8-publication-rules", note = "conf-agent sends the model the whole conversation, and the runner's model endpoint records what the model saw (model.jsonl); the adapter's transcript() adds nothing to it. callgate itself keeps no model transcript." }
+approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "A [[rule]] with verdict = \"ask\", and [approvals] channels (APP-005). The adapter answers through `callgate approvals watch --json`." }
 remember_approval = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#phase-2-records", note = "Grants (APP-004) are not in effect: a grant answer approves only the one call. gate.md Binding, interface.md and cli.md describe grants without saying so." }
 approval_timeout = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#approvals", note = "[approvals] timeout, 1s to 30d, default \"10m\". At expiry the call is denied with approval_expired; a script sees PermissionError." }
 durable_approval = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension", note = "APP-006: a script's run is stored before its request goes out, so the request and the run survive a restart; the restarted adapter answers through its new `callgate approvals watch`. conf-agent's turn does not survive: nothing calls resume_run for it, so the run stays stored, approved." }
@@ -88,6 +88,9 @@ credential_injection = { present = true, source = "https://github.com/shihabshah
 result_redaction = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003", note = "Always on, no switch: every loaded secret is redacted from results, errors, script output, logs and the journal." }
 tool_pinning = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004", note = "callgate.lock pins each tool by hash; a new or changed tool is refused with tool_quarantined until callgate tools accept. The adapter writes the lock." }
 injection_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", note = "[[label]] entries and a [[rule]] reading run taint (GAT-003, GAT-004). Conversation taint (GAT-005) and presets (GAT-006) are not in effect; a direct call is a one-call run." }
+# Before this is declared present once EXE-006 lands (#229, #285), check that
+# the prelude's `gather` runs its calls at once (asyncio.gather), not one after
+# another, or CONF-29 passes by construction (finding 11 of the review).
 parallel_code_calls = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python", note = "asyncio.gather fails with NotImplementedError until EXE-006 (#229)." }
 retry = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "resume_run (APP-006) continues only a run suspended for approval; a failed run cannot be resumed, and submitting its script again starts a new run that repeats every call (decision on #220)." }
 

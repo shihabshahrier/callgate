@@ -65,8 +65,9 @@ def test_ben_005_callgate_manifest_declares_every_capability_with_a_source() -> 
     assert loaded.without_results() == {"event_stream"}
     # CONF-17 is disclaimed, and the claim says what to do instead.
     assert loaded.instead("CONF-17")
-    # What the gate run (criterion 6) leans on: resume_run is not in effect,
-    # so no retry tool is declared (CONF-17 resubmits, and is disclaimed).
+    # What the gate run (criterion 6) leans on: resume_run continues only a
+    # run waiting for approval, not a failed one, so no retry tool is
+    # declared (CONF-17 resubmits, and is disclaimed).
     assert loaded.retry is None
     assert not loaded.capabilities["retry"].present
     assert loaded.claim_status("CONF-17") == "disclaimed"

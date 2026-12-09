@@ -827,6 +827,8 @@ class _Attempt:
                 step=step.id,
                 expected=step.expect_timeout,
                 timeout_s=timeout,
+                # Why, when the adapter says (finding 11 of the review of #317).
+                detail=outcome.detail,
             )
             self.running = True
         if step.hold:
