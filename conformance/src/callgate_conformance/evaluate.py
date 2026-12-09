@@ -78,7 +78,7 @@ def applicability(
     check_id: str,
     present: set[str],
     claim: str,
-    without_results: set[str] = frozenset(),
+    *,
     untested: bool = False,
 ) -> str | None:
     """``not_applicable``'s reason from the manifest alone, or ``None``
@@ -265,8 +265,7 @@ def _evaluate_check(
         check_id,
         present,
         manifest.claim_status(check_id),
-        manifest.without_results(),
-        manifest.conf25_untested(),
+        untested=manifest.conf25_untested(),
     )
     repetitions: list[dict] = []
     if na is not None:

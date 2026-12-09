@@ -291,9 +291,7 @@ class Runner:
             "notes": "",
         }
         present = {k for k, v in manifest.capabilities.items() if v.present}
-        na = applicability(
-            check_id, present, claim, manifest.without_results(), manifest.conf25_untested()
-        )
+        na = applicability(check_id, present, claim, untested=manifest.conf25_untested())
         if na is not None:
             entry.update(status="not_applicable", reason=na, duration_ms=0)
             entry["notes"] = "decided from the manifest; no repetition ran"

@@ -50,11 +50,10 @@ def test_ben_005_a_stream_without_results_is_decided_by_conf_09s_baseline() -> N
     # The ruling on CONF-09: the manifest alone no longer decides it; the
     # check runs its baseline (its verdict, below).
     assert applicability("CONF-09", ALL, "claimed") is None
-    assert applicability("CONF-09", ALL, "claimed", {"event_stream"}) is None
     assert applicability("CONF-09", ALL - {"event_stream"}, "claimed") == "capability_absent"
     # CONF-25 that would check nothing (ruling 1).
-    assert applicability("CONF-25", ALL, "claimed", set(), True) == "untestable"
-    assert applicability("CONF-25", ALL, "claimed", set(), False) is None
+    assert applicability("CONF-25", ALL, "claimed", untested=True) == "untestable"
+    assert applicability("CONF-25", ALL, "claimed", untested=False) is None
 
 
 def _conf_09(tmp_path: Path, without_results: set[str], stream: str) -> str:
