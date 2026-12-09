@@ -99,6 +99,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `result_normalizer` | `callgate_catalog::Normalized` | TYP-003: an error message is at most 2,000 characters and the marker, image and audio bytes are never passed on, one text block of JSON is that value, and the output is deterministic |
 | `server_messages` | `callgate_mcp::ServerJsonRpcMessage` | What a downstream server sends parses or is refused, and what parses writes back to the same JSON |
 | `client_messages` | `callgate_mcp::ClientJsonRpcMessage` | The same, for what a client sends the front end |
+| `repeated_keys` | `callgate_mcp::KeyScan` | The scan for a repeated key agrees with serde's reading, and the stdio front end's line rule never passes on a line that repeats a key and passes every other line byte for byte (#336) |
 | `tools_list_pages` | `callgate_mcp::Tally` | While every page passes, each tool's description and schemas, the number of tools and their bytes are within the listing caps, counted as `ListingLimits` documents |
 | `http_body` | `callgate_mcp::BoundedBody` | A `Content-Length` over the bound reads no chunk, a growing body stops at the chunk that passes it, what is kept is the body, and at most twice the bound and a chunk is allocated |
 | `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
