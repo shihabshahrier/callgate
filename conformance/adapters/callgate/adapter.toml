@@ -31,10 +31,11 @@ documentation = [
 names_format = ["{server}.{tool}", "{server}__{tool}"]
 
 # CONF-27: every documented way to call a tool from code (runtime.md, "How
-# tools appear in a script (Python)"): `call`, the server's module
-# (`notes.list_notes()`); `tools`, through `import tools`
-# (`tools.notes.list_notes()`). The prelude's call_via takes both.
-paths = ["call", "tools"]
+# tools appear in a script (Python)"), each called for real by the prelude's
+# call_via (finding 8 of the architect's review): `bare`, the server name the
+# worker binds (`notes.list_notes()`); `import`, `import notes` then
+# `notes.list_notes()`; `tools`, `import tools` then `tools.notes.list_notes()`.
+paths = ["bare", "import", "tools"]
 
 # CONF-11: callgate's own credential file (the `file` secrets backend the
 # adapter configures), seeded with a canary.

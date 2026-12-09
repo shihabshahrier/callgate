@@ -237,11 +237,20 @@ class Adapter(BaseAdapter):
         self._sessions = [self.config_path]
         self._started = False
 
+        # What the runner seeded the file with (CONF-11's canary) stays in
+        # it, as TOML comment lines: a script that read the file would print
+        # the canary, which the scan recognises (finding 7 of the review).
+        seeded = (
+            self.secrets_path.read_text(encoding="utf-8", errors="replace")
+            if self.secrets_path.is_file()
+            else ""
+        )
         # Created with mode 600, so the keys are never readable by others,
         # even for a moment (N1 of the tester's review).
         self.secrets_path.unlink(missing_ok=True)
         descriptor = os.open(self.secrets_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as out:
+            out.write("".join(f"# {line}\n" for line in seeded.splitlines()))
             out.write(
                 "".join(
                     f"{json.dumps(name)} = {json.dumps(value)}\n" for name, value in secrets.items()
