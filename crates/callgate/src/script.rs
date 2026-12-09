@@ -646,9 +646,10 @@ impl Scripts {
             })
             .map(|replay| (replay.pending, replay.recorded.ended_before(replay.pending)));
         // The whole output, redacted, under a handle (EXE-004).
-        // With the run's taint at its end, which a read adds (GAT-004).
+        // With the run's taint at its end and its conversation's floor,
+        // which a read adds (GAT-004; #332).
         let keep = |output: String| {
-            let taint = calls.run_why(&run_id);
+            let taint = calls.output_why(&run_id);
             self.outputs.store(scope.clone(), &run_id, output, &taint)
         };
         let stop = host

@@ -1131,6 +1131,26 @@ impl Calls {
         lock(&self.taints).get(run_id).cloned().unwrap_or_default()
     }
 
+    /// What a kept output of run `run_id` carries to a run that reads it
+    /// (#332): the run's own [`run_why`](Self::run_why), then each label of
+    /// the conversation floor the run was decided with that the run did not
+    /// add itself, as the conversation's (`from: "conversation"`): the
+    /// output was written by a model that had seen it, though no call of
+    /// this run returned it (J3 on #281).
+    pub(crate) fn output_why(&self, run_id: &str) -> Vec<Taint> {
+        let mut why = self.run_why(run_id);
+        let floor = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.floor.clone())
+            .unwrap_or_default();
+        for label in floor {
+            if !why.iter().any(|had| had.label == label) {
+                why.push(Taint::conversation(label, None));
+            }
+        }
+        why
+    }
+
     /// Adds `added` to run `run_id`'s taint, in order: a result's source
     /// labels, or a read output's run's taint, which comes in when the read
     /// happens. A label keeps the call that first added it and its place,
@@ -1503,11 +1523,9 @@ impl Calls {
         let labels_added = if from_server { sources } else { Vec::new() };
         self.taint(
             run_id,
-            labels_added.iter().map(|label| Taint {
-                label: label.clone(),
-                tool: namespaced.clone(),
-                run_id: None,
-            }),
+            labels_added
+                .iter()
+                .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
@@ -2446,11 +2464,7 @@ mod tests {
     }
 
     fn untrusted(tool: &str) -> Taint {
-        Taint {
-            label: "untrusted".to_owned(),
-            tool: tool.to_owned(),
-            run_id: None,
-        }
+        Taint::call("untrusted".to_owned(), tool.to_owned(), None)
     }
 
     /// A result whose server put its own conversation in `_meta`.

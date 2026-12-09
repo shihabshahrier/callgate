@@ -30,6 +30,7 @@ mod idempotency;
 mod init;
 mod isolation;
 mod json_errors;
+mod kept_output_floor;
 mod kept_result_taint;
 mod label_literals;
 mod labels;
