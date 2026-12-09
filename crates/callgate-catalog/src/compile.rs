@@ -557,12 +557,6 @@ mod tests {
             .collect()
     }
 
-    /// F2b of the re-review of #338 (ruled): each schema cache is bounded by
-    /// the sum of its entries' containers, at most 262,144, starting again
-    /// past it, as well as by entries. 70 schemas of 4,001 containers
-    /// (280,070) pass the sum, so the first is dropped and compiles again,
-    /// with the same verdict; the last, added after the cache started
-    /// again, is kept. On the output path and the input path.
     #[test]
     fn gat_002_a_schema_cache_counts_each_schema_once_and_failures_as_nothing() {
         // F2b of the re-review of #338: the sum is of the schemas the cache
@@ -606,6 +600,12 @@ mod tests {
         assert_eq!(cache.len(), 1, "it did not start again past the entries");
     }
 
+    /// F2b of the re-review of #338 (ruled): each schema cache is bounded by
+    /// the sum of its entries' containers, at most 262,144, starting again
+    /// past it, as well as by entries. 70 schemas of 4,001 containers
+    /// (280,070) pass the sum, so the first is dropped and compiles again,
+    /// with the same verdict; the last, added after the cache started
+    /// again, is kept. On the output path and the input path.
     #[test]
     fn gat_002_a_schema_cache_holds_at_most_262144_containers() {
         let schemas = sized("the output cache's sum", 70);
