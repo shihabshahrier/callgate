@@ -1151,29 +1151,54 @@ impl Calls {
     }
 
     /// Ends a script's run: its answer, what the script printed as the
-    /// client was shown it (`None` when the worker failed), and the limit
-    /// that stopped it (EXE-003).
+    /// client was shown it (`None` when the worker failed), and how the
+    /// script failed in its worker, with the limit that stopped it
+    /// (EXE-003).
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
         end: RunEnd,
         answer: &CallToolResult,
-        output: Option<&str>,
-        limit: Option<&str>,
+        printed: Option<Printed<'_>>,
+        failing: Option<Failing<'_>>,
     ) {
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
-        if let Some(output) = output {
+        if let Some(printed) = printed {
             record = record
-                .output(output)
-                .printed_bytes(printed_bytes(answer, output));
+                .output(printed.shown)
+                .printed_bytes(printed_bytes(answer, printed.shown));
+            if printed.redacted {
+                record = record.output_redacted();
+            }
         }
-        if let Some(limit) = limit {
-            record = record.limit(limit);
+        if let Some(failing) = failing {
+            record = record.failure(failing.kind);
+            if let Some(limit) = failing.limit {
+                record = record.limit(limit);
+            }
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
     }
+}
+
+/// What a script printed, for its run's end (JRN-002, JRN-005).
+pub(crate) struct Printed<'a> {
+    /// What the client was shown: redacted, and cut at `output_kb`.
+    pub(crate) shown: &'a str,
+    /// Whether redaction changed what the script printed (F2 of the review
+    /// of #277), so the output shown is not the output a replay would print.
+    pub(crate) redacted: bool,
+}
+
+/// How a script failed in its worker, for its run's end (F1 of the review
+/// of #277).
+pub(crate) struct Failing<'a> {
+    /// `syntax`, `unsupported_feature`, `runtime` or `limit`.
+    pub(crate) kind: &'a str,
+    /// The limit that stopped it, if one did.
+    pub(crate) limit: Option<&'a str>,
 }
 
 /// The model-facing code (DX-002) of `answer`, when it is an error.

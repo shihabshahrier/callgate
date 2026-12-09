@@ -15,14 +15,22 @@
 //!   names it.
 //! - **What it reads (item 3, criterion 5).** The journal, read-only, and
 //!   the result store with the result key alone. It writes nothing.
-//! - **What it compares (OQ3).** The output as the client was shown it (cut
-//!   at the run's `output_kb`), and how many bytes the script printed in
-//!   all.
-//! - **What it refuses (criterion 4, OQ2, item 4).** A run that is no
-//!   script run (`not_a_script_run`), a script the journal kept cut
-//!   (`script_truncated`) or redacted (`script_redacted`), a run whose
-//!   stubs or a call's outcome is not recorded (`results_missing`), and one
-//!   whose rows do not open (`results_unreadable`).
+//! - **What it compares (OQ3; F1 of the review of #277).** The output as
+//!   the client was shown it (cut at the run's `output_kb`), how many bytes
+//!   the script printed in all, how the run ended (`done`, or `failed` with
+//!   the same failure and limit), and whether every recorded call and read
+//!   was made. A worker that dies or breaks the protocol is no replay at
+//!   all: `io_error`.
+//! - **What it refuses (criterion 4, OQ2, item 4; F2 to F4 of the review of
+//!   #277), before any worker starts.** A run that is no script run
+//!   (`not_a_script_run`), a script the journal kept cut
+//!   (`script_truncated`) or redacted (`script_redacted`), a start whose
+//!   limits or script no config could give (`results_unreadable`), a run
+//!   with no end (`run_not_finished`), an end that kept no output
+//!   (`output_missing`), an output the journal kept redacted
+//!   (`output_redacted`), a run whose stubs or a call's outcome is not
+//!   recorded (`results_missing`), and one whose rows do not open
+//!   (`results_unreadable`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -48,6 +56,7 @@ const READ_OUTPUT: &str = "callgate.read_output";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// `not_a_script_run`, `script_truncated`, `script_redacted`,
+    /// `run_not_finished`, `output_missing`, `output_redacted`,
     /// `results_missing`, `results_unreadable`, or `io_error`.
     pub code: &'static str,
     /// What is wrong, for people.
@@ -97,8 +106,10 @@ pub struct Divergence {
     /// `server.tool`, or `callgate.read_output`.
     pub tool: String,
     /// The SHA-256 of its arguments' canonical JSON, as the journal hashes
-    /// them.
-    pub args_hash: String,
+    /// them; `None` when the record's arguments there are redacted, since
+    /// an unkeyed hash of arguments the journal bound only by MAC would let
+    /// a reader test guesses (F2 of the review of #277).
+    pub args_hash: Option<String>,
     /// Whether the record holds a call to the same tool at this sequence
     /// whose arguments were redacted (L1 of the review of #277): they are
     /// bound by their MAC under the journal MAC key, which `replay` never
@@ -107,13 +118,75 @@ pub struct Divergence {
     pub redacted: bool,
 }
 
+/// How a run ended, as `run_finished` records it and as a replay compares
+/// it (F1 of the review of #277).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct End {
+    /// `done` or `failed` (a recording may also hold `denied` or
+    /// `rejected`; a replay stopped at a call it cannot serve is
+    /// `stopped`).
+    pub state: String,
+    /// How a failed script failed in its worker: `syntax`,
+    /// `unsupported_feature`, `runtime` or `limit`. `None` in a recording
+    /// made before callgate kept it, which then is not compared.
+    pub failure: Option<String>,
+    /// The limit that stopped it, as the journal names limits.
+    pub limit: Option<String>,
+}
+
+impl End {
+    fn of(data: &Value) -> End {
+        let text = |key: &str| data[key].as_str().map(str::to_owned);
+        End {
+            state: text("state").unwrap_or_default(),
+            failure: text("failure"),
+            limit: text("limit"),
+        }
+    }
+
+    /// Whether a replay that ended as `self` ended as `recorded` did.
+    fn agrees(&self, recorded: &End) -> bool {
+        self.state == recorded.state
+            && self.limit == recorded.limit
+            && recorded
+                .failure
+                .as_ref()
+                .is_none_or(|failure| self.failure.as_ref() == Some(failure))
+    }
+
+    /// `done`, `failed (runtime)` or `failed (limit: cpu_time)`.
+    pub fn text(&self) -> String {
+        match (&self.failure, &self.limit) {
+            (_, Some(limit)) => format!("{} (limit: {limit})", self.state),
+            (Some(failure), None) => format!("{} ({failure})", self.state),
+            (None, None) => self.state.clone(),
+        }
+    }
+
+    /// `{"state", "failure", "limit"}`.
+    pub fn json(&self) -> Value {
+        json!({"state": self.state, "failure": self.failure, "limit": self.limit})
+    }
+}
+
+/// A recorded call or read the replay did not make (F1 of the review of
+/// #277): the first by sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missed {
+    /// Its sequence.
+    pub sequence: u64,
+    /// `server.tool`, or `callgate.read_output`.
+    pub tool: String,
+}
+
 /// What a replay gave, against the recording.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replayed {
     /// The run replayed.
     pub run_id: String,
-    /// Whether the output as shown and its total size are the recording's,
-    /// and every call was the recorded one.
+    /// Whether the output as shown, its total size and the run's end are
+    /// the recording's, every call was the recorded one, and every recorded
+    /// call was made.
     pub matched: bool,
     /// The output as the replay shows it.
     pub output: String,
@@ -125,6 +198,12 @@ pub struct Replayed {
     pub recorded_bytes: Option<u64>,
     /// The call the record lacks, if the replay made one: it stopped there.
     pub divergence: Option<Divergence>,
+    /// The first recorded call or read the replay did not make, if any.
+    pub missed: Option<Missed>,
+    /// How the replay ended.
+    pub end: End,
+    /// How the recording ended.
+    pub recorded_end: End,
 }
 
 /// Replays run `run_id` of the journal `reader` reads, opening its recorded
@@ -164,16 +243,12 @@ pub async fn replay(
             )
         })?;
     let facts = Facts::of(run_id, &started.data)?;
+    // F4 of the review of #277: the end first, so a run with nothing to
+    // compare is refused before any worker starts.
+    let ended = ended(reader, run_id, &entries).await?;
     // The calls first, so `results_missing` names the first call with none.
     let (served, outcomes) = recorded(reader, run_id, key, &entries).await?;
     let stubs = stubs(reader, run_id, key, &facts).await?;
-    let finished = entries
-        .iter()
-        .rev()
-        .find(|entry| entry.kind == EntryKind::RunFinished);
-    let recorded_output =
-        finished.and_then(|entry| entry.data["output"].as_str().map(str::to_owned));
-    let recorded_bytes = finished.and_then(|entry| entry.data["printed_bytes"].as_u64());
 
     let host = ReplayHost {
         run_id,
@@ -181,6 +256,7 @@ pub async fn replay(
         outcomes: &outcomes,
         config: JournalConfig::default(),
         divergence: Mutex::new(None),
+        made: Mutex::new(std::collections::BTreeSet::new()),
     };
     let request = facts.limits.apply(
         RunRequest::new(run_id, Language::Python, &facts.script)
@@ -202,39 +278,183 @@ pub async fn replay(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
-    let printed = match outcome {
-        Ok(RunOutcome::Done { output, value, .. }) => with_value(output, &value),
-        Ok(RunOutcome::Failed { partial_output, .. }) => partial_output,
+    let worker_failed = |what: String| {
+        Refusal::new(
+            "io_error",
+            format!("the replay's worker {what}, so run {run_id} was not replayed"),
+        )
+    };
+    // F1 of the review of #277: a worker that dies or breaks the protocol
+    // is no replay at all, so it is refused, never compared.
+    let (printed, end) = match outcome {
+        Ok(RunOutcome::Done { output, value, .. }) => (
+            with_value(output, &value),
+            End {
+                state: "done".to_owned(),
+                failure: None,
+                limit: None,
+            },
+        ),
+        Ok(RunOutcome::Failed {
+            violation: Some(violation),
+            ..
+        }) => {
+            return Err(worker_failed(format!(
+                "broke the sandbox protocol ({})",
+                violation.kind.as_str()
+            )));
+        }
+        Ok(RunOutcome::Failed {
+            kind: callgate_proto::FailureKind::Internal,
+            message,
+            ..
+        }) => {
+            return Err(worker_failed(format!("failed: {message}")));
+        }
+        Ok(RunOutcome::Failed {
+            kind,
+            partial_output,
+            limit,
+            ..
+        }) => (
+            partial_output,
+            End {
+                state: "failed".to_owned(),
+                failure: Some(crate::script::failure_kind(kind).to_owned()),
+                limit: limit.map(|limit| limit.as_str().to_owned()),
+            },
+        ),
         // A call the record lacks stopped it (`divergence`).
-        Ok(RunOutcome::Stopped { .. }) => String::new(),
+        Ok(RunOutcome::Stopped { .. }) => (
+            String::new(),
+            End {
+                state: "stopped".to_owned(),
+                failure: None,
+                limit: None,
+            },
+        ),
         Ok(other) => {
-            return Err(Refusal::new(
-                "io_error",
-                format!("the replay's worker ended in a way this build does not know: {other:?}"),
-            ));
+            return Err(worker_failed(format!(
+                "ended in a way this build does not know: {other:?}"
+            )));
         }
-        Err(error) => {
-            return Err(Refusal::new(
-                "io_error",
-                format!("the replay's worker failed: {error}"),
-            ));
-        }
+        Err(error) => return Err(worker_failed(format!("failed: {error}"))),
     };
     let shown = show(printed, facts.limits.output_bytes(), |_| None);
     let output_bytes = shown.truncated["total_bytes"]
         .as_u64()
         .unwrap_or(u64::try_from(shown.text.len()).unwrap_or(u64::MAX));
+    // Every recorded call and read was made; after a divergence the replay
+    // stopped early, which the divergence says.
+    let made = host
+        .made
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let missed = divergence
+        .is_none()
+        .then(|| {
+            served
+                .iter()
+                .find(|(seq, _)| !made.contains(*seq))
+                .map(|(seq, entry)| Missed {
+                    sequence: *seq,
+                    tool: entry.data["tool"]
+                        .as_str()
+                        .unwrap_or(READ_OUTPUT)
+                        .to_owned(),
+                })
+        })
+        .flatten();
     let matched = divergence.is_none()
-        && recorded_output.as_deref() == Some(shown.text.as_str())
-        && recorded_bytes.is_none_or(|bytes| bytes == output_bytes);
+        && missed.is_none()
+        && end.agrees(&ended.end)
+        && ended.output == shown.text
+        && ended.bytes.is_none_or(|bytes| bytes == output_bytes);
     Ok(Replayed {
         run_id: run_id.to_owned(),
         matched,
         output: shown.text,
         output_bytes,
-        recorded_output,
-        recorded_bytes,
+        recorded_output: Some(ended.output),
+        recorded_bytes: ended.bytes,
         divergence,
+        missed,
+        end,
+        recorded_end: ended.end,
+    })
+}
+
+/// How a recorded run ended, which a replay compares with its own end.
+struct Ended {
+    /// The output as the client was shown it.
+    output: String,
+    /// What the script printed in all, when recorded.
+    bytes: Option<u64>,
+    /// How it ended.
+    end: End,
+}
+
+/// Run `run_id`'s end, or why there is nothing to compare a replay with
+/// (F2 and F4 of the review of #277): no `run_finished`
+/// (`run_not_finished`, naming the run's state), an end that kept no output
+/// (`output_missing`), or an output the journal kept redacted
+/// (`output_redacted`).
+async fn ended(reader: &JournalReader, run_id: &str, entries: &[Entry]) -> Result<Ended, Refusal> {
+    let Some(finished) = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == EntryKind::RunFinished)
+    else {
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        let status = reader
+            .run(run_id, now)
+            .await
+            .ok()
+            .flatten()
+            .map(|(row, _)| row.status);
+        let state = match status.as_deref() {
+            Some("waiting") => "it is waiting for a person's approval",
+            Some("running") => "it is still running",
+            Some("interrupted") => {
+                "it was interrupted: the serve that went on with it stopped mid-way, and \
+                 `resume_run` continues it"
+            }
+            Some("abandoned") => "it was abandoned: callgate stopped before it recorded the end",
+            Some("expired") => "its approval request expired, and no serve has ended it yet",
+            Some("denied") => {
+                "a person denied the request it waits for, and no serve has ended it yet"
+            }
+            _ => "the journal holds no end for it",
+        };
+        return Err(Refusal::new(
+            "run_not_finished",
+            format!("run {run_id} has not finished, so there is no output to compare: {state}"),
+        ));
+    };
+    let data = &finished.data;
+    let Some(output) = data["output"].as_str() else {
+        return Err(Refusal::new(
+            "output_missing",
+            format!(
+                "run {run_id} ended `{}` and kept no output (the host stopped it, or its worker \
+                 failed), so there is nothing to compare a replay with",
+                End::of(data).text()
+            ),
+        ));
+    };
+    if data["output_redacted"] == json!(true) {
+        return Err(Refusal::new(
+            "output_redacted",
+            format!(
+                "the journal kept run {run_id}'s output redacted (it held a secret's value); \
+                 replay loads no secret, so it would print what the journal hides"
+            ),
+        ));
+    }
+    Ok(Ended {
+        output: output.to_owned(),
+        bytes: data["printed_bytes"].as_u64(),
+        end: End::of(data),
     })
 }
 
@@ -347,6 +567,35 @@ impl Facts {
             // Every result is served from the record, as the run got it.
             run_results_mb: defaults.run_results_mb,
         };
+        // F3 of the review of #277: the journal is an input (threat-model
+        // B5: its chain is not keyed), so a start whose limits or script no
+        // config could give is refused, and no worker runs under them.
+        let changed = |field: &str, what: String| {
+            Refusal::new(
+                "results_unreadable",
+                format!(
+                    "run {run_id}'s start records `{field}` {what}, which no config can give: the \
+                     journal was changed"
+                ),
+            )
+        };
+        for (field, max) in crate::config::EXECUTE_LIMITS {
+            let value = data[*field].as_u64().unwrap_or(0);
+            let max = u64::try_from(*max).unwrap_or(u64::MAX);
+            if !(1..=max).contains(&value) {
+                return Err(changed(field, format!("= {value}, outside 1 to {max}")));
+            }
+        }
+        if script.len() > callgate_journal::MAX_SCRIPT_BYTES {
+            return Err(changed(
+                "script",
+                format!(
+                    "of {} bytes, past the {} bytes the journal keeps",
+                    script.len(),
+                    callgate_journal::MAX_SCRIPT_BYTES
+                ),
+            ));
+        }
         Ok(Facts {
             script: script.to_owned(),
             seed: number("seed")?,
@@ -483,6 +732,9 @@ struct ReplayHost<'a> {
     /// loads none (item 3).
     config: JournalConfig,
     divergence: Mutex<Option<Divergence>>,
+    /// The sequences answered from the record, so a replay that skips a
+    /// recorded call does not match (F1 of the review of #277).
+    made: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl ReplayHost<'_> {
@@ -502,13 +754,17 @@ impl ReplayHost<'_> {
             .and_then(|_| self.outcomes.get(&seq))
             .and_then(outcome_of);
         if let Some(outcome) = recorded {
+            self.made
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(seq);
             return outcome;
         }
-        let args_hash = callgate_gate::args_hash(arguments).to_string();
         let redacted = self
             .served
             .get(&seq)
             .is_some_and(|entry| recorded_redacted(entry, self.run_id, tool));
+        let args_hash = (!redacted).then(|| callgate_gate::args_hash(arguments).to_string());
         *self
             .divergence
             .lock()
@@ -607,6 +863,7 @@ mod tests {
                 outcomes: &outcomes,
                 config: JournalConfig::default(),
                 divergence: Mutex::new(None),
+                made: Mutex::new(std::collections::BTreeSet::new()),
             };
             let arguments = json!({"x": "svc-token-jrn-005"});
             let outcome = host.answer(1, tool, &arguments, |entry| {
@@ -621,6 +878,9 @@ mod tests {
             assert_eq!(diverged.sequence, 1);
             assert_eq!(diverged.tool, tool);
             assert_eq!(diverged.redacted, redacted, "{entry:?}");
+            // F2 of the review of #277: no unkeyed hash of arguments the
+            // journal bound only by MAC.
+            assert_eq!(diverged.args_hash.is_none(), redacted, "{entry:?}");
         }
     }
 }

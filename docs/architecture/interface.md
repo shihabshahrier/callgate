@@ -356,7 +356,7 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
 | `callgate policy test <fixtures> \| explain <call.json>` | Test the policy against fixtures of calls and expected decisions, and explain one call's decision (GAT-008) |
 | `callgate approvals watch \| list \| approve <id> \| deny <id>` | Answer approval requests from a terminal of your own (APP-005) |
-| `callgate replay <run-id>` | Planned: re-run a recorded script against recorded results (JRN-005) |
+| `callgate replay <run-id>` | Re-run a recorded script against its recorded results, offline, and compare it with the recording (JRN-005) |
 | `callgate bench run \| report` | Planned: the benchmark harness wrapper |
 
 Every command supports `--json` for scripting (for `serve`, JSON log lines).

@@ -75,6 +75,14 @@ pub(crate) const RESULTS_MISSING: &str = "results_missing";
 /// `replay`: a recorded row does not open, or the run's journal does not
 /// verify (item 4 on #222).
 pub(crate) const RESULTS_UNREADABLE: &str = "results_unreadable";
+/// `replay`: the run has no end in the journal, so there is no output to
+/// compare (F4 of the review of #277).
+pub(crate) const RUN_NOT_FINISHED: &str = "run_not_finished";
+/// `replay`: the run's end kept no output (F4 of the review of #277).
+pub(crate) const OUTPUT_MISSING: &str = "output_missing";
+/// `replay`: the journal kept the run's output redacted (F2 of the review
+/// of #277).
+pub(crate) const OUTPUT_REDACTED: &str = "output_redacted";
 
 /// `policy test`: a fixture's decision is not the one it expects (GAT-008).
 pub(crate) const FIXTURES_FAILED: &str = "fixtures_failed";
@@ -137,6 +145,9 @@ pub(crate) const ALL: &[&str] = &[
     SCRIPT_REDACTED,
     RESULTS_MISSING,
     RESULTS_UNREADABLE,
+    RUN_NOT_FINISHED,
+    OUTPUT_MISSING,
+    OUTPUT_REDACTED,
     // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
     // has the id, it is decided already, the answer is refused.
     "unknown_approval",

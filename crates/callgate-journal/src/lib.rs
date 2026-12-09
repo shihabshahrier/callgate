@@ -545,6 +545,8 @@ pub struct RunFinished {
     output_size: Option<u64>,
     output: Option<String>,
     printed_bytes: Option<u64>,
+    output_redacted: bool,
+    failure: Option<String>,
     limit: Option<String>,
     code: Option<String>,
     cause: Option<String>,
@@ -561,6 +563,8 @@ impl RunFinished {
             output_size: None,
             output: None,
             printed_bytes: None,
+            output_redacted: false,
+            failure: None,
             limit: None,
             code: None,
             cause: None,
@@ -611,6 +615,22 @@ impl RunFinished {
     /// architect's ruling on #277).
     pub fn printed_bytes(mut self, bytes: u64) -> Self {
         self.printed_bytes = Some(bytes);
+        self
+    }
+
+    /// Redaction changed what the script printed, so `output` is not what a
+    /// replay, which loads no secret, would print (JRN-005; F2 of the review
+    /// of #277). `callgate replay` refuses such a run.
+    pub fn output_redacted(mut self) -> Self {
+        self.output_redacted = true;
+        self
+    }
+
+    /// How the script failed in its worker: `syntax`,
+    /// `unsupported_feature`, `runtime` or `limit` (JRN-005; F1 of the
+    /// review of #277). A replay matches only a run that ended the same way.
+    pub fn failure(mut self, kind: impl Into<String>) -> Self {
+        self.failure = Some(kind.into());
         self
     }
 
@@ -2028,10 +2048,17 @@ impl Writer {
                         fields.insert("approval_id".into(), json!(approval_id));
                     }
                     if let Some(output) = &finished.output {
-                        fields.insert("output".into(), json!(self.redact_text(output)));
+                        let kept = self.redact_text(output);
+                        if finished.output_redacted || kept != *output {
+                            fields.insert("output_redacted".into(), json!(true));
+                        }
+                        fields.insert("output".into(), json!(kept));
                     }
                     if let Some(bytes) = finished.printed_bytes {
                         fields.insert("printed_bytes".into(), json!(bytes));
+                    }
+                    if let Some(failure) = &finished.failure {
+                        fields.insert("failure".into(), json!(failure));
                     }
                 }
                 (EntryKind::RunFinished, data, None)

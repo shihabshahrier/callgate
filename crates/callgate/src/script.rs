@@ -50,7 +50,8 @@ use serde_json::{Map, Value, json};
 
 use crate::approvals::PauseClock;
 use crate::calls::{
-    CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
+    CallEnd, Calls, Dispatch, Failing, LOCAL_USER, Printed, dispatch_error, quarantined_tool,
+    unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::{Lookup, RunListing};
@@ -715,9 +716,9 @@ impl Scripts {
             return answer;
         }
         // The journal keeps what the client was shown of the output (JRN-002).
-        let (answer, end, shown) = match outcome {
+        let (answer, end, shown, failure) = match outcome {
             Ok(RunOutcome::Done { output, value, .. }) => {
-                let answer = done(
+                let (answer, redacted) = done_redacted(
                     &run_id,
                     output,
                     &value,
@@ -730,8 +731,8 @@ impl Scripts {
                     .structured_content
                     .as_ref()
                     .and_then(|content| content["output"].as_str())
-                    .map(str::to_owned);
-                (answer, RunEnd::Done, shown)
+                    .map(|text| (text.to_owned(), redacted));
+                (answer, RunEnd::Done, shown, None)
             }
             Ok(RunOutcome::Failed {
                 violation: Some(violation),
@@ -749,7 +750,12 @@ impl Scripts {
                     name = %name,
                     "a script's worker broke the sandbox protocol; it was killed",
                 );
-                (internal(&run_id, &summary, true), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, true),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
@@ -760,7 +766,12 @@ impl Scripts {
                 // can quote what the worker sent (#147 review).
                 let message = calls.secrets().text(&message);
                 tracing::warn!(run_id = %run_id, error = %message, "a script's worker failed");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Ok(RunOutcome::Failed {
                 kind,
@@ -777,12 +788,11 @@ impl Scripts {
                     line,
                     limit,
                 };
-                let partial = show(
-                    calls.secrets().text(&partial_output),
-                    self.limits.output_bytes(),
-                    keep,
-                );
-                let shown = partial.text.clone();
+                let redacted_text = calls.secrets().text(&partial_output);
+                let redacted = redacted_text != partial_output;
+                drop(partial_output);
+                let partial = show(redacted_text, self.limits.output_bytes(), keep);
+                let shown = (partial.text.clone(), redacted);
                 let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
                 // A limit the host enforced itself has no `LimitKind`: the
                 // results' (DAT-002) is journaled as `results`.
@@ -791,14 +801,31 @@ impl Scripts {
                     .or((kind == FailureKind::Limit && results_passed).then_some(RESULTS_LIMIT));
                 if let Some(limit) = limit {
                     calls
-                        .finish_script(&run_id, RunEnd::Failed, &answer, Some(&shown), Some(limit))
+                        .finish_script(
+                            &run_id,
+                            RunEnd::Failed,
+                            &answer,
+                            Some(Printed {
+                                shown: &shown.0,
+                                redacted: shown.1,
+                            }),
+                            Some(Failing {
+                                kind: failure_kind(kind),
+                                limit: Some(limit),
+                            }),
+                        )
                         .await;
                     if let Some(suspend) = suspend {
                         suspend.answered(&answer).await;
                     }
                     return answer;
                 }
-                (answer, RunEnd::Failed, Some(shown))
+                (
+                    answer,
+                    RunEnd::Failed,
+                    Some(shown),
+                    Some(failure_kind(kind)),
+                )
             }
             // The host stopped the run at a call (APP-006): it waits for a
             // person, stored, or it may not go on.
@@ -842,20 +869,44 @@ impl Scripts {
                 }
                 None => {
                     tracing::warn!(run_id = %run_id, seq, "a script was stopped with no reason");
-                    (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                    (
+                        internal(&run_id, &summary, false),
+                        RunEnd::Failed,
+                        None,
+                        None,
+                    )
                 }
             },
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Err(error) => {
                 tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
         };
         calls
-            .finish_script(&run_id, end, &answer, shown.as_deref(), None)
+            .finish_script(
+                &run_id,
+                end,
+                &answer,
+                shown.as_ref().map(|(text, redacted)| Printed {
+                    shown: text,
+                    redacted: *redacted,
+                }),
+                failure.map(|kind| Failing { kind, limit: None }),
+            )
             .await;
         if let Some(suspend) = suspend {
             suspend.answered(&answer).await;
@@ -1630,9 +1681,6 @@ impl Shown {
     }
 }
 
-/// `output` as the model is shown it. Past `max` bytes it is cut at a
-/// character boundary, and `keep` stores the whole of it and returns its
-/// handle (`None`: it could not be kept).
 /// What a script that ended `done` printed, with its last expression's
 /// `value` after it, on a line of its own, as the model is shown it: a
 /// string as it is, anything else as JSON, `null` not at all.
@@ -1652,6 +1700,9 @@ pub(crate) fn with_value(mut output: String, value: &Value) -> String {
     output
 }
 
+/// `output` as the model is shown it. Past `max` bytes it is cut at a
+/// character boundary, and `keep` stores the whole of it and returns its
+/// handle (`None`: it could not be kept).
 pub(crate) fn show(
     output: String,
     max: usize,
@@ -1820,6 +1871,7 @@ fn trailer(run_id: &str, summary: &[Summary]) -> String {
 /// The answer to a script that finished: what it printed, then its final
 /// value on a line of its own (a string as it is, anything else as JSON;
 /// `None` adds nothing), redacted and shown as [`show`] cuts it.
+#[cfg(test)]
 fn done(
     run_id: &str,
     output: String,
@@ -1829,8 +1881,25 @@ fn done(
     max: usize,
     keep: impl FnOnce(String) -> Option<String>,
 ) -> CallToolResult {
+    done_redacted(run_id, output, value, summary, secrets, max, keep).0
+}
+
+/// [`done`]'s answer, and whether redaction changed what the script printed
+/// (`run_finished.output_redacted`, F2 of the review of #277).
+fn done_redacted(
+    run_id: &str,
+    output: String,
+    value: &Value,
+    summary: &[Summary],
+    secrets: &crate::redaction::LoadedSecrets,
+    max: usize,
+    keep: impl FnOnce(String) -> Option<String>,
+) -> (CallToolResult, bool) {
     let output = with_value(output, value);
-    let shown = show(secrets.text(&output), max, keep);
+    let redacted_text = secrets.text(&output);
+    let redacted = redacted_text != output;
+    drop(output);
+    let shown = show(redacted_text, max, keep);
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let text = if shown.text.is_empty() {
         format!(
@@ -1847,7 +1916,20 @@ fn done(
         "calls": calls,
         "truncated": shown.truncated,
     }));
-    result
+    (result, redacted)
+}
+
+/// `kind` as `run_finished.failure` records it (F1 of the review of
+/// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
+/// `internal`.
+pub(crate) fn failure_kind(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::Syntax => "syntax",
+        FailureKind::UnsupportedFeature => "unsupported_feature",
+        FailureKind::Runtime => "runtime",
+        FailureKind::Limit => "limit",
+        FailureKind::Internal => "internal",
+    }
 }
 
 /// How a script failed, as the executor reported it.

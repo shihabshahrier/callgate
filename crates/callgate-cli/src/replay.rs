@@ -69,6 +69,13 @@ fn parse_prefix(text: &str) -> Result<String, String> {
 
 /// `callgate replay <run>`.
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
+    // It starts a script's worker: no env-backend secret stays in its
+    // exec-time environment, where an escaped script could read it (#111,
+    // #312; F5 of the review of #277).
+    #[cfg(unix)]
+    if let Err(message) = crate::reexec::without_env_secrets() {
+        return fail(&Refusal::io(message), output);
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -162,14 +169,22 @@ fn report(replayed: &Replayed, output: Output) -> ExitCode {
             "output_bytes": replayed.output_bytes,
             "recorded_output": replayed.recorded_output,
             "recorded_bytes": replayed.recorded_bytes,
+            "end": replayed.end.json(),
+            "recorded_end": replayed.recorded_end.json(),
         });
         if let Some(diverged) = &replayed.divergence {
-            document["divergence"] = json!({
+            let mut divergence = json!({
                 "sequence": diverged.sequence,
                 "tool": diverged.tool,
-                "args_hash": diverged.args_hash,
                 "redacted": diverged.redacted,
             });
+            if let Some(hash) = &diverged.args_hash {
+                divergence["args_hash"] = json!(hash);
+            }
+            document["divergence"] = divergence;
+        }
+        if let Some(missed) = &replayed.missed {
+            document["missed"] = json!({"sequence": missed.sequence, "tool": missed.tool});
         }
         outln!("{}", escape::json(&document.to_string()));
     }
@@ -183,37 +198,73 @@ fn report(replayed: &Replayed, output: Output) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let text = match &replayed.divergence {
-        // L1 of the review of #277: the record holds this call, but cannot
-        // be matched without the key it was bound by.
-        Some(diverged) if diverged.redacted => format!(
-            "run {}: the replay stopped at call #{} to `{}`: the record's arguments for that call \
-             are redacted, bound by their MAC under the journal MAC key, which replay never \
-             loads, so it cannot match them",
-            replayed.run_id,
-            diverged.sequence,
-            escape::line(&diverged.tool),
-        ),
-        Some(diverged) => format!(
-            "run {}: the replay made call #{} to `{}` (arguments hash {}), which the record does \
-             not hold, and stopped there",
-            replayed.run_id,
-            diverged.sequence,
-            escape::line(&diverged.tool),
-            diverged.args_hash
-        ),
-        None => format!(
-            "run {}: the replay's output differs from the recording\n{}",
-            replayed.run_id,
-            diff(replayed)
-        ),
-    };
+    let text = differences(replayed).join("\n");
     if output.json {
         errln!("callgate replay: {}: {text}", output.label("error"));
     } else {
         outln!("{text}");
     }
     ExitCode::FAILURE
+}
+
+/// What differed between the replay and the recording, one finding each
+/// (F1 of the review of #277): a call the record lacks or cannot match, a
+/// recorded call not made, another end, and the output.
+fn differences(replayed: &Replayed) -> Vec<String> {
+    let run = &replayed.run_id;
+    let mut found = Vec::new();
+    match &replayed.divergence {
+        // L1 of the review of #277: the record holds this call, but cannot
+        // be matched without the key it was bound by.
+        Some(diverged) if diverged.redacted => found.push(format!(
+            "run {run}: the replay stopped at call #{} to `{}`: the record's arguments for that \
+             call are redacted, bound by their MAC under the journal MAC key, which replay never \
+             loads, so it cannot match them",
+            diverged.sequence,
+            escape::line(&diverged.tool),
+        )),
+        Some(diverged) => found.push(format!(
+            "run {run}: the replay made call #{} to `{}` (arguments hash {}), which the record \
+             does not hold, and stopped there",
+            diverged.sequence,
+            escape::line(&diverged.tool),
+            diverged.args_hash.as_deref().unwrap_or("-"),
+        )),
+        None => {}
+    }
+    if let Some(missed) = &replayed.missed {
+        found.push(format!(
+            "run {run}: the replay did not make recorded call #{} to `{}`",
+            missed.sequence,
+            escape::line(&missed.tool),
+        ));
+    }
+    if replayed.divergence.is_none() && replayed.end != replayed.recorded_end {
+        let (end, recorded) = (replayed.end.text(), replayed.recorded_end.text());
+        if end != recorded {
+            found.push(format!(
+                "run {run}: the replay ended `{}`, and the recording ended `{}`",
+                escape::line(&end),
+                escape::line(&recorded),
+            ));
+        }
+    }
+    let output_differs = replayed.recorded_output.as_deref() != Some(replayed.output.as_str())
+        || replayed
+            .recorded_bytes
+            .is_some_and(|bytes| bytes != replayed.output_bytes);
+    if output_differs {
+        found.push(format!(
+            "run {run}: the replay's output differs from the recording\n{}",
+            diff(replayed)
+        ));
+    }
+    if found.is_empty() {
+        found.push(format!(
+            "run {run}: the replay does not match the recording"
+        ));
+    }
+    found
 }
 
 /// The recorded output and the replay's, each line escaped and marked: `-`
@@ -260,6 +311,9 @@ fn code_of(refusal: &Refusal) -> &'static str {
         "script_redacted" => code::SCRIPT_REDACTED,
         "results_missing" => code::RESULTS_MISSING,
         "results_unreadable" => code::RESULTS_UNREADABLE,
+        "run_not_finished" => code::RUN_NOT_FINISHED,
+        "output_missing" => code::OUTPUT_MISSING,
+        "output_redacted" => code::OUTPUT_REDACTED,
         "secret_missing" => code::SECRET_MISSING,
         "config_invalid" => code::CONFIG_INVALID,
         "journal_missing" => code::JOURNAL_MISSING,
