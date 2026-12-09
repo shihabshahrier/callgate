@@ -185,6 +185,7 @@ impl std::error::Error for StoreError {}
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     counters: Mutex<HashMap<String, CounterRow>>,
+    conversations: Mutex<HashMap<String, crate::conversations::ConversationRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
@@ -220,6 +221,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
+        self.conversations.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn observed_rows(
@@ -328,6 +335,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::approvals::SCHEMA)
         .chain(crate::results::SCHEMA)
         .chain(crate::suspended::SCHEMA)
+        .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
         .copied()
 }
@@ -1204,6 +1212,7 @@ mod tests {
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
             "DROP TABLE results",
+            "DROP TABLE conversations",
             "DROP TABLE observed_types",
             "DROP TABLE observed_salt",
         ] {

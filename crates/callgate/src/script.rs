@@ -60,8 +60,8 @@ use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
-    waiting,
+    Kept, Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable,
+    unknown_run, waiting,
 };
 
 /// How a script names a tool in messages: `server.tool`.
@@ -215,7 +215,6 @@ impl Scripts {
         &self,
         calls: &Calls,
         code: &str,
-        conversation: Option<&str>,
         from: &CallContext,
     ) -> CallToolResult {
         let pool = match self.pool().await {
@@ -230,7 +229,7 @@ impl Scripts {
             .and_then(|approver| approver.plan_retry(from))
         {
             return self
-                .run_planned(calls, pool, &run_id, &approval_id, code, conversation, from)
+                .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
         // APP-001: with an approval channel, the script's plan is decided
@@ -239,7 +238,7 @@ impl Scripts {
         let previewing = calls.approver().is_some();
         let skipped = (!previewing).then_some("no_channel");
         let run_id = calls
-            .start_script(code, self.limits.wall_ms, conversation, skipped, from)
+            .start_script(code, self.limits.wall_ms, skipped, from)
             .await;
         let plan = if previewing {
             match self.preview(calls, &run_id, code, from).await {
@@ -249,8 +248,7 @@ impl Scripts {
         } else {
             None
         };
-        self.execute(calls, pool, &run_id, code, conversation, plan, from)
-            .await
+        self.execute(calls, pool, &run_id, code, plan, from).await
     }
 
     /// Runs script `code` as run `run_id`, started and past its plan
@@ -262,7 +260,6 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        conversation: Option<&str>,
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
@@ -277,8 +274,10 @@ impl Scripts {
         // What a resume needs to start the same run, when runs that ask can
         // be stored (APP-006): the clock included, so a replay reads the
         // time the run started with.
+        // The conversation as the journal keeps it (GAT-005).
+        let conversation = calls.run_conversation_key(&run_id);
         let snapshot = self.suspensions.as_ref().map(|_| {
-            Snapshot::of(&request, LOCAL_USER, conversation)
+            Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
                 .planned(plan.as_deref())
                 .run_results_mb(self.limits.run_results_mb)
         });
@@ -318,7 +317,6 @@ impl Scripts {
         run_id: &str,
         approval_id: &str,
         code: &str,
-        conversation: Option<&str>,
         from: &CallContext,
     ) -> CallToolResult {
         let Some(approver) = calls.approver() else {
@@ -380,7 +378,6 @@ impl Scripts {
             pool,
             run_id,
             code,
-            conversation,
             Some(approval_id.to_owned()),
             from,
         )
@@ -464,6 +461,7 @@ impl Scripts {
             suspensions: self.suspensions.as_deref()?,
             snapshot: snapshot?,
             stored,
+            floor: &[],
         })
     }
 
@@ -515,7 +513,7 @@ impl Scripts {
         // stopped mid-way, and this resume claims it again (A2 of the
         // review of #280).
         if row.taken && (row.answer.is_some() || now < row.lease_until_ms) {
-            return claimed(suspensions, &row, now);
+            return claimed(calls, suspensions, &row, now, from).await;
         }
         match approver.engine().row(&row.approval_id).await {
             Ok(Some(request))
@@ -532,7 +530,9 @@ impl Scripts {
                     return answer;
                 }
                 return match suspensions.peek(run_id).await {
-                    Ok(Some(row)) if row.taken => claimed(suspensions, &row, suspensions.now_ms()),
+                    Ok(Some(row)) if row.taken => {
+                        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+                    }
                     _ => self
                         .ended_answer(calls, run_id)
                         .await
@@ -557,7 +557,9 @@ impl Scripts {
             Ok(Some(row)) => row,
             Ok(None) => {
                 return match suspensions.peek(run_id).await {
-                    Ok(Some(row)) if row.taken => claimed(suspensions, &row, suspensions.now_ms()),
+                    Ok(Some(row)) if row.taken => {
+                        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+                    }
                     _ => refused(),
                 };
             }
@@ -670,7 +672,7 @@ impl Scripts {
             }
             let now = suspensions.now_ms();
             if now < row.lease_until_ms {
-                return Some(Err(claimed(suspensions, &row, now)));
+                return Some(Err(still_resuming(&row, now)));
             }
         }
         // A run is claimed only where it can run.
@@ -684,7 +686,7 @@ impl Scripts {
             // being resumed there.
             Ok(None) => match suspensions.peek(run_id).await {
                 Ok(Some(row)) if row.taken && row.answer.is_none() => {
-                    Some(Err(claimed(suspensions, &row, suspensions.now_ms())))
+                    Some(Err(still_resuming(&row, suspensions.now_ms())))
                 }
                 _ => None,
             },
@@ -715,11 +717,13 @@ impl Scripts {
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run does not open; it is not resumed");
                 let answer = error_result(&state_unreadable(run_id));
-                calls
+                let ended = calls
                     .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
                     .await;
-                suspensions.keep_answer(run_id, &row.user, &answer).await;
-                return answer;
+                suspensions
+                    .keep_answer(run_id, &row.user, &ended.kept)
+                    .await;
+                return ended.answer;
             }
         };
         // What was sent is decided from the journal, so its chain is checked
@@ -728,12 +732,23 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
-                let answer = error_result(&error);
-                suspensions.keep_answer(run_id, &row.user, &answer).await;
-                return answer;
+                // Nothing ran: the answer carries no output, and no taint.
+                let kept = Kept {
+                    answer: error_result(&error),
+                    taint: Vec::new(),
+                };
+                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                return kept.answer;
             }
         };
-        calls.resume_script(run_id, from).await;
+        calls
+            .resume_script(
+                run_id,
+                from,
+                stored.snapshot.conversation.as_deref(),
+                &stored.snapshot.floor,
+            )
+            .await;
         // The run's taint, as it was when it asked (GAT-004): from its
         // journal, each label named as the request it waits on names it.
         // Served calls are not decided, so this is what the pending call and
@@ -802,6 +817,7 @@ impl Scripts {
         let run_id = run_id.to_owned();
         let scope = host.scope.clone();
         let suspend = host.suspend;
+        let client = host.client;
         // E2 of the re-review of #280: a replay that ends, done or failed,
         // before the call that asked stopped there: that call, which a
         // person approved, was never made.
@@ -873,7 +889,7 @@ impl Scripts {
         if let Some((seq, error)) = ended_early {
             tracing::warn!(run_id = %run_id, seq, "a resumed run ended before the call that asked");
             let answer = error_result(&error);
-            calls
+            let ended = calls
                 .stop_script(
                     &run_id,
                     &answer,
@@ -882,9 +898,9 @@ impl Scripts {
                 )
                 .await;
             if let Some(suspend) = suspend {
-                suspend.answered(&answer).await;
+                suspend.answered(&ended.kept).await;
             }
-            return answer;
+            return ended.answer;
         }
         // The journal keeps what the client was shown of the output (JRN-002).
         let (answer, end, shown) = match outcome {
@@ -962,13 +978,15 @@ impl Scripts {
                     .map(LimitKind::as_str)
                     .or((kind == FailureKind::Limit && results_passed).then_some(RESULTS_LIMIT));
                 if let Some(limit) = limit {
-                    calls
+                    // The answer as its conversation took it (GAT-005), then
+                    // kept for a retry of a suspended run (APP-006).
+                    let ended = calls
                         .finish_script(&run_id, RunEnd::Failed, &answer, Some(&shown), Some(limit))
                         .await;
                     if let Some(suspend) = suspend {
-                        suspend.answered(&answer).await;
+                        suspend.answered(&ended.kept).await;
                     }
-                    return answer;
+                    return ended.answer;
                 }
                 (answer, RunEnd::Failed, Some(shown))
             }
@@ -987,16 +1005,19 @@ impl Scripts {
                         && let Ok(Some(row)) = suspensions.peek(&run_id).await
                         && row.taken
                     {
-                        return claimed(suspensions, &row, suspensions.now_ms());
+                        return claimed(calls, suspensions, &row, suspensions.now_ms(), client)
+                            .await;
                     }
                     calls
                         .journal()
                         .run_state(&run_id, RunStateKind::Suspended)
                         .await;
-                    // Its taint is in its journal, and a resume rebuilds it
+                    // Its taint joins its conversation now (GAT-005); the
+                    // run's own is in its journal, and a resume rebuilds it
                     // from there, on whichever `serve` resumes it.
-                    calls.forget_run(&run_id);
-                    return waiting(&run_id, &approval_id, expires_at_ms);
+                    return calls
+                        .suspend_script(&run_id, &waiting(&run_id, &approval_id, expires_at_ms))
+                        .await;
                 }
                 Some(Stop::Failed(error)) => {
                     let answer = error_result(&error);
@@ -1004,13 +1025,13 @@ impl Scripts {
                         .details_value()
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
-                    calls
+                    let ended = calls
                         .stop_script(&run_id, &answer, error.code().as_str(), Some((seq, cause)))
                         .await;
                     if let Some(suspend) = suspend {
-                        suspend.answered(&answer).await;
+                        suspend.answered(&ended.kept).await;
                     }
-                    return answer;
+                    return ended.answer;
                 }
                 None => {
                     tracing::warn!(run_id = %run_id, seq, "a script was stopped with no reason");
@@ -1026,13 +1047,13 @@ impl Scripts {
                 (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }
         };
-        calls
+        let ended = calls
             .finish_script(&run_id, end, &answer, shown.as_deref(), None)
             .await;
         if let Some(suspend) = suspend {
-            suspend.answered(&answer).await;
+            suspend.answered(&ended.kept).await;
         }
-        answer
+        ended.answer
     }
 }
 
@@ -1194,15 +1215,29 @@ pub(crate) struct Claimed {
     pool: WorkerPool,
 }
 
-/// The answer to a resume of run `row`, claimed by its live run or another
-/// resume, at `now_ms`: the run's final answer once it has one, or, while
-/// the claim's lease holds, `run_resuming`, retryable after the lease (A2
-/// of the review of #280). It never says the run waits for a person: its
-/// request was answered.
-fn claimed(suspensions: &Suspensions, row: &SuspendedRow, now_ms: u64) -> CallToolResult {
-    if let Some(answer) = suspensions.answer_of(row) {
-        return answer;
+/// The answer to a resume of run `row` from `from`, claimed by its live run
+/// or another resume, at `now_ms`: the run's final answer once it has one,
+/// or, while the claim's lease holds, `run_resuming`, retryable after the
+/// lease (A2 of the review of #280). It never says the run waits for a
+/// person: its request was answered. The final answer carries the run's
+/// output, so the taint kept with it joins `from`'s conversations first
+/// (GAT-005; J1 of the delta re-review of #281).
+async fn claimed(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    now_ms: u64,
+    from: &CallContext,
+) -> CallToolResult {
+    if let Some(kept) = suspensions.answer_of(row) {
+        return calls.deliver_kept(&row.run_id, from, &kept).await;
     }
+    still_resuming(row, now_ms)
+}
+
+/// `run_resuming` for run `row`, claimed and not yet answered, at
+/// `now_ms`: retryable once the claim's lease passes.
+fn still_resuming(row: &SuspendedRow, now_ms: u64) -> CallToolResult {
     error_result(&resuming(
         &row.run_id,
         row.lease_until_ms.saturating_sub(now_ms),
@@ -2527,9 +2562,7 @@ mod tests {
 
         let (calls, _journal) = calls();
         let begun = Instant::now();
-        let answer = scripts
-            .run(&calls, "print(1)", None, &CallContext::new())
-            .await;
+        let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
         let took = begun.elapsed();
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         assert_eq!(
@@ -2589,7 +2622,7 @@ mod tests {
         let mut ids = Vec::new();
         for n in 0..4 {
             let answer = scripts
-                .run(&calls, &format!("run {n}"), None, &CallContext::new())
+                .run(&calls, &format!("run {n}"), &CallContext::new())
                 .await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
@@ -2643,9 +2676,7 @@ mod tests {
             let worker = callgate_testkit::fake_worker::install(mode, dir.path());
             let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
             let (calls, journal) = calls();
-            let answer = scripts
-                .run(&calls, "print(1)", None, &CallContext::new())
-                .await;
+            let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
                 shown["structuredContent"]["code"], "internal_error",

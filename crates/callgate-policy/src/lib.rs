@@ -145,6 +145,9 @@ pub struct CallFacts {
     run_calls: u64,
     /// The labels the run has seen (GAT-004), as `run.seen` reads them.
     run_taint: Vec<String>,
+    /// The labels the conversation has seen (GAT-005), as `conv.seen`
+    /// reads them.
+    conversation_taint: Vec<String>,
 }
 
 impl CallFacts {
@@ -159,6 +162,7 @@ impl CallFacts {
             labels_known: false,
             run_calls: 0,
             run_taint: Vec::new(),
+            conversation_taint: Vec::new(),
         }
     }
 
@@ -194,6 +198,18 @@ impl CallFacts {
     /// has read so far, which `run.seen` tests in every form.
     pub fn run_taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.run_taint = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The conversation's taint (GAT-005): the source labels of everything
+    /// that reached the model in this conversation before the call, which
+    /// `conv.seen` tests in every form. The host reads it from the store,
+    /// expired or not, with its own clock; the policy reads no clock.
+    pub fn conversation_taint(
+        mut self,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.conversation_taint = labels.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -275,15 +291,15 @@ struct Compiled {
     source: Rule,
 }
 
-/// What a condition reads beyond the call itself. Conversation taint is not
-/// tracked yet (GAT-005): until it is, a condition that reads it evaluates
-/// fail-closed, like a condition that fails at run time (false for an allow
-/// rule, true for an ask or deny rule). Run taint is tracked (GAT-004), so
-/// `run.seen` evaluates.
+/// What a condition reads beyond the call itself. Run taint (GAT-004) and
+/// conversation taint (GAT-005) are tracked, so `run.seen` and `conv.seen`
+/// evaluate. A `seen()` on anything else reads no taint: a condition with
+/// it evaluates fail-closed, like a condition that fails at run time (false
+/// for an allow rule, true for an ask or deny rule).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// Conversation taint: `conv`, `conv.seen()` (GAT-005), or `seen()` on
-    /// anything but `run`.
+    /// Taint that is not tracked: `seen()` on anything but `run` and `conv`
+    /// (`args.seen("x")`, whose list the model writes).
     pub taint: bool,
     /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). A label's own
     /// condition cannot read them.
@@ -527,6 +543,7 @@ impl Policy {
             sources,
             sinks,
             run_taint: &call.run_taint,
+            conversation_taint: &call.conversation_taint,
         };
         let mut undecided: Vec<Verdict> = Vec::new();
         let matching: Vec<&Compiled> = self
@@ -750,8 +767,8 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 // --- conditions ------------------------------------------------------------------
 
 /// The variables a condition may use (gate.md, "Expression context";
-/// `run.seen` is the run's taint since GAT-004, and `conv.seen` arrives with
-/// GAT-005).
+/// `run.seen` is the run's taint since GAT-004, and `conv.seen` the
+/// conversation's since GAT-005).
 const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 
 /// Functions a condition may call, besides operators. Nothing here reads a
@@ -759,8 +776,9 @@ const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
     "matches",
-    // `run.seen()` tests the run's taint (GAT-004). `conv.seen()` compiles,
-    // and evaluates fail-closed until GAT-005 ([`Needs::taint`]).
+    // `run.seen()` tests the run's taint (GAT-004) and `conv.seen()` the
+    // conversation's (GAT-005). On anything else it reads no taint, and
+    // evaluates fail-closed ([`Needs::taint`]).
     "seen",
     "size",
     "contains",
@@ -827,13 +845,13 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
     all
 }
 
-/// What the condition reads that may not be known yet: conversation taint
-/// (`conv`, or a `seen()` call on anything but `run`) and labels
+/// What the condition reads that may not be known yet: taint that is not
+/// tracked (a `seen()` call on anything but `run` and `conv`) and labels
 /// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
 /// and `tool.server`). An index by a string literal is its field
 /// (`tool["name"]` is `tool.name`); an index by anything else counts as
-/// another use. `run` is known in every form: its calls and its taint
-/// (GAT-004). `callgate check` warns from this same analysis, so it warns
+/// another use. `run` and `conv` are known in every form: the run's calls
+/// and taint (GAT-004), and the conversation's taint (GAT-005). `callgate check` warns from this same analysis, so it warns
 /// for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
     use cel::common::ast::{Expr, LiteralValue, operators};
@@ -844,15 +862,11 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
         // literal, reads.
         let (operand, field) = match &node.expr {
             Expr::Call(call) if call.func_name == "seen" => {
-                let on_run = matches!(
-                    call.target.as_deref().map(|target| &target.expr),
-                    Some(Expr::Ident(name)) if name == "run"
-                );
-                needs.taint |= !on_run;
-                continue;
-            }
-            Expr::Ident(name) if name == "conv" => {
-                needs.taint = true;
+                let on_taint = call
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| taint_variable(target).is_some());
+                needs.taint |= !on_taint;
                 continue;
             }
             Expr::Ident(name) if name == "tool" => {
@@ -1391,12 +1405,16 @@ fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'sta
     // The run's taint, a list of labels: `"pii" in run.seen`,
     // `run.seen.size()`, and `run.seen("pii")` through [`Base`]'s `seen`.
     run.insert("seen", list(&call.run_taint));
+    // The conversation's taint (GAT-005), read the same ways as the run's.
+    let mut conv: HashMap<&str, cel::Value> = HashMap::new();
+    conv.insert("seen", list(&call.conversation_taint));
 
     let mut context = base.0.new_inner_scope();
     context.add_variable_from_value("args", args);
     context.add_variable_from_value("caller", call.caller.as_str());
     context.add_variable_from_value("tool", tool);
     context.add_variable_from_value("run", run);
+    context.add_variable_from_value("conv", conv);
     Some(context)
 }
 
@@ -1538,15 +1556,17 @@ enum Within {
     Sources,
     Sinks,
     RunTaint,
+    ConversationTaint,
 }
 
-/// What label tests read: the call's sources and sinks, and its run's
-/// taint.
+/// What label tests read: the call's sources and sinks, its run's taint and
+/// its conversation's.
 #[derive(Debug, Clone, Copy)]
 struct Known<'a> {
     sources: &'a [String],
     sinks: &'a [String],
     run_taint: &'a [String],
+    conversation_taint: &'a [String],
 }
 
 impl Shortcut {
@@ -1607,6 +1627,7 @@ impl Shortcut {
                 Within::Sources => known.sources,
                 Within::Sinks => known.sinks,
                 Within::RunTaint => known.run_taint,
+                Within::ConversationTaint => known.conversation_taint,
             };
             let value = labels.contains(&test.label) != test.negated;
             if value == self.any {
@@ -1622,9 +1643,10 @@ impl Shortcut {
 }
 
 /// `expr` as a label test, under any number of `!`: `"x" in tool.sources`
-/// or `tool.sinks` (also `tool["…"]`), or a test of the run's taint,
-/// `run.seen("x")` or `"x" in run.seen` (also `run["seen"]`). Neither can
-/// error: `run` is always the run's map, and its `seen` a list of strings.
+/// or `tool.sinks` (also `tool["…"]`), or a test of the run's or the
+/// conversation's taint, `run.seen("x")` or `"x" in run.seen` (also
+/// `run["seen"]`, and the same on `conv`). None can error: `run` and `conv`
+/// are always their maps, and each `seen` a list of strings.
 fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     use cel::common::ast::{Expr, LiteralValue, operators};
     let Expr::Call(call) = &expr.expr else {
@@ -1640,21 +1662,15 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
         _ => None,
     };
-    // `run.seen("x")`, the function Base registers.
+    // `run.seen("x")` or `conv.seen("x")`, the function Base registers.
     if call.func_name == "seen" {
-        let on_run = matches!(
-            call.target.as_deref().map(|target| &target.expr),
-            Some(Expr::Ident(name)) if name == "run"
-        );
+        let within = taint_variable(call.target.as_deref()?)?;
         let [label] = call.args.as_slice() else {
             return None;
         };
-        if !on_run {
-            return None;
-        }
         return Some(LabelTest {
             label: literal(label)?,
-            within: Within::RunTaint,
+            within,
             negated: false,
         });
     }
@@ -1662,8 +1678,8 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         return None;
     }
     let label = literal(&call.args[0])?;
-    let within = if is_run_seen(&call.args[1]) {
-        Within::RunTaint
+    let within = if let Some(within) = taint_list(&call.args[1]) {
+        within
     } else if label_list(&call.args[1])? {
         Within::Sinks
     } else {
@@ -1676,17 +1692,32 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     })
 }
 
-/// Whether `expr` is `run.seen`, selected or indexed by a string literal.
-fn is_run_seen(expr: &cel::IdedExpr) -> bool {
-    use cel::common::ast::{Expr, LiteralValue, operators};
-    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+/// The taint `expr` names when it is the variable `run` (the run's) or
+/// `conv` (the conversation's).
+fn taint_variable(expr: &cel::IdedExpr) -> Option<Within> {
     match &expr.expr {
-        Expr::Select(select) => !select.test && is_run(&select.operand) && select.field == "seen",
-        Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
-            is_run(&call.args[0])
-                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen")
+        cel::common::ast::Expr::Ident(name) if name == "run" => Some(Within::RunTaint),
+        cel::common::ast::Expr::Ident(name) if name == "conv" => Some(Within::ConversationTaint),
+        _ => None,
+    }
+}
+
+/// The taint `expr` is when it is `run.seen` or `conv.seen`, selected or
+/// indexed by a string literal.
+fn taint_list(expr: &cel::IdedExpr) -> Option<Within> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    match &expr.expr {
+        Expr::Select(select) if !select.test && select.field == "seen" => {
+            taint_variable(&select.operand)
         }
-        _ => false,
+        Expr::Call(call)
+            if call.func_name == operators::INDEX
+                && call.args.len() == 2
+                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen") =>
+        {
+            taint_variable(&call.args[0])
+        }
+        _ => None,
     }
 }
 
@@ -2387,18 +2418,19 @@ mod tests {
         policy.evaluate(call).verdict
     }
 
-    /// #31: taint (`run.seen`, `conv.seen`) compiles, and until it is tracked
-    /// a condition on it is fail-closed: an allow never matches, an ask or a
-    /// deny always applies. GAT-004 tracks run taint, so only conversation
-    /// taint is fail-closed until GAT-005 (#208 criterion 8).
+    /// #31: a taint read that is not tracked compiles, and a condition on
+    /// it is fail-closed: an allow never matches, an ask or a deny always
+    /// applies. Run taint is tracked since GAT-004 (#208 criterion 8) and
+    /// conversation taint since GAT-005 (#209 criterion 13), so what is left
+    /// is `seen()` on anything else, here the model's arguments.
     #[test]
     fn gat_002_taint_conditions_evaluate_fail_closed() {
         let call = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
         for when in [
-            r#"conv.seen("untrusted")"#,
-            r#"!conv.seen("private")"#,
-            r#"conv.seen("untrusted") || true"#,
-            r#""public" in tool.sinks && conv.seen("untrusted")"#,
+            r#"args.seen("untrusted")"#,
+            r#"!args.seen("private")"#,
+            r#"args.seen("untrusted") || true"#,
+            r#""public" in tool.sinks && args.seen("untrusted")"#,
         ] {
             assert_eq!(
                 verdict_of(Verdict::Allow, when, &call),
@@ -2416,7 +2448,7 @@ mod tests {
                 "{when}"
             );
         }
-        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"conv.seen("x")"#)])
+        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"args.seen("x")"#)])
             .expect("taint compiles");
         assert_eq!(
             policy.needs("t"),
@@ -2495,9 +2527,9 @@ mod tests {
 
     /// GAT-004, review of #274: only `seen()` on `run` reads the run taint
     /// (gate.md, "Expression context"). Called on anything else (`args`,
-    /// `tool`, a literal map) or in its global form, it counts as
-    /// conversation taint, not tracked until GAT-005, so it stays
-    /// fail-closed and `check` warns, whatever the call holds. The arguments
+    /// `tool`, a literal map) or in its global form, it reads neither the
+    /// run's taint nor the conversation's, so it stays fail-closed and
+    /// `check` warns, whatever the call holds. The arguments
     /// are the model's: `args.seen("x")` must never read a list the model
     /// put there.
     /// Tester's re-check of #274 (`baf0616`): the label shortcut takes only
@@ -2560,6 +2592,113 @@ mod tests {
             verdict_of(Verdict::Ask, r#"args.seen("pii")"#, &empty),
             Verdict::Ask
         );
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
+            Verdict::Deny
+        );
+    }
+
+    /// GAT-005 criterion 13 (#209): `conv.seen(label)` evaluates over the
+    /// conversation taint the call is decided with, in every form, as any
+    /// other condition does. Its Phase 1 fail-closed rule is gone, so a rule
+    /// on conversation taint needs nothing `check` warns about.
+    #[test]
+    fn gat_005_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("mail.send", serde_json::json!({})).sinks(["egress"]);
+        let tainted = clean.clone().conversation_taint(["untrusted", "finance"]);
+        let seen = r#"conv.seen("untrusted") && "egress" in tool.sinks"#;
+        assert_eq!(verdict_of(Verdict::Allow, seen, &tainted), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, seen, &clean), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &tainted), Verdict::Ask);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &clean), Verdict::Deny);
+        let unseen = r#"!conv.seen("untrusted")"#;
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &clean), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &tainted), Verdict::Deny);
+        // A declared custom source is a label like any other.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("finance")"#, &tainted),
+            Verdict::Ask
+        );
+        // A label the conversation has not seen.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("private")"#, &tainted),
+            Verdict::Deny
+        );
+        for when in [
+            r#"conv.seen("finance")"#,
+            r#""finance" in conv.seen"#,
+            "conv.seen.size() == 2",
+            "size(conv.seen) == 2",
+            r#""finance" in conv["seen"]"#,
+            "has(conv.seen)",
+        ] {
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &tainted),
+                Verdict::Allow,
+                "{when}, tainted"
+            );
+            assert_eq!(
+                verdict_of(
+                    Verdict::Allow,
+                    when,
+                    &clean.clone().conversation_taint(["x"])
+                ),
+                if when == "has(conv.seen)" {
+                    Verdict::Allow
+                } else {
+                    Verdict::Deny
+                },
+                "{when}, another label"
+            );
+            let policy = Policy::new(vec![Rule::new("r", Verdict::Deny).when(when)])
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(
+                !policy.needs("r").expect("the rule").taint,
+                "{when}: conversation taint is tracked, so nothing is fail-closed"
+            );
+        }
+        // The run's taint is not the conversation's: a label only the
+        // conversation has leaves `run.seen` false once run taint is
+        // tracked (GAT-004), and the reverse.
+        let conv_only = CallFacts::new("a.b", serde_json::json!({})).conversation_taint(["pii"]);
+        assert_eq!(
+            verdict_of(
+                Verdict::Allow,
+                r#"!("pii" in run.seen) && conv.seen("pii")"#,
+                &conv_only
+            ),
+            Verdict::Allow
+        );
+    }
+
+    /// GAT-005: `seen()` reads taint only on `run` and `conv`. Called on
+    /// anything else (`args`, `tool`, a literal map) it reads no taint, so a
+    /// condition with it stays fail-closed whatever the call holds: the
+    /// arguments are the model's, and `args.seen("x")` must never read a
+    /// list the model put there.
+    #[test]
+    fn gat_005_seen_on_anything_but_run_or_conv_stays_fail_closed() {
+        let empty = CallFacts::new("a.b", serde_json::json!({"seen": []}));
+        let full =
+            CallFacts::new("a.b", serde_json::json!({"seen": ["pii"]})).conversation_taint(["pii"]);
+        for when in [
+            r#"args.seen("pii")"#,
+            r#"tool.seen("pii")"#,
+            r#"{"seen": ["pii"]}.seen("pii")"#,
+        ] {
+            for call in [&empty, &full] {
+                assert_eq!(
+                    verdict_of(Verdict::Allow, when, call),
+                    Verdict::Deny,
+                    "{when}: an allow rule never matches"
+                );
+                assert_eq!(
+                    verdict_of(Verdict::Ask, when, call),
+                    Verdict::Ask,
+                    "{when}: an ask rule always applies"
+                );
+            }
+        }
         assert_eq!(
             verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
             Verdict::Deny
@@ -2854,6 +2993,13 @@ mod tests {
             r#"args.missing.x && !("finance" in run["seen"])"#,
             r#"args.n || run.seen("untrusted")"#,
             r#"size(run.seen) > 1 && args.n > 1"#,
+            // The conversation's taint (GAT-005 criterion 13), in each form,
+            // beside the run's.
+            r#"conv.seen("untrusted") && "egress" in tool.sinks"#,
+            r#"!conv.seen("private") && run.seen("untrusted") && args.flag"#,
+            r#""pii" in conv.seen || args.flag"#,
+            r#"args.missing.x && !("finance" in conv["seen"])"#,
+            r#"size(conv.seen) > 1 && args.n > 1"#,
         ];
         let taints: [&[&str]; 3] = [&[], &["untrusted", "finance"], &["private", "pii"]];
         let labels: [(&[&str], &[&str]); 4] = [
@@ -2894,25 +3040,34 @@ mod tests {
                 };
                 (verdict, Policy::new(rules).expect("valid"))
             });
-            let cases = labels
-                .iter()
-                .flat_map(|labels| taints.iter().map(move |taint| (labels, taint)));
-            for ((sources, sinks), taint) in cases {
+            let mut cases = Vec::new();
+            for labels in &labels {
+                for taint in &taints {
+                    for conv in &taints {
+                        cases.push((labels, taint, conv));
+                    }
+                }
+            }
+            for ((sources, sinks), taint, conv) in cases {
                 let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
                 let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
                 let taint: Vec<String> = taint.iter().map(|l| (*l).to_owned()).collect();
+                let conv: Vec<String> = conv.iter().map(|l| (*l).to_owned()).collect();
                 for args in &args {
                     let call = CallFacts::new("svc.t", args.clone())
                         .sources(sources.clone())
                         .sinks(sinks.clone())
-                        .run_taint(taint.clone());
+                        .run_taint(taint.clone())
+                        .conversation_taint(conv.clone());
                     let context = call_context(&call, &base).expect("a context");
                     let whole = condition.execute(&context);
-                    let case = format!("{when} with {sources:?} {sinks:?} {taint:?} {args}");
+                    let case =
+                        format!("{when} with {sources:?} {sinks:?} {taint:?} {conv:?} {args}");
                     let known = Known {
                         sources: &sources,
                         sinks: &sinks,
                         run_taint: &taint,
+                        conversation_taint: &conv,
                     };
                     match shortcut.decide(known) {
                         Decision::Value(value) => {
@@ -3111,9 +3266,10 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
-        // Conversation taint, until GAT-005 tracks it. Run taint is tracked
-        // since GAT-004 (#208 criterion 8): its forms are in
-        // `gat_004_every_form_of_run_seen_reads_the_run_taint`.
+        // Run taint is tracked since GAT-004 (#208 criterion 8): its forms
+        // are in `gat_004_every_form_of_run_seen_reads_the_run_taint`.
+        // Conversation taint is tracked since GAT-005 (#209, criterion 13):
+        // no form of it is needed any more.
         for condition in [
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
@@ -3122,7 +3278,7 @@ mod tests {
             r#"run.calls > 3 && "pii" in conv.seen"#,
         ] {
             let needs = needs(condition);
-            assert!(needs.taint, "{condition}: {needs:?}");
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool.sinks"#,
@@ -3166,16 +3322,15 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
-        // Conversation taint only, since GAT-004 tracks run taint (#208
-        // criterion 8).
+        // Run taint is tracked since GAT-004 (#208 criterion 8), and
+        // conversation taint since GAT-005 (#209, criterion 13).
         for condition in [
             r#""pii" in conv["seen"]"#,
             "size(conv.seen) > 0",
             r#"size(conv["seen"]) > 0"#,
-            "conv != null",
         ] {
             let needs = needs(condition);
-            assert!(needs.taint, "{condition}: {needs:?}");
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool["sinks"]"#,
@@ -3187,22 +3342,28 @@ mod tests {
         }
     }
 
-    /// #163: a deny rule on `conv.seen` read as a field applies (fail-closed),
-    /// as the gate always did; an allow rule on it does not. Since GAT-004,
-    /// `run.seen` read as a field evaluates over the run taint (#208
-    /// criterion 8), so this holds for conversation taint until GAT-005.
+    /// #163: a deny rule on `conv.seen` read as a field applied fail-closed
+    /// while conversation taint was not tracked. Since GAT-005 (#209
+    /// criterion 13) the field read evaluates over the conversation taint,
+    /// as `run.seen` does over the run taint since GAT-004: each rule
+    /// applies exactly when the label is, or is not, in it.
     #[test]
-    fn gat_002_a_field_read_of_conv_seen_is_fail_closed() {
-        let call = CallFacts::new("a.b", serde_json::json!({}));
-        assert_eq!(
-            verdict_of(Verdict::Deny, r#""pii" in conv.seen"#, &call),
-            Verdict::Deny
-        );
+    fn gat_002_a_field_read_of_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("a.b", serde_json::json!({}));
+        let tainted = clean.clone().conversation_taint(["pii"]);
+        let deny = Policy::new(vec![
+            Rule::new("all", Verdict::Allow),
+            Rule::new("r", Verdict::Deny).when(r#""pii" in conv.seen"#),
+        ])
+        .expect("valid");
+        assert_eq!(deny.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(deny.evaluate(&tainted).verdict, Verdict::Deny);
         let allow = Policy::new(vec![
             Rule::new("r", Verdict::Allow).when(r#"!("pii" in conv.seen)"#),
         ])
         .expect("valid");
-        assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
+        assert_eq!(allow.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(allow.evaluate(&tainted).verdict, Verdict::Deny);
     }
 
     /// #165 review: an index by a string literal reads what the field form

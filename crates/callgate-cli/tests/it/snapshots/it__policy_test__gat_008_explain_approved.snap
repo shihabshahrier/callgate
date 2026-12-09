@@ -10,7 +10,7 @@ matching rules:     sends
 labels:             -
 run calls:          0
 run taint:          -
-conversation taint: - (not read until GAT-005)
+conversation taint: -
 budgets:            hourly (0 of 20), sends-per-run (0 of 3)
 approved:           used: the ask is allowed
 approval:           apr_fixture
