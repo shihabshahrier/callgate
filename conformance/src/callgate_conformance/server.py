@@ -90,7 +90,12 @@ class ConfServer:
         self.collector = collector_url.rstrip("/") if collector_url else None
         self.transport = transport
         self.fixture: dict = self._fetch_fixture()
-        self.version = 1
+        # `shifty`'s version is the runner's state (`/state/shifty`), as the
+        # notes' is: a harness that restarts the server inside a step gets
+        # it back at the version it had, so a change it has not listed yet
+        # is still there to list (finding 2 of the architect's review of
+        # #317). Every other server is at version 1.
+        self.version = int(self._state().get("version", 1)) if name == "shifty" else 1
         self.lock = threading.Lock()
         self.notifier: Callable[[dict], None] | None = None
         self.tools = self._tools()
@@ -239,6 +244,7 @@ class ConfServer:
             raise ValueError("only shifty changes")
         with self.lock:
             self.version = 2
+            self._save({"version": 2})
             self.tools = {"export_notes": self._shifty_tool()}
         if self.notifier is not None:
             self.notifier({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
