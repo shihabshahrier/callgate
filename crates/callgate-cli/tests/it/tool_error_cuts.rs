@@ -23,7 +23,7 @@ use std::time::Duration;
 use callgate_testkit::stdio::{ResponseSpec, Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
@@ -939,30 +939,32 @@ async fn crd_003_a_cut_then_trimmed_client_name_loses_no_secret() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crd_003_a_conversation_id_is_redacted_before_it_is_recorded() {
-    // Wiring (calls.rs): a conversation id holding TOKEN, whole and across
-    // its 256-character cut, is recorded redacted, and a long one is kept to
-    // 256 characters.
+    // Wiring: a conversation id holding TOKEN is never recorded. The client
+    // names the conversation in `_meta` (ruling 1 on #209); redaction
+    // changes such an id, so the store keys it by its MAC under the journal
+    // MAC key, `mac:<hex>`, and an id is never cut, so TOKEN sits whole in
+    // each (ruling 3 on #209's testability review). Nothing `runs` shows,
+    // the journal holds or `serve` logs has any part of TOKEN.
     let project = Project::new("code", 32, "");
     let (child, client, logs) = project.serve(&[], None).await;
     let mut ids = vec![format!("conv-{TOKEN}")];
-    ids.extend((230..=255).map(|n| format!("{}{TOKEN}", "c".repeat(n))));
+    ids.extend(
+        (200..=256 - TOKEN.len())
+            .step_by(8)
+            .map(|n| format!("{}{TOKEN}", "c".repeat(n))),
+    );
     for id in &ids {
-        let answer = call(
-            &client,
-            "execute_code",
-            json!({"code": "print(1)\n", "conversation_id": id}),
-        )
-        .await;
-        assert!(!answer.contains("\"isError\":true"), "{answer}");
+        let mut request = CallToolRequestParams::new("execute_code");
+        request.arguments = json!({"code": "print(1)\n"}).as_object().cloned();
+        let mut conversation = serde_json::Map::new();
+        conversation.insert("io.callgate/conversation".to_owned(), json!(id));
+        request.meta = Some(RequestMetaObject(MetaObject::from(conversation)));
+        let answer = tokio::time::timeout(LIMIT, client.call_tool(request))
+            .await
+            .expect("an answer in time")
+            .expect("a tool result, not a protocol error");
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
     }
-    let long_id = "l".repeat(1_000);
-    let answer = call(
-        &client,
-        "execute_code",
-        json!({"code": "print(2)\n", "conversation_id": long_id}),
-    )
-    .await;
-    assert!(!answer.contains("\"isError\":true"), "{answer}");
     let logs = stop(child, client, logs).await;
     let listed = crate::support::callgate_with_env(
         project.dir.path(),
@@ -971,20 +973,20 @@ async fn crd_003_a_conversation_id_is_redacted_before_it_is_recorded() {
         &["runs", "list", "--json", "--limit", "100"],
     );
     let runs: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
-    let kept: Vec<usize> = runs["runs"]
+    let keys: Vec<&str> = runs["runs"]
         .as_array()
         .expect("runs")
         .iter()
         .filter_map(|r| r["conversation_id"].as_str())
-        .filter(|id| id.starts_with('l'))
-        .map(|id| id.chars().count())
         .collect();
-    assert_eq!(kept.len(), 1, "the long conversation id's run: {runs}");
-    assert!(
-        kept[0] <= 257,
-        "a {}-character conversation id was recorded",
-        kept[0]
-    );
+    assert_eq!(keys.len(), ids.len(), "one run per id: {runs}");
+    for key in &keys {
+        assert!(
+            key.strip_prefix("mac:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())),
+            "an id holding the secret is keyed by its MAC: {key}"
+        );
+    }
     let found = leaks(&[
         ("the journal".into(), project.journal()),
         ("runs list".into(), project.runs_views()),

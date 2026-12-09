@@ -17,6 +17,7 @@ mod check;
 mod closed_output;
 mod config_defaults;
 mod conventions;
+mod conversation_taint;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
