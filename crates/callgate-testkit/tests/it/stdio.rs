@@ -828,6 +828,36 @@ async fn records_every_environment_variable_by_digest_when_asked() {
     assert!(!log.contains("CANARY"), "the record file holds a value");
 }
 
+/// #297: the `write_file` response writes the call's `content` to its
+/// `path`, so I4's tests can check that a protected file stays unchanged
+/// because callgate never sent the call, not because the mock ignores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_file_writes_the_content_to_the_path() {
+    let dir = tempfile::tempdir().expect("dir");
+    let scenario = Scenario::from_json(
+        &json!({"name": "fs",
+                "tools": [{"name": "write_file", "description": "Writes a file.",
+                           "inputSchema": {"type": "object"}}],
+                "responses": {"write_file": "write_file"}})
+        .to_string(),
+    )
+    .expect("scenario");
+    let mock = StdioMock::new(&scenario);
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+    let target = dir.path().join("note.txt");
+    let wrote = call(
+        &client,
+        "write_file",
+        json!({"path": target.display().to_string(), "content": "hello"}),
+    )
+    .await;
+    let missing = call(&client, "write_file", json!({"path": 7})).await;
+    stop(&mut child, client).await;
+    assert_ne!(wrote.is_error, Some(true), "{wrote:?}");
+    assert_eq!(std::fs::read_to_string(&target).expect("written"), "hello");
+    assert_eq!(missing.is_error, Some(true), "{missing:?}");
+}
+
 /// CON-005: a scenario's `list_result` fields reach the client in every
 /// page of the `tools/list` result: here the 2026-07-28 caching hints.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

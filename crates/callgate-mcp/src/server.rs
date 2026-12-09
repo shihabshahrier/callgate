@@ -182,6 +182,14 @@ impl ServerConfig {
         &self.name
     }
 
+    /// A stdio server's command, as configured; `None` for an HTTP server.
+    pub fn command(&self) -> Option<&std::path::Path> {
+        match &self.transport {
+            Transport::Stdio { command, .. } => Some(command),
+            Transport::Http { .. } => None,
+        }
+    }
+
     /// What the server was configured with, defaults applied: what
     /// `callgate::config::effective` shows (#197). The transport's other
     /// settings are empty: a stdio server has no headers, an HTTP server no
