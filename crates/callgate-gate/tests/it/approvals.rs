@@ -293,16 +293,8 @@ fn item(arguments: Value) -> Item {
             "This run read untrusted content and is about to publish something.".to_owned(),
         ),
         why: vec![
-            Taint {
-                label: "untrusted".to_owned(),
-                tool: "github.get_issue".to_owned(),
-                run_id: None,
-            },
-            Taint {
-                label: "private".to_owned(),
-                tool: "github.get_file".to_owned(),
-                run_id: None,
-            },
+            Taint::call("untrusted", "github.get_issue", None),
+            Taint::call("private", "github.get_file", None),
         ],
     }
 }
