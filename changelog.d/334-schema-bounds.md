@@ -1,7 +1,8 @@
 ### Security
 
-- A tool schema is checked against fixed structural bounds before callgate compiles it: a `$ref`
-  chain of at most 64, at most 4,096 `$ref`s and 4,096 `$defs` entries, and no `$ref`-only loops.
-  A long chain used to overflow the stack and abort `serve`. Schemas now compile once each, on
-  a thread with an 8 MiB stack; `callgate tools list`, `diff` and `accept` show a refused
-  schema (#334).
+- A tool schema holds at most 4,096 objects and arrays, counted before callgate compiles it, and
+  a value is checked against it only while its depth times that count is at most 65,536. Every
+  schema is compiled and checked on threads with a 256 MiB stack, never on tokio's. A schema
+  built to overflow the stack (a long `$ref` chain, or nesting around each `$ref`) used to
+  abort `serve`. Schemas compile once each; `callgate tools list`, `diff` and `accept` show a
+  refused schema, and a refused schema's stub says why (#334).

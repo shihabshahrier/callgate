@@ -153,3 +153,10 @@ path = "fuzz_targets/redact_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "schema_paths"
+path = "fuzz_targets/schema_paths.rs"
+test = false
+doc = false
+bench = false

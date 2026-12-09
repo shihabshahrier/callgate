@@ -147,14 +147,14 @@ invalid_arguments: `svc__find` was not called: its arguments do not match its in
 
 ### tool_schema_invalid
 
-The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), or passes one of the structural bounds callgate checks before compiling it (a `$ref` chain over 64, over 4,096 `$ref`s or `$defs` entries, or `$ref`s that loop with nothing between them; data.md, "Schema bounds"), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), or holds more than 4,096 objects and arrays, the bound callgate checks before compiling it (data.md, "Schema bounds"), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
 
 ```text
 tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ```text
-tool_schema_invalid: `svc__deep` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: its `$ref`s chain more than 64 deep, the most callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+tool_schema_invalid: `svc__deep` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds more than 4096 objects and arrays, the most callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ### unknown_tool

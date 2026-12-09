@@ -66,6 +66,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `sse_events` | A2; "Resource exhaustion": an HTTP server's SSE stream, with events over the bound |
 | `policy_conditions` | A3 (the model writes arguments): conditions and patterns over any arguments; default deny holds |
 | `result_normalizer` | A2 (a server writes its results): what a script or the model gets from any result |
+| `schema_paths` | A1, A2: a tool's input or output schema, and a value checked against it (#334) |
 | `server_messages` | A2: any JSON-RPC message a downstream server sends |
 | `client_messages` | Any JSON-RPC message a client sends the front end |
 | `tools_list_pages` | A2; "Resource exhaustion": `tools/list` pages against the listing caps (CON-003) |

@@ -313,6 +313,7 @@ Without `--json`, a header and one line per tool: its name, its labels (`-` for 
 - `labels` is what every call of the tool has, sorted, as gate.md's "Where labels come from" resolves them: the most specific operator entry without `when`, else a trusted server's annotations (with the MCP specification's defaults for missing hints), else the pessimistic default.
 - `conditional_labels` lists the entries with `when` that match the tool, in config order: the labels each adds to a call whose arguments make `when` true.
 - `labels_in_effect` is `true`: the gate decides each call with its tool's labels (GAT-003).
+- A tool whose input or output schema callgate refuses (more than 4,096 objects and arrays; data.md, "Schema bounds"; #334) shows `refused` as its calling mode in the text view, with a line after it giving why (`<tool>: its input schema is refused: …`), and has `schema_refused`, that sentence, in `--json`. A refused input schema refuses every call to the tool with `tool_schema_invalid`.
 - `servers` has one entry per configured server, in config order: `status` `ok` with `tools`, the number listed, `fail` with `error`, what went wrong (redacted), or `excluded` with `reason`, when `[servers]` excludes it (CON-006). An excluded server is not started and is no failure: a note on stderr says why, and the command still exits 0.
 - When a server failed, the document also has `"error": {"code": "listing_failed", "message"}` (`"listing_too_large"` when every failing server was over a listing limit).
 
@@ -356,11 +357,13 @@ Without `--json`, for each tool: its name and what changed (`changed: descriptio
 
 - `change` is `changed`, `new` or `removed`; `pin` is `null` for a removed tool, and `pinned_pin` for a new one.
 - `holds_secret` is `true` when redaction changed the listed definition: it held a loaded secret's value, so it cannot be accepted.
+- A pending tool whose listed input or output schema callgate refuses has `schema_refused`, why, as in `tools list`; the text view shows it as `refused: …` under the tool. Accepting such a tool pins it, and every call to it is still refused (`tool_schema_invalid`).
 
 ### `callgate tools accept <TOOL> [--hash <PIN>] | --all [--config <FILE>] [--json]`
 
 Pins `TOOL` in `callgate.lock` at its recorded pending pin, the definition `tools diff` shows, or drops the pin of a removed tool, and prints what it did: `pinned svc.t at <pin>`, `dropped the pin of svc.gone`. A tool whose listed definition holds a loaded secret's value is never pinned (`holds_secret`): the lock, versioned beside the config, must not keep the secret. The tool stays quarantined. If the secret is short or common text that ordinary definitions contain, rotate it to a stronger value, so the definition no longer matches it, and accept again. Otherwise the server puts the secret in its tool definition: keep the tool quarantined, or deny the server in `[servers]`, and ask its maintainer why. `callgate doctor` names such tools, with the same advice. `--all` accepts every tool `tools diff` lists. It starts no server and resolves no secret. The lock is written by atomic rename, so a running `serve` reads it whole, from its next request. With `--json`: `{"accepted": [{"tool", "pin"}]}`, `pin` `null` for a dropped one.
 
+- With `--json`: `{"accepted": [{"tool": "svc.t", "pin": "<64 hex>"}, {"tool": "svc.gone", "pin": null}]}`, one entry per tool pinned (`pin`) or whose pin was dropped (`pin: null`), each with `schema_refused` when its schema is refused, as in `tools diff`; `[]` when nothing was quarantined. The text view adds `  refused: …` under such a tool.
 - `--hash <PIN>` refuses, with `stale_pin`, unless `PIN` is the tool's pending pin: a listing after the review replaced what was reviewed.
 - A tool the lock pins as listed is `not_quarantined`; a name no pending or pinned tool has is `no_such_tool`.
 - A tool whose listed definition held a loaded secret's value is `holds_secret`, and stays quarantined: the lock, versioned beside the config, must not keep a secret.
