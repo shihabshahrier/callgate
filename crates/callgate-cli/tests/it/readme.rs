@@ -492,7 +492,10 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                     fail(line, &format!("not `{}`", ok.trim_end()), &stdout);
                 }
                 let report = machine.json(line, "callgate check");
-                if keys(&report) != ["errors", "file", "rules", "servers", "valid", "warnings"]
+                if keys(&report)
+                    != [
+                        "errors", "file", "presets", "rules", "servers", "valid", "warnings",
+                    ]
                     || report["valid"] != true
                     || report["servers"] != 1
                 {
