@@ -46,6 +46,12 @@ pub(crate) struct Snapshot {
     pub(crate) limits: Limits,
     pub(crate) max_calls: u32,
     pub(crate) cpu_ms: u64,
+    /// `[limits] run_results_mb` when the run started (DAT-002): a resumed
+    /// run keeps the limits it started with, as it keeps `max_calls`, so a
+    /// limit lowered while it waits does not stop its replay (M1 of the
+    /// review of #323). A row stored before it was kept has the default.
+    #[serde(default = "default_run_results_mb")]
+    pub(crate) run_results_mb: u64,
     /// The conversation it belongs to, as the journal keeps it.
     pub(crate) conversation: Option<String>,
 }
@@ -68,8 +74,16 @@ impl Snapshot {
             limits: request.limits,
             max_calls: request.max_calls,
             cpu_ms: request.cpu_ms,
+            run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
             conversation: conversation.map(str::to_owned),
         }
+    }
+
+    /// This snapshot, for a run whose results may add up to `mb` MiB
+    /// (`run_results_mb`).
+    pub(crate) fn run_results_mb(mut self, mb: u64) -> Self {
+        self.run_results_mb = mb;
+        self
     }
 
     /// The request that runs the same script again.
@@ -82,6 +96,11 @@ impl Snapshot {
             .max_calls(self.max_calls)
             .cpu_ms(self.cpu_ms)
     }
+}
+
+/// `run_results_mb` for a snapshot stored before it kept one.
+fn default_run_results_mb() -> u64 {
+    crate::sizes::DEFAULT_RUN_RESULTS_MB
 }
 
 /// What a stored run holds: its snapshot, and the call that waits.
