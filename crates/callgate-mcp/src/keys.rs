@@ -417,6 +417,11 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
     refusal(message).map(|refusal| refusal.named(None))
 }
 
+/// What callgate's own request gets when the client's answer to it is
+/// refused (F7): the answer's content is not quoted.
+pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
+                                         one of its objects, or nests too deep, so it was not read";
+
 /// The method a client's message with a repeated key is replaced by, so
 /// the front end answers its request with `-32600` (invalid request).
 pub(crate) const REFUSED_METHOD: &str = "callgate/refused-repeated-key";
@@ -492,9 +497,14 @@ impl<R> RefusingLines<R> {
 /// - a request (a top-level `method` and one string or number `id`): a
 ///   request for [`REFUSED_METHOD`] with that id, which the front end
 ///   refuses with `-32600`;
-/// - a notification (a `method` and no `id`), or an answer (no `method`):
-///   dropped. An answer is never made a request, which the front end would
-///   answer into the client's id space (F7).
+/// - a notification (a `method` and no `id`): dropped;
+/// - an answer (no `method`), to one of callgate's own requests: never made
+///   a request, which the front end would answer into the client's id space.
+///   With one string or number `id`, it becomes, for rmcp, a JSON-RPC error
+///   for that id (`-32600`), so callgate's request fails at once and
+///   nothing of the answer is read: an approval it answered is not
+///   approved, and expires. With no `id` that can be told, it is dropped
+///   (F7, as ruled on #339).
 fn refused_line(line: &[u8]) -> Option<(Refusal, Option<Vec<u8>>)> {
     let mut scan = KeyScan::new();
     for &byte in line {
@@ -503,11 +513,21 @@ fn refused_line(line: &[u8]) -> Option<(Refusal, Option<Vec<u8>>)> {
     let refusal = scan.refused()?.clone();
     let batch = line.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[');
     let ids = scan.top_level_ids();
+    if !batch && !scan.has_method() {
+        // An answer: none of it is passed on, only that it was refused.
+        let error = scan.top_level_id().map(|id| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32600, "message": REFUSED_ANSWER},
+            })
+            .to_string()
+            .into_bytes()
+        });
+        return Some((refusal, error));
+    }
     if batch || ids > 1 {
         return Some((refusal, Some(b"[]".to_vec())));
-    }
-    if !scan.has_method() {
-        return Some((refusal, None));
     }
     let instead = match scan.top_level_id() {
         Some(id) => Some(
