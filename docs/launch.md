@@ -46,6 +46,7 @@ Launch kit, all ready before the day:
 4. **Conformance results** for five harnesses, published after maintainers have had two weeks with them.
 5. **Threat model** and security policy.
 6. **Blog post** explaining the gap: code mode works, but calls from code escape the controls teams rely on.
+7. **Advisories clean at the release commit:** `cargo xtask advisories --base ""` passes there, held to every finding whatever the release changed (#343; [release.md](engineering/release.md)).
 
 Where we post:
 

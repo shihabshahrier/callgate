@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod advisories;
 mod bench;
 mod changelog;
 mod check_fuzz;
@@ -27,6 +28,11 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  advisories [--base <rev>]              cargo-deny's advisories check (#343): a finding fails
+                                         when the change from <rev> (default origin/main)
+                                         touches a Cargo.lock, a Cargo.toml or deny.toml, and
+                                         is a warning otherwise; an empty <rev> (a push to
+                                         main) fails on every finding
   bench-check                            run the G7 benches (gate overhead, Tier 0 latency)
                                          in release mode against overview.md's budgets,
                                          write target/bench/phase1.json; fails on any miss
@@ -70,6 +76,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["advisories"] => advisories::run(&workspace_root(), ci::DEFAULT_BASE),
+        ["advisories", "--base", base] => advisories::run(&workspace_root(), base),
         ["bench-check"] => bench::check(&workspace_root()),
         ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
         ["ci", "--base", base] => ci::run(&workspace_root(), base),

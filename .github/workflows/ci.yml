@@ -180,9 +180,43 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
           fallback: none
-      - run: cargo deny --locked check
+      # Advisories are the job below (#343).
+      - run: cargo deny --locked check bans licenses sources
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+
+  # #343: a new RUSTSEC advisory or a yanked crate is an upstream event. On a
+  # pull request it fails this job only when the pull request changes a
+  # Cargo.lock, a Cargo.toml or deny.toml; otherwise it is a warning
+  # annotation, since the pull request neither caused it nor can fix it. On a
+  # push to main (no base) every finding fails.
+  advisories:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    name: advisories
+    runs-on: [self-hosted, letx-devbox]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/ci-target.sh
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        with:
+          tool: cargo-deny@0.20.2
+          fallback: none
+      - name: Advisories, failing a pull request only when it changes dependencies
+        run: cargo xtask advisories --base "$BASE_SHA"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   bench:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
