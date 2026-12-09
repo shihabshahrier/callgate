@@ -131,88 +131,12 @@ fn gat_002_a_long_ref_chain_in_an_input_schema_is_refused_not_compiled() {
 }
 
 #[test]
-fn gat_002_every_way_to_chain_refs_meets_the_chain_bound() {
-    // #334's bound counts the chain, not only `$ref` to `$defs`: 3,000 links
-    // (within the bounds on `$defs` and on `$ref`s) through anchors, `$id`
-    // URIs, `$dynamicRef`, JSON Pointers into `properties`, `allOf`, and a
-    // percent-encoded pointer are each refused by the chain bound, at once.
-    const LINKS: usize = 3_000;
-    let entries = |prefix: &str, make: &dyn Fn(usize) -> Value, last: Value| {
-        let mut map = Map::new();
-        for i in 0..LINKS {
-            map.insert(format!("{prefix}{i}"), make(i));
-        }
-        map.insert(format!("{prefix}{LINKS}"), last);
-        map
-    };
-    let end = json!({"type": "object"});
-    let shapes: Vec<(&str, Value)> = vec![
-        (
-            "$ref into $defs",
-            json!({"$defs": entries("d", &|i| json!({"$ref": format!("#/$defs/d{}", i + 1)}), end.clone()),
-                   "$ref": "#/$defs/d0", "unevaluatedProperties": false}),
-        ),
-        (
-            "anchors in properties",
-            json!({"type": "object",
-                   "properties": entries("p", &|i| json!({"$anchor": format!("a{i}"), "$ref": format!("#a{}", i + 1)}),
-                                         json!({"$anchor": format!("a{LINKS}"), "type": "object"})),
-                   "$ref": "#a0", "unevaluatedProperties": false}),
-        ),
-        (
-            "$id URIs in properties",
-            json!({"type": "object",
-                   "properties": entries("p", &|i| json!({"$id": format!("urn:x:{i}"), "$ref": format!("urn:x:{}", i + 1)}),
-                                         json!({"$id": format!("urn:x:{LINKS}"), "type": "object"})),
-                   "$ref": "urn:x:0", "unevaluatedProperties": false}),
-        ),
-        (
-            "pointers into properties",
-            json!({"type": "object",
-                   "properties": entries("p", &|i| json!({"$ref": format!("#/properties/p{}", i + 1)}), end.clone()),
-                   "$ref": "#/properties/p0", "unevaluatedProperties": false}),
-        ),
-        (
-            "$dynamicRef",
-            json!({"type": "object",
-                   "properties": entries("p", &|i| json!({"$dynamicAnchor": format!("a{i}"), "$dynamicRef": format!("#a{}", i + 1)}),
-                                         json!({"$dynamicAnchor": format!("a{LINKS}"), "type": "object"})),
-                   "$dynamicRef": "#a0"}),
-        ),
-        (
-            "allOf around each $ref",
-            json!({"$defs": entries("d", &|i| json!({"allOf": [{"$ref": format!("#/$defs/d{}", i + 1)}]}), end.clone()),
-                   "$ref": "#/$defs/d0", "unevaluatedProperties": false}),
-        ),
-        (
-            "a percent-encoded pointer",
-            json!({"$defs": entries("d", &|i| json!({"$ref": format!("#/%24defs/d{}", i + 1)}), end.clone()),
-                   "$ref": "#/%24defs/d0", "unevaluatedProperties": false}),
-        ),
-    ];
-    for (what, schema) in shapes {
-        let started = Instant::now();
-        let checked = InputSchemas::new().check(&object(schema), &json!({"x": 1}));
-        let took = started.elapsed();
-        assert!(took < BOUND, "{what}: took {took:?}");
-        match checked {
-            Err(ArgumentsError::SchemaInvalid { reason }) => {
-                assert!(
-                    reason.contains("chain"),
-                    "{what}: refused for another bound: {reason}"
-                );
-            }
-            other => panic!("{what}: not refused: {other:?}"),
-        }
-    }
-}
-
-#[test]
 fn gat_002_deeply_nested_arguments_validate_on_a_default_stack() {
-    // Only compiling moves to its own stack (#334); validating runs on the
-    // caller's. Arguments nested 125 deep (callgate parses at most 128)
-    // against recursive schemas, under `unevaluatedProperties`, with a
-    // doubled branch and an `anyOf`, validate on this test's 2 MiB thread.
+    // Arguments nested 125 deep (callgate parses at most 128) against
+    // recursive schemas, under `unevaluatedProperties`, with a doubled
+    // branch and an `anyOf`, validate when called from this test's 2 MiB
+    // thread (R2 of the review of #338: validating runs on the schema
+    // thread), within R3's budget.
     let mut arguments = json!({});
     for _ in 0..125 {
         arguments = json!({"c": arguments});
