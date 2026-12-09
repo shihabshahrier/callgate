@@ -135,8 +135,10 @@ async fn dx_001_check_with_a_closed_stdout_exits_quietly() {
     for args in [&["check"][..], &["check", "--json"][..]] {
         let result = project.run(Closed::Stdout, args);
         assert_quiet_exit(&args.join(" "), &result);
+        // `check` lists the protected paths on stderr (#297, criterion 3);
+        // nothing else may be there.
         assert_eq!(
-            result.1,
+            crate::support::without_protected_notes(&result.1),
             "",
             "{}: wrote on stderr: {}",
             args.join(" "),

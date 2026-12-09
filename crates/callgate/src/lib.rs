@@ -25,8 +25,11 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod journal_store;
+
 pub mod policy_test;
 
+pub mod protected;
 pub mod replay;
 
 pub mod review;
