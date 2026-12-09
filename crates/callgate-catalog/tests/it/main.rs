@@ -4,5 +4,6 @@ mod arguments;
 mod discovery;
 mod normalize;
 mod schema_bounds;
+mod schema_counts;
 mod search;
 mod stubs;
