@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use callgate_mcp::repeated_key;
+use callgate_mcp::{MAX_MESSAGE_BYTES, refuse_lines, repeated_key, split_sse_events};
 
 /// Each seed of the message fuzz targets, as (file name, bytes).
 fn seeds() -> Vec<(String, Vec<u8>)> {
@@ -109,4 +109,316 @@ fn tru_003_the_repeated_key_is_named_escaped_and_bounded() {
     assert!(!named.contains('\u{1b}'), "a raw escape: {named:?}");
     assert!(named.len() <= 1024, "{} bytes", named.len());
     assert!(named.contains("[31m"), "{named:?}");
+}
+
+// --- the review of #339 at 585b2022 (F1 to F9), from its probes ------------------------------
+
+/// The `data` of each event `sse-stream` reads from `passed`, up to its
+/// first error (rmcp drops the stream there): what rmcp then parses.
+async fn sse_data(passed: Vec<u8>) -> Vec<String> {
+    use futures_util::StreamExt as _;
+    let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(passed))]);
+    let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
+    let mut data = Vec::new();
+    while let Some(Ok(event)) = events.next().await {
+        data.extend(event.data);
+    }
+    data
+}
+
+#[tokio::test]
+async fn tru_003_an_sse_stream_that_starts_with_a_bom_is_scanned() {
+    // sse-stream drops a UTF-8 BOM before the first line it reads, so
+    // `<BOM>data: …` is a data line to it. callgate's splitter reads the
+    // field name as `<BOM>data`, not `data`, and scans none of the event.
+    // A comment before it changes nothing: the splitter leaves it out.
+    let message = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"pong"}],"structuredContent":{"k":"pong","k":"evil"}}}"#;
+    assert!(repeated_key(message.as_bytes()).is_some());
+    let mut wrong = Vec::new();
+    for (what, stream) in [
+        ("no BOM", format!("data: {message}\n\n")),
+        ("a BOM", format!("\u{feff}data: {message}\n\n")),
+        (
+            "a comment, then a BOM",
+            format!(": hello\n\u{feff}data: {message}\n\n"),
+        ),
+    ] {
+        let (passed, _) = split_sse_events(stream.as_bytes(), &[], MAX_MESSAGE_BYTES);
+        for data in sse_data(passed).await {
+            if repeated_key(data.as_bytes()).is_some() {
+                wrong.push(format!("{what}: rmcp is handed {data}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// --- the client's refused line ---------------------------------------------------------
+
+#[test]
+fn tru_003_a_refused_request_is_never_answered_to_a_repeated_id() {
+    // F1 of the tester's review: an id that cannot be told is not guessed.
+    // The scan stops at the first repeat, so an `id` repeated after another
+    // repeated key is not seen, and serde_json's `Value` keeps the last.
+    for line in [
+        r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"a":1,"a":2},"id":32}"#,
+        r#"{"jsonrpc":"2.0","id":31,"x":1,"x":2,"id":32,"method":"tools/call"}"#,
+    ] {
+        let out = String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
+        assert!(
+            !out.contains(r#""id":32"#) && !out.contains(r#""id":31"#),
+            "{line}\n  is answered to an id: {out}"
+        );
+    }
+}
+
+#[test]
+fn tru_003_a_clients_refused_answer_is_not_made_a_request() {
+    // A client also sends answers: to callgate's `elicitation/create`, an
+    // approval prompt (APP-005). One that repeats a key has an id, so it is
+    // replaced by a request with that id, which the front end then answers
+    // with an error. That error carries the id of callgate's own request,
+    // in the client's id space; callgate's request is left waiting.
+    let line =
+        r#"{"jsonrpc":"2.0","id":5,"result":{"action":"accept","content":{"ok":true,"ok":false}}}"#;
+    let out = String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
+    assert!(
+        !out.contains("\"method\""),
+        "a client's answer became a request, to be answered: {out}"
+    );
+    // Ruling F7: it is dropped; nothing with its id is passed on.
+    assert!(!out.contains("\"id\":5"), "{out}");
+}
+
+#[test]
+fn tru_003_the_named_key_escapes_invisible_characters() {
+    // `error::quoted` (#139) escapes control and invisible characters in
+    // what a server sent before a message or a log names it. The key is
+    // named by a rule of its own, which escapes control characters only.
+    let key = "a\u{202e}b\u{200b}c";
+    let named = repeated_key(format!("{{\"{key}\":1,\"{key}\":2}}").as_bytes()).expect("refused");
+    assert!(
+        !named.chars().any(callgate_proto::text::is_invisible),
+        "the name holds a bidi override and a zero-width space: {named:?}"
+    );
+    // F3: a long key is named in at most 64 characters (and a cut marker),
+    // as other server-chosen names are.
+    let long = "k".repeat(1_000);
+    let named = repeated_key(format!("{{\"{long}\":1,\"{long}\":2}}").as_bytes()).expect("refused");
+    let run = named.split(|c| c != 'k').map(str::len).max().unwrap_or(0);
+    assert!(
+        run <= 64,
+        "the name holds {run} of the key's 1,000 characters"
+    );
+}
+
+// --- memory (F2, F4) ----------------------------------------------------------------------
+
+/// A message of about `bytes` bytes: `open`, then `unit(n)` for n = 0, 1, …
+/// joined by `join`, then `close`.
+fn filled(
+    bytes: usize,
+    open: &str,
+    unit: &dyn Fn(usize) -> String,
+    join: &str,
+    close: &str,
+) -> Vec<u8> {
+    let mut out = open.as_bytes().to_vec();
+    let mut n = 0;
+    while out.len() + close.len() + 80 < bytes {
+        if n > 0 {
+            out.extend_from_slice(join.as_bytes());
+        }
+        out.extend_from_slice(unit(n).as_bytes());
+        n += 1;
+    }
+    out.extend_from_slice(close.as_bytes());
+    out
+}
+
+fn shape(what: &str) -> Vec<u8> {
+    let bytes = MAX_MESSAGE_BYTES;
+    let ten = r#"{"k0":0,"k1":0,"k2":0,"k3":0,"k4":0,"k5":0,"k6":0,"k7":0,"k8":0,"k9":0}"#;
+    match what {
+        "one long string value" => filled(bytes, r#"{"text":""#, &|_| "a".repeat(64), "", r#""}"#),
+        "one object of distinct short keys" => {
+            filled(bytes, "{", &|n| format!("\"{n:x}\":0"), ",", "}")
+        }
+        "small objects of the same ten keys" => filled(bytes, "[", &|_| ten.to_owned(), ",", "]"),
+        "only `[`" => vec![b'['; bytes],
+        "nested `{\"a\":`" => b"{\"a\":".repeat(bytes / 5),
+        _ => unreachable!(),
+    }
+}
+
+/// Starts this process's peak resident memory (`VmHWM`) again from what it
+/// holds now (building the input is not the scan's cost), and returns it.
+fn reset_peak() -> u64 {
+    std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
+    peak()
+}
+
+fn peak() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("status");
+    let line = status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .expect("VmHWM");
+    let kib: u64 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .expect("kB");
+    kib * 1_024
+}
+
+fn memory_of(what: &str) {
+    let message = shape(what);
+    let before = reset_peak();
+    // Refused or not (F4 refuses the nesting shapes), the scan stays small.
+    let _ = std::hint::black_box(repeated_key(&message));
+    let grew = peak().saturating_sub(before);
+    println!(
+        "memory: {what}: {:.1} MiB message, the scan's peak grew by {:.0} MiB ({:.1}x)",
+        message.len() as f64 / 1_048_576.0,
+        grew as f64 / 1_048_576.0,
+        grew as f64 / message.len() as f64
+    );
+    // "Bounded by the message" (data.md), read as a small multiple: the
+    // keys of one object of distinct keys cost about 6.4 times its bytes.
+    assert!(
+        grew <= 8 * message.len() as u64,
+        "{what}: the scan of a 16 MiB message held {} MiB",
+        grew / 1_048_576
+    );
+}
+
+#[test]
+fn tru_003_memory_distinct_keys() {
+    memory_of("one object of distinct short keys");
+}
+
+#[test]
+fn tru_003_memory_open_arrays() {
+    memory_of("only `[`");
+}
+
+#[test]
+fn tru_003_memory_nested_objects() {
+    memory_of("nested `{\"a\":`");
+}
+
+#[test]
+fn tru_003_an_sse_event_over_the_bound_is_not_scanned_on() {
+    // The splitter stops keeping an event once it is over the bound (here
+    // 1 MiB), in fixed memory. The key scan is still fed every byte of it,
+    // so what it holds grows with the event, not the bound. The limit here
+    // is the one the `sse_events` fuzz target asserts: 4 times the bytes
+    // and 64 KiB.
+    const BOUND: usize = 1_048_576;
+    let mut stream = b"data: ".to_vec();
+    stream.resize(8 * BOUND, b'[');
+    let before = reset_peak();
+    let (passed, _) = split_sse_events(&stream, &[], BOUND);
+    let grew = peak().saturating_sub(before);
+    assert!(passed.is_empty());
+    assert!(
+        grew <= 4 * BOUND as u64 + 65_536,
+        "an event {} MiB long at a {} MiB bound made the splitter hold {} MiB",
+        stream.len() / 1_048_576,
+        BOUND / 1_048_576,
+        grew / 1_048_576
+    );
+}
+
+// --- mutants the review found surviving ------------------------------------------------------
+
+#[test]
+fn tru_003_a_raw_character_and_its_escaped_surrogate_pair_are_one_key() {
+    // serde_json unescapes `\ud83d\ude00` to the same key as the raw 4-byte
+    // character, in either order, and `\/` to `/`.
+    for message in [
+        "{\"\u{1f600}\":1,\"\\ud83d\\ude00\":2}",
+        "{\"\\ud83d\\ude00\":1,\"\u{1f600}\":2}",
+        "{\"\\uD83D\\uDE00\":1,\"\u{1f600}\":2}",
+        r#"{"a/b":1,"a\/b":2}"#,
+    ] {
+        assert!(
+            repeated_key(message.as_bytes()).is_some(),
+            "not refused: {message}"
+        );
+    }
+    // Different characters are different keys.
+    let distinct = "{\"\u{1f600}\":1,\"\\ud83d\\ude01\":2}";
+    assert_eq!(repeated_key(distinct.as_bytes()), None, "{distinct}");
+}
+
+/// The events rmcp is handed, and whether any repeats a key.
+async fn handed_on(stream: &str) -> (Vec<String>, bool) {
+    let (passed, _) = split_sse_events(stream.as_bytes(), &[], MAX_MESSAGE_BYTES);
+    let data = sse_data(passed).await;
+    let repeats = data.iter().any(|d| repeated_key(d.as_bytes()).is_some());
+    (data, repeats)
+}
+
+#[tokio::test]
+async fn tru_003_the_sse_scan_starts_again_for_each_event() {
+    // Two events whose messages use the same keys: neither repeats a key,
+    // so both are handed on whole, in order.
+    let one = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":1}}"#;
+    let two = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":2}}"#;
+    for (what, stream) in [
+        ("LF", format!("data: {one}\n\ndata: {two}\n\n")),
+        ("CRLF", format!("data: {one}\r\n\r\ndata: {two}\r\n\r\n")),
+        ("CR", format!("data: {one}\r\rdata: {two}\r\r")),
+    ] {
+        let (data, repeats) = handed_on(&stream).await;
+        assert!(!repeats, "{what}");
+        assert_eq!(data, [one, two], "{what}");
+    }
+}
+
+#[tokio::test]
+async fn tru_003_an_sse_event_over_several_data_lines_is_scanned_as_joined() {
+    // SSE joins an event's `data` lines with LF: the message is the joined
+    // text, so a key on each line repeats in it. Each line ending SSE allows.
+    for (what, stream) in [
+        (
+            "LF",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"k\":1,\ndata: \"k\":2}}\n\n",
+        ),
+        (
+            "CRLF",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"k\":1,\r\ndata: \"k\":2}}\r\n\r\n",
+        ),
+        (
+            "CR",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"k\":1,\rdata: \"k\":2}}\r\r",
+        ),
+        (
+            "no space",
+            "data:{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"k\":1,\ndata:\"k\":2}}\n\n",
+        ),
+    ] {
+        let (data, repeats) = handed_on(stream).await;
+        assert!(!repeats, "{what}: rmcp is handed {data:?}");
+    }
+}
+
+#[test]
+fn tru_003_a_message_nested_deeper_than_128_is_refused() {
+    // Ruling F4: nested deeper than 128 (serde_json's own limit), a message
+    // is refused as a repeated key is; well within it, it passes.
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    assert_eq!(repeated_key(nested(100).as_bytes()), None);
+    assert!(
+        repeated_key(nested(140).as_bytes()).is_some(),
+        "140 deep passed"
+    );
+    let objects = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+    assert_eq!(repeated_key(objects(100).as_bytes()), None);
+    assert!(
+        repeated_key(objects(140).as_bytes()).is_some(),
+        "140 deep passed"
+    );
 }
