@@ -702,7 +702,9 @@ async fn dx_001_readme_quickstart_runs_as_written() {
             leaks.push(file.display().to_string());
         }
     }
-    let journal = machine.home.join(".local/share/callgate/journal.db");
+    let journal = machine
+        .home
+        .join(".local/share/callgate/callgate-journal.db");
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
 }

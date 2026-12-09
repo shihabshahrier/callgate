@@ -92,23 +92,40 @@ impl Setup {
 
     /// `callgate.toml` with `servers` and `rest` (rules, presets).
     fn config(&self, servers: &str, rest: &str) {
+        self.config_at(&self.project.path().join("callgate.toml"), servers, rest);
+    }
+
+    /// The same, written at `path`.
+    fn config_at(&self, path: &Path, servers: &str, rest: &str) {
+        // The journal in a directory of its own: one beside the config
+        // shares the project's directory, which `doctor` warns of (ruling
+        // (B) on #297).
+        let state = self.project.path().join("state");
+        std::fs::create_dir_all(&state).expect("the journal's directory");
         let config = format!(
             "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
-            format!(
-                "sqlite:{}",
-                self.project.path().join("journal.db").display()
-            )
+            format!("sqlite:{}", state.join("journal.db").display())
         );
-        callgate_testkit::home::write_config_with(
-            &self.project.path().join("callgate.toml"),
-            &config,
-            &[("web", &self.web)],
-        );
+        callgate_testkit::home::write_config_with(path, &config, &[("web", &self.web)]);
     }
 
     /// A healthy config: both servers, and a rule for each.
     fn healthy(&self) {
         self.config(
+            &format!("{}\n{}", self.svc(), self.web()),
+            "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+        );
+    }
+
+    /// The healthy config where `callgate init` puts it: callgate's own
+    /// config directory, which is protected whole. A config beside the
+    /// project shares its directory, which `doctor` warns of (the ruling
+    /// on #309).
+    fn healthy_default(&self) {
+        let path = self.home.path().join(".config/callgate/callgate.toml");
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        self.config_at(
+            &path,
             &format!("{}\n{}", self.svc(), self.web()),
             "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
         );
@@ -215,7 +232,7 @@ fn sandbox_when_working() -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_a_healthy_setup_passes_every_check() {
     let setup = Setup::new().await;
-    setup.healthy();
+    setup.healthy_default();
     setup.wired();
     let (run, checks) = setup.report(&[]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
