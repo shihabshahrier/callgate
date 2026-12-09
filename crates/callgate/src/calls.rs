@@ -1720,6 +1720,38 @@ impl Calls {
         &self.journal
     }
 
+    /// Joins script run `run_id`, started on another `serve` and now run
+    /// here for a retry that answered its plan request (APP-001), to the
+    /// conversation it started in, as its `run_started` names it, and to
+    /// the retry's (`from`), as a resume does (GAT-005; the ruling on
+    /// #281). `Err` when its start cannot be read, so its conversation's
+    /// taint is unknown: the retry is refused, failing closed.
+    pub(crate) async fn join_planned(&self, run_id: &str, from: &CallContext) -> Result<(), ()> {
+        let entries = self.journal.entries(run_id).await.map_err(|error| {
+            tracing::warn!(run_id = %run_id, error = %error, "a planned run's start cannot be read");
+        })?;
+        let started_in = entries
+            .iter()
+            .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
+            .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
+        self.join_conversations(run_id, from, started_in.as_deref(), &[])
+            .await;
+        Ok(())
+    }
+
+    /// The taint of run `run_id`'s conversations now, for its plan preview
+    /// (APP-001 x GAT-005): what its calls would be decided with, read as a
+    /// call reads it. `Err` when the store cannot return it.
+    pub(crate) async fn analysis_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
+        self.conversation_taint(run_id).await
+    }
+
+    /// Forgets the conversations run `run_id` joined here without ending
+    /// it: a plan's retry that turns out not to run it (APP-001).
+    pub(crate) fn leave(&self, run_id: &str) {
+        lock(&self.run_conversations).remove(run_id);
+    }
+
     /// Continues script run `run_id`, suspended for approval, as `from`
     /// resumed it (APP-006): the resume is the `run_state` that leaves
     /// `suspended`.
@@ -1745,15 +1777,24 @@ impl Calls {
     }
 
     /// Ends a script's run before any worker ran it (APP-001): `end`, with
-    /// `answer`'s code: its plan was refused, or it has none.
-    pub(crate) async fn refuse_script(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
+    /// `answer`'s code: its plan was refused, or it has none. What the model
+    /// receives, once the run's taint (its floor: no call ran) joined its
+    /// conversation, as for any run that ends (GAT-005).
+    pub(crate) async fn refuse_script(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        answer: &CallToolResult,
+    ) -> CallToolResult {
+        let answer = self.conclude(run_id, answer).await.answer;
         self.forget_run(run_id);
-        let mut record = finished(run_id, end, answer);
-        if let Some(code) = answer_code(answer) {
+        let mut record = finished(run_id, end, &answer);
+        if let Some(code) = answer_code(&answer) {
             record = record.code(code);
         }
         self.journal.run_finished(record).await;
-        self.telemetry.run_finished(run_id, answer_code(answer));
+        self.telemetry.run_finished(run_id, answer_code(&answer));
+        answer
     }
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,

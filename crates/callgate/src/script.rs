@@ -335,6 +335,12 @@ impl Scripts {
         if row.state == ApprovalState::Pending || !engine.plan_script_is(&row, code, now) {
             return error_result(&not_the_plan(run_id, approval_id));
         }
+        // GAT-005: the run started on another `serve`, in the conversation
+        // its start names; it goes on here for the retry's too, as a resume
+        // does, before it is analyzed again with their taint.
+        if calls.join_planned(run_id, from).await.is_err() {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
         let same = match crate::plan::analyze(calls, run_id, code).await {
@@ -342,13 +348,18 @@ impl Scripts {
             _ => false,
         };
         if !same {
+            calls.leave(run_id);
             return error_result(&not_the_plan(run_id, approval_id));
         }
         match engine.claim_plan(approval_id).await {
             Ok(true) => {}
-            Ok(false) => return error_result(&plan_claimed(run_id, approval_id)),
+            Ok(false) => {
+                calls.leave(run_id);
+                return error_result(&plan_claimed(run_id, approval_id));
+            }
             Err(error) => {
                 tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
+                calls.leave(run_id);
                 return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
             }
         }
@@ -365,8 +376,7 @@ impl Scripts {
         };
         if let Some(refused) = refused {
             let answer = error_result(&plan_refused(run_id, &refused));
-            calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
-            return answer;
+            return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
         }
         calls.planned(run_id, approval_id);
         calls
@@ -400,8 +410,7 @@ impl Scripts {
         journal.run_state(run_id, RunStateKind::Analyzing).await;
         let refuse = |error: ModelError, end: RunEnd| async move {
             let answer = error_result(&error);
-            calls.refuse_script(run_id, end, &answer).await;
-            Err::<Option<String>, CallToolResult>(answer)
+            Err::<Option<String>, CallToolResult>(calls.refuse_script(run_id, end, &answer).await)
         };
         let mut approved = None;
         match crate::plan::analyze(calls, run_id, code).await {

@@ -137,11 +137,26 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         labelled.push((site, name, arguments, dynamic, uses, unknown));
     }
     let taint: BTreeSet<String> = why.iter().map(|t| t.label.clone()).collect();
+    // The conversation's taint now (GAT-005), as each call would read it: a
+    // site is decided with it too. A store that cannot return it rejects
+    // the run before it runs, as it would refuse each call
+    // (`taint_unavailable`, failing closed).
+    let Ok(conversation) = calls.analysis_taint(run_id).await else {
+        return Ok(Decided::Rejected(taint_unreadable(run_id)));
+    };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
     for (site, name, arguments, dynamic, uses, unknown) in labelled {
         decided.push(decide(
-            calls, run_id, &taint, site, name, arguments, dynamic, uses, unknown,
+            calls,
+            run_id,
+            (&taint, &conversation),
+            site,
+            name,
+            arguments,
+            dynamic,
+            uses,
+            unknown,
         ));
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
@@ -167,12 +182,13 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     Ok(Decided::Ask { items, summary })
 }
 
-/// The gate's preview of one site, in a run whose taint is `taint`.
+/// The gate's preview of one site, in a run whose taint is `taint`, and
+/// whose conversation's is `conversation` (GAT-005).
 #[allow(clippy::too_many_arguments)]
 fn decide(
     calls: &Calls,
     run_id: &str,
-    taint: &BTreeSet<String>,
+    (taint, conversation): (&BTreeSet<String>, &[String]),
     site: Site,
     tool: String,
     arguments: Value,
@@ -186,7 +202,9 @@ fn decide(
     let call = Call::new(&tool, arguments.clone())
         .caller(Caller::Code)
         .labels(uses);
-    let run = RunState::new(run_id).taint(taint.iter().cloned());
+    let run = RunState::new(run_id)
+        .taint(taint.iter().cloned())
+        .conversation_taint(conversation.iter().cloned());
     let unknowns = Unknowns {
         arguments: dynamic.clone(),
         labels: unknown,
@@ -292,6 +310,20 @@ fn rejected(run_id: &str, denied: &Decision) -> ModelError {
 
 /// The error of a script whose plan could not be extracted for a reason of
 /// callgate's own.
+/// The `taint_unavailable` of a script whose plan cannot be decided,
+/// because the store cannot return its conversation's taint (GAT-005,
+/// ruling 2 on #209: fail closed).
+fn taint_unreadable(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        "callgate could not read what this conversation has read, so it could not decide the \
+         script's calls, and did not run it.",
+        "Every script's calls are decided before it runs, with what its conversation has read.",
+        "Do not run the script again now; tell the user the store is unavailable.",
+    )
+    .details(json!({"run_id": run_id}))
+}
+
 fn unextracted(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::InternalError,
