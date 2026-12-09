@@ -52,6 +52,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod replay;
 mod resume_key;
 mod run_taint;
 mod runs;

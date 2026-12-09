@@ -852,6 +852,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "callgate-gate",
+ "callgate-journal",
  "futures-util",
  "insta",
  "opentelemetry-proto",

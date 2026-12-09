@@ -61,7 +61,7 @@ pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
 }
 
 /// The outcome `value` records ([`outcome_value`]), if it is one.
-fn outcome_of(value: &Value) -> Option<ToolOutcome> {
+pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
     }

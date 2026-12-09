@@ -111,7 +111,7 @@ const DEFAULT_LANGUAGE: &str = "python";
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
 /// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
 /// hard maximum.
-const EXECUTE_LIMITS: &[(&str, i64)] = &[
+pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("wall_ms", 600_000),
     ("cpu_ms", 600_000),
     ("memory_mb", 4096),

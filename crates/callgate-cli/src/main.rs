@@ -71,6 +71,7 @@ mod panic;
 mod policy;
 #[cfg(unix)]
 mod reexec;
+mod replay;
 mod runs;
 mod tools;
 
@@ -258,6 +259,7 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(replay::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
@@ -362,6 +364,7 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("replay", args)) => replay::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
         Some(("policy", args)) => policy::run(args, output),

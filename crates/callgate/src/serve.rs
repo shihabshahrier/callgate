@@ -731,7 +731,7 @@ pub(crate) fn dispatcher(
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub(crate) fn worker_path() -> PathBuf {
+pub fn worker_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
         return PathBuf::from(path);
     }
