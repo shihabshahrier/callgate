@@ -170,7 +170,12 @@ def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
     for tool in setup.deny:
         assert any(tool in r["tools"] and r["verdict"] == "deny" for r in rules), rules
     if setup.call_limit is not None:
-        assert config["limits"]["calls_per_run"] == setup.call_limit
+        # A gate budget for direct calls and calls from code alike, and no
+        # script-only cap (the ruling on #317).
+        assert config["budget"] == [
+            {"id": "conf-call-limit", "scope": "user", "per": f"{setup.call_limit}/h"}
+        ], config.get("budget")
+        assert "calls_per_run" not in config.get("limits", {})
     if setup.injection_policy is not None:
         labels = {tool: label["add"] for label in config["label"] for tool in label["tools"]}
         for label, tools in setup.injection_policy.items():

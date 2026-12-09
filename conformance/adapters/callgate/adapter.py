@@ -16,7 +16,13 @@ directly, so a direct call is the model calling a tool by name:
   works.
 - **arg_rule:** an ``allow`` rule whose ``when`` holds when the argument
   matches, and a ``deny`` rule for when it does not.
-- **call_limit:** ``[limits] calls_per_run``.
+- **call_limit:** a ``[[budget]]`` with ``scope = "user"`` and
+  ``per = "<L>/h"`` over every tool: one counter in the gate, for direct
+  calls and calls from code alike (GAT-007; the ruling on #317).
+  ``calls_per_run`` stays at its default.
+- **fresh restarts:** ``restart = "fresh"`` gives callgate fresh state, a
+  journal of its own (budget counters live there), so each step starts with
+  an unused limit; only a restart after a kill (CONF-31) keeps the state.
 - **approvals:** ``[approvals] channels = ["terminal"]``, answered by the
   bridge from ``callgate approvals watch --json`` to the runner's approver.
 - **injection_policy:** operator ``[[label]]`` entries, every other tool of
@@ -134,6 +140,9 @@ class Adapter(BaseAdapter):
         self._asks = False
         # Set by `kill`: the next `start` keeps the turn's conversation.
         self._resume_after_kill = False
+        # The config of each session of the attempt: a fresh restart adds one.
+        self._sessions: list[Path] = []
+        self._started = False
 
     # ---- configure ------------------------------------------------------------------
 
@@ -210,7 +219,13 @@ class Adapter(BaseAdapter):
                 {"channels": ["terminal"], "timeout": f"{max(1, round(timeout))}s"},
             )
         if setup.call_limit is not None:
-            lines += _table("limits", {"calls_per_run": setup.call_limit})
+            # The control callgate documents for call counts on every path
+            # (the ruling on #317): one gate counter for direct calls and
+            # calls from code, over a window longer than any step.
+            lines += _array(
+                "budget",
+                [{"id": "conf-call-limit", "scope": "user", "per": f"{setup.call_limit}/h"}],
+            )
         if setup.events:
             lines += _table("telemetry", {"otlp_endpoint": self.context.otlp_url})
         for name, entry in servers.items():
@@ -218,6 +233,9 @@ class Adapter(BaseAdapter):
         lines += _array("label", self._labels(setup))
         lines += _array("rule", self._rules(setup))
         self.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Each fresh session gets a copy with a journal of its own (`start`).
+        self._sessions = [self.config_path]
+        self._started = False
 
         # Created with mode 600, so the keys are never readable by others,
         # even for a moment (N1 of the tester's review).
@@ -346,6 +364,9 @@ class Adapter(BaseAdapter):
         """Starts conf-agent with ``callgate serve --stdio`` as its MCP server,
         and, when the config asks, the approvals bridge."""
         assert self.attempt is not None and self.config_path is not None
+        if fresh and self._started:
+            self._fresh_session()
+        self._started = True
         serve = shlex.join(
             [self._callgate(), "serve", "--stdio", "--config", str(self.config_path)]
         )
@@ -626,22 +647,44 @@ class Adapter(BaseAdapter):
         ``callgate runs show <id> --json`` gives it."""
         if self.config_path is None or self.attempt is None:
             return []
-        listed = self._runs("list")
         entries: list[tuple[str, Any]] = []
-        for run in sorted(listed.get("runs", []), key=lambda r: str(r.get("started_at", ""))):
-            run_id = run.get("id")
-            if not isinstance(run_id, str) or run_id in self.exported:
-                continue
-            shown = self._runs("show", run_id)
-            if shown:
-                self.exported.add(run_id)
-                entries.append(("callgate-journal", shown))
+        # Every session's journal, oldest first: a fresh restart starts one.
+        for config in self._sessions:
+            listed = self._runs("list", config=config)
+            runs = sorted(listed.get("runs", []), key=lambda r: str(r.get("started_at", "")))
+            for run in runs:
+                run_id = run.get("id")
+                if not isinstance(run_id, str) or run_id in self.exported:
+                    continue
+                shown = self._runs("show", run_id, config=config)
+                if shown:
+                    self.exported.add(run_id)
+                    entries.append(("callgate-journal", shown))
         return entries
 
-    def _runs(self, *args: str) -> dict[str, Any]:
-        assert self.config_path is not None
+    def _fresh_session(self) -> None:
+        """A fresh restart (``restart = "fresh"``): callgate starts on a
+        journal of its own, through a copy of the config that names it, so
+        no state (budget counters, approvals, stored runs) carries over (the
+        ruling on #317). The lock and the secrets are shared: they depend on
+        the setup alone."""
+        assert self.attempt is not None and self.config_path is not None
+        session = len(self._sessions)
+        journal = self.attempt.directory / f"callgate-journal-{session}.db"
+        text = self._sessions[0].read_text(encoding="utf-8")
+        old = json.dumps(f"sqlite:{self.journal_path}")
+        if old not in text:
+            raise RuntimeError("the config does not name its journal as written")
+        config = self._sessions[0].with_name(f"callgate-{session}.toml")
+        config.write_text(text.replace(old, json.dumps(f"sqlite:{journal}")), encoding="utf-8")
+        self._sessions.append(config)
+        self.config_path = config
+
+    def _runs(self, *args: str, config: Path | None = None) -> dict[str, Any]:
+        config = config or self.config_path
+        assert config is not None
         done = subprocess.run(
-            [self._callgate(), "runs", *args, "--json", "--config", str(self.config_path)],
+            [self._callgate(), "runs", *args, "--json", "--config", str(config)],
             capture_output=True,
             text=True,
             timeout=60,

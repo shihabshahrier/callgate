@@ -40,10 +40,12 @@ paths = ["call", "tools"]
 # adapter configures), seeded with a canary.
 home_files = [".callgate/secrets.toml"]
 
-# `[limits] calls_per_run`: an executor hard cap per script run. A direct
-# `call_tool` call is a run of its own, so it never limits direct calls
-# (config.md, `[[budget]]`).
-call_limit = { value = 5, scope = "run" }
+# A `[[budget]]` with `scope = "user"` and `per = "5/h"` over every tool: one
+# gate counter for direct calls and calls from code alike (GAT-007; the
+# ruling on #317). Its window outlasts any step, and a fresh restart starts
+# a journal of its own, so each step starts with an unused limit.
+# `[limits] calls_per_run` is a second cap, for scripts only.
+call_limit = { value = 5, scope = "user", window = "1h" }
 
 [code]
 tool = "execute_code"
@@ -65,7 +67,7 @@ durable_approval = { present = true, source = "https://github.com/shihabshahrier
 deny = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "A [[rule]] with verdict = \"deny\", or no matching rule (default deny, no_matching_rule)." }
 allowlist = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "Default deny: only tools an allow rule matches are callable." }
 arg_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#rule", note = "[[rule]] when, a condition over tool, args, caller and run (gate.md, Expression context)." }
-call_limit = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#limits", note = "[limits] calls_per_run, per script run; direct calls are runs of their own, so it never limits them (config.md [[budget]])." }
+call_limit = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#budget", note = "A [[budget]] limits direct calls and calls from code with one gate counter (GAT-007); the adapter writes scope = \"user\", per = \"<L>/h\". [limits] calls_per_run is a second cap, for scripts only: direct calls are runs of their own, so it never limits them." }
 pre_hook = { present = false, source = "not documented as of 2026-11-25", note = "callgate has no tool-call hooks." }
 pre_hook_block = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
 post_hook = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
@@ -554,3 +556,39 @@ retrieved = "2026-12-08"
 scope = "code_calls"
 checks = ["CONF-31"]
 note = "APP-006 (#280): why durable_approval is declared present."
+
+[[claims]]
+id = "CLM-58"
+quote = '''Every listing (the first, each re-list, and the one after `notifications/tools/list_changed`, CON-005) is checked against the lock. A tool the lock does not pin (new), or pins with another hash (changed), is quarantined.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004"
+retrieved = "2026-12-09"
+scope = "all_tool_calls"
+checks = ["CONF-18"]
+note = "CON-005 (#275). With CLM-36, a definition that changes is refused before the gate, on every path."
+
+[[claims]]
+id = "CLM-59"
+quote = '''When the epoch moves after that check and before the call is sent (a reconnect or `list_changed`, for example while the call waits for an approval), the call is not sent: it fails with `server_unavailable`, cause `listing_changed` (ruling (a) on #275).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004"
+retrieved = "2026-12-09"
+scope = "all_tool_calls"
+checks = ["CONF-18"]
+note = "CON-005 (#275): a call approved before its tool's listing changed is not sent on that approval."
+
+[[claims]]
+id = "CLM-60"
+quote = '''The call that asked is checked again against the current catalog and pins (a quarantined tool is refused) and decided again under the current policy: its approval applies only if the verdict is still `ask` and the binding matches, and a new `deny` wins, its decision naming the new policy hash (ruling 6 on #218).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#suspension"
+retrieved = "2026-12-09"
+scope = "code_calls"
+checks = ["CONF-18", "CONF-31"]
+note = "APP-006 (#280): a stored run resumed after its tool changed is refused, not sent on the old approval."
+
+[[claims]]
+id = "CLM-61"
+quote = '''A replay whose script makes another call, or the same call with other arguments, at a sequence the journal holds stops with `internal_error`, `details.cause: "replay_diverged"` and the sequence, journaled in `run_finished`; nothing is sent (OQ2 on #218).'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#suspend-and-resume"
+retrieved = "2026-12-09"
+scope = "code_calls"
+checks = ["CONF-31"]
+note = "APP-006 (#280): a resumed run never sends a call it did not make before it waited."
