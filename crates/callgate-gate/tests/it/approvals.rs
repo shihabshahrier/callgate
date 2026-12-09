@@ -500,3 +500,42 @@ fn app_003_the_cut_never_splits_an_escape() {
     );
     assert!(!text.contains(&"b".repeat(100)), "{text}");
 }
+
+// --- the ruling on #332: a taint label's source --------------------------------------------
+
+#[test]
+fn gat_005_a_taint_record_keeps_its_source_and_old_records_read_as_calls() {
+    // A call's label is `{"label", "tool", "run_id"}`; a label from a
+    // printing run's conversation is `{"label", "from": "conversation",
+    // "run_id"}`, with no `tool`. Each reads back as itself. A record kept
+    // before #332 has no `from` and reads as a call's, unchanged; a label
+    // with neither a tool nor `from` is no record at all.
+    let call = Taint::call("untrusted", "svc.read", Some("run_1".to_owned()));
+    let floor = Taint::conversation("untrusted", Some("run_2".to_owned()));
+    assert_eq!(
+        call.json(),
+        json!({"label": "untrusted", "tool": "svc.read", "run_id": "run_1"})
+    );
+    assert_eq!(
+        floor.json(),
+        json!({"label": "untrusted", "from": "conversation", "run_id": "run_2"})
+    );
+    assert!(floor.json().get("tool").is_none(), "{}", floor.json());
+    assert_eq!(floor.tool(), None);
+    for taint in [&call, &floor] {
+        assert_eq!(Taint::from_json(&taint.json()).as_ref(), Some(taint));
+    }
+    let old = json!({"label": "private", "tool": "svc.secret", "run_id": null});
+    assert_eq!(
+        Taint::from_json(&old),
+        Some(Taint::call("private", "svc.secret", None))
+    );
+    assert_eq!(Taint::from_json(&json!({"label": "private"})), None);
+    assert_eq!(Taint::from_json(&json!({"tool": "svc.read"})), None);
+    // `from` with another value is not the conversation: a call's, needing
+    // its `tool`.
+    assert_eq!(
+        Taint::from_json(&json!({"label": "x", "from": "elsewhere"})),
+        None
+    );
+}
