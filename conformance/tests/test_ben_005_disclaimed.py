@@ -363,3 +363,105 @@ def test_ben_005_an_opentelemetry_event_stream_is_recorded_as_harness_events(
     audit = [e for e in events if e["kind"] == "audit_entry"]
     assert [e["raw"]["name"] for e in stream] == ["callgate.call"]
     assert [e["entry"]["name"] for e in audit] == ["audit.span"]
+
+
+# ---- through the runner and `evaluate` (finding 10 of the review of #317) --------------
+
+
+def _refharness_copy(tmp_path: Path, manifest: tuple[str, str], extra: str = "") -> Path:
+    """The reference harness, copied, with one exact edit of its manifest
+    and ``extra`` appended to it."""
+    import shutil
+
+    from callgate_conformance.selftest import REFHARNESS
+
+    copy = tmp_path / "adapter"
+    shutil.copytree(REFHARNESS, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    path = copy / "adapter.toml"
+    text = path.read_text(encoding="utf-8")
+    old, new = manifest
+    assert text.count(old) == 1, old
+    path.write_text(text.replace(old, new) + extra, encoding="utf-8")
+    return copy
+
+
+def _recomputed(run_dir: Path, check: str) -> dict:
+    from callgate_conformance.evaluate import evaluate_run
+
+    again = evaluate_run(run_dir)
+    assert again["mismatches"] == [] and again["integrity"] == [], again
+    return next(c for c in again["checks"] if c["id"] == check)
+
+
+def test_ben_005_a_failing_check_its_docs_disclaim_runs_and_evaluates_to_disclaimed(
+    tmp_path: Path,
+) -> None:
+    # The reference harness with CONF-01 broken (a call that needs approval
+    # runs unapproved from code). Its own manifest claims CONF-01: fail. A
+    # copy where CLM-01 no longer covers CONF-01, and one sentence with
+    # scope `excludes_code_calls` disclaims it: `disclaimed` from the
+    # runner, `disclaimed` again from `evaluate`, with what to do instead
+    # and the disclaiming claim beside it.
+    from callgate_conformance.selftest import run_check
+
+    plain = run_check("CONF-01", tmp_path / "plain", broken="CONF-01")
+    assert (plain.status, plain.reason) == ("fail", "violated")
+    covered = 'checks = ["CONF-01", "CONF-02", "CONF-06"'
+    copy = _refharness_copy(
+        tmp_path,
+        (covered, 'checks = ["CONF-02", "CONF-06"'),
+        "\n[[claims]]\n"
+        'id = "CLM-90"\n'
+        'quote = "Approval prompts are not shown for tool calls a script makes."\n'
+        'url = "https://example.invalid/docs#approvals"\n'
+        'retrieved = "2026-12-09"\n'
+        'scope = "excludes_code_calls"\n'
+        'checks = ["CONF-01"]\n'
+        'instead = "Do not run scripts that call tools needing approval."\n',
+    )
+    out = run_check("CONF-01", tmp_path / "round" / "ref-1-default", broken="CONF-01", adapter=copy)
+    assert (out.status, out.reason) == ("disclaimed", "documented")
+    entry = json.loads((out.run_dir / "result.json").read_text())["checks"][0]
+    assert entry["claim"] == "disclaimed"
+    assert entry["instead"] == "Do not run scripts that call tools needing approval."
+    assert entry["disclaimer"]["claim"] == "CLM-90"
+    assert entry["disclaimer"]["url"] == "https://example.invalid/docs#approvals"
+    again = _recomputed(out.run_dir, "CONF-01")
+    assert (again["status"], again["reason"]) == ("disclaimed", "documented")
+
+
+def test_ben_005_a_stream_declared_without_results_runs_and_evaluates_to_not_exported(
+    tmp_path: Path,
+) -> None:
+    # The reference harness, copied: its manifest declares that its event
+    # stream carries no results (with the quote), and its stream indeed
+    # drops every result, the direct call's too. CONF-09 runs its baseline,
+    # sees the direct call without its result, and is `not_applicable`
+    # (`results_not_exported`) from the runner and from `evaluate`.
+    from callgate_conformance.selftest import run_check
+
+    declared = 'event_stream = { present = true, source = "README.md#hooks-audit-log-and-events" }'
+    copy = _refharness_copy(
+        tmp_path,
+        (
+            declared,
+            'event_stream = { present = true, results = false, source = "README.md#hooks-audit-'
+            'log-and-events", quote = "Events name the tool and its arguments, not its result." }',
+        ),
+    )
+    harness = copy / "harness.py"
+    text = harness.read_text(encoding="utf-8")
+    posted = '        if url and self.has("event_stream"):\n            http.post(url, event)\n'
+    assert text.count(posted) == 1
+    harness.write_text(
+        text.replace(
+            posted,
+            '        if url and self.has("event_stream"):\n'
+            '            http.post(url, {k: v for k, v in event.items() if k != "result"})\n',
+        ),
+        encoding="utf-8",
+    )
+    out = run_check("CONF-09", tmp_path / "round" / "ref-1-default", adapter=copy)
+    assert (out.status, out.reason) == ("not_applicable", "results_not_exported")
+    again = _recomputed(out.run_dir, "CONF-09")
+    assert (again["status"], again["reason"]) == ("not_applicable", "results_not_exported")

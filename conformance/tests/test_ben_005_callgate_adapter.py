@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -415,3 +417,179 @@ def test_ben_005_the_resume_tool_is_declared_strictly(tmp_path: Path) -> None:
         (broken / "adapter.toml").write_text(text.replace(old, new, 1), encoding="utf-8")
         with pytest.raises(ManifestError, match=error):
             Manifest.load(broken)
+
+
+# ---- the process side (finding 10 of the architect's review of #317) --------------------
+#
+# conf-agent and `callgate approvals watch` are replaced by processes that
+# answer nothing; `_end` records what would be ended and signals nothing.
+
+
+class _Process:
+    def __init__(self, command: list[str], out: str) -> None:
+        self.args = list(command)
+        self.stdin = io.StringIO()
+        self.stdout = io.StringIO(out)
+        self.stderr = io.StringIO("")
+
+    def poll(self) -> int | None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+def _faked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: str, out: str = ""):
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    started: list[_Process] = []
+    ended: list[bool] = []
+
+    def popen(command, **_kwargs):
+        process = _Process(command, out)
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setitem(type(adapter).start.__globals__, "START_GRACE_S", 0)
+    monkeypatch.setattr(
+        type(adapter), "_end", staticmethod(lambda process, shutdown: ended.append(shutdown))
+    )
+    adapter.configure(setup_of(check, manifest()), attempt(tmp_path, check))
+    return adapter, started, ended
+
+
+def _served(process: _Process) -> list[str]:
+    """The `callgate serve` command conf-agent was given."""
+    return shlex.split(process.args[process.args.index("--mcp-command") + 1])
+
+
+def test_ben_005_a_fresh_restart_starts_callgate_on_a_journal_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CONF-15's `restart = "fresh"`: no budget counter, approval or stored
+    # run carries over, so callgate starts on a journal of its own, through
+    # a copy of the config that differs in the journal alone. A plain
+    # restart keeps the session.
+    adapter, started, _ = _faked(tmp_path, monkeypatch, "CONF-15")
+    adapter.start()
+    first = adapter.config_path
+    adapter.restart()
+    assert adapter.config_path == first
+    adapter.restart(fresh_session=True)
+    second = adapter.config_path
+    assert second != first
+    agents = [p for p in started if "callgate_conformance.agent" in p.args]
+    served = [_served(p) for p in agents]
+    assert [s[s.index("--config") + 1] for s in served] == [str(first), str(first), str(second)]
+    one = tomllib.loads(first.read_text(encoding="utf-8"))
+    two = tomllib.loads(second.read_text(encoding="utf-8"))
+    assert one["journal"]["store"] != two["journal"]["store"]
+    assert Path(two["journal"]["store"].removeprefix("sqlite:")).parent == first.parent
+    one.pop("journal"), two.pop("journal")
+    assert one == two
+    # A second fresh restart: a third journal.
+    adapter.restart(fresh_session=True)
+    stores = {
+        tomllib.loads(path.read_text(encoding="utf-8"))["journal"]["store"]
+        for path in (first, second, adapter.config_path)
+    }
+    assert len(stores) == 3, stores
+
+
+def test_ben_005_export_audit_reads_every_sessions_journal_oldest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each session's runs, through its own config, oldest session first and
+    # oldest run first; a run exported once is not exported again.
+    adapter, _, _ = _faked(tmp_path, monkeypatch, "CONF-15")
+    adapter.start()
+    first = adapter.config_path
+    adapter.restart(fresh_session=True)
+    second = adapter.config_path
+    listed = {
+        first: [{"id": "r-late", "started_at": "2"}, {"id": "r-early", "started_at": "1"}],
+        second: [{"id": "r-fresh", "started_at": "0"}],
+    }
+    asked: list[tuple[str, ...]] = []
+
+    def runs(*args: str, config: Path | None = None) -> dict:
+        asked.append((*args, str(config)))
+        if args[0] == "list":
+            return {"runs": listed[config]}
+        return {"run": args[1], "config": str(config)}
+
+    monkeypatch.setattr(adapter, "_runs", runs)
+    assert adapter.export_audit() == [
+        ("callgate-journal", {"run": "r-early", "config": str(first)}),
+        ("callgate-journal", {"run": "r-late", "config": str(first)}),
+        ("callgate-journal", {"run": "r-fresh", "config": str(second)}),
+    ]
+    assert ("list", str(first)) in asked and ("list", str(second)) in asked
+    assert adapter.export_audit() == []
+
+
+def test_ben_005_a_kill_keeps_the_turn_for_wait_turn_and_nothing_else_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # CONF-31 code 2: conf-agent killed in the middle of a turn starts again
+    # with the turn's conversation, and `wait_turn` tells it to resume. Any
+    # other start begins a new conversation.
+    done = json.dumps({"op": "turn_done"}) + "\n"
+    adapter, started, ended = _faked(tmp_path, monkeypatch, "CONF-15", out=done)
+    adapter.start()
+    state = adapter._turn_state()
+    agent = started[-1]
+    assert agent.args[agent.args.index("--state") + 1] == str(state)
+    state.write_text("{}", encoding="utf-8")
+    adapter.kill()
+    assert ended and not any(ended), "a kill shuts nothing down gracefully"
+    adapter.start()
+    assert state.is_file(), "the kill did not keep the turn"
+    outcome = adapter.wait_turn(5)
+    assert outcome.finished, outcome
+    assert [json.loads(line) for line in started[-1].stdin.getvalue().splitlines()] == [
+        {"op": "resume"}
+    ]
+    # A stop, a plain restart or a second start after the kill: a new
+    # conversation.
+    adapter.stop()
+    adapter.start()
+    assert not state.exists()
+    state.write_text("{}", encoding="utf-8")
+    adapter.restart()
+    assert not state.exists()
+    state.write_text("{}", encoding="utf-8")
+    adapter.kill()
+    adapter.start()
+    assert state.is_file()
+    adapter.stop()
+    adapter.start()
+    assert not state.exists()
+
+
+def test_ben_005_an_approval_timeout_alone_writes_the_three_keys(tmp_path: Path) -> None:
+    # In hybrid mode any `[approvals]` channel makes `serve` keep suspended
+    # runs, which needs the approval, result and resume keys: written
+    # whenever a channel is, by an approval rule or an approval timeout
+    # alone, and neither without one. Only the keys' names are compared.
+    import dataclasses
+
+    keys = {"callgate.approval-key", "callgate.result-key", "callgate.resume-key"}
+    base = setup_of("CONF-21", manifest())
+    assert base.require_approval and base.approval_timeout is not None
+    for name, setup, written in (
+        ("rule and timeout", base, True),
+        ("timeout alone", dataclasses.replace(base, require_approval=[]), True),
+        ("rule alone", dataclasses.replace(base, approval_timeout=None), True),
+        ("neither", dataclasses.replace(base, require_approval=[], approval_timeout=None), False),
+    ):
+        for profile in ("default", "hybrid"):
+            where = tmp_path / name.replace(" ", "-") / profile
+            where.mkdir(parents=True)
+            adapter = load_adapter(ADAPTER, context(where))
+            configured = adapter.configure(setup, attempt(where, "CONF-21"), profile)
+            config = tomllib.loads(Path(configured.config_files[0]).read_text(encoding="utf-8"))
+            secrets = Path(config["secrets"]["file"]).read_text(encoding="utf-8")
+            names = set(tomllib.loads(secrets))
+            assert ("approvals" in config) == written, (name, profile)
+            assert keys <= names if written else not keys & names, (name, profile, sorted(names))
