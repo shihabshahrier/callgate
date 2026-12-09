@@ -17,6 +17,7 @@ mod check;
 mod closed_output;
 mod config_defaults;
 mod conventions;
+mod conversation_taint;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
@@ -43,6 +44,8 @@ mod passthrough;
 mod pinning;
 mod policy_test;
 mod progress;
+#[cfg(unix)]
+mod protected_paths;
 mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;

@@ -953,8 +953,15 @@ impl Decider {
     /// label kinds. An ask waits for an approval when `loaded` has
     /// approvals in use, as in `serve`, and is `approval_unavailable` at
     /// once otherwise. Every budget counts 0: a fixture states no budget
-    /// as spent.
+    /// as spent. A call that names one of callgate's protected paths is
+    /// refused with `protected_path` before the policy, as `serve` refuses
+    /// it: the paths are computed as `check` and `serve` compute them, from
+    /// the working directory and the home (#297; I3 of the review of #276).
     pub fn new(loaded: Loaded) -> Decider {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let home = crate::config::home();
+        let protected =
+            crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
         let approvals = loaded.approvals_in_use();
         let mut sources: BTreeSet<String> = labels::BUILT_IN_SOURCES
             .iter()
@@ -981,10 +988,12 @@ impl Decider {
         let ledger = Arc::new(Spent::default());
         let asking = Gate::new(loaded.policy.clone(), log.clone())
             .with_ledger(ledger.clone())
-            .approvals(true);
+            .approvals(true)
+            .protecting(protected.clone());
         let gate = Gate::new(loaded.policy, log.clone())
             .with_ledger(ledger.clone())
-            .approvals(approvals);
+            .approvals(approvals)
+            .protecting(protected);
         Decider {
             gate,
             asking,
@@ -1070,9 +1079,16 @@ impl Decider {
         let request = Call::new(&call.tool, arguments)
             .caller(call.caller)
             .labels(uses);
+        // The conversation's taint is the fixture's, as `serve` reads it
+        // from the store for a live call (GAT-005).
         let run = RunState::new(FIXTURE_RUN)
             .calls(call.run_calls)
-            .taint(call.run_taint.iter().map(|placed| placed.name.clone()));
+            .taint(call.run_taint.iter().map(|placed| placed.name.clone()))
+            .conversation_taint(
+                call.conversation_taint
+                    .iter()
+                    .map(|placed| placed.name.clone()),
+            );
         let _turn = self.turn.lock().await;
         self.ledger
             .set(call.over_budget.iter().map(|placed| placed.name.clone()));

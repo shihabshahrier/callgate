@@ -29,6 +29,14 @@ denied: `repo__create_pull_request` is not allowed by rule `no-pull-requests`. P
 denied: `crm__update_customer` is not allowed. No rule in the policy allows this tool, and callgate denies what no rule allows. Do not retry this call; ask the user.
 ```
 
+### protected_path
+
+The call's arguments name a path callgate keeps for itself: its config or a file the config includes, `callgate.lock`, the journal's store and its side files, the `file` secrets backend's file, callgate's state files (`keychain-names`, `init-undo.json`), or a path in one of callgate's own directories (the journal's, the secrets file's and the state directory, when none is shared with the project) (#297; invariant I4). The gate refuses it before its policy runs, so no rule, preset, grant or approval can allow it. Any string in the arguments counts, at any depth, and it is refused when any reading of it names one (the skeleton rule, gate.md, "Protected paths"). The readings are the string with percent and JSON escapes decoded, with and without tabs and newlines. A reading names a protected file when its letters and digits, lower-cased, contain the file name's letters and digits (`callgatetoml` for `callgate.toml`), whatever surrounds them. Any `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` in a reading, also with `\` read as `/` as a URL reader reads it, is refused too, as is, best effort, a path into a protected directory. False positives are accepted: a note that mentions `callgate.toml`, or a `lint/rules.toml` when the policy includes a `rules.toml`, is refused as well. Give policy files distinctive names; `callgate check` lists the protected paths and warns about a protected name with fewer than 10 letters and digits. The error names no path. A script sees a `PermissionError`.
+
+```text
+protected_path: `fs.write_file` names a path callgate protects. Its arguments name a path callgate keeps for itself: its config, policy, lock, journal, keys or state. No call may name one, whatever the policy says. Do not retry this call with that path; ask the user if the task needs callgate's own files.
+```
+
 ### approval_unavailable
 
 The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
@@ -71,6 +79,20 @@ budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h an
 
 ```text
 budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
+### taint_unavailable
+
+The store could not return the conversation's taint, so the call was refused before it was sent, whatever the policy says: a call is decided with everything its conversation read, and callgate fails closed without it (GAT-005). The decision is recorded with this code. A script sees it as a `PermissionError`.
+
+```text
+taint_unavailable: callgate could not read what this conversation has seen, so it did not make `svc.probe`. Each call is decided with everything the conversation read before it, and the store could not return that. Try again later; if it keeps failing, tell the user the store is unavailable.
+```
+
+The same code ends a run whose taint the store could not add to its conversation: its calls were made, but its answer is withheld, so nothing reaches the model that its conversation does not record.
+
+```text
+taint_unavailable: callgate could not record what this conversation read, so it withheld the answer. Everything that reaches the model is added to its conversation first, and the store could not take it. The calls were made. Do not repeat the calls; tell the user the store is unavailable.
 ```
 
 ### decision_log_unavailable

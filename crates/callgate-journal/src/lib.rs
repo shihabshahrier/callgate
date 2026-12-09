@@ -25,6 +25,7 @@
 
 mod approvals;
 mod chain;
+mod conversations;
 mod observed;
 mod pending;
 mod results;
@@ -54,6 +55,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use conversations::Conversations;
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
@@ -2258,6 +2260,7 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "reason": decision.reason,
         "labels": labels_data(&decision.labels),
         "run_taint": decision.run_taint,
+        "conversation_taint": decision.conversation_taint,
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });

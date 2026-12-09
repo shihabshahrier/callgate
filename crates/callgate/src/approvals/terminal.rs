@@ -115,6 +115,9 @@ impl Terminal {
         let conversation_ttl = super::answer::CONVERSATION_TTL;
         let clock = crate::clock::from_env();
         let path: Option<PathBuf> = loaded.journal.path.clone();
+        if let Some(path) = &path {
+            crate::journal_store::migrate(path).map_err(|error| Refusal::new("io_error", error))?;
+        }
         let Some(path) = path.filter(|path| path.exists()) else {
             return Ok(Terminal {
                 engine: None,

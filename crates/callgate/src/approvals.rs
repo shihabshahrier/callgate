@@ -44,7 +44,7 @@ pub(crate) use answer::NoRepeatedKey;
 pub(crate) use ask::{Approver, Ask, PauseClock, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
-pub(crate) use mcp::{Replay, Resume};
+pub(crate) use mcp::{Joins, Replay, Resume};
 
 use std::collections::BTreeMap;
 use std::fmt;
