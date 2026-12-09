@@ -342,6 +342,10 @@ class Runner:
             # A disclaimed check's claim: what to do instead (the ruling on #317).
             "instead",
         ]
+        # Every check's entry has these: one missing is a bug, never left out.
+        missing = [k for k in ("id", "kind", "status") if k not in entry]
+        if missing:
+            raise KeyError(f"a check's entry lacks {missing}")
         ordered = {k: entry[k] for k in keys if k in entry}
         # A key the list does not name yet is kept after them, never dropped
         # (R3 of the tester's review of #317).
