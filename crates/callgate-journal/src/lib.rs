@@ -3507,11 +3507,15 @@ mod tests {
         let past = NOW_MS - 1;
         let later = NOW_MS + 60_000;
         // Each run: its requests, as (state, expiry), the row's first.
-        let runs: [(&str, &[(&str, u64)]); 4] = [
+        let runs: [(&str, &[(&str, u64)]); 6] = [
             ("run_U", &[("approved", past)]),
             ("run_A", &[("approved", later)]),
             ("run_UE", &[("approved", past), ("pending", past)]),
             ("run_UP", &[("approved", past), ("pending", later)]),
+            // Refused, so `serve` ends them too: never counted (the
+            // tester's re-check of #285).
+            ("run_D", &[("denied", later)]),
+            ("run_DE", &[("denied", later), ("pending", past)]),
         ];
         for (run_id, requests) in runs {
             journal
@@ -3572,6 +3576,8 @@ mod tests {
         assert_eq!(status("run_A").await, "waiting");
         assert_eq!(status("run_UE").await, "expired");
         assert_eq!(status("run_UP").await, "waiting");
+        assert_eq!(status("run_D").await, "denied");
+        assert_eq!(status("run_DE").await, "denied");
         // A resume could continue run_A (approved in time) and run_UP (one
         // request open); the other two end when `serve` next sees them.
         assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 2);

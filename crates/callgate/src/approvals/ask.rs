@@ -293,7 +293,8 @@ impl Approver {
         let expires_at_ms = pending.row.expires_at_ms;
         // A stored run's `requestState` resumes it (Q3 on #280), on any
         // `serve` of the store.
-        let (delivery, elicitation) = self.send_out(&pending, ask.client, ask.suspend.is_some());
+        let (delivery, elicitation) =
+            self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
         let short_wait = ask
             .suspend
             .as_ref()
@@ -423,15 +424,17 @@ impl Approver {
             .run_state(run_id, RunStateKind::AwaitingCallApproval)
             .await;
         let _paused = pause.map(PauseClock::start);
-        // Sent last to first: a client that holds one request at a time
-        // (a 2026-07-28 client's `input_required`) holds the first, and a
-        // `requestState` retry that answers it is given the next.
-        let mut sent: Vec<_> = pendings
+        // Sent in `seq` order. A client that holds one request at a time (a
+        // 2026-07-28 client's `input_required`) is handed only the first now,
+        // and each next one once the one before is answered (below, or by a
+        // `requestState` retry): handing it every request, the last first,
+        // let it read a later one before the first replaced it (the
+        // tester's re-check of #285).
+        let sent: Vec<_> = pendings
             .iter()
-            .rev()
-            .map(|pending| self.send_out(pending, client, true))
+            .enumerate()
+            .map(|(index, pending)| self.send_out(pending, client, true, index == 0))
             .collect();
-        sent.reverse();
         let short_wait = Instant::now() + suspend.short_wait();
         let mut ends = Vec::with_capacity(pendings.len());
         for (index, pending) in pendings.iter().enumerate() {
@@ -508,12 +511,14 @@ impl Approver {
 
     /// Sends request `pending` out through the channels that push it, each
     /// until its guard drops; a 2026-07-28 client's `requestState` resumes
-    /// the run when it is `resumable`.
+    /// the run when it is `resumable`. Such a client, which holds one
+    /// request at a time, is handed this one now only when `hand` is set.
     fn send_out(
         self: &Arc<Self>,
         pending: &Pending,
         client: Option<&CallContext>,
         resumable: bool,
+        hand: bool,
     ) -> (Option<AbortOnDrop>, Option<NotifyOnDrop>) {
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
@@ -543,7 +548,10 @@ impl Approver {
                     );
                     elicitation = Some(NotifyOnDrop(decided));
                 }
-                Some(ClientAsk::InputRequired) => self.ask_input(pending, client, resumable),
+                Some(ClientAsk::InputRequired) if hand => {
+                    self.ask_input(pending, client, resumable);
+                }
+                Some(ClientAsk::InputRequired) => {}
                 None => {}
             }
         }

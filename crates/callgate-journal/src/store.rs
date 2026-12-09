@@ -984,12 +984,14 @@ impl JournalReader {
         })
     }
 
-    /// How many runs are suspended for approval and not claimed yet, with
-    /// their request still open at `now_ms` (APP-006): stored runs a
-    /// `resume_run` could still continue. A run whose request expired, or
-    /// was approved and expired unused (F3 of the re-check of #285), ends
-    /// when `serve` next sees it (A8 of the review of #280), so it is not
-    /// one. A journal from before the store of suspended runs has none.
+    /// How many runs are suspended for approval and not claimed yet that a
+    /// `resume_run` could still continue at `now_ms` (APP-006): with a
+    /// request still open, or an approval still usable, as `standing` reads
+    /// them (a request row that cannot be found is replayed as unanswered,
+    /// so it counts too). A run whose every request was denied, expired, or
+    /// was approved and expired unused (F3 of the re-check of #285) ends
+    /// when `serve` next sees it (A3 and A8 of the review of #280), so it is
+    /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         // A run that waits for several requests (K4 of the review of #285)
         // is one while any of them has not expired.
@@ -999,10 +1001,8 @@ impl JournalReader {
                 "SELECT COUNT(*) FROM suspended AS s
                  LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
                  WHERE s.taken = 0
-                   AND NOT COALESCE(
-                       a.state = 'expired'
-                           OR (a.state IN ('pending', 'approved') AND a.expires_at_ms <= ?1),
-                       0)"
+                   AND (a.approval_id IS NULL
+                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
             }
             StoredRuns::Several => {
                 "SELECT COUNT(*) FROM suspended AS s
@@ -1011,10 +1011,8 @@ impl JournalReader {
                                     UNION ALL SELECT approval_id FROM suspended_requests
                                               WHERE run_id = s.run_id) AS r
                      LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
-                     WHERE NOT COALESCE(
-                         a.state = 'expired'
-                             OR (a.state IN ('pending', 'approved') AND a.expires_at_ms <= ?1),
-                         0))"
+                     WHERE a.approval_id IS NULL
+                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
             }
         };
         let count: i64 = sqlx::query_scalar(text)
