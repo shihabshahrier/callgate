@@ -2222,7 +2222,7 @@ fn heavy_fetch() -> Scenario {
 /// Two 0.8 MiB reads around an approved refund: past `run_results_mb = 1`
 /// at the second read.
 const HEAVY: &str =
-    "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch()\nprint(len(a), len(b))\n";
+    "a = svc.fetch()\nsvc.refund(order='o-' + '1')\nb = svc.fetch()\nprint(len(a), len(b))\n";
 
 /// `heavy_fetch` with `run_results_mb = 1` and `short_wait`.
 fn heavy(short_wait: &str) -> Setup {
@@ -2242,11 +2242,15 @@ async fn app_006_replayed_results_count_toward_run_results_mb() {
     let (child, client) = live.serve(&[]).await;
     let peer = client.peer().clone();
     let run = tokio::spawn(async move { peer.call_tool(execute(HEAVY)).await });
-    let mut approved = false;
+    // The plan's request comes first, then the refund's (APP-001, ruling
+    // on #288): each is approved once.
+    let mut approved = std::collections::BTreeSet::new();
     while !run.is_finished() {
-        if !approved && let [one] = live.pending().as_slice() {
-            live.approve(one["id"].as_str().expect("id"));
-            approved = true;
+        for one in live.pending() {
+            let id = one["id"].as_str().expect("id").to_owned();
+            if approved.insert(id.clone()) {
+                live.approve(&id);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2264,7 +2268,7 @@ async fn app_006_replayed_results_count_toward_run_results_mb() {
 
     let resumed_setup = heavy("0s");
     let (child, client) = resumed_setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": HEAVY})).await;
+    let waiting = planned(&resumed_setup, &client, HEAVY).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = resumed_setup.one_pending().await;
     stop(child, client).await;
@@ -2293,7 +2297,7 @@ async fn app_006_replayed_calls_count_toward_calls_per_run() {
     // it stops at the same call, with the same answer, as the run approved
     // live; the server gets the same calls.
     const FOUR: &str =
-        "svc.ping()\nsvc.refund(order='o-1')\nsvc.ping()\nsvc.ping()\nprint('done')\n";
+        "svc.ping()\nsvc.refund(order='o-' + '1')\nsvc.ping()\nsvc.ping()\nprint('done')\n";
     let limited = |short_wait: &str| {
         let setup = Setup::new(short_wait, false, "");
         setup.write_config(short_wait, false, "[limits]\ncalls_per_run = 3\n", "ask");
@@ -2303,11 +2307,15 @@ async fn app_006_replayed_calls_count_toward_calls_per_run() {
     let (child, client) = live.serve(&[]).await;
     let peer = client.peer().clone();
     let run = tokio::spawn(async move { peer.call_tool(execute(FOUR)).await });
-    let mut approved = false;
+    // The plan's request comes first, then the refund's (APP-001, ruling
+    // on #288): each is approved once.
+    let mut approved = std::collections::BTreeSet::new();
     while !run.is_finished() {
-        if !approved && let [one] = live.pending().as_slice() {
-            live.approve(one["id"].as_str().expect("id"));
-            approved = true;
+        for one in live.pending() {
+            let id = one["id"].as_str().expect("id").to_owned();
+            if approved.insert(id.clone()) {
+                live.approve(&id);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2321,7 +2329,7 @@ async fn app_006_replayed_calls_count_toward_calls_per_run() {
 
     let resumed_setup = limited("0s");
     let (child, client) = resumed_setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": FOUR})).await;
+    let waiting = planned(&resumed_setup, &client, FOUR).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = resumed_setup.one_pending().await;
     stop(child, client).await;
@@ -2354,7 +2362,7 @@ async fn app_006_replayed_calls_are_charged_once_to_a_run_budget() {
     // not at all (which would let the second through): same output, same
     // calls, as the run approved live.
     const PINGS: &str = "svc.ping()\n\
-                         svc.refund(order='o-1')\n\
+                         svc.refund(order='o-' + '1')\n\
                          for i in range(2):\n\
                          \x20   try:\n\
                          \x20       svc.ping()\n\
@@ -2375,11 +2383,15 @@ async fn app_006_replayed_calls_are_charged_once_to_a_run_budget() {
     let (child, client) = live.serve(&[]).await;
     let peer = client.peer().clone();
     let run = tokio::spawn(async move { peer.call_tool(execute(PINGS)).await });
-    let mut approved = false;
+    // The plan's request comes first, then the refund's (APP-001, ruling
+    // on #288): each is approved once.
+    let mut approved = std::collections::BTreeSet::new();
     while !run.is_finished() {
-        if !approved && let [one] = live.pending().as_slice() {
-            live.approve(one["id"].as_str().expect("id"));
-            approved = true;
+        for one in live.pending() {
+            let id = one["id"].as_str().expect("id").to_owned();
+            if approved.insert(id.clone()) {
+                live.approve(&id);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2394,7 +2406,7 @@ async fn app_006_replayed_calls_are_charged_once_to_a_run_budget() {
 
     let resumed_setup = budgeted("0s");
     let (child, client) = resumed_setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": PINGS})).await;
+    let waiting = planned(&resumed_setup, &client, PINGS).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = resumed_setup.one_pending().await;
     stop(child, client).await;
@@ -2440,18 +2452,22 @@ async fn app_006_replayed_tool_errors_count_toward_run_results_mb() {
         setup
     };
     const ERRORS: &str = "try:\n    svc.fetch()\nexcept Exception as error:\n    a = len(str(error))\n\
-                          svc.refund(order='o-1')\n\
+                          svc.refund(order='o-' + '1')\n\
                           try:\n    svc.fetch()\nexcept Exception as error:\n    b = len(str(error))\n\
                           print('both', a > 0, b > 0)\n";
     let live = configured("5m");
     let (child, client) = live.serve(&[]).await;
     let peer = client.peer().clone();
     let run = tokio::spawn(async move { peer.call_tool(execute(ERRORS)).await });
-    let mut approved = false;
+    // The plan's request comes first, then the refund's (APP-001, ruling
+    // on #288): each is approved once.
+    let mut approved = std::collections::BTreeSet::new();
     while !run.is_finished() {
-        if !approved && let [one] = live.pending().as_slice() {
-            live.approve(one["id"].as_str().expect("id"));
-            approved = true;
+        for one in live.pending() {
+            let id = one["id"].as_str().expect("id").to_owned();
+            if approved.insert(id.clone()) {
+                live.approve(&id);
+            }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2465,7 +2481,7 @@ async fn app_006_replayed_tool_errors_count_toward_run_results_mb() {
 
     let resumed_setup = configured("0s");
     let (child, client) = resumed_setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": ERRORS})).await;
+    let waiting = planned(&resumed_setup, &client, ERRORS).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = resumed_setup.one_pending().await;
     stop(child, client).await;
@@ -2526,8 +2542,8 @@ async fn app_006_a_handle_read_after_the_resume_point_is_unknown_after_a_restart
          \x20   print('gone', str(e).split(':')[0])\n"
     );
     let good = call(&client, "execute_code", json!({"code": read})).await;
-    let code = format!("print(svc.refund(order='o-1'))\n{read}");
-    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    let code = format!("print(svc.refund(order='o-' + '1'))\n{read}");
+    let waiting = planned(&setup, &client, code).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     stop(child, client).await;
@@ -2557,8 +2573,8 @@ async fn app_006_a_resumed_runs_long_output_is_kept_in_the_session_that_resumed_
     // it reads the whole output through that handle.
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let code = format!("print(svc.refund(order='o-1'))\n{LONG_OUTPUT}");
-    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    let code = format!("print(svc.refund(order='o-' + '1'))\n{LONG_OUTPUT}");
+    let waiting = planned(&setup, &client, code).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     stop(child, client).await;
@@ -2850,7 +2866,7 @@ async fn approved_live(setup: &Setup, code: &str) -> Value {
 /// and how many times the run was suspended.
 async fn resumed_at_each_ask(setup: &Setup, code: &str, between: impl Fn(usize)) -> (Value, usize) {
     let (mut child, mut client) = setup.serve(&[]).await;
-    let mut answer = call(&client, "execute_code", json!({"code": code})).await;
+    let mut answer = planned(setup, &client, code).await;
     let mut suspensions = 0;
     while let Some(details) = pending_details(&answer) {
         suspensions += 1;
@@ -2920,7 +2936,7 @@ async fn app_006_the_results_limit_is_exact_to_the_byte_live_and_resumed() {
     // counted a served result a byte short, or a live run that did, moves
     // one of the four.
     const CODE: &str =
-        "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch2()\nprint(len(a), len(b))\n";
+        "a = svc.fetch()\nsvc.refund(order='o-' + '1')\nb = svc.fetch2()\nprint(len(a), len(b))\n";
     let responses = |n1: u64, n2: u64| {
         scenario_of(
             json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
@@ -3001,8 +3017,8 @@ async fn app_006_a_run_suspended_twice_counts_every_served_result(
     // approved live and the run resumed after each ask agree on the answer,
     // the calls `svc` got and `run_finished`. Counting only the first
     // served result, or each a fifth too large, moves one of the two.
-    const CODE: &str = "a = svc.fetch()\nsvc.refund(order='o-1')\nb = svc.fetch()\n\
-                        svc.refund(order='o-2')\nc = svc.fetch()\nprint(len(a), len(b), len(c))\n";
+    const CODE: &str = "a = svc.fetch()\nsvc.refund(order='o-' + '1')\nb = svc.fetch()\n\
+                        svc.refund(order='o-' + '2')\nc = svc.fetch()\nprint(len(a), len(b), len(c))\n";
     let make = |short_wait: &str| {
         let setup = Setup::with_scenario(
             &scenario_of(
@@ -3090,4 +3106,4 @@ async fn app_006_a_resumed_run_keeps_the_results_limit_it_started_with(
 
 /// Two 0.8 MiB reads, then a refund that asks: within 2 MiB, past 1 MiB.
 const HEAVY_TWICE_THEN_ASK: &str =
-    "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-1')\nprint(len(a), len(b))\n";
+    "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-' + '1')\nprint(len(a), len(b))\n";
