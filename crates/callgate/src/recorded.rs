@@ -61,7 +61,7 @@ pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
 }
 
 /// The outcome `value` records ([`outcome_value`]), if it is one.
-fn outcome_of(value: &Value) -> Option<ToolOutcome> {
+pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
     }
@@ -85,6 +85,10 @@ pub(crate) struct Recorded {
     /// Per sequence, its `read_output` entry (A5 of the review of #280).
     reads: BTreeMap<u64, Entry>,
     sent: BTreeSet<u64>,
+    /// Per sequence, the size of a result the run's script got (`ok` or
+    /// `tool_error`), as its record holds it: what a replay counts toward
+    /// `run_results_mb` again (#311).
+    sizes: BTreeMap<u64, u64>,
     /// What the run's results and reads added to its taint, in the order
     /// they added it: each label once, a result's with its call's tool, a
     /// read's with its source run (GAT-004).
@@ -137,14 +141,11 @@ impl Recorded {
         let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
         let mut sent = BTreeSet::new();
+        let mut sizes = BTreeMap::new();
         let mut taint: Vec<Taint> = Vec::new();
         let mut add = |label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|had| had.label == label) {
-                taint.push(Taint {
-                    label: label.to_owned(),
-                    tool: tool.to_owned(),
-                    run_id: run_id.map(str::to_owned),
-                });
+                taint.push(Taint::call(label, tool, run_id.map(str::to_owned)));
             }
         };
         for entry in entries {
@@ -173,6 +174,14 @@ impl Recorded {
                     sent.insert(seq);
                 }
                 EntryKind::Result => {
+                    // A result the script got counts toward the run's
+                    // results (DAT-002); a failure, an abandoned or unknown
+                    // call does not, as in the live run.
+                    if matches!(entry.data["status"].as_str(), Some("ok" | "tool_error"))
+                        && let Some(size) = entry.data["size"].as_u64()
+                    {
+                        sizes.entry(seq).or_insert(size);
+                    }
                     let tool = calls
                         .get(&seq)
                         .and_then(|call| call.data["tool"].as_str())
@@ -190,8 +199,16 @@ impl Recorded {
             calls,
             reads,
             sent,
+            sizes,
             taint,
         })
+    }
+
+    /// The size of call `seq`'s result as its record holds it, when the
+    /// run's script got one (#311): a replay counts it toward
+    /// `run_results_mb` as the live run did, in the same order.
+    pub(crate) fn result_size(&self, seq: u64) -> Option<u64> {
+        self.sizes.get(&seq).copied()
     }
 
     /// The run's taint as its journal holds it, each label attributed as
@@ -1025,10 +1042,8 @@ mod tests {
             .await;
         let recorded = recorded(&journal).await;
 
-        let taint = |label: &str, tool: &str, run_id: Option<&str>| Taint {
-            label: label.to_owned(),
-            tool: tool.to_owned(),
-            run_id: run_id.map(str::to_owned),
+        let taint = |label: &str, tool: &str, run_id: Option<&str>| {
+            Taint::call(label.to_owned(), tool.to_owned(), run_id.map(str::to_owned))
         };
         // No `why`: a read's label names the function and its source run.
         assert_eq!(

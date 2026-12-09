@@ -212,11 +212,8 @@ async fn exp_002_each_meta_tool_has_a_closed_input_schema() {
         ),
         ("get_tool", &["name", "language"], &["name"]),
         ("call_tool", &["tool", "arguments"], &["tool"]),
-        (
-            "execute_code",
-            &["code", "language", "conversation_id"],
-            &["code"],
-        ),
+        // No meta-tool takes a conversation id: ruling 1 on #209.
+        ("execute_code", &["code", "language"], &["code"]),
     ] {
         let schema = schema(name);
         assert!(

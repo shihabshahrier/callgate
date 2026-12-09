@@ -134,7 +134,6 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 enum Config {
     Loaded {
         loaded: Box<Loaded>,
-        bytes: Vec<u8>,
     },
     /// Why the checks that need it are skipped.
     Missing(String),
@@ -156,7 +155,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     };
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
-        Config::Loaded { loaded, bytes } => {
+        Config::Loaded { loaded } => {
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
@@ -182,7 +181,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
             checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
             checks.push(secrets_check(&loaded, &opened, &read));
-            checks.push(policy_check(&loaded, &bytes));
+            checks.push(policy_check(&loaded));
         }
         Config::Missing(why) => {
             for name in ["servers", "secrets", "policy"] {
@@ -257,7 +256,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check,
                 Config::Loaded {
                     loaded: Box::new(loaded),
-                    bytes,
                 },
             )
         }
@@ -1236,15 +1234,21 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
 }
 
 /// The policy compiled and each preset is one callgate has (the config
-/// check would have failed otherwise, #149); lint: an `allow` rule that
-/// matches every tool without a `when`, and presets, which have no effect
-/// yet.
-fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+/// check would have failed otherwise, #149); lint: an operator's `allow`
+/// rule that matches every tool without a `when`. A preset's rules are
+/// gate.md's on purpose (`no-trifecta/base` is such a rule, with the
+/// preset's asks beside it), so they are not linted (GAT-006).
+fn policy_check(loaded: &Loaded) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
-    let presets = config::presets(bytes);
+    let presets = &loaded.presets;
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            !rule["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(callgate_policy::presets::ID_SEPARATOR))
+        })
         .filter(|rule| {
             let tools: Vec<&str> = rule["tools"]
                 .as_array()
@@ -1267,23 +1271,93 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     if !broad.is_empty() {
         fixes.push("narrow its `tools`, or give it a `when`".to_owned());
     }
-    if !presets.is_empty() {
+    // #297 criterion 5: a stdio server whose command, arguments or working
+    // directory (callgate's own, which it inherits) lie inside a protected
+    // directory would have every call naming its own files refused, and can
+    // reach callgate's files besides.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected = crate::protected::Protected::of(loaded, &cwd, home.as_deref());
+    let protected_dirs = protected.dirs_both();
+    let works_inside = crate::protected::inside(&cwd, &protected_dirs);
+    let inside: Vec<&str> = loaded
+        .servers
+        .iter()
+        .filter(|server| {
+            let Some(command) = server.command() else {
+                return false;
+            };
+            works_inside
+                || std::iter::once(command.to_path_buf())
+                    .chain(
+                        server
+                            .configured()
+                            .args
+                            .iter()
+                            .map(std::path::PathBuf::from),
+                    )
+                    .filter(|path| path.is_absolute() || path.components().count() > 1)
+                    .any(|path| crate::protected::inside(&cwd.join(path), &protected_dirs))
+        })
+        .map(|server| server.name())
+        .collect();
+    for name in &inside {
         warnings.push(format!(
-            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
-            presets.join(", ")
+            "server `{name}` runs from inside a protected directory (callgate's journal, \
+             secrets or state directory): every call that names a path there is refused"
         ));
-        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
+    }
+    if !inside.is_empty() {
+        fixes.push("move the server's program out of callgate's own directories".to_owned());
+    }
+    // Ruling (B) on #297 and the ruling on #309: a config, journal or
+    // secrets file kept in a shared directory (the project's, the home, an
+    // ancestor) has only callgate's own files protected there, not the
+    // directory; a server with file access can move them about (#313).
+    for shared in protected
+        .shared
+        .iter()
+        .filter(|shared| shared.what != "state")
+    {
+        warnings.push(format!(
+            "the {} is kept in `{}`, a directory shared with the project: callgate protects \
+             only its own files there, not the directory",
+            shared.what,
+            shown(&shared.dir, &cwd)
+        ));
+        fixes.push(match shared.what {
+            "config" => "keep the config in callgate's own config directory \
+                         (`callgate/callgate.toml` in the user config directory), which is \
+                         protected whole"
+                .to_owned(),
+            "secrets file" => "give the secrets file a directory of its own, such as the \
+                               default in the user config directory (`callgate/secrets.toml`)"
+                .to_owned(),
+            what => format!(
+                "give the {what} a directory of its own, such as the default in the user \
+                 data directory (`callgate/callgate-journal.db`)"
+            ),
+        });
     }
     if warnings.is_empty() {
-        return Check::new(
-            "policy",
-            Status::Ok,
+        let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
                 count(rules.len(), "rule")
-            ),
-        )
-        .details(details);
+            )
+        } else {
+            format!(
+                "{} compiled, with the {} {}, and no `[[rule]]` that allows everything",
+                count(rules.len(), "rule"),
+                if presets.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                presets.join(", ")
+            )
+        };
+        return Check::new("policy", Status::Ok, message).details(details);
     }
     Check::new("policy", Status::Warn, warnings.join("; "))
         .fix(fixes.join("; "))

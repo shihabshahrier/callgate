@@ -14,7 +14,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
+use callgate_journal::{
+    Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
+};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -24,6 +26,7 @@ use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::observed::Observations;
 use crate::outputs::Outputs;
 use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
@@ -36,6 +39,10 @@ use crate::tool_labels::ToolLabels;
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// How long `stop` waits for observed types' queued samples to be stored
+/// (TYP-004).
+const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -179,6 +186,9 @@ pub(crate) struct Parts {
     pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
+    /// Observed types (TYP-004): every sample queued is stored before the
+    /// journal closes.
+    pub(crate) observations: Arc<Observations>,
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
@@ -233,6 +243,10 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        // Every schema is compiled and checked on these threads, with their
+        // fixed stack (R2 of the review of #338): `serve` does not start
+        // without them.
+        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
@@ -299,6 +313,9 @@ impl Service {
         parts.dispatcher.shutdown().await;
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
+        // Samples queued before the stop are kept for the next start; a
+        // store that hangs never holds the exit past the bound.
+        let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
         parts
             .journal
             .close()
@@ -365,6 +382,11 @@ pub(crate) async fn open(
     let approvals = loaded.needs_approval_key();
     let sealing = loaded.needs_result_key();
     let recording = loaded.records_results();
+    // #297 (I4): the paths no call may name, from where `serve` runs.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected =
+        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -392,10 +414,12 @@ pub(crate) async fn open(
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
-    if let (Some(store), true) = (&secrets, redaction) {
-        config = config
-            .mac_key(journal_mac_key(store.as_ref()).await?)
-            .secret_values(secrets_loaded.clone());
+    let mac_key = match (&secrets, redaction) {
+        (Some(store), true) => Some(journal_mac_key(store.as_ref()).await?),
+        _ => None,
+    };
+    if let Some(key) = mac_key {
+        config = config.mac_key(key).secret_values(secrets_loaded.clone());
     }
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
@@ -427,6 +451,7 @@ pub(crate) async fn open(
         )
     })?;
     let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
@@ -522,10 +547,17 @@ pub(crate) async fn open(
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
-    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Conversation taint (GAT-005) is kept in the same store, so it outlives
+    // a restart and every replica on the store shares it.
+    let conversations: Arc<dyn Conversations> = store;
+    #[cfg(feature = "test-hooks")]
+    let conversations = crate::test_store::from_env(conversations);
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .protecting(protected)
+        .offloading(Arc::new(crate::protected::BlockingThreads));
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
@@ -551,7 +583,11 @@ pub(crate) async fn open(
     // most `[limits] listing_ttl_max`.
     .listing_cache(clock.clone(), listing_ttl_max)
     .sizes(resolved.sizes)
-    .excluding(excluded);
+    .excluding(excluded)
+    .conversations(conversations, loaded.conversation_ttl, mac_key)
+    // TYP-004: results teach the types of tools without an
+    // `outputSchema`, kept in the journal's store by pin.
+    .observing(observations.clone());
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),
         None => calls,
@@ -563,6 +599,7 @@ pub(crate) async fn open(
             journal,
             listener,
             telemetry,
+            observations,
             suspensions,
         },
     ))
@@ -694,7 +731,7 @@ pub(crate) fn dispatcher(
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub(crate) fn worker_path() -> PathBuf {
+pub fn worker_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
         return PathBuf::from(path);
     }
@@ -705,12 +742,14 @@ pub(crate) fn worker_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Opens the journal database at `path`. Missing directories are created,
+/// Opens the journal database at `path`, the default one moved to its new
+/// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
+    crate::journal_store::migrate(path).map_err(ServeError)?;
     journal_dir(path).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await

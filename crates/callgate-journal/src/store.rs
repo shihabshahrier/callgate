@@ -179,14 +179,16 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries, approval requests, recorded results and suspended runs, in
-/// memory, for tests.
+/// Entries, approval requests, recorded results, observed types and
+/// suspended runs, in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     counters: Mutex<HashMap<String, CounterRow>>,
+    conversations: Mutex<HashMap<String, crate::conversations::ConversationRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
+    observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
 }
 
@@ -219,6 +221,18 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
+        self.conversations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn observed_rows(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::observed::MemoryObserved> {
+        self.observed.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn suspended_rows(
@@ -321,6 +335,8 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::approvals::SCHEMA)
         .chain(crate::results::SCHEMA)
         .chain(crate::suspended::SCHEMA)
+        .chain(crate::conversations::SCHEMA)
+        .chain(crate::observed::SCHEMA)
         .copied()
 }
 
@@ -857,6 +873,36 @@ impl JournalReader {
         Ok(found)
     }
 
+    /// The sealed row stored for `sequence` of run `run_id` in the
+    /// `results` table (JRN-004), if there is one: a call's outcome, or at
+    /// [`STUBS_SEQUENCE`](crate::STUBS_SEQUENCE) the run's stubs. Read, never
+    /// opened: `callgate replay` opens it with the result key (JRN-005). A
+    /// store with no `results` table has none.
+    pub async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Ok(sequence) = i64::try_from(sequence) else {
+            return Ok(None);
+        };
+        let table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'results'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table.is_none() {
+            return Ok(None);
+        }
+        sqlx::query_scalar("SELECT sealed FROM results WHERE run_id = ? AND sequence = ?")
+            .bind(run_id)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(sql)
+    }
+
     /// The runs whose id starts with `prefix`, sorted, at most `limit`.
     pub async fn ids_with_prefix(
         &self,
@@ -1172,6 +1218,9 @@ mod tests {
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
             "DROP TABLE results",
+            "DROP TABLE conversations",
+            "DROP TABLE observed_types",
+            "DROP TABLE observed_salt",
         ] {
             sqlx::query(statement)
                 .execute(&store.pool)

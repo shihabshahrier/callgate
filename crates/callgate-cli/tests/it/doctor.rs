@@ -92,23 +92,40 @@ impl Setup {
 
     /// `callgate.toml` with `servers` and `rest` (rules, presets).
     fn config(&self, servers: &str, rest: &str) {
+        self.config_at(&self.project.path().join("callgate.toml"), servers, rest);
+    }
+
+    /// The same, written at `path`.
+    fn config_at(&self, path: &Path, servers: &str, rest: &str) {
+        // The journal in a directory of its own: one beside the config
+        // shares the project's directory, which `doctor` warns of (ruling
+        // (B) on #297).
+        let state = self.project.path().join("state");
+        std::fs::create_dir_all(&state).expect("the journal's directory");
         let config = format!(
             "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
-            format!(
-                "sqlite:{}",
-                self.project.path().join("journal.db").display()
-            )
+            format!("sqlite:{}", state.join("journal.db").display())
         );
-        callgate_testkit::home::write_config_with(
-            &self.project.path().join("callgate.toml"),
-            &config,
-            &[("web", &self.web)],
-        );
+        callgate_testkit::home::write_config_with(path, &config, &[("web", &self.web)]);
     }
 
     /// A healthy config: both servers, and a rule for each.
     fn healthy(&self) {
         self.config(
+            &format!("{}\n{}", self.svc(), self.web()),
+            "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+        );
+    }
+
+    /// The healthy config where `callgate init` puts it: callgate's own
+    /// config directory, which is protected whole. A config beside the
+    /// project shares its directory, which `doctor` warns of (the ruling
+    /// on #309).
+    fn healthy_default(&self) {
+        let path = self.home.path().join(".config/callgate/callgate.toml");
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        self.config_at(
+            &path,
             &format!("{}\n{}", self.svc(), self.web()),
             "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
         );
@@ -215,7 +232,7 @@ fn sandbox_when_working() -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_a_healthy_setup_passes_every_check() {
     let setup = Setup::new().await;
-    setup.healthy();
+    setup.healthy_default();
     setup.wired();
     let (run, checks) = setup.report(&[]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
@@ -1848,5 +1865,45 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         3,
         "doctor read the keychain {} times for 2 secrets and the journal MAC key",
         reads.load(Ordering::SeqCst)
+    );
+}
+
+// --- the architect's review of #286 (F2): criterion 8, doctor's half -------------------
+//
+// Appended to crates/callgate-cli/tests/it/doctor.rs. `doctor` has its own
+// policy check (`policy_check` in crates/callgate/src/doctor.rs), with its
+// own lint and its own skip of preset rules; no test runs it with a preset
+// callgate has.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_doctor_takes_a_preset_without_a_warning() {
+    let setup = Setup::new().await;
+    setup.wired();
+    // Where `callgate init` puts it, callgate's own config directory: one
+    // beside the project shares its directory, which `doctor` warns of
+    // (the ruling on #309), as `healthy_default` does.
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &setup.svc(),
+        "[policy]\npresets = [\"no-trifecta\"]\n\n[approvals]\nchannels = [\"terminal\"]\n",
+    );
+    let (_, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    // `no-trifecta/base` allows every tool by design: not a lint warning.
+    assert_eq!(policy["status"], "ok", "{policy}");
+    assert_eq!(
+        policy["details"]["presets"],
+        json!(["no-trifecta"]),
+        "{policy}"
+    );
+    assert_eq!(policy["details"]["broad_allows"], json!([]), "{policy}");
+    assert_eq!(policy["details"]["rules"], json!(3), "{policy}");
+    assert!(
+        policy["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no-trifecta")),
+        "the preset is not named: {policy}"
     );
 }
