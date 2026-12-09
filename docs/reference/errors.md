@@ -39,7 +39,7 @@ protected_path: `fs.write_file` names a path callgate protects. Its arguments na
 
 ### approval_unavailable
 
-The policy asks for a person's approval, and approvals do not exist yet (Phase 2), so the ask is enforced as a deny.
+The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
 
 ```text
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.

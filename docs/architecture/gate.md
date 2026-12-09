@@ -165,10 +165,10 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
    No matching rule → deny (`no_matching_rule`).
-   During Phase 1, before approvals exist (they arrive in Phase 2), an ask verdict is enforced as deny (`approval_unavailable`), so
-   policies written for later phases fail closed.
-4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
-   Grants never override deny.
+   With no approval channel (`[approvals] channels` names none, the default), an ask verdict is refused at once
+   (`approval_unavailable`), so a policy that asks fails closed.
+4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow
+   (planned: grants with APP-004, plans with APP-001). Grants never override deny.
 5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about. A rule's deny is not checked, and
    keeps its own code and reason. The gate asks the host's `BudgetLedger`, which reads the host's clock, to check an
    ask, or to check and take an allow, in one store transaction. A spent budget → deny (`budget_exceeded`), before
@@ -190,7 +190,7 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | `no_matching_rule` | No rule matched (default deny) |
 | `protected_path` | The arguments name a protected path (step 0, #297); before any rule |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
-| `approval_unavailable` | The verdict is ask, and no approval channel is configured (in Phase 1, always) (#217) |
+| `approval_unavailable` | The verdict is ask, and no approval channel is configured (the default), or the request could not be made (#217) |
 | `approval_denied` | The verdict is ask, and the approver refused. The model gets this code, not `denied`: a person refused, so it must not retry and should ask the user (#238 item 3) |
 | `approval_expired` | The verdict is ask, and the approval request expired unanswered |
 | `budget_exceeded` | A budget refused the call; the reason names the first refusing budget's id (GAT-007, #211) |
@@ -364,7 +364,7 @@ Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate:
 
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything. Grants are planned (APP-004): until then, a `grant` answer is accepted and approves only the call it answers.
 
 ### Channels
 

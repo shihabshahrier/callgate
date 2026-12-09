@@ -32,7 +32,7 @@ Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on
 A valid config also lists, on stderr after a `note:` line, the paths `serve` refuses every call to name (#297; gate.md, "Protected paths"): the config and its included files, `callgate.lock`, the journal's store and its side files, the `file` secrets backend's file, and callgate's own directories (the journal's, the secrets file's and the state directory), each as configured and, where it differs, with symlinks resolved. A second `note:` lists the journal's or secrets file's directory when it is shared with the project, where only callgate's own files are protected. `--quiet` leaves both out.
 
 Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 (#181). A valid config still warns:
-- for each condition that reads taint, which is evaluated fail-closed until GAT-004 and GAT-005 (Phase 2);
+- for each condition that reads conversation taint (`conv.seen`), which is evaluated fail-closed until GAT-005 (Phase 2); run taint (`run.seen`) is tracked (GAT-004) and gives no warning;
 - for each `allow` rule whose condition reads a custom label negated (`!("finance" in tool.sources)`): no default gives a custom label, so the rule allows every tool the `[[label]]` entries do not label (R2 on #207);
 - when `[policy] presets` names a preset, since presets have no effect before GAT-006 (Phase 2). The gate loads only the config's own rules.
 - once for each other key, or value, that has no effect yet, at its line, naming the requirement that gives it its effect and its phase. [config.md](config.md) marks these rows **Not in effect yet**.
@@ -272,7 +272,7 @@ Denies the pending request `ID`, and prints the id. The call is never made, and 
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 
-Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. It reads its answers from stdin and stops when stdin ends.
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. Until grants take effect (APP-004), a grant is accepted and approves only the call it answers. It reads its answers from stdin and stops when stdin ends.
 
 With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
 
