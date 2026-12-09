@@ -188,8 +188,8 @@ fn expected_labels() -> Vec<(&'static str, Vec<&'static str>)> {
         // `svc.delete_*` has more literal characters than `svc.*`.
         ("svc.delete_doc", vec!["destructive", "write"]),
         // Trusted, `readOnlyHint` with no `openWorldHint`, which defaults to
-        // true: `untrusted`.
-        ("docs.lookup", vec!["untrusted"]),
+        // true: `untrusted`, and `egress`, read-only or not (#345).
+        ("docs.lookup", vec!["egress", "untrusted"]),
         // Trusted, read-only and closed-world: no labels, and
         // `destructiveHint` does not count for a read.
         ("docs.define", vec![]),
