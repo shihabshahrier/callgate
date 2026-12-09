@@ -390,6 +390,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 {"id": "<approval id>", "answer": "grant", "item": 1, "scope": "run", "constraints": {"owner": "acme"}, "expires": "1h"}
 ```
 
+- Grants are planned (APP-004): until then, a `grant` answer is read and held to its request as below, and approves only the call it answers.
 - A grant names the request item it answers, because a plan request has several. It may keep any subset of the offered constraints, none included ("any arguments").
 - A grant constrains by key: the value it keeps for a key is always the call's own, taken by callgate. A value the answer gives for an offered key, the call's, the shown one or any other, is not read (finding 6 of the review of #273).
 - A key callgate did not offer is refused with `invalid_answer`, and so is an `expires` past the cap: the run's end for `run`, and for `conversation` `1h` by default and at most `[taint] conversation_ttl`. The request then stays pending.
