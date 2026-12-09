@@ -336,25 +336,32 @@ fn tru_003_memory_nested_objects() {
 
 #[test]
 fn tru_003_an_sse_event_over_the_bound_is_not_scanned_on() {
-    // The splitter stops keeping an event once it is over the bound (here
-    // 1 MiB), in fixed memory. The key scan is still fed every byte of it,
-    // so what it holds grows with the event, not the bound. The limit here
-    // is the one the `sse_events` fuzz target asserts: 4 times the bytes
-    // and 64 KiB.
+    // F2: the splitter stops keeping an event once it is over the bound
+    // (here 1 MiB), in fixed memory, and nothing scans the rest. What it
+    // holds does not grow with the event: an event of 8 MiB and one of
+    // 32 MiB each stay within 4 times the bound and 64 KiB (the
+    // `sse_events` fuzz target's limit). A first split of a smaller event
+    // takes the one-time growth (about 5 MiB) out of the measurement.
     const BOUND: usize = 1_048_576;
-    let mut stream = b"data: ".to_vec();
-    stream.resize(8 * BOUND, b'[');
-    let before = reset_peak();
-    let (passed, _) = split_sse_events(&stream, &[], BOUND);
-    let grew = peak().saturating_sub(before);
-    assert!(passed.is_empty());
-    assert!(
-        grew <= 4 * BOUND as u64 + 65_536,
-        "an event {} MiB long at a {} MiB bound made the splitter hold {} MiB",
-        stream.len() / 1_048_576,
-        BOUND / 1_048_576,
-        grew / 1_048_576
-    );
+    let event = |mib: usize| {
+        let mut stream = b"data: ".to_vec();
+        stream.resize(mib * BOUND, b'[');
+        stream
+    };
+    let (warm, _) = split_sse_events(&event(2), &[], BOUND);
+    assert!(warm.is_empty());
+    for mib in [8, 32] {
+        let stream = event(mib);
+        let before = reset_peak();
+        let (passed, _) = split_sse_events(&stream, &[], BOUND);
+        let grew = peak().saturating_sub(before);
+        assert!(passed.is_empty(), "{mib} MiB");
+        assert!(
+            grew <= 4 * BOUND as u64 + 65_536,
+            "an event {mib} MiB long at a 1 MiB bound made the splitter hold {} KiB",
+            grew / 1024
+        );
+    }
 }
 
 // --- mutants the review found surviving ------------------------------------------------------
