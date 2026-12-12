@@ -30,13 +30,15 @@ Release mechanics, signing and supply-chain rules: [release.md](engineering/rele
 - Talk to outside teams; recruit 2–3 for the private alpha.
 - Join the MCP Progressive Disclosure working group; share the approach and the conformance check list early, so our conventions can feed the spec instead of competing with it.
 
-### Private alpha (two weeks, after Phase 5's features and before the public launch; D7)
+### Private alpha (two weeks, at the start of Phase 3; D8)
 
 - Any outside teams. BikroyBuddy joins at the integration gate (roadmap D6).
 - Weekly releases; every bug becomes a test first.
 - Exit: no open P0 bugs; quickstart under 60 seconds on clean machines.
 
 ### Public v0.1 (end of Phase 3)
+
+Before the repository is made public: the self-hosted CI runner is removed or restricted to non-fork events, and crash issues are moved to private security advisories (roadmap, Phase 3).
 
 Launch kit, all ready before the day:
 
