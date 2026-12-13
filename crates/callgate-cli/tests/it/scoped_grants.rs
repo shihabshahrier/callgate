@@ -2666,3 +2666,59 @@ async fn app_004_a_grants_record_is_stored_before_its_row() {
         "the record was not stored first: {grants:?}"
     );
 }
+
+// N1 of the re-check of #289 at `ca1ab657`: a grant's life counts from
+// the answer's sealed time.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grants_life_counts_from_the_answers_sealed_time() {
+    // A script in c-1 asks and is stored. Its request is granted for the
+    // conversation, then a writer to the store moves the row's
+    // `decided_ms` to 2100. At the resume the grant's life still counts
+    // from when the answer was taken: an hour, from no later than now.
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"0s\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = direct(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "gh.create_pull_request(owner='acme', title='asked')\n"}),
+    )
+    .await
+    .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let mut watch = setup.watch();
+    let request = watch.next().await;
+    let run_id = request["run_id"].as_str().expect("a run").to_owned();
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    until_answered(&setup).await;
+    let year_2100: u64 = 4_102_444_800_000;
+    edit_store(
+        &setup,
+        &["UPDATE approvals SET data = json_set(data, '$.decided_ms', 4102444800000)"],
+    )
+    .await;
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    let grants = grant_records(&journal_entries(setup.path()).await);
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    let at = grants[0]["at_ms"].as_u64().expect("at_ms");
+    let expires = grants[0]["expires_at_ms"].as_u64().expect("expires_at_ms");
+    assert!(
+        at < year_2100,
+        "counted from the edited time: {}",
+        grants[0]
+    );
+    assert_eq!(expires - at, 60 * 60 * 1000, "{}", grants[0]);
+}
