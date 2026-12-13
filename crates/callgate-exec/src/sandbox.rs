@@ -191,7 +191,11 @@ impl Sandbox {
         )
         .await;
         match ready {
-            Ok(Ok(channel)) => Ok(crate::schema_pool::SchemaWorker {
+            Ok(Ok((_, version))) if crate::schema_pool::version_refused(&version).is_some() => {
+                let reason = crate::schema_pool::version_refused(&version).unwrap_or_default();
+                Err(start_error(&reason))
+            }
+            Ok(Ok((channel, _))) => Ok(crate::schema_pool::SchemaWorker {
                 process: Process {
                     child,
                     _scratch: scratch,

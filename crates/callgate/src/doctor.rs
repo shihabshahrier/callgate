@@ -587,15 +587,22 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
         "schema_worker".into(),
         json!(schema_worker.display().to_string()),
     );
+    // Both versions: a worker of another release is refused (#347).
+    let version = callgate_exec::SCHEMA_WORKER_VERSION;
+    details.insert("schema_worker_version_needed".into(), json!(version));
     let schemas = callgate_exec::SchemaPool::new(Sandbox::new(&schema_worker), 1);
     if let Err(error) = schemas.start().await {
         return fail(
             format!("the schema worker, callgate-schema-worker, did not start: {error}"),
-            "check that callgate-schema-worker sits next to callgate (or set \
-             CALLGATE_SCHEMA_WORKER)",
+            &format!(
+                "check that callgate-schema-worker {version} sits next to callgate (or set \
+                 CALLGATE_SCHEMA_WORKER); from crates.io, `cargo install callgate-schema \
+                 --version {version}`"
+            ),
             &details,
         );
     }
+    details.insert("schema_worker_version".into(), json!(version));
     let schema = json!({"type": "object"});
     let checked = schemas
         .check(

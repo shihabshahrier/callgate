@@ -119,8 +119,9 @@ where
     W: AsyncWrite + Unpin + Send,
 {
     /// Reads the child's first message, which must be a `ready` of this
-    /// protocol version.
-    pub(crate) async fn handshake(reader: R, writer: W) -> Result<Self, ExecError> {
+    /// protocol version, and gives the channel and the child's crate
+    /// version.
+    pub(crate) async fn handshake(reader: R, writer: W) -> Result<(Self, String), ExecError> {
         let mut channel = Self {
             reader,
             writer,
@@ -128,8 +129,8 @@ where
             chunk: vec![0; READ_CHUNK].into_boxed_slice(),
         };
         let first = channel.recv().await?;
-        check_schema_ready(&first)?;
-        Ok(channel)
+        let version = check_schema_ready(&first)?.to_owned();
+        Ok((channel, version))
     }
 
     /// Sends one request and flushes it.
@@ -160,6 +161,26 @@ where
             }
         }
     }
+}
+
+/// The crate version a schema worker must give in its `ready`: callgate's
+/// own (the workspace's crates share one version). A worker of another
+/// release can speak the same protocol and give another verdict or
+/// another first-error text, so it is refused (the architect's packaging
+/// ruling on #347).
+pub const SCHEMA_WORKER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Why a worker that says it is `found` is refused, or `None` when it is
+/// [`SCHEMA_WORKER_VERSION`]: the reason names both versions and the fix
+/// for a crates.io install.
+pub(crate) fn version_refused(found: &str) -> Option<String> {
+    (found != SCHEMA_WORKER_VERSION).then(|| {
+        format!(
+            "it is callgate-schema-worker {found}, and this callgate is \
+             {SCHEMA_WORKER_VERSION}: install the schema worker of the same version (from \
+             crates.io, `cargo install callgate-schema --version {SCHEMA_WORKER_VERSION}`)"
+        )
+    })
 }
 
 /// A started, ready schema worker.
@@ -258,6 +279,8 @@ pub struct SchemaPool {
     /// One permit per worker: a request waits for a free one.
     permits: Semaphore,
     next_id: std::sync::atomic::AtomicU64,
+    /// How many `compile` requests were sent.
+    compiles: std::sync::atomic::AtomicU64,
 }
 
 impl fmt::Debug for SchemaPool {
@@ -279,6 +302,7 @@ impl SchemaPool {
             idle: Mutex::new(Vec::new()),
             permits: Semaphore::new(workers.clamp(1, MAX_SCHEMA_WORKERS)),
             next_id: std::sync::atomic::AtomicU64::new(1),
+            compiles: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -333,6 +357,8 @@ impl SchemaPool {
         let answer = match first {
             Exchange::Failed(failure) => return SchemaOutcome::CheckFailed(failure.failure()),
             Exchange::Answered(SchemaAnswer::Unknown { hash: asked, .. }) if asked == hash => {
+                self.compiles
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let compile = SchemaRequest::Compile {
                     id: self.id(),
                     hash: hash.to_owned(),
@@ -381,7 +407,17 @@ impl SchemaPool {
         outcome
     }
 
-    /// An idle worker, or a new one.
+    /// How many `compile` requests the pool has sent: each worker compiles
+    /// a schema once, the first time a check of it reaches that worker.
+    pub fn compiles(&self) -> u64 {
+        self.compiles.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An idle worker, or a new one. `idle` is last in, first out: the
+    /// worker just used takes the next request, so a tool's checks in a row
+    /// go to the worker that already holds its compiled schema, and a
+    /// schema is compiled again only on a worker that has not seen it (the
+    /// architect's ruling on #347, criterion 10).
     async fn checkout(&self) -> Result<SchemaWorker, ExecError> {
         let idle = self
             .idle
@@ -425,5 +461,26 @@ impl SchemaCheck for SchemaPool {
         path: CheckPath,
     ) -> CheckFuture<'a> {
         Box::pin(SchemaPool::check(self, hash, schema, formats, value, path))
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// The architect's packaging ruling on #347: a worker of another
+    /// version is refused, naming both versions and the fix.
+    #[test]
+    fn gat_002_a_schema_worker_of_another_version_is_refused() {
+        assert_eq!(version_refused(SCHEMA_WORKER_VERSION), None);
+        let refused = version_refused("9.9.9").expect("refused");
+        assert!(refused.contains("9.9.9"), "{refused}");
+        assert!(refused.contains(SCHEMA_WORKER_VERSION), "{refused}");
+        assert!(
+            refused.contains(&format!(
+                "cargo install callgate-schema --version {SCHEMA_WORKER_VERSION}"
+            )),
+            "{refused}"
+        );
     }
 }

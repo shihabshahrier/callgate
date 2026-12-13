@@ -753,7 +753,10 @@ pub(crate) async fn start_schema_workers(
         ServeError(format!(
             "the schema worker, callgate-schema-worker, cannot start: {error}. Every tool \
              schema is checked in it, so callgate does not start without it: check that \
-             callgate-schema-worker sits next to callgate (or set CALLGATE_SCHEMA_WORKER)"
+             callgate-schema-worker {version} sits next to callgate (or set \
+             CALLGATE_SCHEMA_WORKER); from crates.io, `cargo install callgate-schema --version \
+             {version}`",
+            version = callgate_exec::SCHEMA_WORKER_VERSION
         ))
     })?;
     Ok(Arc::new(pool))

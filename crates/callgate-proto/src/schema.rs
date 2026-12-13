@@ -39,6 +39,9 @@ pub const MAX_SCHEMA_ANSWER_BYTES: usize = 64 * 1024;
 /// characters; a longer one is cut there and ends with `…`.
 pub const MAX_SCHEMA_TEXT_CHARS: usize = 4000;
 
+/// Longest crate version a schema worker's `ready` may give.
+pub const MAX_WORKER_VERSION_CHARS: usize = 64;
+
 /// Which path a value is checked for: they read the schema the same way
 /// and answer differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -100,6 +103,11 @@ pub enum SchemaAnswer {
     Ready {
         /// Must equal [`SCHEMA_PROTOCOL_VERSION`].
         protocol: u32,
+        /// The worker's crate version (`callgate-schema`), which the host
+        /// compares with its own: a worker one release apart can speak the
+        /// same protocol and give another verdict (#347). At most
+        /// [`MAX_WORKER_VERSION_CHARS`] of `0-9 A-Z a-z . + -`.
+        version: String,
     },
     /// `compile` succeeded; the schema is kept.
     Compiled {
@@ -256,6 +264,15 @@ impl SchemaAnswer {
         };
         let long = |text: &str| text.chars().count() > MAX_SCHEMA_TEXT_CHARS;
         match self {
+            Self::Ready { version, .. }
+                if version.is_empty()
+                    || version.len() > MAX_WORKER_VERSION_CHARS
+                    || !version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')) =>
+            {
+                malformed("a `ready` version is not a crate version")
+            }
             Self::Refused { reason, .. } if long(reason) => {
                 malformed("a `refused` reason is over the text bound")
             }
@@ -303,11 +320,14 @@ pub fn decode_schema_request(buf: &[u8]) -> Result<Option<(SchemaRequest, usize)
 }
 
 /// Checks the schema worker's first message: a `ready` of this protocol
-/// version.
-pub fn check_schema_ready(first: &SchemaAnswer) -> Result<(), ProtocolError> {
+/// version. Gives the worker's crate version, which the host compares with
+/// its own.
+pub fn check_schema_ready(first: &SchemaAnswer) -> Result<&str, ProtocolError> {
     match first {
-        SchemaAnswer::Ready { protocol } if *protocol == SCHEMA_PROTOCOL_VERSION => Ok(()),
-        SchemaAnswer::Ready { protocol } => Err(ProtocolError::VersionMismatch {
+        SchemaAnswer::Ready { protocol, version } if *protocol == SCHEMA_PROTOCOL_VERSION => {
+            Ok(version)
+        }
+        SchemaAnswer::Ready { protocol, .. } => Err(ProtocolError::VersionMismatch {
             expected: SCHEMA_PROTOCOL_VERSION,
             found: *protocol,
         }),
@@ -370,6 +390,7 @@ mod tests {
         let answers = [
             SchemaAnswer::Ready {
                 protocol: SCHEMA_PROTOCOL_VERSION,
+                version: "0.0.1".into(),
             },
             SchemaAnswer::Compiled { id: 1 },
             SchemaAnswer::Refused {
@@ -464,14 +485,46 @@ mod tests {
     fn gat_002_the_first_answer_is_ready_of_this_version() {
         assert_eq!(
             check_schema_ready(&SchemaAnswer::Ready {
-                protocol: SCHEMA_PROTOCOL_VERSION
+                protocol: SCHEMA_PROTOCOL_VERSION,
+                version: "0.0.1".into(),
             }),
-            Ok(())
+            Ok("0.0.1")
         );
         assert!(matches!(
-            check_schema_ready(&SchemaAnswer::Ready { protocol: 99 }),
+            check_schema_ready(&SchemaAnswer::Ready {
+                protocol: 99,
+                version: "0.0.1".into()
+            }),
             Err(ProtocolError::VersionMismatch { found: 99, .. })
         ));
+        // #347: the version is a crate version, bounded, or the answer is
+        // refused.
+        for bad in ["", "0.0.1 ", "0.0.1\n", "../../x", &"1".repeat(65)] {
+            let frame = SchemaAnswer::Ready {
+                protocol: SCHEMA_PROTOCOL_VERSION,
+                version: bad.into(),
+            };
+            assert!(frame.encode().is_err(), "{bad:?}");
+            let json =
+                serde_json::json!({"type": "ready", "protocol": 1, "version": bad}).to_string();
+            let mut raw = u32::try_from(json.len())
+                .expect("small")
+                .to_be_bytes()
+                .to_vec();
+            raw.extend_from_slice(json.as_bytes());
+            assert!(decode_schema_answer(&raw).is_err(), "{bad:?}");
+        }
+        for good in ["0.0.1", "1.2.3-rc.1+build.5"] {
+            assert!(
+                SchemaAnswer::Ready {
+                    protocol: SCHEMA_PROTOCOL_VERSION,
+                    version: good.into()
+                }
+                .encode()
+                .is_ok(),
+                "{good}"
+            );
+        }
         assert!(matches!(
             check_schema_ready(&SchemaAnswer::Valid { id: 1 }),
             Err(ProtocolError::UnexpectedMessage {

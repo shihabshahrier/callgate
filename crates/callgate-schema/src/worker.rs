@@ -101,6 +101,7 @@ pub fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), Fatal
         output,
         &SchemaAnswer::Ready {
             protocol: SCHEMA_PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
         },
     )?;
     let mut schemas = Schemas::new();
@@ -245,7 +246,8 @@ mod tests {
         assert_eq!(
             answers[0],
             SchemaAnswer::Ready {
-                protocol: SCHEMA_PROTOCOL_VERSION
+                protocol: SCHEMA_PROTOCOL_VERSION,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
             }
         );
         assert_eq!(
