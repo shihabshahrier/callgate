@@ -1087,6 +1087,7 @@ mod tests {
             verdict: "ask".to_owned(),
             rules: vec!["needs-a-person".to_owned()],
             asking: vec!["needs-a-person".to_owned()],
+            scopes: vec!["run".to_owned(), "conversation".to_owned()],
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
             why: vec![Taint::call(

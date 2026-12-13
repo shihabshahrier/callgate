@@ -505,7 +505,7 @@ mod tests {
                 tool: "svc.refund".into(),
                 args: String::new(),
                 seal: String::new(),
-                detail: json!({"verdict": "ask", "redacted": ["token"], "arguments": {
+                detail: json!({"verdict": "ask", "scopes": ["run", "conversation"], "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
             }],
             state: ApprovalState::Pending,
@@ -628,7 +628,7 @@ mod tests {
     fn asking(order: &str) -> ApprovalRow {
         let mut row = row();
         row.expires_at_ms = u64::MAX;
-        row.items[0].detail = json!({"verdict": "ask", "arguments": {"order": order}});
+        row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"], "arguments": {"order": order}});
         row
     }
 

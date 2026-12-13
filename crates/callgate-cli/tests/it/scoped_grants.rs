@@ -426,7 +426,9 @@ async fn app_004_a_conversation_grant_covers_its_conversation_across_replicas_un
     let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
     let (one, one_client) = setup.serve(&env).await;
     let (two, two_client) = setup.serve(&env).await;
-    let mut watch = setup.watch();
+    // The watch answers on the same clock: a grant's time runs from the
+    // answer (F8 of the review of #289).
+    let mut watch = watch_with(&setup, &env);
     let pr = |title: &str| json!({"owner": "acme", "title": title});
 
     let asked = direct(&one_client, "c-1", "gh__create_pull_request", pr("asked"));
