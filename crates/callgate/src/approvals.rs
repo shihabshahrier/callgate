@@ -699,33 +699,6 @@ impl Approvals {
         }
     }
 
-    /// Withdraws request `pending`, stored and still pending: it is made
-    /// expired now, by compare-and-set, and journaled so, as a request
-    /// nobody can answer any more. A batch whose requests could not all be
-    /// stored withdraws those that were, so nobody is asked about a run
-    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
-    /// `false` when it was answered first.
-    pub(crate) async fn withdraw(
-        &self,
-        pending: &Pending,
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        let journal = self.journal()?;
-        let mut row = pending.row.clone();
-        row.state = ApprovalState::Expired;
-        row.decided_ms = Some(now_ms);
-        if !self.store.decide_approval(&row, now_ms).await? {
-            return Ok(false);
-        }
-        if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            let failures = self.failures(&row.approval_id).await;
-            journal
-                .approval(record(&row, &bindings, now_ms, failures))
-                .await;
-        }
-        Ok(true)
-    }
-
     /// Expires request `approval_id` if it is still pending at its expiry,
     /// `now_ms` or before, by compare-and-set, and journals it with response
     /// `expired`: the wait of the call that asked does, in its own process

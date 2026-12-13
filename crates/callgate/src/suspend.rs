@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, Claim, ConversationRun, Journal, ResultKey, StoreError, SuspendedJoin, SuspendedRow,
-    SuspendedScript, SuspendedStore,
+    AlsoWaits, ApprovalRow, Claim, ConversationRun, Journal, ResultKey, StoreError, SuspendedJoin,
+    SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use crate::clock::Clock;
@@ -429,31 +429,17 @@ impl Suspensions {
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Stores `snapshot`'s script key (#341), by which the same script sent
-    /// again in its conversation finds the run: written once the run's
-    /// requests are in the store (F3 of the review of #368), so no run is
-    /// found before its request exists. A run with no conversation of its
-    /// own, or no script key, has none.
-    async fn put_script_of(&self, snapshot: &Snapshot) -> Result<(), String> {
-        let (Some(conversation), Some(script_mac)) = (&snapshot.conversation, &snapshot.script_mac)
-        else {
-            return Ok(());
-        };
-        let script = SuspendedScript {
-            run_id: snapshot.run_id.clone(),
-            user: snapshot.user.clone(),
-            conversation: conversation.clone(),
-            script_mac: script_mac.clone(),
-        };
-        self.store
-            .put_script(&script)
-            .await
-            .map_err(|error| error.to_string())
-    }
-
     /// Stores `snapshot`'s run, waiting on `waits`, by sequence (the first
-    /// is the row's own), once its results so far are stored.
-    async fn put(&self, snapshot: &Snapshot, waits: &[Waits]) -> Result<(), String> {
+    /// is the row's own), once its results so far are stored: its row, its
+    /// script key (#341) and its new requests `requests` in one transaction
+    /// (N1 of the re-check of #368), so no request is stored whose run is
+    /// not, and no stored run lacks its requests or its key.
+    async fn put(
+        &self,
+        snapshot: &Snapshot,
+        waits: &[Waits],
+        requests: &[ApprovalRow],
+    ) -> Result<(), String> {
         let Some((first, also)) = waits.split_first() else {
             return Err("a stored run waits on no call".to_owned());
         };
@@ -494,8 +480,17 @@ impl Suspensions {
                 })
                 .collect(),
         };
+        let script = match (&snapshot.conversation, &snapshot.script_mac) {
+            (Some(conversation), Some(script_mac)) => Some(SuspendedScript {
+                run_id: snapshot.run_id.clone(),
+                user: snapshot.user.clone(),
+                conversation: conversation.clone(),
+                script_mac: script_mac.clone(),
+            }),
+            _ => None,
+        };
         self.store
-            .put_suspended(&row)
+            .store_waiting(&row, script.as_ref(), requests)
             .await
             .map_err(|error| error.to_string())?;
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
@@ -556,14 +551,23 @@ impl<'a> Suspend<'a> {
         Self { floor, ..self }
     }
 
-    /// Stores the run, waiting for `approval_id` at call `sequence`: done
-    /// before the request goes out. A run that cannot be stored stops with
-    /// `journal_error`.
-    pub(crate) async fn store(&self, approval_id: &str, sequence: u64) -> Result<(), ModelError> {
-        self.store_all(&[Waits {
-            approval_id: approval_id.to_owned(),
-            sequence,
-        }])
+    /// Stores the run, waiting for `approval_id` at call `sequence`, with
+    /// its request `request`, all or none (N1 of the re-check of #368). A
+    /// run that cannot be stored stops with `journal_error`, and no request
+    /// exists.
+    pub(crate) async fn store(
+        &self,
+        approval_id: &str,
+        sequence: u64,
+        request: &ApprovalRow,
+    ) -> Result<(), ModelError> {
+        self.store_all(
+            &[Waits {
+                approval_id: approval_id.to_owned(),
+                sequence,
+            }],
+            std::slice::from_ref(request),
+        )
         .await
     }
 
@@ -571,29 +575,40 @@ impl<'a> Suspend<'a> {
     /// still open: waiting on every request it waited on, never on that
     /// one alone, so a run waiting on a batch's requests loses none (F7 of
     /// the re-check of #285). A run not resumed waits on `approval_id` at
-    /// `sequence`.
+    /// `sequence`. The request is in the store already.
     pub(crate) async fn store_again(
         &self,
         approval_id: &str,
         sequence: u64,
     ) -> Result<(), ModelError> {
         if self.waited.iter().any(|w| w.approval_id == approval_id) {
-            self.store_all(self.waited).await
+            self.store_all(self.waited, &[]).await
         } else {
-            self.store(approval_id, sequence).await
+            self.store_all(
+                &[Waits {
+                    approval_id: approval_id.to_owned(),
+                    sequence,
+                }],
+                &[],
+            )
+            .await
         }
     }
 
-    /// Stores the run once, waiting on every call of `waits`, by sequence:
-    /// a batch's asking calls, each with its own request (K4 of the review
-    /// of #285), before any request goes out.
-    pub(crate) async fn store_all(&self, waits: &[Waits]) -> Result<(), ModelError> {
+    /// Stores the run once, waiting on every call of `waits`, by sequence,
+    /// with its new requests `requests`, all or none: a batch's asking
+    /// calls, each with its own request (K4 of the review of #285).
+    pub(crate) async fn store_all(
+        &self,
+        waits: &[Waits],
+        requests: &[ApprovalRow],
+    ) -> Result<(), ModelError> {
         // The run's floor at the call that asks (GAT-005, J2), stored with
         // the run.
         let mut snapshot = self.snapshot.clone();
         snapshot.floor = self.floor.to_vec();
         self.suspensions
-            .put(&snapshot, waits)
+            .put(&snapshot, waits, requests)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -601,21 +616,6 @@ impl<'a> Suspend<'a> {
             })?;
         self.stored.store(true, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Stores the run's script key, once its requests are in the store (F2
-    /// and F3 of the review of #368). One that cannot be stored stops the
-    /// run with `journal_error`, as a run that cannot be stored does: the
-    /// caller claims the stored run and withdraws its requests, so no run is
-    /// left stored that the same script sent again could not find.
-    pub(crate) async fn index(&self) -> Result<(), ModelError> {
-        self.suspensions
-            .put_script_of(self.snapshot)
-            .await
-            .map_err(|error| {
-                tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a stored run's script key could not be stored; the run stops");
-                not_stored(&self.snapshot.run_id)
-            })
     }
 
     /// Keeps the run's final answer and the taint it carries for every
@@ -876,6 +876,15 @@ impl SuspendedStore for FailingPut {
         Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
     }
 
+    async fn store_waiting(
+        &self,
+        _: &SuspendedRow,
+        _: Option<&SuspendedScript>,
+        _: &[ApprovalRow],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
+    }
+
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         self.0.suspended(run_id).await
     }
@@ -1061,9 +1070,28 @@ mod tests {
         assert_eq!(unkeyed.script_mac(code), None, "no key, no MAC");
     }
 
+    /// A pending request `approval_id` of run `run_id`, as a store holds it.
+    fn request(approval_id: &str, run_id: &str) -> ApprovalRow {
+        ApprovalRow {
+            approval_id: approval_id.to_owned(),
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            kind: "call".to_owned(),
+            text: "a request".to_owned(),
+            created_ms: 0,
+            expires_at_ms: u64::MAX,
+            items: Vec::new(),
+            state: callgate_journal::ApprovalState::Pending,
+            tokens: std::collections::BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        }
+    }
+
     /// #341: a stored run keeps its script key with its row, from its
-    /// snapshot, once it is indexed after its request is stored; one with
-    /// no conversation or no MAC keeps none.
+    /// snapshot, stored with its request; one with no conversation or no
+    /// MAC keeps none.
     #[tokio::test]
     async fn app_006_a_stored_run_keeps_its_script_key() {
         let (store, suspensions) = keyed([3; 32]);
@@ -1078,18 +1106,11 @@ mod tests {
             waited: &[],
             floor: &[],
         };
-        suspend.store("apr_1", 2).await.expect("stored");
-        // Its key is written once its request is in the store (F3 of the
-        // review of #368).
-        assert_eq!(
-            suspensions
-                .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
-                .await
-                .expect("read"),
-            Vec::<String>::new(),
-            "found before its request exists"
-        );
-        suspend.index().await.expect("indexed");
+        // With its request, in one write (N1 of the re-check of #368).
+        suspend
+            .store("apr_1", 2, &request("apr_1", &snapshot.run_id))
+            .await
+            .expect("stored");
         let found = suspensions
             .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
             .await
@@ -1111,8 +1132,10 @@ mod tests {
             waited: &[],
             floor: &[],
         };
-        suspend.store("apr_1", 2).await.expect("stored");
-        suspend.index().await.expect("nothing to index");
+        suspend
+            .store("apr_1", 2, &request("apr_1", &unscripted.run_id))
+            .await
+            .expect("stored");
         let none = plain
             .conversation_runs("local", "conv-1", 16)
             .await
@@ -1139,7 +1162,10 @@ mod tests {
             waited: &[],
             floor: &[],
         };
-        suspend.store("apr_1", 2).await.expect("stored");
+        suspend
+            .store("apr_1", 2, &request("apr_1", "run_01"))
+            .await
+            .expect("stored");
         let row = suspensions
             .peek("run_01")
             .await

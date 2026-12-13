@@ -269,33 +269,17 @@ impl Approver {
             }
         };
         let approval_id = pending.approval_id.clone();
-        // The run is in the store before its request exists (ruling 4 on
-        // #218): a run that cannot be stored asks nothing.
-        if let Some(suspend) = &ask.suspend
-            && let Err(error) = suspend.store(&approval_id, ask.seq).await
-        {
-            return Waited::Failed(error);
-        }
-        if let Err(error) = self.engine.insert(&pending).await {
+        // A stored run and its request are written together, with its
+        // script key, all or none (ruling 4 on #218 and N1 of the re-check
+        // of #368): no request exists whose run is not stored, and no stored
+        // run lacks its request. A run that cannot be stored asks nothing.
+        if let Some(suspend) = &ask.suspend {
+            if let Err(error) = suspend.store(&approval_id, ask.seq, &pending.row).await {
+                return Waited::Failed(error);
+            }
+        } else if let Err(error) = self.engine.insert(&pending).await {
             tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be stored");
-            // The stored run waits for a request that does not exist: claim
-            // it, so no resume ever starts from it.
-            if let Some(suspend) = &ask.suspend {
-                suspend.claim(&approval_id).await;
-            }
             return Waited::Answered(Answered::Unavailable);
-        }
-        // Its script key once its request exists (F2 and F3 of the review of
-        // #368). One that cannot be stored stops the run as a failed store
-        // does: the stored run is claimed and its request withdrawn.
-        if let Some(suspend) = &ask.suspend
-            && let Err(error) = suspend.index().await
-        {
-            suspend.claim(&approval_id).await;
-            if let Err(error) = self.engine.withdraw(&pending, self.engine.now_ms()).await {
-                tracing::warn!(run_id = %ask.run_id, approval_id = %approval_id, error = %error, "an approval request could not be withdrawn");
-            }
-            return Waited::Failed(error);
         }
         if ask.suspend.is_some() {
             self.journal
@@ -407,47 +391,10 @@ impl Approver {
                 sequence: ask.seq,
             })
             .collect();
-        // The run is in the store before any of its requests exists.
-        if let Err(error) = suspend.store_all(&waits).await {
-            return EachWaited::Failed(error);
-        }
-        for (index, pending) in pendings.iter().enumerate() {
-            if let Err(error) = self.engine.insert(pending).await {
-                tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be stored");
-                // The stored run waits on a request that does not exist:
-                // claim it, so no resume ever starts from it.
-                suspend.claim(&waits[0].approval_id).await;
-                // Those stored already are withdrawn: every call of the
-                // batch is `approval_unavailable`, so none may be asked.
-                let now = self.engine.now_ms();
-                for stored in &pendings[..index] {
-                    if let Err(error) = self.engine.withdraw(stored, now).await {
-                        tracing::warn!(
-                            run_id = %run_id,
-                            approval_id = %stored.approval_id,
-                            error = %error,
-                            "an approval request could not be withdrawn"
-                        );
-                    }
-                }
-                return unavailable();
-            }
-        }
-        // Its script key once its requests exist (F2 and F3 of the review
-        // of #368); one that cannot be stored stops the run.
-        if let Err(error) = suspend.index().await {
-            suspend.claim(&waits[0].approval_id).await;
-            let now = self.engine.now_ms();
-            for pending in &pendings {
-                if let Err(error) = self.engine.withdraw(pending, now).await {
-                    tracing::warn!(
-                        run_id = %run_id,
-                        approval_id = %pending.approval_id,
-                        error = %error,
-                        "an approval request could not be withdrawn"
-                    );
-                }
-            }
+        // The run, its requests and its script key, all or none (N1 of the
+        // re-check of #368): a batch whose run cannot be stored asks nothing.
+        let rows: Vec<_> = pendings.iter().map(|pending| pending.row.clone()).collect();
+        if let Err(error) = suspend.store_all(&waits, &rows).await {
             return EachWaited::Failed(error);
         }
         self.journal

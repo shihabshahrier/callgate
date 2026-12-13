@@ -232,6 +232,17 @@ pub trait SuspendedStore: Send + Sync {
     /// an earlier one of the run.
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError>;
 
+    /// Stores a run that waits, all or none (N1 of the re-check of #368):
+    /// `row` (with its other requests), its script key `script` when it has
+    /// one, and its new requests `approvals`. No request is then stored
+    /// whose run is not, and no stored run lacks its requests or its key.
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError>;
+
     /// The runs of `user` whose script key is `conversation` and
     /// `script_mac`, that are stored and wait (no final answer kept), by
     /// run id, at most [`MAX_JOIN_CANDIDATES`] (#341, criterion 1).
@@ -415,6 +426,47 @@ impl SuspendedStore for MemoryStore {
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
         self.suspended_scripts()
             .insert(script.run_id.clone(), script.clone());
+        Ok(())
+    }
+
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError> {
+        // Under one hold of every table it writes, checked before any
+        // write, so it stores all or nothing.
+        let mut rows = self.suspended_rows();
+        let mut scripts = self.suspended_scripts();
+        let mut requests = self.approvals();
+        if let Some(stored) = approvals
+            .iter()
+            .find(|approval| requests.rows.contains_key(&approval.approval_id))
+        {
+            return Err(StoreError::new(format!(
+                "approval `{}` is stored already",
+                stored.approval_id
+            )));
+        }
+        rows.insert(
+            row.run_id.clone(),
+            SuspendedRow {
+                taken: false,
+                answer: None,
+                claimer: None,
+                lease_until_ms: 0,
+                ..row.clone()
+            },
+        );
+        if let Some(script) = script {
+            scripts.insert(script.run_id.clone(), script.clone());
+        }
+        for approval in approvals {
+            requests
+                .rows
+                .insert(approval.approval_id.clone(), approval.clone());
+        }
         Ok(())
     }
 
@@ -619,42 +671,7 @@ impl SuspendedStore for SqliteStore {
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        sqlx::query(
-            "INSERT INTO suspended
-                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0)
-             ON CONFLICT (run_id) DO UPDATE SET
-                 user = excluded.user, approval_id = excluded.approval_id,
-                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
-                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0",
-        )
-        .bind(&row.run_id)
-        .bind(&row.user)
-        .bind(&row.approval_id)
-        .bind(sequence_of(row.sequence)?)
-        .bind(&row.sealed)
-        .bind(int(row.wall_ms))
-        .execute(&mut *transaction)
-        .await
-        .map_err(sql)?;
-        sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
-            .bind(&row.run_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
-        for also in &row.also {
-            sqlx::query(
-                "INSERT INTO suspended_requests (run_id, approval_id, sequence)
-                 VALUES (?1, ?2, ?3)",
-            )
-            .bind(&row.run_id)
-            .bind(&also.approval_id)
-            .bind(sequence_of(also.sequence)?)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
-        }
+        put_row_on(&mut transaction, row).await?;
         transaction.commit().await.map_err(sql)?;
         Ok(())
     }
@@ -750,20 +767,29 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO suspended_scripts (run_id, user, conversation, script_mac)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (run_id) DO UPDATE SET
-                 user = excluded.user, conversation = excluded.conversation,
-                 script_mac = excluded.script_mac",
-        )
-        .bind(&script.run_id)
-        .bind(&script.user)
-        .bind(&script.conversation)
-        .bind(&script.script_mac)
-        .execute(self.pool())
-        .await
-        .map_err(sql)?;
+        let mut connection = self.pool().acquire().await.map_err(sql)?;
+        put_script_on(&mut connection, script).await
+    }
+
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError> {
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        put_row_on(&mut transaction, row).await?;
+        if let Some(script) = script {
+            put_script_on(&mut transaction, script).await?;
+        }
+        for approval in approvals {
+            crate::approvals::insert_approval_on(&mut transaction, approval).await?;
+        }
+        transaction.commit().await.map_err(sql)?;
         Ok(())
     }
 
@@ -896,6 +922,73 @@ pub(crate) async fn joins_in(
             })
         })
         .collect()
+}
+
+/// Stores `row` and its other requests on `connection`, in place of the
+/// run's earlier ones: inside the caller's transaction.
+async fn put_row_on(
+    connection: &mut sqlx::SqliteConnection,
+    row: &SuspendedRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO suspended
+                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0)
+             ON CONFLICT (run_id) DO UPDATE SET
+                 user = excluded.user, approval_id = excluded.approval_id,
+                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
+                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
+                 lease_until_ms = 0",
+    )
+    .bind(&row.run_id)
+    .bind(&row.user)
+    .bind(&row.approval_id)
+    .bind(sequence_of(row.sequence)?)
+    .bind(&row.sealed)
+    .bind(int(row.wall_ms))
+    .execute(&mut *connection)
+    .await
+    .map_err(sql)?;
+    sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
+        .bind(&row.run_id)
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?;
+    for also in &row.also {
+        sqlx::query(
+            "INSERT INTO suspended_requests (run_id, approval_id, sequence)
+                 VALUES (?1, ?2, ?3)",
+        )
+        .bind(&row.run_id)
+        .bind(&also.approval_id)
+        .bind(sequence_of(also.sequence)?)
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+/// Stores `script` on `connection`, in place of the run's earlier key.
+async fn put_script_on(
+    connection: &mut sqlx::SqliteConnection,
+    script: &SuspendedScript,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO suspended_scripts (run_id, user, conversation, script_mac)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (run_id) DO UPDATE SET
+             user = excluded.user, conversation = excluded.conversation,
+             script_mac = excluded.script_mac",
+    )
+    .bind(&script.run_id)
+    .bind(&script.user)
+    .bind(&script.conversation)
+    .bind(&script.script_mac)
+    .execute(&mut *connection)
+    .await
+    .map_err(sql)?;
+    Ok(())
 }
 
 #[cfg(test)]
