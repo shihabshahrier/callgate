@@ -313,3 +313,36 @@ async fn gat_002_a_compile_that_passes_a_limit_is_tried_once_more_in_a_fresh_wor
     assert!(failure.limit, "{failure:?}");
     assert_eq!(pool.compiles() - before, 2, "not tried in a fresh worker");
 }
+
+/// F4 of the review of #372: a value past the frame's 8 MiB is refused
+/// before it is sent, naming its size, and the worker is kept: the next
+/// check of the same schema needs no compile.
+#[tokio::test]
+async fn gat_002_a_request_past_the_frame_fails_closed_and_keeps_the_worker() {
+    let pool = pool(1);
+    let key = hash(60);
+    let schema = r#"{"type":"string"}"#;
+    assert_eq!(
+        pool.check(&key, schema, false, r#""small""#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    let compiled = pool.compiles();
+    let huge = format!("\"{}\"", "x".repeat(9 * 1024 * 1024));
+    let verdict = pool
+        .check(&key, schema, false, &huge, CheckPath::Arguments)
+        .await;
+    let SchemaOutcome::CheckFailed(failure) = verdict else {
+        panic!("not failed closed: {verdict:?}");
+    };
+    assert!(
+        failure.what.contains("bytes") && failure.what.contains("8 MiB"),
+        "{failure:?}"
+    );
+    assert_eq!(
+        pool.check(&key, schema, false, r#""small""#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    assert_eq!(pool.compiles(), compiled, "the worker was replaced");
+}
