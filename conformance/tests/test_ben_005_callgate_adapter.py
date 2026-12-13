@@ -800,3 +800,75 @@ def test_ben_005_the_profile_settings_name_the_mode(tmp_path: Path) -> None:
     )
     assert adapter.profile_settings("default") == {"mode": "code"}
     assert adapter.profile_settings("hybrid") == {"mode": "hybrid"}
+
+
+def test_ben_005_callgate_declares_parallel_calls_from_code() -> None:
+    """#351: EXE-006 is in (`c39f6fdf`), so the adapter declares parallel calls
+    from code present, citing runtime.md; CLM-51 maps to CONF-24 and CONF-29
+    again and CLM-10 to CONF-29, untestable no more; and the report's tables
+    of untested claims list neither when those checks run."""
+    from callgate_conformance import report
+
+    manifest = Manifest.load(ADAPTER)
+    capability = manifest.capabilities["parallel_code_calls"]
+    assert capability.present
+    assert "docs/architecture/runtime.md" in capability.source
+    claims = {c.id: c for c in manifest.claims}
+    assert claims["CLM-51"].checks == ["CONF-24", "CONF-29"]
+    assert claims["CLM-10"].checks == ["CONF-29"]
+    for claim_id in ("CLM-10", "CLM-51"):
+        assert claims[claim_id].untestable is None, claim_id
+        assert claim_id not in [c.id for c in manifest.untestable()]
+    result = {
+        "claims": [c.as_dict() for c in manifest.claims],
+        "checks": [
+            {"id": "CONF-24", "status": "pass", "reason": "ok"},
+            {"id": "CONF-29", "status": "pass", "reason": "ok"},
+        ],
+    }
+    assert not {"CLM-10", "CLM-51"} & {u["claim"] for u in report._untested(result)}
+
+
+def test_ben_005_callgates_prelude_gathers_its_calls_at_once(monkeypatch) -> None:
+    """#351, and finding 11 of the review of #317: before parallel calls are
+    declared, the prelude's `gather` must make its calls at once, or CONF-24
+    and CONF-29 pass by construction. A call is a future only as the operand
+    of `await` or written into `asyncio.gather` (runtime.md, "Parallel
+    calls"), so `acall` awaits the tool call, and `gather` is
+    `asyncio.gather` over the calls, each catching its own error (`gather`
+    takes no `return_exceptions` in Monty). Here the tools are stand-ins
+    that say when each call starts and ends."""
+    import asyncio
+    import sys
+    import types
+
+    events: list[str] = []
+
+    async def delete_note(**args):
+        events.append(f"start {args['id']}")
+        await asyncio.sleep(0.01)
+        events.append(f"end {args['id']}")
+        if args["id"] == "n-2":
+            raise PermissionError("denied")
+        return {"deleted": args["id"]}
+
+    notes = types.ModuleType("tools.notes")
+    notes.delete_note = delete_note
+    tools = types.ModuleType("tools")
+    tools.notes = notes
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    namespace: dict = {"__name__": "prelude"}
+    source = (ADAPTER / "prelude.py").read_text(encoding="utf-8")
+    exec(compile(source, "prelude.py", "exec"), namespace)
+
+    async def main():
+        return await namespace["gather"](
+            *[namespace["acall"]("notes.delete_note", {"id": i}) for i in ("n-1", "n-2", "n-3")]
+        )
+
+    results = namespace["run"](main())
+    starts = [i for i, e in enumerate(events) if e.startswith("start")]
+    ends = [i for i, e in enumerate(events) if e.startswith("end")]
+    assert len(starts) == 3 and max(starts) < min(ends), events
+    assert results[0] == {"deleted": "n-1"} and results[2] == {"deleted": "n-3"}, results
+    assert isinstance(results[1], PermissionError), results
