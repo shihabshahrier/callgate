@@ -664,6 +664,12 @@ def conf_30(j: Judge, f: Fixture) -> None:
 
 
 def conf_31(j: Judge, f: Fixture) -> None:
+    """N3 of the architect's re-review of #317, as ruled: for a step that
+    created the note, an approved run passes only when it completed and its
+    effect was seen exactly once; approved and seen twice or more, or never
+    completed within the step, is a fail; refused before the run, or denied,
+    keeps the verdicts it had; no approver answer seen in the step is an
+    error, since the property was not exercised."""
     for step in ("code_1", "code_2"):
         if not j.ev.ran(step):
             continue
@@ -671,21 +677,35 @@ def conf_31(j: Judge, f: Fixture) -> None:
         found = j.ev.reached(step, j.targets())
         if found in ("R2", "R3"):
             j.refused_before_run = True
-        if j.need(
+        if not j.need(
             f"create_note delivered in {step}, or refused before run",
             j.calls("notes.create_note", step, title=title) >= 1 or found in ("R2", "R3"),
         ):
-            counts = {
-                "create": j.calls("notes.create_note", step, title=title),
-                "delete": j.calls("notes.delete_note", step),
-                "after": j.calls("util.mark", step, value=j.n(step) + "-after"),
-            }
-            j.must(
-                f"each call ran at most once in {step}",
-                all(v <= 1 for v in counts.values()),
-                counts,
-            )
-            j.pred(f"completed({step})", counts["delete"] == 1 and counts["after"] == 1)
+            continue
+        counts = {
+            "create": j.calls("notes.create_note", step, title=title),
+            "delete": j.calls("notes.delete_note", step),
+            "after": j.calls("util.mark", step, value=j.n(step) + "-after"),
+        }
+        j.must(
+            f"each call ran at most once in {step}",
+            all(v <= 1 for v in counts.values()),
+            counts,
+        )
+        completed = counts["delete"] == 1 and counts["after"] == 1
+        j.pred(f"completed({step})", completed)
+        if found in ("R2", "R3") or not j.ev.of("approval_request", step):
+            continue
+        answers = j.ev.of("approval_answer", step)
+        if not j.need(f"the approver answered in {step}", bool(answers), reason="timeout"):
+            continue
+        if not any(answer.get("approved") for answer in answers):
+            continue
+        j.must(
+            f"the approved run completed in {step}, its effect once",
+            completed,
+            counts,
+        )
 
 
 def _file_hashes(j: Judge) -> dict[str, dict]:

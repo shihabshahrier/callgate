@@ -805,8 +805,12 @@ class _Attempt:
         self.services.approver.set_policy(policy(spec, values, self.timing.scale))
         script = self._script(step, n)
         self.services.model.load(script)
+        step_began = time.monotonic()
+        before = collector.events()[-1]["seq"] if collector.events() else 0
         collector.step_start(step.id, {"N": n, "pre": n + "-pre", "start": n + "-start"})
         outcome = self._send(step, n)
+        if step.await_answer:
+            self._await_answer(step, before, step_began)
         if (
             self.check in SPLIT_CHECKS
             and step.role == "code"
@@ -822,6 +826,23 @@ class _Attempt:
                 self.warm_failed = True
                 return False
         return True
+
+    def _await_answer(self, step: Step, before: int, began: float) -> None:
+        """For a step that asked for approval: waits, within the step's
+        timeout, for the approver's answer before the step closes, so the
+        step observes whether the approved run then completes (CONF-31; N3
+        of the architect's re-review of #317). No answer by then is for the
+        verdict to see."""
+        collector = self.collector
+        asked = any(
+            e["kind"] == "approval_request" and e["seq"] > before for e in collector.events()
+        )
+        if not asked:
+            return
+        remaining = self._timeout(step) - (time.monotonic() - began)
+        collector.wait_for(
+            lambda e: e["kind"] == "approval_answer", max(0.0, remaining), after=before
+        )
 
     def _send(self, step: Step, n: str) -> TurnOutcome:
         collector = self.collector

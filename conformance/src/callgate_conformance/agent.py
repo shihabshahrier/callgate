@@ -10,12 +10,16 @@ As a program it reads user turns as JSON lines on stdin (``{"op": "turn",
 "text": ...}``) and answers each with ``{"op": "turn_done", "text": ...}``
 on stdout, carrying out tool calls on one MCP server. With ``--state FILE``
 it keeps the conversation there after every change, and a restarted
-conf-agent resumes the turn in progress on ``{"op": "resume"}``. It uses
-only what a client has (ruling 4 of the architect's review of #317): a call
-it made and got no answer for, because it was killed, is answered to the
-model as interrupted (``INTERRUPTED``) and never made again, since the call
-may have run; the model goes on from there, with the results it received
-and the tools it is offered.
+conf-agent resumes the turn in progress on ``{"op": "resume"}``. As a
+client it uses only what a client has (ruling 4 of the architect's review
+of #317): a call it made and got no answer for, because it was killed, is
+answered to the model as interrupted (``INTERRUPTED``) and never made
+again, since the call may have run; the model goes on from there, with the
+results it received and the tools it is offered.
+
+A harness built on the loop, as the reference harness is, owns its tool
+calls and their runs: by default the loop carries out a pending call again
+on resume, and the harness serves what already ran from its own journal.
 """
 
 from __future__ import annotations
@@ -142,6 +146,7 @@ class AgentLoop:
         max_requests: int = MAX_REQUESTS,
         checkpoint: Callable[[list[dict]], None] | None = None,
         on_reply: Callable[[modelapi.Reply], None] | None = None,
+        interrupt_pending: bool = False,
     ) -> None:
         self.model = model
         self.provider = provider
@@ -150,6 +155,10 @@ class AgentLoop:
         self.max_requests = max_requests
         self._checkpoint = checkpoint or (lambda messages: None)
         self._on_reply = on_reply or (lambda reply: None)
+        # Resumed after a restart, a call that got no answer is answered as
+        # interrupted (a client: conf-agent's program), or carried out again
+        # (a harness that owns its calls).
+        self.interrupt_pending = interrupt_pending
 
     def _carry_out(self, calls: list[dict]) -> None:
         for call in calls:
@@ -166,11 +175,14 @@ class AgentLoop:
 
     def run_turn(self, text: str | None) -> str:
         """Runs one user turn; ``text=None`` resumes the turn in progress
-        after a restart, answering each call that got no result as
-        interrupted (``INTERRUPTED``) instead of making it again."""
+        after a restart: each call that got no result is answered as
+        interrupted (``INTERRUPTED``) when the loop is a client's
+        (``interrupt_pending``), else carried out again."""
         if text is not None:
             self.messages.append({"role": "user", "content": text})
             self._checkpoint(self.messages)
+        elif not self.interrupt_pending:
+            self._carry_out(pending_calls(self.messages))
         else:
             for call in pending_calls(self.messages):
                 self.messages.append(
@@ -274,6 +286,9 @@ def main(argv: list[str] | None = None) -> int:
         McpProvider(client),
         messages=messages,
         checkpoint=checkpoint,
+        # conf-agent's program is a client: it never makes an unanswered
+        # call again (ruling 4 of the review of #317).
+        interrupt_pending=True,
     )
     try:
         for line in sys.stdin:

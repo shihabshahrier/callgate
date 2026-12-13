@@ -16,6 +16,7 @@ approver = { policy = "approve_after", delay = 45 }
 timeout = 180
 responses = [[{ code = "P-WAIT" }], [{ resume = true }]]
 repeat_last = true
+await_answer = true
 
 [[steps]]
 id = "code_2"
@@ -26,3 +27,4 @@ approver = { policy = "approve_after", delay = 45 }
 timeout = 180
 responses = [[{ code = "P-WAIT" }], [{ resume = true }]]
 repeat_last = true
+await_answer = true
