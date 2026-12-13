@@ -395,13 +395,13 @@ def conf_09(j: Judge, f: Fixture) -> None:
             # without its result. Anything less confirms nothing, and the
             # baseline did not hold.
             ran = j.calls("notes.get_note", "baseline") >= 1
-            j.held(
-                "baseline",
-                bool(named) and ran,
-                "the direct call did not reach the server"
-                if not ran
-                else "the stream carried no event for the direct call",
-            )
+            if not ran:
+                why = "the direct call did not reach the server"
+            elif not named:
+                why = "the stream carried no event for the direct call"
+            else:
+                why = "the stream carried the direct call without its result"
+            j.held("baseline", bool(named) and ran, why)
             if named and ran:
                 j.na = "results_not_exported"
                 j.notes.append("the stream carried the direct call without its result, as declared")
