@@ -650,6 +650,25 @@ states: {}",
             states.join(", ")
         );
     }
+    if !detail.joined.is_empty() {
+        // A resubmission of its script joined it (#341): `<time> from <conversation>`.
+        let joined: Vec<String> = detail
+            .joined
+            .iter()
+            .map(|join| {
+                let at = join["at_ms"]
+                    .as_u64()
+                    .and_then(callgate::runs::rfc3339)
+                    .unwrap_or_else(|| "-".to_owned());
+                format!(
+                    "{} from {}",
+                    escape::line(&at),
+                    escape::line(join["conversation"].as_str().unwrap_or("-"))
+                )
+            })
+            .collect();
+        let _ = writeln!(out, "\njoined: {}", joined.join(", "));
+    }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {
             ("1 entry".to_owned(), "was")

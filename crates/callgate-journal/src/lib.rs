@@ -66,7 +66,8 @@ pub use store::{
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
 };
 pub use suspended::{
-    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+    AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
+    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use chain::{entry_hash, hex, hex_sha256};

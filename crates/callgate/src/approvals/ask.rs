@@ -255,11 +255,12 @@ impl Approver {
         if let Some(approval_id) = ask.resume {
             return self.resumed(approval_id, &call, ask.seq, ask.suspend).await;
         }
-        let pending = match self.engine.prepare(
+        let pending = match self.engine.prepare_for(
             ask.run_id,
             Kind::Call,
             vec![asked(&ask)],
             self.engine.now_ms(),
+            ask.suspend.is_some(),
         ) {
             Ok(pending) => pending,
             Err(error) => {
@@ -377,7 +378,7 @@ impl Approver {
         for ask in &asks {
             match self
                 .engine
-                .prepare(ask.run_id, Kind::Call, vec![asked(ask)], now)
+                .prepare_for(ask.run_id, Kind::Call, vec![asked(ask)], now, true)
             {
                 Ok(pending) => pendings.push(pending),
                 Err(error) => {

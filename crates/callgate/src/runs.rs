@@ -354,6 +354,10 @@ pub struct Detail {
     /// `run_state` record, its time as RFC 3339. None for a run that never
     /// asked.
     pub states: Vec<Value>,
+    /// The resubmissions that joined it while it waited (#341, criterion
+    /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
+    /// keys it. None for a run never joined.
+    pub joined: Vec<Value>,
 }
 
 /// One call of a run.
@@ -475,6 +479,9 @@ impl Detail {
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
         }
+        if !self.joined.is_empty() {
+            document["joined"] = json!(self.joined);
+        }
         document
     }
 }
@@ -544,11 +551,15 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
-    Ok(Some(detail(
-        Summary::new(row),
-        &found.entries,
-        found.unknown,
-    )))
+    let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // Kept beside the run's chain, which has one writer (#341).
+    detail.joined = reader
+        .suspended_joins(id)
+        .await?
+        .into_iter()
+        .map(|join| json!({"at_ms": join.at_ms, "conversation": join.conversation}))
+        .collect();
+    Ok(Some(detail))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -684,6 +695,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         approvals,
         approvals_invalid,
         states,
+        joined: Vec::new(),
     }
 }
 

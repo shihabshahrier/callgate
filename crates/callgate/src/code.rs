@@ -359,8 +359,11 @@ impl CodeMode {
                 "Runs here never wait for a person: no approval channel is configured.",
                 NEXT,
             )),
-            Ok(MetaToolCall::ResumeRun { run_id }) => {
-                Ok(self.scripts.resume(&self.calls, run_id, from).await)
+            Ok(MetaToolCall::ResumeRun {
+                run_id: Some(run_id),
+            }) => Ok(self.scripts.resume(&self.calls, run_id, from).await),
+            Ok(MetaToolCall::ResumeRun { run_id: None }) => {
+                Ok(self.scripts.list(&self.calls, from).await)
             }
         };
         // Whatever the answer (search results, stubs, a tool's result or an
@@ -462,7 +465,7 @@ pub enum MetaToolCall<'a> {
     /// `resume_run` (APP-006).
     ResumeRun {
         /// The run, as `execute_code`'s answer named it.
-        run_id: &'a str,
+        run_id: Option<&'a str>,
     },
 }
 
@@ -533,9 +536,8 @@ impl<'a> MetaToolCall<'a> {
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
-                let run_id = args
-                    .string("run_id")?
-                    .ok_or_else(|| args.missing("run_id"))?;
+                // With none, the conversation's runs are listed (#341).
+                let run_id = args.string("run_id")?;
                 Ok(Self::ResumeRun { run_id })
             }
             other => Err(unknown_tool(
@@ -640,16 +642,16 @@ pub(crate) fn resume_run_tool() -> Tool {
             the request is answered. If it is still waiting, you get `approval_pending` again and \
             nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
             and you get what `execute_code` gives for a finished script; calls it made before \
-            are not made again.",
+            are not made again. Without a `run_id`, it lists this conversation's runs that wait \
+            for approval or have a kept answer.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {
                     "type": "string",
-                    "description": "The run, as `execute_code`'s answer named it."
+                    "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs."
                 }
             },
-            "required": ["run_id"],
             "additionalProperties": false
         }
     }))

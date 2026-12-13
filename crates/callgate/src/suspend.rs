@@ -15,14 +15,23 @@
 //!   fresh worker with the same code, stubs, seed and clock: recorded calls
 //!   are served from the result store, and the pending call is decided again
 //!   with its approval (ruling 6).
+//! - **Found again (#341).** A stored run keeps its own conversation and
+//!   its script's MAC under a key derived from the result key
+//!   ([`Suspensions::script_mac`]),
+//!   in its sealed state and as its row's script key. The same script sent
+//!   again in the same conversation while the run waits joins it, and
+//!   `resume_run` with no run id lists the conversation's runs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use hmac::Mac as _;
 use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, Claim, Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore,
+    AlsoWaits, Claim, ConversationRun, Journal, ResultKey, StoreError, SuspendedJoin, SuspendedRow,
+    SuspendedScript, SuspendedStore,
 };
 
 use crate::clock::Clock;
@@ -62,6 +71,18 @@ pub(crate) struct Snapshot {
     /// had seen (J2 of the delta re-review of #281).
     #[serde(default)]
     pub(crate) floor: Vec<String>,
+    /// The script's MAC under the journal MAC key (#341), which a
+    /// resubmission of the same script in the same conversation is matched
+    /// by: sealed, so a row's script key that differs from it is not
+    /// joined. `None` for a run stored before it was kept, or with no key.
+    #[serde(default)]
+    pub(crate) script_mac: Option<String>,
+    /// Whether callgate minted the run's conversation (a transport
+    /// session's, or a request's that named none): such a conversation
+    /// does not survive a restart (#341, criterion 9). Not sealed: it only
+    /// decides `serve`'s log line.
+    #[serde(skip)]
+    pub(crate) minted: bool,
 }
 
 impl Snapshot {
@@ -85,7 +106,17 @@ impl Snapshot {
             run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
             conversation: conversation.map(str::to_owned),
             floor: Vec::new(),
+            script_mac: None,
+            minted: false,
         }
+    }
+
+    /// This snapshot, for a script whose MAC is `mac`, in a conversation
+    /// callgate minted when `minted` (#341).
+    pub(crate) fn script(mut self, mac: Option<String>, minted: bool) -> Self {
+        self.script_mac = mac;
+        self.minted = minted;
+        self
     }
 
     /// This snapshot, for a run whose results may add up to `mb` MiB
@@ -180,6 +211,12 @@ pub(crate) struct Suspensions {
     clock: Arc<dyn Clock>,
     /// This process, as its claims name it (A2 of the review of #280).
     claimer: String,
+    /// The key a stored run's script MAC is made with ([`script_key`],
+    /// #341). Without it, no run is found by its script.
+    script_key: Option<[u8; 32]>,
+    /// Whether `serve` has said once that a run was stored for a
+    /// conversation it minted (#341, criterion 9).
+    minted_said: AtomicBool,
 }
 
 impl std::fmt::Debug for Suspensions {
@@ -207,6 +244,71 @@ impl Suspensions {
             short_wait,
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
+            script_key: None,
+            minted_said: AtomicBool::new(false),
+        }
+    }
+
+    /// The runs, their scripts' MACs made with `key` ([`script_key`], #341).
+    pub(crate) fn scripts_keyed(mut self, key: Option<[u8; 32]>) -> Self {
+        self.script_key = key;
+        self
+    }
+
+    /// The MAC of Python script `code` under the script key, lowercase hex
+    /// (#341, criterion 2): over a domain tag, the language and the
+    /// script's bytes as decoded from the request, so two escapes of one
+    /// script on the wire are one script. Never the script, and keyed, so a
+    /// guess at a script cannot be checked against it without the key.
+    pub(crate) fn script_mac(&self, code: &str) -> Option<String> {
+        let key = self.script_key?;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&key)
+            .expect("HMAC takes any key length");
+        mac.update(SCRIPT_TAG);
+        mac.update(b"\0python\0");
+        mac.update(code.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The waiting runs of `user` in `conversation` whose script MAC is
+    /// `script_mac`, by run id (#341).
+    pub(crate) async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.store
+            .waiting_scripts(user, conversation, script_mac)
+            .await
+    }
+
+    /// The stored runs of `user` in `conversation`, at most `limit`:
+    /// waiting ones first, oldest first, then finished ones, newest first
+    /// (#341, criterion 6).
+    pub(crate) async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        self.store
+            .conversation_runs(user, conversation, limit)
+            .await
+    }
+
+    /// Records that a resubmission from `conversation` joined run `run_id`
+    /// now (#341, criterion 7). One that cannot be recorded is logged: the
+    /// join goes on.
+    pub(crate) async fn joined(&self, run_id: &str, conversation: &str) {
+        let join = SuspendedJoin {
+            run_id: run_id.to_owned(),
+            at_ms: self.now_ms(),
+            conversation: conversation.to_owned(),
+        };
+        if let Err(error) = self.store.put_join(&join).await {
+            tracing::warn!(run_id, error = %error, "a resubmission that joined a run could not be recorded");
         }
     }
 
@@ -371,8 +473,53 @@ impl Suspensions {
         self.store
             .put_suspended(&row)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // Its script key (#341), once the row is stored. One that cannot
+        // be stored leaves a run found only by its id, as before #341.
+        if let (Some(conversation), Some(script_mac)) =
+            (&snapshot.conversation, &snapshot.script_mac)
+        {
+            let script = SuspendedScript {
+                run_id: snapshot.run_id.clone(),
+                user: snapshot.user.clone(),
+                conversation: conversation.clone(),
+                script_mac: script_mac.clone(),
+            };
+            if let Err(error) = self.store.put_script(&script).await {
+                tracing::warn!(run_id = %snapshot.run_id, error = %error, "a stored run's script key could not be stored");
+            }
+        }
+        if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                run_id = %snapshot.run_id,
+                "a run waiting for approval was stored for a conversation callgate minted: \
+                 after a restart, the client cannot find it by sending its script again or \
+                 by `resume_run` with no `run_id`; a client must name its conversation \
+                 (`_meta[\"io.callgate/conversation\"]` or the `Callgate-Conversation` \
+                 header) for that. The person can still give the assistant the run id the \
+                 request shows"
+            );
+        }
+        Ok(())
     }
+}
+
+/// The domain tag of a stored run's script MAC (#341).
+const SCRIPT_TAG: &[u8] = b"callgate.script.v1";
+
+/// The label the script key is derived under (#341).
+const SCRIPT_KEY_LABEL: &[u8] = b"callgate.script-key.v1";
+
+/// The key a stored run's script MAC is made with (#341, criterion 2):
+/// HMAC-SHA256 under `result_key`, the bytes of `callgate.result-key`, of
+/// a label of its own. Every config that stores runs has the result key
+/// (Q4 on #280), so no new secret is needed, and the key that seals a run
+/// is never itself the MAC key.
+pub(crate) fn script_key(result_key: &[u8; 32]) -> [u8; 32] {
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(result_key)
+        .expect("HMAC takes any key length");
+    mac.update(SCRIPT_KEY_LABEL);
+    mac.finalize().into_bytes().into()
 }
 
 /// One run's way to be stored and claimed while it asks (see the module's
@@ -527,7 +674,7 @@ pub(crate) fn unknown_run() -> ModelError {
         ErrorCode::UnknownRun,
         "There is no run waiting for approval with that id that you can resume.",
         "`resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval.",
-        "Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.",
+        "Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.",
     )
 }
 
@@ -729,6 +876,36 @@ impl SuspendedStore for FailingPut {
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
         self.0.put_answer(run_id, sealed).await
     }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        self.0.put_script(script).await
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.0.waiting_scripts(user, conversation, script_mac).await
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        self.0.conversation_runs(user, conversation, limit).await
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        self.0.put_join(join).await
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        self.0.joins(run_id).await
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +989,98 @@ mod tests {
             .max_calls(9)
             .cpu_ms(500);
         Snapshot::of(&request, "local", Some("conv-1"))
+    }
+
+    /// Runs stored in memory, their scripts keyed under the result key
+    /// `result_key`'s script key.
+    fn keyed(result_key: [u8; 32]) -> (Arc<MemoryStore>, Suspensions) {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store.clone(),
+            Arc::new(ResultKey::new(result_key)),
+            journal,
+            Duration::ZERO,
+        )
+        .scripts_keyed(Some(script_key(&result_key)));
+        (store, suspensions)
+    }
+
+    /// #341, criterion 2: a script's MAC is keyed (another result key gives
+    /// another), is not the script's plain hash, and is the same for the
+    /// same decoded script; the script key is not the result key.
+    #[tokio::test]
+    async fn app_006_a_scripts_mac_is_keyed_and_never_the_script() {
+        let code = "svc.ping()\nsvc.refund(order='o-1')\n";
+        let (_, one) = keyed([3; 32]);
+        let (_, two) = keyed([4; 32]);
+        let mac = one.script_mac(code).expect("a key");
+        assert_eq!(mac.len(), 64);
+        assert_eq!(one.script_mac(code), Some(mac.clone()));
+        assert_ne!(two.script_mac(code), Some(mac.clone()));
+        assert_ne!(one.script_mac("svc.ping()\n"), Some(mac.clone()));
+        let plain: String = <sha2::Sha256 as sha2::Digest>::digest(code.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(mac, plain);
+        assert!(!mac.contains("svc"));
+        assert_ne!(script_key(&[3; 32]), [3; 32]);
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let unkeyed = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        assert_eq!(unkeyed.script_mac(code), None, "no key, no MAC");
+    }
+
+    /// #341: a stored run keeps its script key with its row, from its
+    /// snapshot; one with no conversation or no MAC keeps none.
+    #[tokio::test]
+    async fn app_006_a_stored_run_keeps_its_script_key() {
+        let (store, suspensions) = keyed([3; 32]);
+        let mac = suspensions.script_mac("print(1)\n");
+        let unscripted = snapshot();
+        let snapshot = unscripted.clone().script(mac.clone(), false);
+        let stored = AtomicBool::new(false);
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend.store("apr_1", 2).await.expect("stored");
+        let found = suspensions
+            .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
+            .await
+            .expect("read");
+        assert_eq!(found, std::slice::from_ref(&snapshot.run_id));
+        let row = store
+            .suspended(&snapshot.run_id)
+            .await
+            .expect("read")
+            .expect("row");
+        let opened = suspensions.open(&row).expect("opens");
+        assert_eq!(opened.snapshot.script_mac, mac, "sealed with the row");
+
+        let (_, plain) = keyed([3; 32]);
+        let suspend = Suspend {
+            suspensions: &plain,
+            snapshot: &unscripted,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend.store("apr_1", 2).await.expect("stored");
+        let none = plain
+            .conversation_runs("local", "conv-1", 16)
+            .await
+            .expect("read");
+        assert!(none.is_empty(), "{none:?}");
     }
 
     #[tokio::test]

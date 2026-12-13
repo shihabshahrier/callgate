@@ -413,6 +413,24 @@ impl Calls {
         }
     }
 
+    /// The key of `from`'s own conversation, as the store keys it, with no
+    /// side effect (#341): the one a run started from `from` names first.
+    /// A stateless request that named none has the id minted for it, which
+    /// no earlier request had; with no conversation at all, `None`.
+    pub(crate) fn own_conversation_key(&self, from: &CallContext) -> Option<String> {
+        from.conversation()
+            .map(|conversation| self.conversation_key(conversation))
+    }
+
+    /// Whether callgate minted `from`'s conversation, a transport
+    /// session's or a stateless request's, rather than the client naming
+    /// it (#341, criterion 9): such a conversation does not survive a
+    /// restart.
+    pub(crate) fn minted(&self, from: &CallContext) -> bool {
+        from.conversation()
+            .is_none_or(|conversation| conversation.source() != ConversationSource::Client)
+    }
+
     /// The key of the conversation run `run_id` joined, as its
     /// `run_started` record names it (GAT-005), while the run is live here.
     pub(crate) fn run_conversation_key(&self, run_id: &str) -> Option<String> {

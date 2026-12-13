@@ -123,6 +123,19 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// `text`, a rendered request, with a line before its last that tells the
+/// person what to give the assistant once they answer: `resume_run
+/// <run_id>` (#341, criterion 9). The run id is callgate's own, in the form
+/// `is_run_id` checks, so it needs no escaping.
+fn with_resume_line(text: String, run_id: &str) -> String {
+    let line = format!("  then tell the assistant: resume_run {run_id}\n");
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match body.rfind('\n') {
+        Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
+        None => format!("{line}{text}"),
+    }
+}
+
 /// An approver's answer to a whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -363,7 +376,7 @@ impl Approvals {
         Ok(pending)
     }
 
-    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// Stores `pending`, a request [`prepare_for`](Self::prepare_for) made: from
     /// now on it can be answered.
     pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
         self.store.insert_approval(&pending.row).await?;
@@ -373,13 +386,30 @@ impl Approvals {
     /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
     /// pending, without storing it: a suspendable run is stored first, under
     /// the request's id (APP-006, ruling 4 on #218), and only then the
-    /// request ([`insert`](Self::insert)).
+    /// request ([`insert`](Self::insert)). Asks use
+    /// [`prepare_for`](Self::prepare_for).
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
         now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        self.prepare_for(run_id, kind, items, now_ms, false)
+    }
+
+    /// [`prepare`](Self::prepare), for a run that is stored while it waits
+    /// when `resumable`: its text then also says what to give the assistant,
+    /// `resume_run <run_id>`, so a person can lead a client that lost the
+    /// answer back to the run (#341, criterion 9).
+    pub(crate) fn prepare_for(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+        resumable: bool,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
@@ -415,7 +445,10 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = render(&request, now_ms);
+        let mut text = render(&request, now_ms);
+        if resumable {
+            text = with_resume_line(text, run_id);
+        }
         let mut row = ApprovalRow {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -816,6 +849,19 @@ mod tests {
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;
+
+    /// #341, criterion 9: a stored run's request says what to give the
+    /// assistant, on the line before its choices.
+    #[test]
+    fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let shown = with_resume_line(text.to_owned(), "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8");
+        assert_eq!(
+            shown,
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
+             resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
 
     /// A store that can edit an item's binding as it reads the request
     /// back, as a write to the store's file would.

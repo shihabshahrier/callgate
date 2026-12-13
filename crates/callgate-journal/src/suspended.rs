@@ -12,6 +12,17 @@
 //! every later `resume_run` of the run, on any replica, gets that answer
 //! and starts nothing (ruling 8). The run's next ask stores a new row in
 //! its place.
+//!
+//! A stored run's script key (#341) is a row of `suspended_scripts`: its
+//! conversation, as the store keys it, and a keyed MAC of its script,
+//! never the script. A resubmission of the same script in
+//! the same conversation finds the waiting run by it
+//! ([`SuspendedStore::waiting_scripts`]), and `resume_run` with no run id
+//! lists the conversation's runs by it
+//! ([`SuspendedStore::conversation_runs`]). Both are in the run's sealed
+//! state too, which the caller checks before it acts on a row. A
+//! resubmission that joins a run is a row of `suspended_joins`, not an
+//! entry of the run's chain, which has one writer.
 
 use std::collections::HashMap;
 
@@ -34,9 +45,12 @@ const ANSWER_TAG: &[u8] = b"callgate.suspended.answer.v1";
 /// and names are each bounded well below this.
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The `suspended` table: one row per run that asked a person; and
+/// The `suspended` table: one row per run that asked a person;
 /// `suspended_requests`: the other requests of a run whose batch asked
-/// about several calls, one row each (EXE-006, K4 of the review of #285).
+/// about several calls, one row each (EXE-006, K4 of the review of #285);
+/// `suspended_scripts`: a stored run's conversation and script MAC, and
+/// `suspended_joins`: the resubmissions that joined it (#341). Each is a
+/// table of its own, so a store made before it gets it.
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS suspended (
         run_id      TEXT    NOT NULL PRIMARY KEY,
@@ -56,7 +70,66 @@ pub(crate) const SCHEMA: &[&str] = &[
         sequence    INTEGER NOT NULL,
         PRIMARY KEY (run_id, approval_id)
     )",
+    "CREATE TABLE IF NOT EXISTS suspended_scripts (
+        run_id       TEXT NOT NULL PRIMARY KEY,
+        user         TEXT NOT NULL,
+        conversation TEXT NOT NULL,
+        script_mac   TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_scripts_by_script
+        ON suspended_scripts (user, conversation, script_mac)",
+    "CREATE TABLE IF NOT EXISTS suspended_joins (
+        run_id       TEXT    NOT NULL,
+        at_ms        INTEGER NOT NULL,
+        conversation TEXT    NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_joins_by_run ON suspended_joins (run_id)",
 ];
+
+/// The most waiting runs a resubmission chooses among (#341): two runs of
+/// one script wait in one conversation only when both started before
+/// either was stored.
+pub const MAX_JOIN_CANDIDATES: u32 = 16;
+
+/// The most joins of one run that `runs show` reads (#341, criterion 7).
+pub const MAX_JOINS_SHOWN: u32 = 100;
+
+/// A stored run's script key (#341): what a resubmission of the same
+/// script in the same conversation finds it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedScript {
+    /// The run.
+    pub run_id: String,
+    /// The user it acts for.
+    pub user: String,
+    /// Its own conversation, as the store keys it (GAT-005): the client's
+    /// id, `mac:<hex>` when redaction changes it, or a minted id.
+    pub conversation: String,
+    /// The script's keyed MAC, lowercase hex: the key never reaches the
+    /// store.
+    pub script_mac: String,
+}
+
+/// A resubmission that joined a stored run (#341, criterion 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedJoin {
+    /// The run it joined.
+    pub run_id: String,
+    /// When, in milliseconds since 1970.
+    pub at_ms: u64,
+    /// The conversation it came from, as the store keys it.
+    pub conversation: String,
+}
+
+/// A stored run of a conversation, as `resume_run` with no run id lists it
+/// (#341, criterion 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRun {
+    /// The run.
+    pub run_id: String,
+    /// Whether it ended and its final answer is kept; else it waits.
+    pub finished: bool,
+}
 
 /// What a claim's lease adds to the run's wall-time limit (A2 of the review
 /// of #280): past it, the claimer's replay is over, since the wall-time
@@ -147,8 +220,40 @@ pub trait SuspendedStore: Send + Sync {
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
 
     /// Removes run `run_id`'s row: a run that ended on its request's
-    /// refusal, which the journal records (A8 of the review of #280).
+    /// refusal, which the journal records (A8 of the review of #280). Its
+    /// script key goes with it; its joins stay, for `runs show`.
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
+
+    /// Keeps `script`, the script key of its run's row (#341), in place of
+    /// an earlier one of the run.
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError>;
+
+    /// The runs of `user` whose script key is `conversation` and
+    /// `script_mac`, that are stored and wait (no final answer kept), by
+    /// run id, at most [`MAX_JOIN_CANDIDATES`] (#341, criterion 1).
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// The stored runs of `user` in `conversation`, at most `limit`: those
+    /// that wait, oldest run id first, then those whose final answer is
+    /// kept, newest run id first (#341, criterion 6).
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError>;
+
+    /// Records `join`, a resubmission that joined its run (#341).
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError>;
+
+    /// The joins of run `run_id`, oldest first, at most
+    /// [`MAX_JOINS_SHOWN`].
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError>;
 }
 
 impl ResultKey {
@@ -269,6 +374,9 @@ fn state_data(tag: &[u8], run_id: &str, user: &str) -> Vec<u8> {
 /// The suspended rows of a [`MemoryStore`], by run.
 pub(crate) type MemorySuspended = HashMap<String, SuspendedRow>;
 
+/// The script keys of a [`MemoryStore`]'s suspended rows, by run.
+pub(crate) type MemoryScripts = HashMap<String, SuspendedScript>;
+
 #[async_trait]
 impl SuspendedStore for MemoryStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
@@ -296,7 +404,93 @@ impl SuspendedStore for MemoryStore {
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
         self.suspended_rows().remove(run_id);
+        self.suspended_scripts().remove(run_id);
         Ok(())
+    }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        self.suspended_scripts()
+            .insert(script.run_id.clone(), script.clone());
+        Ok(())
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.suspended_rows();
+        let mut runs: Vec<String> = self
+            .suspended_scripts()
+            .values()
+            .filter(|s| s.user == user && s.conversation == conversation)
+            .filter(|s| s.script_mac == script_mac)
+            .filter(|s| {
+                rows.get(&s.run_id)
+                    .is_some_and(|row| row.user == user && row.answer.is_none())
+            })
+            .map(|s| s.run_id.clone())
+            .collect();
+        runs.sort();
+        runs.truncate(usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX));
+        Ok(runs)
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        let rows = self.suspended_rows();
+        let mut waiting = Vec::new();
+        let mut finished = Vec::new();
+        for script in self.suspended_scripts().values() {
+            if script.user != user || script.conversation != conversation {
+                continue;
+            }
+            match rows.get(&script.run_id) {
+                Some(row) if row.user == user && row.answer.is_none() => {
+                    waiting.push(script.run_id.clone());
+                }
+                Some(row) if row.user == user => finished.push(script.run_id.clone()),
+                _ => {}
+            }
+        }
+        waiting.sort();
+        finished.sort_by(|a, b| b.cmp(a));
+        let listed = waiting
+            .into_iter()
+            .map(|run_id| ConversationRun {
+                run_id,
+                finished: false,
+            })
+            .chain(finished.into_iter().map(|run_id| ConversationRun {
+                run_id,
+                finished: true,
+            }))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect();
+        Ok(listed)
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        self.suspended_joins().push(join.clone());
+        Ok(())
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        let mut joins: Vec<SuspendedJoin> = self
+            .suspended_joins()
+            .iter()
+            .filter(|join| join.run_id == run_id)
+            .cloned()
+            .collect();
+        // Oldest first, then as recorded, as the table's `rowid` orders them.
+        joins.sort_by_key(|join| join.at_ms);
+        joins.truncate(usize::try_from(MAX_JOINS_SHOWN).unwrap_or(usize::MAX));
+        Ok(joins)
     }
 
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
@@ -512,6 +706,7 @@ impl SuspendedStore for SqliteStore {
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
+            "DELETE FROM suspended_scripts WHERE run_id = ?1",
             "DELETE FROM suspended WHERE run_id = ?1",
         ] {
             sqlx::query(statement)
@@ -533,6 +728,126 @@ impl SuspendedStore for SqliteStore {
             .map_err(sql)?;
         Ok(())
     }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO suspended_scripts (run_id, user, conversation, script_mac)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (run_id) DO UPDATE SET
+                 user = excluded.user, conversation = excluded.conversation,
+                 script_mac = excluded.script_mac",
+        )
+        .bind(&script.run_id)
+        .bind(&script.user)
+        .bind(&script.conversation)
+        .bind(&script.script_mac)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(())
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND c.script_mac = ?3
+               AND s.user = ?1 AND s.answer IS NULL
+             ORDER BY c.run_id LIMIT ?4",
+        )
+        .bind(user)
+        .bind(conversation)
+        .bind(script_mac)
+        .bind(i64::from(MAX_JOIN_CANDIDATES))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        const WAITING: &str = "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND s.user = ?1 AND s.answer IS NULL
+             ORDER BY c.run_id ASC LIMIT ?3";
+        const FINISHED: &str = "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND s.user = ?1
+               AND s.answer IS NOT NULL
+             ORDER BY c.run_id DESC LIMIT ?3";
+        let mut listed = Vec::new();
+        for finished in [false, true] {
+            let left = u64::from(limit).saturating_sub(listed.len() as u64);
+            if left == 0 {
+                break;
+            }
+            let text = if finished { FINISHED } else { WAITING };
+            let runs: Vec<String> = sqlx::query_scalar(text)
+                .bind(user)
+                .bind(conversation)
+                .bind(i64::try_from(left).unwrap_or(i64::MAX))
+                .fetch_all(self.pool())
+                .await
+                .map_err(sql)?;
+            listed.extend(
+                runs.into_iter()
+                    .map(|run_id| ConversationRun { run_id, finished }),
+            );
+        }
+        Ok(listed)
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO suspended_joins (run_id, at_ms, conversation) VALUES (?1, ?2, ?3)",
+        )
+        .bind(&join.run_id)
+        .bind(int(join.at_ms))
+        .bind(&join.conversation)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(())
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        joins_in(self.pool(), run_id).await
+    }
+}
+
+/// The joins of run `run_id` in `pool`, oldest first, at most
+/// [`MAX_JOINS_SHOWN`] (#341): what `runs show` reads too.
+pub(crate) async fn joins_in(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+) -> Result<Vec<SuspendedJoin>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT run_id, at_ms, conversation FROM suspended_joins
+         WHERE run_id = ?1 ORDER BY at_ms, rowid LIMIT ?2",
+    )
+    .bind(run_id)
+    .bind(i64::from(MAX_JOINS_SHOWN))
+    .fetch_all(pool)
+    .await
+    .map_err(sql)?;
+    rows.iter()
+        .map(|row| {
+            Ok(SuspendedJoin {
+                run_id: row.try_get("run_id").map_err(sql)?,
+                at_ms: u64::try_from(row.try_get::<i64, _>("at_ms").map_err(sql)?).unwrap_or(0),
+                conversation: row.try_get("conversation").map_err(sql)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -723,6 +1038,125 @@ mod tests {
             .await
             .expect("store");
         claims_once(&store).await;
+    }
+
+    /// `run_id`'s script key, of user `local`.
+    fn script(run_id: &str, conversation: &str, script_mac: &str) -> SuspendedScript {
+        SuspendedScript {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            conversation: conversation.to_owned(),
+            script_mac: script_mac.to_owned(),
+        }
+    }
+
+    /// #341: a waiting run is found by its user, conversation and script
+    /// MAC, never once its answer is kept or it was removed; a
+    /// conversation's runs list the waiting ones oldest first, then the
+    /// finished ones newest first; joins are kept, oldest first, and
+    /// outlive the row.
+    async fn finds_scripts(store: &dyn SuspendedStore) {
+        for (run_id, conversation, mac) in [
+            ("run_1", "c1", "m1"),
+            ("run_2", "c1", "m1"),
+            ("run_3", "c1", "m2"),
+            ("run_4", "c2", "m1"),
+            ("run_5", "c1", "m1"),
+            ("run_6", "c1", "m3"),
+        ] {
+            store
+                .put_suspended(&row(run_id, &format!("apr_{run_id}")))
+                .await
+                .expect("put");
+            store
+                .put_script(&script(run_id, conversation, mac))
+                .await
+                .expect("script");
+        }
+        let mut other = row("run_7", "apr_7");
+        other.user = "someone".to_owned();
+        store.put_suspended(&other).await.expect("put");
+        let mut theirs = script("run_7", "c1", "m1");
+        theirs.user = "someone".to_owned();
+        store.put_script(&theirs).await.expect("script");
+        store.put_answer("run_5", b"kept").await.expect("answer");
+        store.put_answer("run_6", b"kept").await.expect("answer");
+
+        let found = store
+            .waiting_scripts("local", "c1", "m1")
+            .await
+            .expect("read");
+        assert_eq!(found, ["run_1", "run_2"]);
+        assert!(
+            store
+                .waiting_scripts("local", "c3", "m1")
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        let listed = store
+            .conversation_runs("local", "c1", 16)
+            .await
+            .expect("list");
+        let listed: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|run| (run.run_id.as_str(), run.finished))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("run_1", false),
+                ("run_2", false),
+                ("run_3", false),
+                ("run_6", true),
+                ("run_5", true)
+            ]
+        );
+        let two = store
+            .conversation_runs("local", "c1", 2)
+            .await
+            .expect("list");
+        assert_eq!(two.len(), 2);
+
+        store.delete_suspended("run_1").await.expect("delete");
+        let found = store
+            .waiting_scripts("local", "c1", "m1")
+            .await
+            .expect("read");
+        assert_eq!(found, ["run_2"]);
+
+        for (at_ms, conversation) in [(20, "c1"), (10, "c9")] {
+            store
+                .put_join(&SuspendedJoin {
+                    run_id: "run_1".to_owned(),
+                    at_ms,
+                    conversation: conversation.to_owned(),
+                })
+                .await
+                .expect("join");
+        }
+        let joins = store.joins("run_1").await.expect("joins");
+        let joins: Vec<(u64, &str)> = joins
+            .iter()
+            .map(|join| (join.at_ms, join.conversation.as_str()))
+            .collect();
+        assert_eq!(joins, [(10, "c9"), (20, "c1")]);
+        assert!(store.joins("run_2").await.expect("joins").is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_found_by_its_script_in_memory() {
+        finds_scripts(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_found_by_its_script_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        finds_scripts(&store).await;
     }
 
     /// Q4 on #280: `doctor` counts the runs a `resume_run` could still

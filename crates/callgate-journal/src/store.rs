@@ -262,6 +262,8 @@ pub struct MemoryStore {
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
+    suspended_scripts: Mutex<crate::suspended::MemoryScripts>,
+    suspended_joins: Mutex<Vec<crate::suspended::SuspendedJoin>>,
 }
 
 #[async_trait]
@@ -311,6 +313,22 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::suspended::MemorySuspended> {
         self.suspended.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_scripts(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::suspended::MemoryScripts> {
+        self.suspended_scripts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_joins(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<crate::suspended::SuspendedJoin>> {
+        self.suspended_joins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -1134,6 +1152,24 @@ impl JournalReader {
             .await
             .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+    /// The resubmissions that joined stored run `run_id` (#341, criterion
+    /// 7), oldest first, at most [`crate::MAX_JOINS_SHOWN`]. A journal from
+    /// before them has none.
+    pub async fn suspended_joins(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::SuspendedJoin>, StoreError> {
+        let table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'suspended_joins'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table.is_none() {
+            return Ok(Vec::new());
+        }
+        crate::suspended::joins_in(&self.pool, run_id).await
     }
 }
 

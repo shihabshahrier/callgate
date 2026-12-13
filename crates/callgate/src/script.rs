@@ -235,12 +235,17 @@ impl Scripts {
     }
 
     /// Runs `code` as a run of its own, and returns what the model gets.
+    /// The same script sent again in the same conversation while a stored
+    /// run of it waits joins that run instead (#341, criterion 1).
     pub(crate) async fn run(
         &self,
         calls: &Calls,
         code: &str,
         from: &CallContext,
     ) -> CallToolResult {
+        if let Some(answer) = self.join(calls, code, from).await {
+            return answer;
+        }
         let pool = match self.pool().await {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
@@ -267,9 +272,11 @@ impl Scripts {
         // time the run started with.
         // The conversation as the journal keeps it (GAT-005).
         let conversation = calls.run_conversation_key(&run_id);
-        let snapshot = self.suspensions.as_ref().map(|_| {
+        let snapshot = self.suspensions.as_ref().map(|suspensions| {
             Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
                 .run_results_mb(self.limits.run_results_mb)
+                // What a resubmission of it is matched by (#341).
+                .script(suspensions.script_mac(code), calls.minted(from))
         });
         let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
@@ -292,6 +299,125 @@ impl Scripts {
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, &run_id, host, outcome).await
+    }
+
+    /// The answer to script `code` sent again from `from`'s conversation
+    /// while a stored run of it waits there (#341, criterion 1): exactly
+    /// what `resume_run` of that run gives now, so no run starts, no worker
+    /// is used and no request is raised. `None` when none waits, and the
+    /// script starts a run of its own.
+    ///
+    /// A run is found by its row's script key, then held to its sealed
+    /// state: its own conversation, its script MAC and its script must be
+    /// `from`'s and `code`, so a row whose key a writer to the store
+    /// changed is not joined. When several wait (two that started before
+    /// either was stored), the earliest is joined: by its `run_started`
+    /// entry, then by run id, the order `runs list` shows.
+    async fn join(&self, calls: &Calls, code: &str, from: &CallContext) -> Option<CallToolResult> {
+        let suspensions = self.suspensions.as_deref()?;
+        let conversation = calls.own_conversation_key(from)?;
+        let script_mac = suspensions.script_mac(code)?;
+        let found = suspensions
+            .waiting_scripts(LOCAL_USER, &conversation, &script_mac)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "the waiting runs of a conversation cannot be read; the script starts a run");
+            })
+            .ok()?;
+        let mut joinable = Vec::with_capacity(found.len());
+        for run_id in found {
+            let Ok(Some(row)) = suspensions.peek(&run_id).await else {
+                continue;
+            };
+            if row.user != LOCAL_USER || row.answer.is_some() {
+                continue;
+            }
+            match suspensions.open(&row) {
+                Ok(stored)
+                    if stored.snapshot.conversation.as_deref() == Some(conversation.as_str())
+                        && stored.snapshot.script_mac.as_deref() == Some(script_mac.as_str())
+                        && stored.snapshot.code == code =>
+                {
+                    joinable.push(run_id);
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        run_id,
+                        "a stored run's script key is not its sealed one; it is not joined"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a stored run does not open; it is not joined");
+                }
+            }
+        }
+        let run_id = earliest(calls, joinable).await?;
+        suspensions.joined(&run_id, &conversation).await;
+        tracing::info!(
+            run_id,
+            "a script sent again in its conversation joined its waiting run"
+        );
+        Some(self.resume(calls, &run_id, from).await)
+    }
+
+    /// `resume_run` with no run id (#341, criterion 6): the stored runs of
+    /// `from`'s own conversation, at most [`MAX_LISTED`], waiting ones
+    /// first, oldest first, then those whose final answer is kept, newest
+    /// first. Each is its run id, its state, the tools its open requests
+    /// ask about, and when it expires; never its script, arguments or
+    /// output. None is an answer, not an error.
+    pub(crate) async fn list(&self, calls: &Calls, from: &CallContext) -> CallToolResult {
+        let Some(suspensions) = self.suspensions.as_deref() else {
+            return listed(Vec::new());
+        };
+        let Some(conversation) = calls.own_conversation_key(from) else {
+            return listed(Vec::new());
+        };
+        let found = match suspensions
+            .conversation_runs(LOCAL_USER, &conversation, MAX_LISTED)
+            .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(error = %error, "the stored runs of a conversation cannot be read");
+                return error_result(&listing_unavailable());
+            }
+        };
+        let now = suspensions.now_ms();
+        let mut runs = Vec::with_capacity(found.len());
+        for run in found {
+            let Ok(Some(row)) = suspensions.peek(&run.run_id).await else {
+                continue;
+            };
+            if row.user != LOCAL_USER {
+                continue;
+            }
+            let Ok(stored) = suspensions.open(&row) else {
+                continue;
+            };
+            if stored.snapshot.conversation.as_deref() != Some(conversation.as_str()) {
+                continue;
+            }
+            if row.answer.is_some() {
+                // A kept answer is not removed (data.md, "Storage"): it has
+                // no expiry.
+                runs.push(json!({
+                    "run_id": run.run_id, "state": "finished", "tools": [], "expires_at": null,
+                }));
+                continue;
+            }
+            let (tools, expires_at_ms) = match calls.approver() {
+                Some(approver) => open_tools(approver, &stored.waits(), now).await,
+                None => (Vec::new(), None),
+            };
+            runs.push(json!({
+                "run_id": run.run_id,
+                "state": "waiting",
+                "tools": tools,
+                "expires_at": expires_at_ms.and_then(crate::runs::rfc3339),
+            }));
+        }
+        listed(runs)
     }
 
     /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
@@ -1173,6 +1299,88 @@ enum Standing {
 /// ones: no request row is read before the sealed state is checked (F4 of
 /// the re-check of #285). Such a run goes on to its claim, whose replay
 /// ends it with `journal_error`, nothing sent.
+/// The most runs `resume_run` with no run id lists (#341, criterion 6).
+const MAX_LISTED: u32 = 16;
+
+/// Of the runs `joinable`, the one that started first, by its
+/// `run_started` entry and then its run id: the order `runs list` shows
+/// (ruling 3 on #341). `None` when there is none.
+async fn earliest(calls: &Calls, mut joinable: Vec<String>) -> Option<String> {
+    if joinable.len() < 2 {
+        return joinable.pop();
+    }
+    let mut started = Vec::with_capacity(joinable.len());
+    for run_id in joinable {
+        let at_ms = calls
+            .journal()
+            .entries(&run_id)
+            .await
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
+                    .and_then(|entry| entry.data["at_ms"].as_u64())
+            })
+            .unwrap_or(u64::MAX);
+        started.push((at_ms, run_id));
+    }
+    started.sort();
+    started.into_iter().next().map(|(_, run_id)| run_id)
+}
+
+/// The tools a stored run's open requests ask about, sorted, each once,
+/// and when the first of those requests expires (#341, criterion 6). A
+/// request answered, refused, expired or missing is not open.
+async fn open_tools(
+    approver: &Approver,
+    waits: &[Waits],
+    now_ms: u64,
+) -> (Vec<String>, Option<u64>) {
+    let mut tools = std::collections::BTreeSet::new();
+    let mut expires: Option<u64> = None;
+    for wait in waits {
+        let Ok(Some(request)) = approver.engine().row(&wait.approval_id).await else {
+            continue;
+        };
+        if request.state != ApprovalState::Pending || request.expires_at_ms <= now_ms {
+            continue;
+        }
+        tools.extend(request.items.iter().map(|item| item.tool.clone()));
+        expires = Some(expires.map_or(request.expires_at_ms, |e| e.min(request.expires_at_ms)));
+    }
+    (tools.into_iter().collect(), expires)
+}
+
+/// `resume_run`'s answer with no run id: `runs`, and one line saying how
+/// many and what to call next (#341, criterion 6).
+fn listed(runs: Vec<Value>) -> CallToolResult {
+    let text = match runs.len() {
+        0 => "No run of this conversation waits for approval or has a kept answer. Call               `resume_run` with a `run_id` from an `approval_pending` answer or an approval               request."
+            .to_owned(),
+        1 => "1 run of this conversation is stored. Call `resume_run` with its `run_id` to               continue it or get its answer."
+            .to_owned(),
+        n => format!(
+            "{n} runs of this conversation are stored. Call `resume_run` with a `run_id` to              continue one or get its answer."
+        ),
+    };
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(json!({"runs": runs}));
+    result
+}
+
+/// `journal_error`: the store of suspended runs could not be read, so
+/// `resume_run` with no run id lists nothing.
+fn listing_unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not read the stored runs of this conversation.",
+        "`resume_run` with no `run_id` lists them from the store.",
+        "Try again later, or call `resume_run` with a `run_id`; if it keeps failing, tell the \
+         user the journal is unavailable.",
+    )
+}
+
 fn sealed_waits(suspensions: &Suspensions, row: &SuspendedRow) -> Option<Vec<Waits>> {
     match suspensions.open(row) {
         Ok(stored) => Some(stored.waits()),

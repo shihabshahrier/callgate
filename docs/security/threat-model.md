@@ -125,6 +125,7 @@ On Linux a worker cannot do this: Landlock and the seccomp filter refuse every w
 | Threat | Mitigation | Features |
 |---|---|---|
 | One user uses another's credentials or resumes another's run | Caller authentication; credentials, runs and approvals scoped to the authenticated user | CRD-005, OPS-002 |
+| One conversation finds, joins or lists another's stored run (#341) | A resubmission joins, and `resume_run` with no `run_id` lists, only the runs of the caller's own conversation as the store keys it, never a principal's or another conversation's: the same script from another conversation starts its own run. A run is matched by its row's script key and then by its sealed state (its conversation, script MAC and script), so a writer to the store cannot point another conversation's script at a run. The listing shows a run's id, state, the tools its open requests ask about and an expiry, never its script, arguments or output. A second conversation that knows a `run_id` can still `resume_run` it, as before: the id is what lets a client resume a run. A stored run's script is kept only as a keyed MAC, under a key derived from `callgate.result-key`, so a guess at a script cannot be checked against the store without the key | APP-006 |
 
 ### B7: supply chain
 

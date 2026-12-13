@@ -241,6 +241,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`. The text view shows such a result as `unknown (unknown_outcome)`, and adds `served <n> times from the record` to a result that was served.
 - `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
+- `joined` lists the resubmissions of the run's script that joined it while it waited (#341): each `{"at_ms", "conversation"}`, the conversation as the store keys it (its `mac:<hex>` when redaction changes the client's id). It appears only when the run was joined. The text view prints them on a `joined:` line, each as its time and conversation.
 - `runs list` gains no field.
 
 ### Failures
