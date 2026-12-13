@@ -733,4 +733,69 @@ mod tests {
             );
         }
     }
+
+    /// R6 of the re-check of #289: as `serve` starts, every row that is
+    /// expired, revoked or not readable goes, by its columns or by its row;
+    /// a live one stays. And a run's end finds its rows by an index.
+    #[tokio::test]
+    async fn app_004_ended_grants_are_swept_and_a_runs_rows_are_indexed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let rows = [
+            grant("grt_live", "gh.a", Some(10_000)),
+            grant("grt_expired", "gh.a", Some(1_000)),
+            grant("grt_revoked", "gh.a", None),
+            grant("grt_row_revoked", "gh.a", None),
+            grant("grt_unreadable", "gh.a", None),
+        ];
+        for row in &rows {
+            sqlite.insert_grant(row).await.expect("insert");
+        }
+        sqlite
+            .revoke_grant("grt_revoked", "local", 2_000, sealing())
+            .await
+            .expect("revoke");
+        for statement in [
+            // Revoked in its row, the column cleared by a writer.
+            "UPDATE grants SET data = json_set(data, '$.revoked_ms', 2000) \
+             WHERE grant_id = 'grt_row_revoked'",
+            "UPDATE grants SET data = 'not a grant' WHERE grant_id = 'grt_unreadable'",
+        ] {
+            sqlx::query(statement)
+                .execute(sqlite.pool())
+                .await
+                .expect(statement);
+        }
+        assert_eq!(sqlite.sweep_grants(5_000).await, Ok(4));
+        let left: Vec<String> = sqlx::query_scalar("SELECT grant_id FROM grants")
+            .fetch_all(sqlite.pool())
+            .await
+            .expect("rows");
+        assert_eq!(left, ["grt_live"]);
+        let indexes: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_index_list('grants')")
+                .fetch_all(sqlite.pool())
+                .await
+                .expect("indexes");
+        assert!(
+            indexes.iter().any(|name| name == "grants_run"),
+            "{indexes:?}"
+        );
+
+        let memory = MemoryStore::new();
+        for row in &rows[..3] {
+            memory.insert_grant(row).await.expect("insert");
+        }
+        memory
+            .revoke_grant("grt_revoked", "local", 2_000, sealing())
+            .await
+            .expect("revoke");
+        assert_eq!(memory.sweep_grants(5_000).await, Ok(2));
+        assert_eq!(
+            memory.live_grants(5_000).await.map(|live| live.len()),
+            Ok(1)
+        );
+    }
 }

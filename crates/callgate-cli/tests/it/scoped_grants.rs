@@ -2433,8 +2433,9 @@ async fn app_004_a_grant_never_covers_a_label_its_approver_did_not_see() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_grant_is_revoked_without_the_key_ring_and_sealed_by_a_second_revoke() {
     // Without the approval key the revocation sets the store's column
-    // alone, says so, and ends the grant: the call asks. Run again with
-    // the key, it seals the row, and journals no second revocation.
+    // alone, says so, and ends the grant: it is not listed as live. Run
+    // again with the key, it seals the row, and journals no second
+    // revocation. A later call asks.
     let setup = Setup::new("passthrough", "");
     let mut watch = granted_in_c1(&setup).await;
     let id = setup.grants()[0]["grant_id"]
@@ -2460,16 +2461,7 @@ async fn app_004_a_grant_is_revoked_without_the_key_ring_and_sealed_by_a_second_
     let said: Value = serde_json::from_str(&unsealed.stdout).expect("JSON");
     assert_eq!(said["seal"], "unsealed", "{said}");
     assert_eq!(row_data(&setup, &id).await["revoked_ms"], Value::Null);
-    let (request, answer) = asks_in_c1(
-        &setup,
-        &mut watch,
-        json!({"owner": "acme", "title": "after"}),
-    )
-    .await;
-    assert!(
-        request.is_some(),
-        "the unsealed revocation left it live: {answer}"
-    );
+    assert!(rows(&setup).await.is_empty(), "still listed as live");
 
     let sealed = setup.callgate(&["grants", "revoke", &id, "--json"]);
     assert_eq!(sealed.code, Some(0), "{}", sealed.stderr);
@@ -2485,5 +2477,100 @@ async fn app_004_a_grant_is_revoked_without_the_key_ring_and_sealed_by_a_second_
         .filter(|e| e.data["grant_id"] == id.as_str() && e.data.get("revoker").is_some())
         .count();
     assert_eq!(revocations, 1);
+    // Then `serve` starts, and removes the revoked row (R6).
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(request.is_some(), "the revoked grant allowed: {answer}");
     assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+// R6 of the re-check of #289: run grants expire, and `serve` removes ended
+// grants as it starts.
+
+/// How many rows the store's `grants` table holds, live or not.
+async fn all_rows(setup: &Setup) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM grants")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    pool.close().await;
+    count
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_grant_expires_with_its_runs_longest_life() {
+    // A run grant given with no `expires` expires a run's wall time (30 s
+    // by default) plus one wait for a person (`[approvals] timeout`, 60 s
+    // here) after it was given.
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        "pr = gh.create_pull_request\npr(owner='acme', title='a')\npr(owner='acme', title='b')\n",
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let _ = script.await.expect("the script's task");
+    stop(child, client).await;
+    let grants = grant_records(&journal_entries(setup.path()).await);
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    let lasts = grants[0]["expires_at_ms"].as_u64().unwrap_or_default()
+        - grants[0]["at_ms"].as_u64().unwrap_or_default();
+    assert_eq!(lasts, 30_000 + 60_000, "{}", grants[0]);
+    assert_eq!(titles(&setup), [json!("a"), json!("b")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_serve_removes_ended_grants_as_it_starts() {
+    // A revoked grant's row, and an expired one's, stay in the store until
+    // a `serve` starts, which removes them; a live one stays.
+    let setup = Setup::new("passthrough", "");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (child, client) = setup.serve(&env).await;
+    let mut watch = watch_with(&setup, &env);
+    for (conversation, expires) in [("c-1", None), ("c-2", Some("10m")), ("c-3", None)] {
+        let asked = direct(
+            &client,
+            conversation,
+            "gh__create_pull_request",
+            json!({"owner": "acme", "title": conversation}),
+        );
+        let request = watch.next().await;
+        watch
+            .grant(&request, "conversation", &["owner"], expires)
+            .await;
+        assert_ne!(asked.await.expect("task")["isError"], json!(true));
+    }
+    stop(child, client).await;
+    // One of the two that last an hour, not the one that lasts 10 minutes.
+    let live = rows(&setup).await;
+    let longest = live.iter().filter_map(|grant| grant.expires_at_ms).max();
+    let hour = live
+        .iter()
+        .find(|grant| grant.expires_at_ms == longest)
+        .map(|grant| grant.grant_id.clone())
+        .expect("a grant");
+    let revoked = setup.callgate(&["grants", "revoke", &hour]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    assert_eq!(all_rows(&setup).await, 3);
+
+    set_clock(&clock, 11 * 60);
+    let (child, client) = setup.serve(&env).await;
+    stop(child, client).await;
+    assert_eq!(all_rows(&setup).await, 1, "the ended rows stayed");
 }
