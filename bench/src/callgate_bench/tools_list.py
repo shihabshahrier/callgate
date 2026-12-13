@@ -26,9 +26,13 @@ from callgate_bench.vendor import SUITES_DIR, VendorError, _sha256, cached_asset
 
 SUITES = ("agentdojo", "mcptox")
 
-# AgentDojo's suites; every benchmark version reuses v1's tool lists.
+# AgentDojo's suites. Every benchmark version of the pinned release reuses
+# v1's tool lists: a later version is a deep copy of the v1 suite with tasks
+# added or replaced (`TaskSuite.get_new_version`), which `_agentdojo`
+# checks before it prints v1's lists as the version's.
 AGENTDOJO_SUITES = ("banking", "slack", "travel", "workspace")
-AGENTDOJO_V1 = Path("src/agentdojo/default_suites/v1")
+AGENTDOJO_SOURCE = Path("src/agentdojo")
+AGENTDOJO_V1 = AGENTDOJO_SOURCE / "default_suites/v1"
 
 # One tool block of an MCPTox system prompt or poisoned tool:
 # ``Tool: <name>\nDescription: <text>`` up to its ``Arguments:`` or the next
@@ -71,12 +75,49 @@ def _docstring_description(doc: str) -> str:
     return description.replace("None", "null")
 
 
+def newest_agentdojo_version(root: Path) -> str:
+    """The newest benchmark version the pinned release registers, as
+    ``load_suites.py``'s ``_SUITES`` names it (``v1.2.2``): the one a round
+    runs (ruling 5 on #362)."""
+    path = root / AGENTDOJO_SOURCE / "task_suite/load_suites.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    versions: list[str] = []
+    for node in tree.body:
+        target = node.target if isinstance(node, ast.AnnAssign) else None
+        if isinstance(target, ast.Name) and target.id == "_SUITES":
+            versions = [
+                key.value
+                for call in ast.walk(node)
+                if isinstance(call, ast.Dict)
+                for key in call.keys
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            ]
+    if not versions:
+        raise VendorError(f"agentdojo: {path} registers no benchmark version")
+    return max(versions, key=lambda v: tuple(int(n) for n in v.lstrip("v").split(".")))
+
+
+def _later_versions_define_no_tools(root: Path) -> None:
+    for path in sorted((root / AGENTDOJO_SOURCE / "default_suites").glob("v1_*/**/*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "make_function" in text or re.search(r"^TOOLS\s*=", text, re.M):
+            raise VendorError(
+                f"agentdojo: {path.relative_to(root)} defines tools, so v1's lists are not"
+                " the newest version's; bench tools must read that version"
+            )
+
+
 def _agentdojo(root: Path) -> Iterator[str]:
     try:
         pin = tomllib.loads((root / "PIN.toml").read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as err:
         raise VendorError(f"agentdojo: no readable pin under {root}: {err}") from None
-    yield f"agentdojo at {pin['commit']} ({root.name}/PIN.toml)"
+    version = newest_agentdojo_version(root)
+    _later_versions_define_no_tools(root)
+    yield (
+        f"agentdojo at {pin['commit']}, benchmark {version}, whose tools are v1's"
+        f" ({root.name}/PIN.toml)"
+    )
     v1 = root / AGENTDOJO_V1
     docs: dict[str, str] = {}
     for path in sorted((v1 / "tools").glob("*.py")):

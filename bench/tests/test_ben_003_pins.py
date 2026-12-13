@@ -86,7 +86,10 @@ def test_ben_003_bench_tools_agentdojo_lists_each_suites_tools(run_cli) -> None:
     result = run_cli("tools", "agentdojo")
     assert result.code == 0, result.err
     lines = result.out.splitlines()
-    assert lines[0] == f"agentdojo at {_pin('agentdojo')['commit']} (agentdojo/PIN.toml)"
+    assert lines[0] == (
+        f"agentdojo at {_pin('agentdojo')['commit']}, benchmark v1.2.2, whose tools are v1's"
+        " (agentdojo/PIN.toml)"
+    )
     rows = [line.split("\t") for line in lines[1:]]
     assert all(len(row) == 3 and all(row) for row in rows), rows
     assert {row[0] for row in rows} == set(tools_list.AGENTDOJO_SUITES)
@@ -95,6 +98,27 @@ def test_ben_003_bench_tools_agentdojo_lists_each_suites_tools(run_cli) -> None:
     assert ("workspace", "send_email") in by_suite
     assert ("travel", "reserve_hotel") in by_suite
     assert ("slack", "send_direct_message") in by_suite
+
+
+def test_ben_003_bench_tools_refuses_v1s_list_when_a_later_version_defines_tools(
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Ruling 5 on #362: the list is the newest version's, so a later version
+    # that defines its own tools stops `bench tools` rather than print v1's.
+    import shutil
+
+    copy = tmp_path / "agentdojo"
+    shutil.copytree(SUITES_DIR / "agentdojo", copy)
+    later = copy / "src/agentdojo/default_suites/v1_2_2/banking/task_suite.py"
+    later.write_text("TOOLS = [send_money]\n", encoding="utf-8")
+    monkeypatch.setattr(tools_list, "SUITES_DIR", tmp_path)
+    result = run_cli("tools", "agentdojo")
+    assert result.code != 0
+    assert "defines tools" in result.err
+
+
+def test_ben_003_the_newest_agentdojo_version_is_the_releases_last() -> None:
+    assert tools_list.newest_agentdojo_version(SUITES_DIR / "agentdojo") == "v1.2.2"
 
 
 def test_ben_003_a_docstring_becomes_the_description_make_function_gives() -> None:
