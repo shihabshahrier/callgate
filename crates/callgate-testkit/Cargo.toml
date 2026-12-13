@@ -16,6 +16,9 @@ callgate-gate.workspace = true
 # A recorded run read back from a journal's store, as a regression test
 # (`replay`, JRN-005 item 5): its entries and its sealed rows.
 callgate-journal.workspace = true
+# The worker protocol's version, which the fake worker announces as the real
+# one does.
+callgate-proto.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = [

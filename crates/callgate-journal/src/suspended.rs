@@ -34,8 +34,11 @@ const ANSWER_TAG: &[u8] = b"callgate.suspended.answer.v1";
 /// and names are each bounded well below this.
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The `suspended` table: one row per run that asked a person.
-pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS suspended (
+/// The `suspended` table: one row per run that asked a person; and
+/// `suspended_requests`: the other requests of a run whose batch asked
+/// about several calls, one row each (EXE-006, K4 of the review of #285).
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS suspended (
         run_id      TEXT    NOT NULL PRIMARY KEY,
         user        TEXT    NOT NULL,
         approval_id TEXT    NOT NULL,
@@ -46,7 +49,14 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS suspended (
         wall_ms     INTEGER NOT NULL DEFAULT 0,
         claimer     TEXT,
         lease_until_ms INTEGER NOT NULL DEFAULT 0
-    )"];
+    )",
+    "CREATE TABLE IF NOT EXISTS suspended_requests (
+        run_id      TEXT    NOT NULL,
+        approval_id TEXT    NOT NULL,
+        sequence    INTEGER NOT NULL,
+        PRIMARY KEY (run_id, approval_id)
+    )",
+];
 
 /// What a claim's lease adds to the run's wall-time limit (A2 of the review
 /// of #280): past it, the claimer's replay is over, since the wall-time
@@ -88,6 +98,20 @@ pub struct SuspendedRow {
     /// The run's final answer, once it ended, sealed by
     /// [`ResultKey::seal_answer`].
     pub answer: Option<Vec<u8>>,
+    /// The other requests it waits for, by sequence, after its own: a
+    /// batch's other asking calls (EXE-006, K4 of the review of #285).
+    /// Empty for a run that asked about one call.
+    pub also: Vec<AlsoWaits>,
+}
+
+/// One more request a stored run waits for: another asking call of its
+/// batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlsoWaits {
+    /// The request.
+    pub approval_id: String,
+    /// The sequence of the call that asked.
+    pub sequence: u64,
 }
 
 /// Where suspended runs are kept.
@@ -338,12 +362,49 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
         sealed: row.try_get("sealed").map_err(sql)?,
         answer: row.try_get("answer").map_err(sql)?,
+        also: Vec::new(),
     })
+}
+
+/// Run `run_id`'s other requests, by sequence.
+async fn also_of<'c>(
+    executor: impl sqlx::SqliteExecutor<'c>,
+    run_id: &str,
+) -> Result<Vec<AlsoWaits>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT approval_id, sequence FROM suspended_requests
+         WHERE run_id = ?1 ORDER BY sequence",
+    )
+    .bind(run_id)
+    .fetch_all(executor)
+    .await
+    .map_err(sql)?;
+    rows.iter()
+        .map(|row| {
+            let sequence: i64 = row.try_get("sequence").map_err(sql)?;
+            Ok(AlsoWaits {
+                approval_id: row.try_get("approval_id").map_err(sql)?,
+                sequence: u64::try_from(sequence)
+                    .map_err(|_| StoreError::new("a negative sequence"))?,
+            })
+        })
+        .collect()
+}
+
+impl SqliteStore {
+    /// `row`, its other requests read in.
+    async fn with_also(&self, mut row: SuspendedRow) -> Result<SuspendedRow, StoreError> {
+        row.also = also_of(self.pool(), &row.run_id).await?;
+        Ok(row)
+    }
 }
 
 #[async_trait]
 impl SuspendedStore for SqliteStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        // The row and its other requests together, in place of the run's
+        // earlier ones.
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
         sqlx::query(
             "INSERT INTO suspended
                  (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
@@ -360,9 +421,27 @@ impl SuspendedStore for SqliteStore {
         .bind(sequence_of(row.sequence)?)
         .bind(&row.sealed)
         .bind(int(row.wall_ms))
-        .execute(self.pool())
+        .execute(&mut *transaction)
         .await
         .map_err(sql)?;
+        sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
+            .bind(&row.run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        for also in &row.also {
+            sqlx::query(
+                "INSERT INTO suspended_requests (run_id, approval_id, sequence)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .bind(&row.run_id)
+            .bind(&also.approval_id)
+            .bind(sequence_of(also.sequence)?)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
         Ok(())
     }
 
@@ -376,7 +455,10 @@ impl SuspendedStore for SqliteStore {
         .fetch_optional(self.pool())
         .await
         .map_err(sql)?;
-        row.as_ref().map(row_of).transpose()
+        match row.as_ref().map(row_of).transpose()? {
+            Some(row) => Ok(Some(self.with_also(row).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
@@ -389,7 +471,11 @@ impl SuspendedStore for SqliteStore {
         .fetch_all(self.pool())
         .await
         .map_err(sql)?;
-        rows.iter().map(row_of).collect()
+        let mut unclaimed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            unclaimed.push(self.with_also(row_of(row)?).await?);
+        }
+        Ok(unclaimed)
     }
 
     async fn take_suspended(
@@ -416,15 +502,25 @@ impl SuspendedStore for SqliteStore {
         .fetch_optional(self.pool())
         .await
         .map_err(sql)?;
-        row.as_ref().map(row_of).transpose()
+        match row.as_ref().map(row_of).transpose()? {
+            Some(row) => Ok(Some(self.with_also(row).await?)),
+            None => Ok(None),
+        }
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM suspended WHERE run_id = ?1")
-            .bind(run_id)
-            .execute(self.pool())
-            .await
-            .map_err(sql)?;
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        for statement in [
+            "DELETE FROM suspended_requests WHERE run_id = ?1",
+            "DELETE FROM suspended WHERE run_id = ?1",
+        ] {
+            sqlx::query(statement)
+                .bind(run_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
         Ok(())
     }
 
@@ -457,6 +553,7 @@ mod tests {
             lease_until_ms: 0,
             sealed: vec![1, 2, 3],
             answer: None,
+            also: Vec::new(),
         }
     }
 

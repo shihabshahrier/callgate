@@ -853,6 +853,7 @@ dependencies = [
  "base64 0.23.1",
  "callgate-gate",
  "callgate-journal",
+ "callgate-proto",
  "futures-util",
  "insta",
  "opentelemetry-proto",
@@ -882,6 +883,9 @@ dependencies = [
  "monty-types",
  "nix",
  "num-bigint",
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
  "seccompiler",
  "serde_json",
 ]

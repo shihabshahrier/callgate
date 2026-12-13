@@ -42,6 +42,7 @@ mod model_errors;
 mod numeric_secrets;
 mod observed_types;
 mod output;
+mod parallel_calls;
 mod passthrough;
 mod pinning;
 mod policy_test;
@@ -53,6 +54,8 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod repeated_key_paths;
+mod repeated_keys;
 mod replay;
 mod resume_key;
 mod run_taint;
