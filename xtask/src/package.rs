@@ -656,10 +656,14 @@ mod tests {
 
     #[test]
     fn exe_002_a_wheel_holds_both_binaries_as_scripts() {
-        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-schema-worker\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(both, b)));
-        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\n";
+        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-schema-worker.exe\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(windows, b)));
+        // #347: a wheel without the schema worker is missing a binary.
+        let two =
+            "callgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        assert!(!BINARIES.iter().all(|b| scripts_hold(two, b)));
         let one = "callgate-0.0.1.data/scripts/callgate\n";
         assert!(!scripts_hold(one, "callgate-worker"));
         assert!(
@@ -670,6 +674,10 @@ mod tests {
             assert_eq!(
                 platform.worker,
                 platform.exe.replace("callgate", "callgate-worker")
+            );
+            assert_eq!(
+                platform.schema_worker,
+                platform.exe.replace("callgate", "callgate-schema-worker")
             );
         }
     }
@@ -682,13 +690,18 @@ mod tests {
         let binary = dir.join("callgate-binary");
         fs::write(&binary, b"binary").expect("write");
         let platform = &NPM_PLATFORMS[0];
-        // Without the worker beside it, there is no package.
+        // Without both workers beside it, there is no package (#347).
         assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.worker), b"worker").expect("write");
+        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        fs::write(dir.join(platform.schema_worker), b"schema worker").expect("write");
 
         write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
         let worker = fs::read(dir.join("out/bin").join(platform.worker)).expect("the worker");
         assert_eq!(worker, b"worker");
+        let schema_worker =
+            fs::read(dir.join("out/bin").join(platform.schema_worker)).expect("the schema worker");
+        assert_eq!(schema_worker, b"schema worker");
 
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(dir.join("out/package.json")).expect("read package.json"),
