@@ -654,7 +654,8 @@ pub struct PlanView {
 pub struct PlanSummary {
     /// Every site the extractor found.
     pub sites_total: usize,
-    /// The sites shown as items: at most 100 (ruling 2 on #213).
+    /// The sites shown as items: at most [`MAX_BOUND_SITES`] bound and
+    /// [`MAX_LISTED_SITES`] listed (ruling 9 of the review of #288).
     pub sites_shown: usize,
     /// Tool references it could not follow (ruling 3 of the testability
     /// review of #213).

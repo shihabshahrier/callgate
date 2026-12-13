@@ -707,7 +707,8 @@ pub struct ApprovalRecord {
 pub struct PlanCounts {
     /// Every call site the extractor found.
     pub sites_total: u64,
-    /// The sites shown as items: at most 100.
+    /// The sites shown as items: at most 64 bound and 256 listed (ruling 9
+    /// of the review of #288).
     pub sites_shown: u64,
     /// The references to tools it could not follow.
     pub unresolved: u64,

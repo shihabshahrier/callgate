@@ -118,7 +118,8 @@ pub(crate) struct Ask<'a> {
 /// for its call sites.
 pub(crate) struct PlanAsk<'a> {
     pub(crate) run_id: &'a str,
-    /// The sites shown, at most 100, in the order of their lines.
+    /// The sites shown, at most 64 bound and 256 listed (ruling 9 of the
+    /// review of #288), in the order of their lines.
     pub(crate) items: Vec<PlanItem>,
     /// The whole script's counts.
     pub(crate) summary: PlanSummary,
