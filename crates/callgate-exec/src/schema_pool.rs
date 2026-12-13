@@ -23,7 +23,10 @@
 //!
 //! **A check carries no schema** (change A): a child that does not keep the
 //! schema answers `unknown`, and the pool sends `compile`, then the check
-//! once more, its limit starting again.
+//! once more, its limit starting again. A compile that passes a limit is
+//! sent once more to a fresh child (F3 of the review of #372): the first
+//! child's state (the schemas it keeps, a starved box) may be the cause,
+//! and the host remembers a schema refused only for its own fault.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -198,6 +201,17 @@ impl fmt::Debug for SchemaWorker {
     }
 }
 
+/// How a compile went.
+enum Compiled {
+    /// The worker keeps the schema.
+    Yes,
+    /// The schema does not compile, for its own fault: the library's
+    /// reason.
+    Refused(String),
+    /// The worker did not answer; it has been killed.
+    Failed(SchemaFailure),
+}
+
 /// How one request to a child went.
 enum Exchange {
     /// It answered this request.
@@ -360,28 +374,39 @@ impl SchemaPool {
         let answer = match first {
             Exchange::Failed(failure) => return SchemaOutcome::CheckFailed(failure.failure()),
             Exchange::Answered(SchemaAnswer::Unknown { hash: asked, .. }) if asked == hash => {
-                self.compiles
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let compile = SchemaRequest::Compile {
-                    id: self.id(),
-                    hash: hash.to_owned(),
-                    schema: schema.to_owned(),
-                    formats,
-                };
-                match worker.exchange(&compile, COMPILE_CPU, COMPILE_WALL).await {
-                    Exchange::Failed(failure) => {
-                        return SchemaOutcome::CompileFailed(failure.failure());
-                    }
-                    Exchange::Answered(SchemaAnswer::Refused { reason, .. }) => {
+                match self.compile(&mut worker, hash, schema, formats).await {
+                    Compiled::Yes => {}
+                    Compiled::Refused(reason) => {
                         self.checkin(worker);
                         return SchemaOutcome::Refused(reason);
                     }
-                    Exchange::Answered(SchemaAnswer::Compiled { .. }) => {}
-                    Exchange::Answered(_) => {
-                        worker.process.kill().await;
-                        return SchemaOutcome::CompileFailed(failed(
-                            "the schema worker answered a compile with something else",
-                        ));
+                    Compiled::Failed(failure) if failure.is_limit() => {
+                        // It may be this worker's state, not the schema
+                        // (F3 of the review of #372): the schemas it keeps,
+                        // or a starved box. Once more in a fresh worker; a
+                        // second limit is the schema's, and the host keeps
+                        // it refused.
+                        worker = match self.sandbox.spawn_schema().await {
+                            Ok(fresh) => fresh,
+                            Err(error) => {
+                                return SchemaOutcome::CompileFailed(failed(&format!(
+                                    "no schema worker could start: {error}"
+                                )));
+                            }
+                        };
+                        match self.compile(&mut worker, hash, schema, formats).await {
+                            Compiled::Yes => {}
+                            Compiled::Refused(reason) => {
+                                self.checkin(worker);
+                                return SchemaOutcome::Refused(reason);
+                            }
+                            Compiled::Failed(failure) => {
+                                return SchemaOutcome::CompileFailed(failure.failure());
+                            }
+                        }
+                    }
+                    Compiled::Failed(failure) => {
+                        return SchemaOutcome::CompileFailed(failure.failure());
                     }
                 }
                 match worker
@@ -410,8 +435,39 @@ impl SchemaPool {
         outcome
     }
 
+    /// Sends `compile` for `schema` to `worker`. On a failure the worker
+    /// has been killed.
+    async fn compile(
+        &self,
+        worker: &mut SchemaWorker,
+        hash: &str,
+        schema: &str,
+        formats: bool,
+    ) -> Compiled {
+        self.compiles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let compile = SchemaRequest::Compile {
+            id: self.id(),
+            hash: hash.to_owned(),
+            schema: schema.to_owned(),
+            formats,
+        };
+        match worker.exchange(&compile, COMPILE_CPU, COMPILE_WALL).await {
+            Exchange::Failed(failure) => Compiled::Failed(failure),
+            Exchange::Answered(SchemaAnswer::Refused { reason, .. }) => Compiled::Refused(reason),
+            Exchange::Answered(SchemaAnswer::Compiled { .. }) => Compiled::Yes,
+            Exchange::Answered(_) => {
+                worker.process.kill().await;
+                Compiled::Failed(SchemaFailure::Failed(
+                    "the schema worker answered a compile with something else".into(),
+                ))
+            }
+        }
+    }
+
     /// How many `compile` requests the pool has sent: each worker compiles
-    /// a schema once, the first time a check of it reaches that worker.
+    /// a schema once, the first time a check of it reaches that worker, and
+    /// a compile that passed a limit is sent once more, to a fresh worker.
     pub fn compiles(&self) -> u64 {
         self.compiles.load(std::sync::atomic::Ordering::Relaxed)
     }

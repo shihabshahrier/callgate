@@ -35,11 +35,13 @@ pub const MAX_PATTERN_BYTES: usize = 1024 * 1024;
 /// Most compiled schemas one worker keeps before it starts again.
 pub const MAX_CACHED: usize = 4096;
 
-/// Most objects and arrays the schemas one worker keeps compiled may hold
-/// together before it starts again: a compiled schema takes 0.3 to 2.2 MiB
-/// for each schema at the host's bound of 4,096 containers, so this keeps
-/// the cache near 150 MiB, inside the worker's 512 MiB.
-pub const MAX_CACHED_CONTAINERS: usize = 262_144;
+/// Most bytes the schemas one worker keeps may hold before it starts again
+/// (point 14 of #347; F3 of the review of #372): half of the worker's 512
+/// MiB, so a compile or a check always has at least the other half. It is
+/// measured, not estimated: what the worker holds past what it held when it
+/// started ([`held`]), which counts the schemas' strings and the regex
+/// caches their checks have grown, and is read before each compile.
+pub const MAX_CACHED_BYTES: usize = 256 * 1024 * 1024;
 
 /// One compiled schema.
 struct Kept {
@@ -47,20 +49,40 @@ struct Kept {
 }
 
 /// The schemas one worker has compiled, by the hash the host gave each,
-/// bounded in entries and in containers: past either it starts again, and
-/// a schema dropped that way is compiled again on the host's next
-/// `compile`, to the same verdict.
-#[derive(Default)]
+/// bounded in entries ([`MAX_CACHED`]) and in bytes held
+/// ([`MAX_CACHED_BYTES`]): past either it starts again before the next
+/// compile, and a schema dropped that way is compiled again on the host's
+/// next `compile`, to the same verdict.
 pub struct Schemas {
     /// By hash and whether `format` asserts (F1 of the review of #372).
     kept: HashMap<(String, bool), Kept>,
-    containers: usize,
+    /// What the process held when the set was made.
+    baseline: usize,
+    /// Most bytes held past `baseline` before it starts again.
+    cache_bytes: usize,
+}
+
+impl Default for Schemas {
+    fn default() -> Self {
+        Self::with_cache_bytes(MAX_CACHED_BYTES)
+    }
 }
 
 impl Schemas {
-    /// An empty set.
+    /// An empty set, bounded at [`MAX_CACHED_BYTES`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty set that starts again once the process holds more than
+    /// `cache_bytes` past what it holds now ([`held`]; unbounded where
+    /// the counting allocator is not installed).
+    pub fn with_cache_bytes(cache_bytes: usize) -> Self {
+        Self {
+            kept: HashMap::new(),
+            baseline: held::held(),
+            cache_bytes,
+        }
     }
 
     /// Answers one request.
@@ -98,6 +120,13 @@ impl Schemas {
     /// `formats` decides whether `format` asserts (a result's output schema)
     /// or not (a call's arguments).
     pub fn compile(&mut self, hash: &str, schema: &str, formats: bool) -> Result<(), String> {
+        // Before anything is built: what the kept schemas, and the caches
+        // their checks have grown, hold now.
+        if self.kept.len() >= MAX_CACHED
+            || held::held().saturating_sub(self.baseline) > self.cache_bytes
+        {
+            self.kept.clear();
+        }
         let schema = parse(schema).map_err(|error| format!("the schema is not JSON: {error}"))?;
         let mut options = jsonschema::options().with_pattern_options(
             jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
@@ -106,25 +135,12 @@ impl Schemas {
             options = options.should_validate_formats(false);
         }
         let validator = options.build(&schema).map_err(|error| error.to_string())?;
-        let containers = containers(&schema);
-        if self.kept.len() >= MAX_CACHED
-            || self.containers.saturating_add(containers) > MAX_CACHED_CONTAINERS
-        {
-            self.kept.clear();
-            self.containers = 0;
-        }
-        if self
-            .kept
-            .insert(
-                (hash.to_owned(), formats),
-                Kept {
-                    validator: Arc::new(validator),
-                },
-            )
-            .is_none()
-        {
-            self.containers = self.containers.saturating_add(containers);
-        }
+        self.kept.insert(
+            (hash.to_owned(), formats),
+            Kept {
+                validator: Arc::new(validator),
+            },
+        );
         Ok(())
     }
 
@@ -289,27 +305,6 @@ fn parse(text: &str) -> serde_json::Result<Value> {
     let value = serde::Deserialize::deserialize(&mut parser)?;
     parser.end()?;
     Ok(value)
-}
-
-/// The objects and arrays in `value`, itself included, counted without
-/// recursion.
-fn containers(value: &Value) -> usize {
-    let mut count = 0;
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Object(map) => {
-                count += 1;
-                pending.extend(map.values());
-            }
-            Value::Array(items) => {
-                count += 1;
-                pending.extend(items);
-            }
-            _ => {}
-        }
-    }
-    count
 }
 
 #[cfg(test)]
