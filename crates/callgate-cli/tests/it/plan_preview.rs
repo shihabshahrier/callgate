@@ -19,8 +19,9 @@
 //!   worker gets a `start` (the test kit's fake worker shows it).
 //! - **States:** a `run_state` record per transition; `runs show --json`
 //!   lists them as `states`.
-//! - **Bounds:** nesting over 200, more than 10,000 sites, or 1 s of CPU
-//!   is a `script_error` before any call.
+//! - **Bounds:** nesting over 200, a chain of more than 10,000 operators,
+//!   more than 10,000 sites or more than 1,000,000 syntax nodes is a
+//!   `script_error` before any call.
 //! - **The request** comes through APP-005's channels; these tests use the
 //!   terminal (`approvals watch --json`, `approvals approve|deny`).
 //!
@@ -173,11 +174,24 @@ impl Setup {
     }
 
     fn with_rules(more: &str, rules: &str) -> Setup {
+        Setup::with_approvals(
+            "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n",
+            more,
+            rules,
+        )
+    }
+
+    /// [`Setup::new`] with no approval channel (the ruling on #213).
+    fn without_channel() -> Setup {
+        Setup::with_approvals("", "", "")
+    }
+
+    fn with_approvals(approvals: &str, more: &str, rules: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let shop = StdioMock::new(&shop());
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
-             [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n\n\
+             [secrets]\nbackend = \"env\"\n\n{approvals}\n\
              {more}\n\n[server.shop]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}\n{rules}",
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             command = shop.program().display().to_string(),
@@ -768,9 +782,13 @@ async fn app_001_approving_binds_literal_sites_and_dynamic_or_loop_sites_ask_at_
 // --- ruling 1 and 3 on the testability review: size and unresolved references --------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_001_a_plan_shows_at_most_100_sites() {
+async fn app_001_a_plan_lists_at_most_256_sites_it_does_not_bind() {
+    // Ruling 9 of the review of #288: the bound refund on line 301 is
+    // shown in full; the first 256 other sites are listed, one line each,
+    // and the other 44 are counted. Finding 8: each is "decided when it
+    // runs", not "will ask".
     let mut code = String::new();
-    for i in 0..105 {
+    for i in 0..300 {
         code.push_str(&format!("shop.get_order(order='o-{i}')\n"));
     }
     code.push_str("shop.refund(order='o-1', amount=5)\n");
@@ -788,12 +806,13 @@ async fn app_001_a_plan_shows_at_most_100_sites() {
     let _ = watch.start_kill();
     stop(child, client).await;
 
-    assert_eq!(request["sites_total"], json!(106), "{request}");
-    assert_eq!(request["sites_shown"], json!(100), "{request}");
-    assert_eq!(items(&request).len(), 100, "{request}");
+    assert_eq!(request["sites_total"], json!(301), "{request}");
+    assert_eq!(request["sites_shown"], json!(257), "{request}");
+    assert_eq!(items(&request).len(), 257, "{request}");
+    assert_eq!(bound_lines(&request), [301], "{request}");
     let text = request["text"].as_str().unwrap_or_default();
     assert!(
-        text.contains("6 more sites not shown; each will ask when it runs"),
+        text.contains("44 more sites not shown; each is decided when it runs"),
         "{text}"
     );
 }
@@ -1667,4 +1686,40 @@ async fn app_001_a_call_past_the_plans_time_records_expired() {
     let refunds = asks_of(&setup, "shop.refund").await;
     assert_eq!(refunds.len(), 1, "{refunds:?}");
     assert_plan_state(&refunds[0], &plan_id, "expired");
+}
+
+// The ruling on #213 (finding 11 of the review of #288): with no channel.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_with_no_channel_a_script_runs_until_its_ask_and_the_journal_says_why() {
+    // No approval channel: nobody could be shown a plan, so the preview is
+    // skipped. The script runs its earlier call, then its refund, which
+    // asks, gets `approval_unavailable`, and `run_started` says the plan
+    // was skipped, and why.
+    let setup = Setup::without_channel();
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "print(shop.list_orders())\nshop.refund(order='o-1', amount=5)\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert!(
+        answer.to_string().contains("approval_unavailable"),
+        "the refund was not refused as approval_unavailable: {answer}"
+    );
+    assert_eq!(setup.received(), ["list_orders"]);
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let started: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::RunStarted)
+        .map(|e| &e.data)
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(
+        started[0]["plan"],
+        json!({"state": "skipped", "cause": "no_channel"}),
+        "{}",
+        started[0]
+    );
 }

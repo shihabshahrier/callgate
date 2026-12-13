@@ -2253,6 +2253,7 @@ mod tests {
                 verdict: "ask".to_owned(),
                 depends: false,
                 bound,
+                dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
             },
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
