@@ -417,14 +417,12 @@ impl ApprovalStore for SqliteStore {
     }
 
     async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
-        let row = sqlx::query(
-            "SELECT 1 FROM approval_spends WHERE approval_id = ?1 AND item = ?2",
-        )
-        .bind(approval_id)
-        .bind(i64::from(item))
-        .fetch_optional(self.pool())
-        .await
-        .map_err(sql)?;
+        let row = sqlx::query("SELECT 1 FROM approval_spends WHERE approval_id = ?1 AND item = ?2")
+            .bind(approval_id)
+            .bind(i64::from(item))
+            .fetch_optional(self.pool())
+            .await
+            .map_err(sql)?;
         Ok(row.is_some())
     }
 

@@ -793,11 +793,7 @@ macro_rules! plan_requests {
 /// ([`stored_requests`]) and plans ([`plan_requests`]).
 const RUNS_ALL: &str = runs_query!("", stored_requests!(), plan_requests!());
 /// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!(
-    "WHERE run_id = ?7",
-    stored_requests!(),
-    plan_requests!()
-);
+const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!(), plan_requests!());
 /// [`RUNS_ALL`], for a journal from before a stored run could wait for
 /// several requests: each stored run's one request.
 const RUNS_ALL_SINGLE: &str = runs_query!(

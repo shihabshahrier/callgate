@@ -544,12 +544,14 @@ impl Approvals {
             Some(plan) => {
                 let mut binding = 0;
                 let mut listed = 0;
-                let mut kept = Vec::with_capacity(items.len().min(MAX_BOUND_SITES + MAX_LISTED_SITES));
+                let mut kept =
+                    Vec::with_capacity(items.len().min(MAX_BOUND_SITES + MAX_LISTED_SITES));
                 let mut sites = Vec::with_capacity(kept.capacity());
-                for ((asked, shown), mut site) in items.into_iter().zip(bound).zip(plan.sites.drain(..)) {
-                    site.site.bound = site.site.bound
-                        && binding < MAX_BOUND_SITES
-                        && plan_binds_whole(&shown.0);
+                for ((asked, shown), mut site) in
+                    items.into_iter().zip(bound).zip(plan.sites.drain(..))
+                {
+                    site.site.bound =
+                        site.site.bound && binding < MAX_BOUND_SITES && plan_binds_whole(&shown.0);
                     if site.site.bound {
                         binding += 1;
                     } else if listed < MAX_LISTED_SITES {
@@ -1138,7 +1140,8 @@ pub(crate) fn plan_ends_ms(row: &ApprovalRow) -> Option<u64> {
         return None;
     }
     let timeout = row.expires_at_ms.saturating_sub(row.created_ms);
-    row.decided_ms.map(|decided| decided.saturating_add(timeout))
+    row.decided_ms
+        .map(|decided| decided.saturating_add(timeout))
 }
 
 /// What item `item`'s token binds: what it [binds](stored_binding), until
@@ -2615,7 +2618,11 @@ mod tests {
                 MAX_DYNAMIC_CHARS + "dynamic()".len(),
                 "{name}: {shown}"
             );
-            assert!(!pending.text.contains(&"q".repeat(300)), "{name}: {}", pending.text);
+            assert!(
+                !pending.text.contains(&"q".repeat(300)),
+                "{name}: {}",
+                pending.text
+            );
         }
     }
 
@@ -2664,9 +2671,14 @@ mod tests {
                 arguments: arguments.clone(),
                 labels: vec!["write".into(), "money".into(), "egress".into()],
                 verdict: "ask".to_owned(),
-                rules: ["refunds", "big-refunds", "tainted-replies", "no-trifecta/exfiltration"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                rules: [
+                    "refunds",
+                    "big-refunds",
+                    "tainted-replies",
+                    "no-trifecta/exfiltration",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
                 rule: Some("no-trifecta/exfiltration".to_owned()),
                 reason: Some("r".repeat(200)),
                 why: why.clone(),
@@ -2686,7 +2698,9 @@ mod tests {
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;
-        let mut items: Vec<PlanItem> = (1..=bindable).map(|line| site(line, &whole, true)).collect();
+        let mut items: Vec<PlanItem> = (1..=bindable)
+            .map(|line| site(line, &whole, true))
+            .collect();
         items.extend((bindable + 1..=bindable + listed).map(|line| site(line, &wide, false)));
         let total = items.len();
         let summary = PlanSummary {
@@ -2727,7 +2741,11 @@ mod tests {
                 )),
                 "{name}"
             );
-            println!("{name}: body {} bytes, text {} bytes", body.len(), pending.text.len());
+            println!(
+                "{name}: body {} bytes, text {} bytes",
+                body.len(),
+                pending.text.len()
+            );
         }
     }
 

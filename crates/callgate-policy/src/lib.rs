@@ -956,9 +956,9 @@ impl Unknowns {
 /// under no key: `**` for a `**mapping`, or a position such as `#1`.
 pub fn opaque_key(key: &str) -> bool {
     key == "**"
-        || key
-            .strip_prefix('#')
-            .is_some_and(|position| !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit()))
+        || key.strip_prefix('#').is_some_and(|position| {
+            !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// Whether `dynamic`, a preview's unknown argument keys, holds an
@@ -1070,7 +1070,9 @@ fn run_taint_reads(root: &cel::IdedExpr) -> (Vec<String>, bool) {
     for node in nodes(root) {
         match &node.expr {
             // `run.seen("x")`: one access, a test when "x" is a literal.
-            Expr::Call(call) if call.func_name == "seen" && call.target.as_deref().is_some_and(is_run) => {
+            Expr::Call(call)
+                if call.func_name == "seen" && call.target.as_deref().is_some_and(is_run) =>
+            {
                 accesses += 1;
                 if let [label] = call.args.as_slice()
                     && let Some(label) = literal(label)
@@ -1090,7 +1092,9 @@ fn run_taint_reads(root: &cel::IdedExpr) -> (Vec<String>, bool) {
                     tests += 1;
                 }
             }
-            Expr::Select(select) if !select.test && select.field == "seen" && is_run(&select.operand) => {
+            Expr::Select(select)
+                if !select.test && select.field == "seen" && is_run(&select.operand) =>
+            {
                 accesses += 1;
             }
             Expr::Call(call)

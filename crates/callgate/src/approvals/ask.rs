@@ -614,11 +614,7 @@ impl Approver {
 
     /// [`waited`](Self::waited), and whether the answer was taken in this
     /// process (APP-001).
-    async fn waited_here(
-        &self,
-        approval_id: &str,
-        short_wait: Option<Instant>,
-    ) -> (WaitEnd, bool) {
+    async fn waited_here(&self, approval_id: &str, short_wait: Option<Instant>) -> (WaitEnd, bool) {
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
         let end = self.wait(approval_id, &woken, short_wait).await;

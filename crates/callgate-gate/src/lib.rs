@@ -860,7 +860,12 @@ impl Gate {
     /// Dec on #288). Arguments in `unknowns` are not judged for this: the
     /// runtime check stands for them. Then the policy
     /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
-    pub async fn preview_call(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Previewed {
+    pub async fn preview_call(
+        &self,
+        call: &Call,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Previewed {
         let known = match &call.args {
             _ if unknowns.every_argument() => Value::Null,
             Value::Object(map) => Value::Object(

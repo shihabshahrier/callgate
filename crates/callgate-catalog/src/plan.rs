@@ -120,7 +120,8 @@ impl Site {
         if !opaque {
             return self.dynamic_keys();
         }
-        let mut keys: BTreeSet<String> = self.arguments.iter().map(|(key, _)| key.clone()).collect();
+        let mut keys: BTreeSet<String> =
+            self.arguments.iter().map(|(key, _)| key.clone()).collect();
         keys.insert("**".to_owned());
         keys.into_iter().collect()
     }
@@ -686,9 +687,7 @@ impl Walker<'_> {
                 let mut found = Vec::new();
                 for base in self.resolve(&attribute.value) {
                     let next = match base {
-                        Ref::Tools if self.tools.contains_key(attr) => {
-                            Ref::Server(attr.to_owned())
-                        }
+                        Ref::Tools if self.tools.contains_key(attr) => Ref::Server(attr.to_owned()),
                         Ref::Server(server)
                             if self
                                 .tools

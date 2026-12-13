@@ -2299,9 +2299,18 @@ async fn exe_006_a_gather_resumed_at_any_of_its_calls_matches_the_live_run() {
     // Criterion 7: a gather of `ping`, `refund` and `fetch`, with the
     // refund (the one call that asks) first, in the middle and last.
     for (place, gather) in [
-        ("first", "svc.refund(order='o-' + '1'), svc.ping(), svc.fetch()"),
-        ("middle", "svc.ping(), svc.refund(order='o-' + '1'), svc.fetch()"),
-        ("last", "svc.ping(), svc.fetch(), svc.refund(order='o-' + '1')"),
+        (
+            "first",
+            "svc.refund(order='o-' + '1'), svc.ping(), svc.fetch()",
+        ),
+        (
+            "middle",
+            "svc.ping(), svc.refund(order='o-' + '1'), svc.fetch()",
+        ),
+        (
+            "last",
+            "svc.ping(), svc.fetch(), svc.refund(order='o-' + '1')",
+        ),
     ] {
         let code =
             format!("import asyncio\nprint(await asyncio.gather({gather}))\nprint('done')\n");
@@ -2986,9 +2995,10 @@ const TWO_ASKS: &str = "import asyncio\n\
 /// (a gather that waited live would hold the client's request until the
 /// approvals timeout), and its run id.
 async fn two_asks_suspended(setup: &Setup, client: &Client) -> (Value, String) {
-    let waiting = tokio::time::timeout(Duration::from_secs(20), past_plans(setup, client, TWO_ASKS))
-    .await
-    .unwrap_or_else(|_| panic!("a gather with two asks held its worker past short_wait"));
+    let waiting =
+        tokio::time::timeout(Duration::from_secs(20), past_plans(setup, client, TWO_ASKS))
+            .await
+            .unwrap_or_else(|_| panic!("a gather with two asks held its worker past short_wait"));
     let run_id = pending_details(&waiting)
         .and_then(|details| details["run_id"].as_str())
         .unwrap_or_else(|| panic!("not approval_pending: {waiting}"))

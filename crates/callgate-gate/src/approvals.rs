@@ -1115,9 +1115,7 @@ fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
 /// shows it.
 fn plan_value_text(value: &Value, dynamic: bool) -> String {
     match value {
-        Value::String(text) if dynamic && text.starts_with("dynamic(") => {
-            cut(text, false)
-        }
+        Value::String(text) if dynamic && text.starts_with("dynamic(") => cut(text, false),
         Value::String(text) => cut(text, true),
         other => value_text(other),
     }
