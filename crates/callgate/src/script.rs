@@ -480,6 +480,37 @@ impl Scripts {
         }
     }
 
+    /// Ends each stored run refused while `serve` runs, without a resume
+    /// (R6 of the re-check of #291): at once when this process stores a
+    /// denial ([`Approvals::refused`](crate::approvals::Approvals::refused)),
+    /// and every [`REFUSED_SWEEP`] for a request that expired or that
+    /// another process denied (`callgate approvals`, which journals no
+    /// run's records). Each run ends once ([`end_refused`]). `None` with no
+    /// stored runs or no approver.
+    pub(crate) fn sweep_refused(self: &Arc<Self>, calls: Arc<Calls>) -> Option<Sweeper> {
+        self.suspensions.as_ref()?;
+        let woken = calls.approver()?.engine().refused().clone();
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = stop.clone();
+        let scripts = self.clone();
+        let task = tokio::spawn(async move {
+            let mut every = tokio::time::interval(REFUSED_SWEEP);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is now: `serve` swept as it started.
+            every.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stopped.notified() => return,
+                    () = woken.notified() => {}
+                    _ = every.tick() => {}
+                }
+                scripts.end_refused_runs(&calls).await;
+            }
+        });
+        Some(Sweeper { stop, task })
+    }
+
     /// The answer of run `run_id` of the caller that ended on its request's
     /// refusal, from its journal (A8 of the review of #280): its row is
     /// gone. `None` for any other run.
@@ -1190,6 +1221,27 @@ enum Stop {
 /// Most stored runs one sweep of expired requests ends: the next start, or
 /// a `resume_run`, ends the rest.
 const EXPIRY_SWEEP: u32 = 1_000;
+
+/// How often `serve` sweeps for stored runs whose request expired, or was
+/// denied by another process: well within the minute R6 of the re-check
+/// of #291 allows after an expiry.
+const REFUSED_SWEEP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `serve`'s sweep for refused stored runs ([`Scripts::sweep_refused`]).
+#[derive(Debug)]
+pub(crate) struct Sweeper {
+    stop: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Sweeper {
+    /// Stops the sweep between two runs it ends, never in the middle of
+    /// one, waiting at most `bound` for the one it is ending.
+    pub(crate) async fn stop(self, bound: std::time::Duration) {
+        self.stop.notify_one();
+        let _ = tokio::time::timeout(bound, self.task).await;
+    }
+}
 
 /// How a request refused its call: final for the call, whatever the policy
 /// says now (A3 of the review of #280).

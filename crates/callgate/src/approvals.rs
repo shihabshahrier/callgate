@@ -244,6 +244,9 @@ pub(crate) struct Approvals {
     timeout_ms: u64,
     /// The host's clock, which dates every request and answer (#266).
     clock: Arc<dyn Clock>,
+    /// Woken each time this engine stores a denial: `serve` ends the stored
+    /// run that waited on it then (R6 of the re-check of #291).
+    refused: Arc<tokio::sync::Notify>,
 }
 
 impl fmt::Debug for Approvals {
@@ -271,6 +274,7 @@ impl Approvals {
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             clock: Arc::new(SystemClock),
+            refused: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -284,6 +288,7 @@ impl Approvals {
             journal: None,
             timeout_ms: 0,
             clock: Arc::new(SystemClock),
+            refused: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -292,6 +297,13 @@ impl Approvals {
     pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Woken each time this engine stores a denial (R6 of the re-check of
+    /// #291). Another process's denial does not wake it: `serve` finds
+    /// that one at its next sweep.
+    pub(crate) fn refused(&self) -> &Arc<tokio::sync::Notify> {
+        &self.refused
     }
 
     /// Now on the engine's clock, in milliseconds since 1970.
@@ -473,7 +485,9 @@ impl Approvals {
 
     /// Takes `answer` to request `approval_id` from `approver` through
     /// `channel`, at `now_ms`: once, while it is pending and unexpired. It
-    /// is only stored: the wait of the call that asked journals it.
+    /// is only stored: the wait of the call that asked journals it. A
+    /// denial wakes [`refused`](Self::refused), so a stored run that waited
+    /// on the request ends then.
     pub(crate) async fn answer(
         &self,
         approval_id: &str,
@@ -518,6 +532,9 @@ impl Approvals {
                 Some(state) => AnswerError::Decided(state),
                 None => AnswerError::Unknown,
             });
+        }
+        if answer == Answer::Deny {
+            self.refused.notify_one();
         }
         Ok(())
     }
@@ -1105,6 +1122,40 @@ mod tests {
                 Err(AnswerError::Unknown),
                 "{name}"
             );
+        }
+    }
+
+    /// R6 of the re-check of #291: a denial this engine stores wakes
+    /// `refused`, so `serve` ends the stored run that waited on it then;
+    /// an approval, or an answer refused, wakes nothing.
+    #[tokio::test]
+    async fn app_008_a_stored_denial_wakes_the_sweep() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let woken = || {
+                let refused = engine.refused().clone();
+                async move {
+                    tokio::time::timeout(Duration::from_millis(200), refused.notified())
+                        .await
+                        .is_ok()
+                }
+            };
+            let approved = requested(&fixture).await.approval_id;
+            engine
+                .answer(&approved, Answer::Approve, "local", "terminal", NOW_MS)
+                .await
+                .expect("approved");
+            assert!(!woken().await, "{name}: an approval woke the sweep");
+            let _ = engine
+                .answer(&approved, Answer::Deny, "other", "mcp", NOW_MS + 1)
+                .await;
+            assert!(!woken().await, "{name}: a refused answer woke the sweep");
+            let denied = requested(&fixture).await.approval_id;
+            engine
+                .answer(&denied, Answer::Deny, "local", "mcp", NOW_MS)
+                .await
+                .expect("denied");
+            assert!(woken().await, "{name}: a denial did not wake the sweep");
         }
     }
 

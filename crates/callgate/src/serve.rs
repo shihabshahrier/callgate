@@ -192,6 +192,9 @@ pub(crate) struct Parts {
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
+    /// The sweep that ends refused stored runs while `serve` runs (R6 of
+    /// the re-check of #291), stopped first.
+    pub(crate) sweeper: Option<crate::script::Sweeper>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -257,7 +260,7 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let (calls, parts) = open(loaded, redaction).await?;
+        let (calls, mut parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
@@ -275,6 +278,10 @@ impl Service {
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
                 scripts.end_refused_runs(&calls).await;
+                // And while it runs, without a resume: when a request is
+                // denied, and soon after one expires (R6 of the re-check of
+                // #291).
+                parts.sweeper = scripts.sweep_refused(calls.clone());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -304,9 +311,12 @@ impl Service {
     /// Stops the downstream servers, then waits until the journal has
     /// stored every record, and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
-        let Some(parts) = self.parts else {
+        let Some(mut parts) = self.parts else {
             return Ok(());
         };
+        if let Some(sweeper) = parts.sweeper.take() {
+            sweeper.stop(STOP_SETTLE).await;
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
@@ -609,6 +619,7 @@ pub(crate) async fn open(
             telemetry,
             observations,
             suspensions,
+            sweeper: None,
         },
     ))
 }
