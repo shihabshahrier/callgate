@@ -2830,6 +2830,94 @@ async fn app_001_an_approved_plan_still_approves_its_sites_after_a_resume() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_whose_decided_ms_was_edited_answers_nothing_past_its_end() {
+    // The re-check of #288 (from N1 of #289): a writer to the store moves
+    // the plan's `decided_ms`, which no seal covers, two hours ahead while
+    // the run is stored. The plan's end is under each bound site's token
+    // (its binding's `expires_at_ms`, signed when the plan was approved),
+    // so line 3, made after the plan's real end (an hour from its
+    // approval), asks: the plan answers nothing past it, and the token that
+    // no longer matches is journaled as `approval_invalid`.
+    let code = "print(svc.refund(order='o-9'))\n\
+                print(svc.refund(order='o-' + '1'))\n\
+                print(svc.refund(order='o-8'))\n";
+    let setup = Setup::with_scenario(&slow_refund(4_000), "0s");
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = planned(&setup, &client, code).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    assert_eq!(setup.received("refund"), 1, "only the plan's first refund");
+    setup.approve(&approval);
+
+    // The writer: the plan's `decided_ms`, two hours ahead.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let (plan_id,): (String,) = sqlx::query_as(
+        "UPDATE approvals SET data = json_set(data, '$.decided_ms', \
+         json_extract(data, '$.decided_ms') + 7200000) \
+         WHERE json_extract(data, '$.kind') = 'plan' RETURNING approval_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("edit the plan's row");
+    pool.close().await;
+
+    // Resumed at T1: line 2's approval makes it. While it runs (4 s), the
+    // clock moves two hours on, past the plan's real end and before the
+    // edited one.
+    let (child, client) = setup.serve(&[]).await;
+    let resume_id = run_id.clone();
+    let peer = client.peer().clone();
+    let resumed = tokio::spawn(async move {
+        peer.call_tool(
+            CallToolRequestParams::new("resume_run")
+                .with_arguments(object(json!({"run_id": resume_id}))),
+        )
+        .await
+    });
+    wait_for("line 2's refund", || setup.received("refund") == 2).await;
+    setup.set_clock("2031-05-06T09:08:09Z");
+    let resumed = serde_json::to_value(
+        resumed
+            .await
+            .expect("the resume's task")
+            .expect("resume_run"),
+    )
+    .expect("json");
+    stop(child, client).await;
+
+    assert!(awaits_approval(&resumed), "line 3 did not ask: {resumed}");
+    assert_eq!(setup.received("refund"), 2, "{resumed}");
+    let pending = setup.pending();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    // Line 3's own request, made after the clock moved: it expires an hour
+    // after 09:08:09.
+    assert_eq!(pending[0]["kind"], "call", "{pending:?}");
+    assert_eq!(pending[0]["items"][0]["tool"], "svc.refund", "{pending:?}");
+    assert_eq!(
+        pending[0]["expires_at"], "2031-05-06T10:08:09.000Z",
+        "{pending:?}"
+    );
+    let invalid: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::ApprovalInvalid)
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        invalid
+            .iter()
+            .any(|i| i["approval_id"] == json!(plan_id) && i["reason"] == "wrong_binding"),
+        "{invalid:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_plans_request_state_retry_runs_the_script_on_another_serve() {
     // The ruling on #288: plan waits are live, not stored, so a 2026-07-28
     // client's retry of a plan's `input_required` must work on any `serve`
