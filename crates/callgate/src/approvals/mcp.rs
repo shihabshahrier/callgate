@@ -596,7 +596,8 @@ impl Approver {
     async fn take(&self, id: &str, response: Option<&Value>) -> Result<Took, CallToolResult> {
         match self.judge(id, response).await {
             Ok(took) => Ok(took),
-            Err((refused, invalid)) => {
+            Err(Refused(refused)) => {
+                let (refused, invalid) = *refused;
                 // Refused: the `mcp` channel failed for this request (APP-005,
                 // #350), unless the engine journaled it as `approval_invalid`.
                 if !invalid {
@@ -625,24 +626,20 @@ impl Approver {
         }
     }
 
-    async fn judge(
-        &self,
-        id: &str,
-        response: Option<&Value>,
-    ) -> Result<Took, (CallToolResult, bool)> {
+    async fn judge(&self, id: &str, response: Option<&Value>) -> Result<Took, Refused> {
         let response = response
-            .ok_or_else(|| (refusal("the retry carries no answer to `approval`"), false))?;
+            .ok_or_else(|| refused(refusal("the retry carries no answer to `approval`"), false))?;
         if response.to_string().len() > MAX_ANSWER_BYTES {
-            return Err((refusal("the answer is over 64 KiB"), false));
+            return Err(refused(refusal("the answer is over 64 KiB"), false));
         }
         let object = response
             .as_object()
-            .ok_or_else(|| (refusal("the answer is not an object"), false))?;
+            .ok_or_else(|| refused(refusal("the answer is not an object"), false))?;
         if object
             .keys()
             .any(|key| !matches!(key.as_str(), "action" | "content" | "_meta"))
         {
-            return Err((
+            return Err(refused(
                 refusal("the answer has a key elicitation does not have"),
                 false,
             ));
@@ -650,10 +647,10 @@ impl Approver {
         let engine = self.engine();
         let row = match engine.row(id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return Err((unknown(), false)),
+            Ok(None) => return Err(refused(unknown(), false)),
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
-                return Err((refusal("callgate cannot read the request"), false));
+                return Err(refused(refusal("callgate cannot read the request"), false));
             }
         };
         let answer = match object.get("action").and_then(Value::as_str) {
@@ -661,10 +658,11 @@ impl Approver {
                 let content = object
                     .get("content")
                     .and_then(Value::as_object)
-                    .ok_or_else(|| (refusal("an accepted answer has no content"), false))?;
-                let form = form(&row, content).map_err(|message| (refusal(&message), false))?;
+                    .ok_or_else(|| refused(refusal("an accepted answer has no content"), false))?;
+                let form =
+                    form(&row, content).map_err(|message| refused(refusal(&message), false))?;
                 form.check(&row, CONVERSATION_TTL)
-                    .map_err(|refused| (refusal(refused.message()), false))?;
+                    .map_err(|why| refused(refusal(why.message()), false))?;
                 match form.verdict {
                     Verdict::Approve(_) => Answer::Approve,
                     Verdict::Deny => Answer::Deny,
@@ -674,7 +672,7 @@ impl Approver {
             // Left to the other channels, until the timeout (ruling 2).
             Some("cancel") => return Ok(Took::Left),
             _ => {
-                return Err((
+                return Err(refused(
                     refusal("the answer's `action` is not accept, decline or cancel"),
                     false,
                 ));
@@ -690,16 +688,19 @@ impl Approver {
             }
             // Another channel decided first: the call goes on with that.
             Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
-            Err(AnswerError::Unknown) => Err((unknown(), false)),
+            Err(AnswerError::Unknown) => Err(refused(unknown(), false)),
             // The engine journaled it as `approval_invalid` (#350: no
             // second record).
-            Err(AnswerError::Invalid(_)) => Err((
+            Err(AnswerError::Invalid(_)) => Err(refused(
                 refusal("the request was changed in the store, so it takes no answer"),
                 true,
             )),
             Err(AnswerError::Store(error)) => {
                 tracing::warn!(error = %error, "an answer could not be stored");
-                Err((refusal("callgate could not store the answer"), false))
+                Err(refused(
+                    refusal("callgate could not store the answer"),
+                    false,
+                ))
             }
         }
     }
@@ -969,6 +970,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A refusal of [`McpChannel`]'s `judge`, and whether the engine
+/// journaled it as `approval_invalid` already (boxed: a tool result is
+/// large).
+struct Refused(Box<(CallToolResult, bool)>);
+
+/// `result`, refused; `invalid` when journaled as `approval_invalid`.
+fn refused(result: CallToolResult, invalid: bool) -> Refused {
+    Refused(Box::new((result, invalid)))
 }
 
 /// What a 2025-era client's answer to an elicitation failed the request
