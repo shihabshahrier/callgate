@@ -139,6 +139,11 @@ pub fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), Fatal
         };
         let answer = schemas.answer(request);
         send(output, &answer)?;
+        // Past its cache's bound with nothing kept (A2 of the architect's
+        // note on #372): it ends, and the pool replaces it at checkout.
+        if schemas.spent() {
+            return Ok(());
+        }
     }
 }
 

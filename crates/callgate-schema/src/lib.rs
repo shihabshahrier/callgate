@@ -60,6 +60,10 @@ pub struct Schemas {
     baseline: usize,
     /// Most bytes held past `baseline` before it starts again.
     cache_bytes: usize,
+    /// Whether it is still past `cache_bytes` after it started again:
+    /// something the cache does not own holds it, so the worker ends once
+    /// it has answered (A2 of the architect's note on #372).
+    spent: bool,
 }
 
 impl Default for Schemas {
@@ -82,6 +86,7 @@ impl Schemas {
             kept: HashMap::new(),
             baseline: held::held(),
             cache_bytes,
+            spent: false,
         }
     }
 
@@ -126,6 +131,12 @@ impl Schemas {
             || held::held().saturating_sub(self.baseline) > self.cache_bytes
         {
             self.kept.clear();
+            // Still past the bound with nothing kept: a leak, or a cache that
+            // outlives its validator, would make every later compile clear
+            // the cache. The worker ends once it has answered (A2).
+            if held::held().saturating_sub(self.baseline) > self.cache_bytes {
+                self.spent = true;
+            }
         }
         let schema = parse(schema).map_err(|error| format!("the schema is not JSON: {error}"))?;
         let mut options = jsonschema::options().with_pattern_options(
@@ -177,6 +188,12 @@ impl Schemas {
                 }
             }
         }
+    }
+
+    /// Whether the worker should end once it has answered (A2): it was
+    /// still past its cache's bound after starting the cache again.
+    pub fn spent(&self) -> bool {
+        self.spent
     }
 
     /// How many schemas it keeps.

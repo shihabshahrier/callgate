@@ -62,6 +62,11 @@ pub const SCHEMA_MEMORY_MIB: u64 = 512;
 /// Most schema workers a pool keeps.
 pub const MAX_SCHEMA_WORKERS: usize = 4;
 
+/// The CPU time a worker must have left over its life to take a request:
+/// a check, a compile and the check again, with the limit's rounding (F5 of
+/// the review of #372). Below it the worker is retired at checkout.
+const LIFETIME_MARGIN: Duration = Duration::from_secs(10);
+
 /// Bytes asked of the reader at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
@@ -97,11 +102,25 @@ impl SchemaFailure {
         !matches!(self, Self::Failed(_))
     }
 
-    /// As a [`SchemaOutcome`] carries it.
+    /// As a [`SchemaOutcome`] carries it. On Linux, where the CPU time is
+    /// the bound, a request that passed only its wall time was starved, not
+    /// stopped by its schema: it is no limit, so the host never remembers
+    /// the schema for it, and the next call tries again (A1 of the
+    /// architect's note on #372). Elsewhere wall time is the bound.
     fn failure(&self) -> Failure {
-        Failure {
-            limit: self.is_limit(),
-            what: self.to_string(),
+        match self {
+            Self::WallTime(limit) if cfg!(target_os = "linux") => Failure {
+                limit: false,
+                what: format!(
+                    "the schema worker passed {} s of wall time inside its CPU time: the box \
+                     was busy, and the next call tries again",
+                    limit.as_secs()
+                ),
+            },
+            _ => Failure {
+                limit: self.is_limit(),
+                what: self.to_string(),
+            },
         }
     }
 }
@@ -138,9 +157,9 @@ where
     }
 
     /// Sends one request and flushes it.
-    pub(crate) async fn send(&mut self, request: &SchemaRequest) -> Result<(), ExecError> {
-        let frame = request.encode()?;
-        self.writer.write_all(&frame).await?;
+    /// Sends an encoded request and flushes it.
+    pub(crate) async fn send_frame(&mut self, frame: &[u8]) -> Result<(), ExecError> {
+        self.writer.write_all(frame).await?;
         self.writer.flush().await?;
         Ok(())
     }
@@ -218,6 +237,12 @@ enum Exchange {
     Answered(SchemaAnswer),
     /// It did not: killed, and why.
     Failed(SchemaFailure),
+    /// The request is past what a frame holds, so it was not sent and the
+    /// child is untouched (F4 of the review of #372): callgate's words.
+    Unsent(String),
+    /// Writing the request failed: the child had ended before it read it,
+    /// while it was idle (F5). Killed; a fresh child may take the request.
+    Gone(SchemaFailure),
 }
 
 impl SchemaWorker {
@@ -230,14 +255,38 @@ impl SchemaWorker {
         cpu: Duration,
         wall: Duration,
     ) -> Exchange {
+        // Encoded first (F4 of the review of #372): a request past the
+        // frame's bound never reaches the child, which stays as it is.
+        let frame = match request.encode() {
+            Ok(frame) => frame,
+            Err(callgate_proto::ProtocolError::TooLarge { length, max }) => {
+                return Exchange::Unsent(format!(
+                    "the request would be {length} bytes, over the {} MiB a schema worker takes",
+                    max / (1024 * 1024)
+                ));
+            }
+            Err(error) => return Exchange::Unsent(format!("the request cannot be sent: {error}")),
+        };
         if self.process.limit_cpu(cpu).is_err() {
             self.process.kill().await;
             return Exchange::Failed(SchemaFailure::Failed(
                 "the schema worker's CPU limit could not be set".into(),
             ));
         }
-        if self.channel.send(request).await.is_err() {
-            return self.ended(cpu).await;
+        // The send has the request's wall time too (F6): a child that does
+        // not read is killed past it.
+        match tokio::time::timeout(wall, self.channel.send_frame(&frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return match self.ended(cpu).await {
+                    Exchange::Failed(failure) => Exchange::Gone(failure),
+                    other => other,
+                };
+            }
+            Err(_) => {
+                self.process.kill().await;
+                return Exchange::Failed(SchemaFailure::WallTime(wall));
+            }
         }
         match tokio::time::timeout(wall, self.channel.recv()).await {
             Err(_) => {
@@ -297,6 +346,11 @@ pub struct SchemaPool {
     next_id: std::sync::atomic::AtomicU64,
     /// How many `compile` requests were sent.
     compiles: std::sync::atomic::AtomicU64,
+    /// Per server, the permits of its checks (F7 of the review of #372).
+    servers: Mutex<std::collections::HashMap<String, std::sync::Arc<Semaphore>>>,
+    /// How many workers one server's checks may hold at once:
+    /// `max(1, workers - 1)`.
+    per_server: usize,
 }
 
 impl fmt::Debug for SchemaPool {
@@ -319,6 +373,11 @@ impl SchemaPool {
             permits: Semaphore::new(workers.clamp(1, MAX_SCHEMA_WORKERS)),
             next_id: std::sync::atomic::AtomicU64::new(1),
             compiles: std::sync::atomic::AtomicU64::new(0),
+            servers: Mutex::default(),
+            per_server: workers
+                .clamp(1, MAX_SCHEMA_WORKERS)
+                .saturating_sub(1)
+                .max(1),
         }
     }
 
@@ -350,6 +409,25 @@ impl SchemaPool {
         value: &str,
         path: CheckPath,
     ) -> SchemaOutcome {
+        self.check_for("", hash, schema, formats, value, path).await
+    }
+
+    /// [`check`](Self::check), for a call to a tool of `server`: at most
+    /// `max(1, workers - 1)` of the pool's workers serve one server's
+    /// checks at a time, so one server's checks at their limits cannot hold
+    /// every worker (F7 of the review of #372).
+    pub async fn check_for(
+        &self,
+        server: &str,
+        hash: &str,
+        schema: &str,
+        formats: bool,
+        value: &str,
+        path: CheckPath,
+    ) -> SchemaOutcome {
+        let Ok(_server_permit) = self.server_permits(server).acquire_owned().await else {
+            return SchemaOutcome::CheckFailed(failed("the schema workers are stopped"));
+        };
         let Ok(_permit) = self.permits.acquire().await else {
             return SchemaOutcome::CheckFailed(failed("the schema workers are stopped"));
         };
@@ -368,11 +446,32 @@ impl SchemaPool {
             value: value.to_owned(),
             path,
         };
-        let first = worker
+        let mut first = worker
             .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
             .await;
+        // A child that ended while idle never read the request (F5): once
+        // more, in a fresh one.
+        if matches!(first, Exchange::Gone(_)) {
+            worker = match self.sandbox.spawn_schema().await {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    return SchemaOutcome::CheckFailed(failed(&format!(
+                        "no schema worker could start: {error}"
+                    )));
+                }
+            };
+            first = worker
+                .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
+                .await;
+        }
         let answer = match first {
-            Exchange::Failed(failure) => return SchemaOutcome::CheckFailed(failure.failure()),
+            Exchange::Unsent(reason) => {
+                self.checkin(worker);
+                return SchemaOutcome::CheckFailed(failed(&reason));
+            }
+            Exchange::Failed(failure) | Exchange::Gone(failure) => {
+                return SchemaOutcome::CheckFailed(failure.failure());
+            }
             Exchange::Answered(SchemaAnswer::Unknown { hash: asked, .. }) if asked == hash => {
                 match self.compile(&mut worker, hash, schema, formats).await {
                     Compiled::Yes => {}
@@ -385,7 +484,7 @@ impl SchemaPool {
                         // (F3 of the review of #372): the schemas it keeps,
                         // or a starved box. Once more in a fresh worker; a
                         // second limit is the schema's, and the host keeps
-                        // it refused.
+                        // it refused (but for wall time on Linux, A1).
                         worker = match self.sandbox.spawn_schema().await {
                             Ok(fresh) => fresh,
                             Err(error) => {
@@ -413,7 +512,11 @@ impl SchemaPool {
                     .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
                     .await
                 {
-                    Exchange::Failed(failure) => {
+                    Exchange::Unsent(reason) => {
+                        self.checkin(worker);
+                        return SchemaOutcome::CheckFailed(failed(&reason));
+                    }
+                    Exchange::Failed(failure) | Exchange::Gone(failure) => {
                         return SchemaOutcome::CheckFailed(failure.failure());
                     }
                     Exchange::Answered(answer) => answer,
@@ -435,6 +538,16 @@ impl SchemaPool {
         outcome
     }
 
+    /// The permits of `server`'s checks: `max(1, workers - 1)` (F7).
+    fn server_permits(&self, server: &str) -> std::sync::Arc<Semaphore> {
+        self.servers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(server.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(Semaphore::new(self.per_server)))
+            .clone()
+    }
+
     /// Sends `compile` for `schema` to `worker`. On a failure the worker
     /// has been killed.
     async fn compile(
@@ -453,7 +566,10 @@ impl SchemaPool {
             formats,
         };
         match worker.exchange(&compile, COMPILE_CPU, COMPILE_WALL).await {
-            Exchange::Failed(failure) => Compiled::Failed(failure),
+            Exchange::Failed(failure) | Exchange::Gone(failure) => Compiled::Failed(failure),
+            // The schema is past what a request carries: its own fault, as
+            // the same text never fits (F4).
+            Exchange::Unsent(reason) => Compiled::Refused(reason),
             Exchange::Answered(SchemaAnswer::Refused { reason, .. }) => Compiled::Refused(reason),
             Exchange::Answered(SchemaAnswer::Compiled { .. }) => Compiled::Yes,
             Exchange::Answered(_) => {
@@ -478,14 +594,31 @@ impl SchemaPool {
     /// schema is compiled again only on a worker that has not seen it (the
     /// architect's ruling on #347, criterion 10).
     async fn checkout(&self) -> Result<SchemaWorker, ExecError> {
-        let idle = self
-            .idle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop();
-        match idle {
-            Some(worker) => Ok(worker),
-            None => self.sandbox.spawn_schema().await,
+        loop {
+            let idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop();
+            let Some(mut worker) = idle else {
+                return self.sandbox.spawn_schema().await;
+            };
+            // One that ended while idle (a kill from outside, or a worker
+            // that ended itself past its cache bound, A2) is replaced (F5);
+            // one near its lifetime CPU limit is retired before a check
+            // could meet that limit.
+            if !worker.process.is_alive() {
+                continue;
+            }
+            if worker
+                .process
+                .cpu_left()
+                .is_some_and(|left| left < LIFETIME_MARGIN)
+            {
+                worker.process.kill().await;
+                continue;
+            }
+            return Ok(worker);
         }
     }
 
@@ -520,6 +653,20 @@ impl SchemaCheck for SchemaPool {
         path: CheckPath,
     ) -> CheckFuture<'a> {
         Box::pin(SchemaPool::check(self, hash, schema, formats, value, path))
+    }
+
+    fn check_for<'a>(
+        &'a self,
+        server: &'a str,
+        hash: &'a str,
+        schema: &'a str,
+        formats: bool,
+        value: &'a str,
+        path: CheckPath,
+    ) -> CheckFuture<'a> {
+        Box::pin(SchemaPool::check_for(
+            self, server, hash, schema, formats, value, path,
+        ))
     }
 }
 

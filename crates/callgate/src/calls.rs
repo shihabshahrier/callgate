@@ -1355,7 +1355,12 @@ impl Calls {
         // redacted before it is cut (#146).
         if let Err(refusal) = self
             .schemas
-            .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+            .check_redacted_for(
+                server,
+                &tool.input_schema,
+                &arguments,
+                Some(self.secrets.as_ref()),
+            )
             .await
         {
             let error = self.schema_error(name, server, refusal);
@@ -1671,6 +1676,7 @@ impl Calls {
     /// the result then stands, as the normalizer reads it.
     async fn vetted(
         &self,
+        server: &str,
         mut result: CallToolResult,
         output_schema: Option<&Map<String, Value>>,
     ) -> CallToolResult {
@@ -1678,7 +1684,7 @@ impl Calls {
             && result.is_error != Some(true)
             && !self
                 .outputs
-                .vouches(&Value::Object(schema.clone()), structured)
+                .vouches_for(server, &Value::Object(schema.clone()), structured)
                 .await
         {
             result.structured_content = None;
@@ -1747,7 +1753,8 @@ impl Calls {
                 // it vetted against the tool's output schema (TYP-003), in a
                 // schema worker (#347).
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                let result = self.vetted(result, output_schema.as_deref()).await;
+                let server = namespaced.split_once('.').map_or("", |(server, _)| server);
+                let result = self.vetted(server, result, output_schema.as_deref()).await;
                 let shaped = shape(result);
                 (
                     status,

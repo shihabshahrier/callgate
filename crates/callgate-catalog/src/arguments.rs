@@ -116,6 +116,19 @@ impl InputSchemas {
         arguments: &Value,
         redact: Option<&dyn Redact>,
     ) -> Result<(), ArgumentsError> {
+        self.check_redacted_for("", schema, arguments, redact).await
+    }
+
+    /// [`check_redacted`](Self::check_redacted), for a call to a tool of
+    /// `server`: the checker shares its workers among servers (F7 of the
+    /// review of #372).
+    pub async fn check_redacted_for(
+        &self,
+        server: &str,
+        schema: &Map<String, Value>,
+        arguments: &Value,
+        redact: Option<&dyn Redact>,
+    ) -> Result<(), ArgumentsError> {
         let refuse = |reason: &str| ArgumentsError::SchemaInvalid {
             reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
         };
@@ -133,7 +146,8 @@ impl InputSchemas {
             .map_err(|depth| ArgumentsError::TooDeep { depth, containers })?;
         let outcome = self
             .checker
-            .check(
+            .check_for(
+                server,
                 &hash,
                 &schema.to_string(),
                 false,

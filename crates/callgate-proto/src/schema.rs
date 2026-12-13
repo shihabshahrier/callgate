@@ -204,6 +204,22 @@ pub trait SchemaCheck: Send + Sync + fmt::Debug {
         value: &'a str,
         path: CheckPath,
     ) -> CheckFuture<'a>;
+
+    /// [`check`](Self::check), for a call to a tool of `server`: a pool
+    /// shares its workers fairly among servers (F7 of the review of #372).
+    /// By default, the same as `check`.
+    fn check_for<'a>(
+        &'a self,
+        server: &'a str,
+        hash: &'a str,
+        schema: &'a str,
+        formats: bool,
+        value: &'a str,
+        path: CheckPath,
+    ) -> CheckFuture<'a> {
+        let _ = server;
+        self.check(hash, schema, formats, value, path)
+    }
 }
 
 impl SchemaRequest {

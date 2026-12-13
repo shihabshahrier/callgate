@@ -133,6 +133,12 @@ impl OutputSchemas {
     /// schema that does not compile, a limit passed, a failure) vouches for
     /// nothing (R3 of the review of #338; #347).
     pub async fn vouches(&self, schema: &Value, instance: &Value) -> bool {
+        self.vouches_for("", schema, instance).await
+    }
+
+    /// [`vouches`](Self::vouches), for a result of a tool of `server` (F7
+    /// of the review of #372).
+    pub async fn vouches_for(&self, server: &str, schema: &Value, instance: &Value) -> bool {
         if check_bounds(schema).is_err() {
             return false;
         }
@@ -146,7 +152,8 @@ impl OutputSchemas {
         }
         let outcome = self
             .checker
-            .check(
+            .check_for(
+                server,
                 &hash,
                 &schema.to_string(),
                 true,
