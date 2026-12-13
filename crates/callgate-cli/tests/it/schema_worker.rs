@@ -349,6 +349,233 @@ async fn typ_003_an_output_schema_that_grows_vouches_for_nothing_and_serve_goes_
     );
 }
 
+// --- criterion 3, with the reason (the review of #372) ---------------------------------------
+//
+// Through `serve` a result's check does not grow: a schema nests at most 128
+// deep and its size is bounded, and the library answers `is_valid` for the
+// shapes above in milliseconds. So these tests stop the schema workers
+// (SIGSTOP) to make a result's check pass its wall time, or kill them while
+// one holds it.
+
+/// `serve --stdio` as [`Setup::serve`] starts it, with its log (stderr)
+/// gathered into the string returned.
+async fn serve_logging(setup: &Setup) -> (Child, Client, std::sync::Arc<std::sync::Mutex<String>>) {
+    let dir = setup.path();
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("ulimit -v {SERVE_AS_KIB} && exec \"$0\" serve --stdio"),
+            env!("CARGO_BIN_EXE_callgate"),
+        ])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr = child.stderr.take().expect("stderr");
+    let gathered = log.clone();
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut log = gathered.lock().expect("log");
+            log.push_str(&line);
+            log.push('\n');
+        }
+    });
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        DEADLINE,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client, log)
+}
+
+/// A code-mode setup whose `svc.out` has an output schema its result is
+/// valid against, and answers `structuredContent: {"n": 1}`: the first
+/// time after 1.5 s, so that the test can stop the schema workers once the
+/// call's arguments are checked and before its result is.
+fn checked_result() -> Setup {
+    let result = json!({"result": {"content": [{"type": "text", "text": "plain"}],
+                                   "structuredContent": {"n": 1}}});
+    let scenario = Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "out", "description": "Answers.", "inputSchema": {"type": "object"},
+                 "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+                {"name": "ping", "description": "Pong.", "inputSchema": {"type": "object"}}
+            ],
+            "responses": {
+                "out": {"sequence": [{"delayed": {"delay_ms": 1500, "then": result}}, result]},
+                "ping": {"text": "pong"}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = StdioMock::new(&scenario);
+    let config = format!(
+        "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+         [[rule]]\nid = \"all\"\nverdict = \"allow\"\n",
+        journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+        command = svc.program().display().to_string(),
+        args = svc.args(),
+    );
+    callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    Setup { dir, svc }
+}
+
+/// The line of `log` that says a result of `tool` was not vouched for,
+/// once it is written (within 5 s).
+async fn unvouched_line(log: &std::sync::Mutex<String>, tool: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = log
+            .lock()
+            .expect("log")
+            .lines()
+            .find(|line| line.contains("is not vouched for") && line.contains(tool))
+            .map(str::to_owned);
+        if let Some(line) = found {
+            return line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no line says why: {}",
+            log.lock().expect("log")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Sends `signal` to every schema worker of `serve`, once there is one.
+async fn signal_schema_workers(serve: u32, signal: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while schema_workers(serve).is_empty() {
+        assert!(Instant::now() < deadline, "no `callgate-schema-worker`");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for worker in schema_workers(serve) {
+        let _ = std::process::Command::new("kill")
+            .args([signal, &worker.to_string()])
+            .status();
+    }
+}
+
+/// Once the server has had a call to `out`.
+async fn called_out(setup: &Setup) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while setup.called("out") == 0 {
+        assert!(Instant::now() < deadline, "the server was not called");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `call_tool` of `svc.out` in code mode.
+fn call_out() -> Value {
+    json!({"tool": "svc.out", "arguments": {}})
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_003_a_result_check_past_its_wall_time_is_logged_with_the_reason() {
+    // Criterion 3 with the reason (F9 of the review of #372): once the
+    // server has the call (its arguments checked), every schema worker is
+    // stopped, so the result's check passes its 10 s of wall time. The
+    // result comes back unvouched, its text standing; `serve` logs at warn
+    // the tool and why (on Linux a wall time alone is a busy box, A1), and
+    // the next call to the tool is checked by a fresh worker.
+    let setup = checked_result();
+    let (mut child, client, log) = serve_logging(&setup).await;
+    let pid = child.id().expect("serve's pid");
+    let peer = client.peer().clone();
+    let checked = tokio::spawn(async move {
+        tokio::time::timeout(DEADLINE, peer.call_tool(params("call_tool", call_out()))).await
+    });
+    called_out(&setup).await;
+    signal_schema_workers(pid, "-STOP").await;
+    let answer = match checked.await.expect("the call's task") {
+        Ok(Ok(answer)) => Ok(serde_json::to_value(answer).expect("json")),
+        Ok(Err(error)) => Err(format!("an error: {error}")),
+        Err(_) => Err(format!("no answer within {DEADLINE:?}")),
+    };
+    let line = unvouched_line(&log, "svc.out").await;
+    let next = call(&client, "call_tool", call_out()).await;
+    let running = child.try_wait().expect("status").is_none();
+    drop(client);
+    let _ = child.start_kill();
+    assert!(running, "serve ended");
+    let answer = answer.unwrap_or_else(|why| panic!("the call: {why}"));
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert!(answer.to_string().contains("plain"), "{answer}");
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("10 s of wall time"), "{line}");
+    let next = next.unwrap_or_else(|why| panic!("the next call: {why}"));
+    // Vouched for: the structured content is the value, not the text.
+    assert!(!next.to_string().contains("plain"), "not vouched: {next}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_003_a_result_check_whose_worker_is_killed_is_logged_with_the_reason() {
+    // Criterion 3 with the reason, the worker killed (F9 of the review of
+    // #372): once the server has the call (its arguments checked), every
+    // schema worker is stopped; 2 s after the server has answered (the
+    // host is then waiting on the result's check, which has 10 s) they are
+    // killed. The result comes back unvouched, its text standing; `serve`
+    // logs at warn the tool and that the check failed, and the next call
+    // is checked by a fresh worker.
+    let setup = checked_result();
+    let (mut child, client, log) = serve_logging(&setup).await;
+    let pid = child.id().expect("serve's pid");
+    let peer = client.peer().clone();
+    let checked = tokio::spawn(async move {
+        tokio::time::timeout(DEADLINE, peer.call_tool(params("call_tool", call_out()))).await
+    });
+    called_out(&setup).await;
+    signal_schema_workers(pid, "-STOP").await;
+    tokio::time::sleep(Duration::from_millis(1500 + 2000)).await;
+    signal_schema_workers(pid, "-KILL").await;
+    let answer = checked.await.expect("the call's task");
+    let line = unvouched_line(&log, "svc.out").await;
+    let next = call(&client, "call_tool", call_out()).await;
+    let running = child.try_wait().expect("status").is_none();
+    drop(client);
+    let _ = child.start_kill();
+    assert!(running, "serve ended");
+    let answer = match answer {
+        Ok(Ok(answer)) => serde_json::to_value(answer).expect("json"),
+        Ok(Err(error)) => panic!("the call gave an error: {error}"),
+        Err(_) => panic!("no answer within {DEADLINE:?}"),
+    };
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert!(answer.to_string().contains("plain"), "{answer}");
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("failed"), "{line}");
+    assert!(!line.contains("wall time"), "{line}");
+    let next = next.unwrap_or_else(|why| panic!("the next call: {why}"));
+    // Vouched for: the structured content is the value, not the text.
+    assert!(!next.to_string().contains("plain"), "not vouched: {next}");
+}
+
 // --- criterion 5: a schema worker killed from outside -------------------------------------
 
 /// The pids of `serve`'s schema workers: its children named
