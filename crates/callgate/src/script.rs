@@ -40,8 +40,8 @@ use callgate_exec::{
 use callgate_gate::Answered;
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    ApprovalState, OutputRead as ReadRecord, ReplayFacts, RunEnd, RunFinished, RunStateKind,
-    SecretValues as _, SuspendedRow,
+    ApprovalState, MAX_JOIN_CANDIDATES, OutputRead as ReadRecord, ReplayFacts, RunEnd, RunFinished,
+    RunStateKind, SecretValues as _, SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -333,6 +333,9 @@ impl Scripts {
         };
         let mut joinable = Vec::with_capacity(found.len());
         let mut waits_of = std::collections::HashMap::new();
+        // The lookup stops at its limit: past it the run that matches may
+        // be one it did not return (N5 of the re-check of #368).
+        let full = found.len() >= usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX);
         for run_id in found {
             let row = match suspensions.peek(&run_id).await {
                 Ok(Some(row)) => row,
@@ -368,6 +371,9 @@ impl Scripts {
                 }
             }
         }
+        if joinable.is_empty() && full {
+            return unavailable(&"the lookup returned its limit and none of its runs matches");
+        }
         let Some(run_id) = earliest(calls, joinable).await else {
             return self
                 .refusal_kept(calls, suspensions, &conversation, &script_mac, code, from)
@@ -401,11 +407,19 @@ impl Scripts {
             "a script sent again in its conversation joined its waiting run"
         );
         let answer = self.resume(calls, &run_id, from).await;
-        // Recorded once it answered as the run (F7 of the review of #368):
-        // not when the run could not be read or another caller holds it.
+        // Recorded once it answered as the run, with the run's own answer:
+        // a result, a refusal or `approval_pending` (F7 of the review of
+        // #368 and its re-check); never an answer about the resume itself.
         if !matches!(
             crate::calls::answer_code(&answer),
-            Some("journal_error" | "run_resuming" | "internal_error")
+            Some(
+                "journal_error"
+                    | "run_resuming"
+                    | "internal_error"
+                    | "unknown_run"
+                    | "executor_unavailable"
+                    | "taint_unavailable"
+            )
         ) {
             suspensions.joined(&run_id, &conversation).await;
         }
@@ -488,8 +502,15 @@ impl Scripts {
         let now = suspensions.now_ms();
         let mut runs = Vec::with_capacity(found.len());
         for run in found {
-            let Ok(Some(row)) = suspensions.peek(&run.run_id).await else {
-                continue;
+            let row = match suspensions.peek(&run.run_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                // As `execute_code` answers for the same store (N4 of the
+                // re-check of #368): never "no run waits" when one may.
+                Err(error) => {
+                    tracing::warn!(run_id = %run.run_id, error = %error, "a stored run of a conversation cannot be read");
+                    return error_result(&listing_unavailable());
+                }
             };
             if row.user != LOCAL_USER {
                 continue;
@@ -1475,8 +1496,8 @@ async fn earliest(calls: &Calls, mut joinable: Vec<String>) -> Option<String> {
 /// request answered, refused, expired or missing is not open.
 ///
 /// Only from requests of run `run_id` whose seals verify (F4 of the review
-/// of #368): a row a writer to the store changed is left out, and the
-/// engine journals it as `approval_invalid`. At most [`MAX_LISTED_TOOLS`]
+/// of #368): a row a writer to the store changed is left out, and nothing
+/// is written (N3 of the re-check). At most [`MAX_LISTED_TOOLS`]
 /// names, each a tool's full name as a listing allows it.
 async fn open_tools(
     approver: &Approver,
@@ -1493,8 +1514,17 @@ async fn open_tools(
         if request.run_id != run_id
             || request.state != ApprovalState::Pending
             || request.expires_at_ms <= now_ms
-            || !approver.engine().verified(&request, now_ms).await
         {
+            continue;
+        }
+        // Read only (N3 of the re-check of #368): a row that fails its seal
+        // is left out and said once per process; whoever next acts on that
+        // request journals it, under the run's claim.
+        if !approver.engine().seals_hold(&request, now_ms) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(run_id, approval_id = %request.approval_id, "a stored run's request fails its seal; the listing leaves it out");
+            }
             continue;
         }
         tools.extend(
@@ -1513,11 +1543,13 @@ async fn open_tools(
 const MAX_LISTED_TOOLS: usize = 16;
 
 /// Whether `tool` is a tool's full name as a listing allows one:
-/// `server.tool`, at most 256 characters of letters, digits, `_`, `-` and
-/// `.`.
+/// `server.tool`, each side of the first `.` non-empty, at most 256
+/// characters of letters, digits, `_`, `-` and `.`.
 fn listed_tool(tool: &str) -> bool {
     (3..=256).contains(&tool.len())
-        && tool.contains('.')
+        && tool
+            .split_once('.')
+            .is_some_and(|(server, name)| !server.is_empty() && !name.is_empty())
         && tool
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))

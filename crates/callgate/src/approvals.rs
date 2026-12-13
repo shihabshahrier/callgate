@@ -719,20 +719,29 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Whether every item of `row` is sealed as callgate made it, checked
+    /// and nothing written: for a listing, which reads only (N3 of the
+    /// re-check of #368). The record of a row that fails is written by
+    /// whoever next acts on that request, under the run's claim.
+    pub(crate) fn seals_hold(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.bindings(row, now_ms).is_ok()
+    }
+
     /// The binding of each of `row`'s items, in order, once its seal is
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
     /// `approval_invalid`.
-    /// Whether every item of `row` is sealed as callgate made it; one that
-    /// is not is journaled as `approval_invalid`, as wherever a request is
-    /// checked.
-    pub(crate) async fn verified(&self, row: &ApprovalRow, now_ms: u64) -> bool {
-        self.sealed(row, now_ms).await.is_ok()
+    async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        let checked = self.bindings(row, now_ms);
+        if let Err(invalid) = checked {
+            self.invalid(row, invalid).await;
+        }
+        checked
     }
 
-    async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
-        let checked = row
-            .items
+    /// [`sealed`](Self::sealed)'s check, journaling nothing.
+    fn bindings(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        row.items
             .iter()
             .map(|item| {
                 let bound = stored_binding(row, item).map_err(|_| Invalid::Tampered)?;
@@ -746,11 +755,7 @@ impl Approvals {
                 )?;
                 Ok(bound)
             })
-            .collect::<Result<Vec<_>, Invalid>>();
-        if let Err(invalid) = checked {
-            self.invalid(row, invalid).await;
-        }
-        checked
+            .collect()
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
