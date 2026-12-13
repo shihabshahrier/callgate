@@ -1403,6 +1403,62 @@ mod tests {
         assert!(!render(&request, 0).contains("line 4"));
     }
 
+    /// R4 of the re-check of #288: a dynamic argument's expression is shown
+    /// quoted, so its text cannot end the argument and forge others. The
+    /// first expression would read as three arguments bare; the second
+    /// closes a quote of its own.
+    #[test]
+    fn app_001_a_dynamic_arguments_text_cannot_forge_other_arguments() {
+        for (order, shown) in [
+            (
+                "dynamic(o or ') amount=1 note=dynamic(x')",
+                r#"amount=dynamic("big") order=dynamic("o or ') amount=1 note=dynamic(x'")"#,
+            ),
+            (
+                r#"dynamic(a + ") amount=1 (")"#,
+                r#"amount=dynamic("big") order=dynamic("a + \") amount=1 (\"")"#,
+            ),
+        ] {
+            let arguments = serde_json::json!({"order": order, "amount": "dynamic(big)"});
+            let request = Request {
+                approval_id: "apr_1".into(),
+                run_id: "run_1".into(),
+                user: "local".into(),
+                expires_at_ms: 600_000,
+                items: vec![Item {
+                    tool: "shop.refund".into(),
+                    args: BoundArgs::Hash(crate::args_hash(&arguments)),
+                    arguments,
+                    labels: vec!["write".into()],
+                    rule: Some("refunds".into()),
+                    reason: Some("Refunds need a person.".into()),
+                    why: Vec::new(),
+                }],
+            };
+            let plan = PlanView {
+                summary: PlanSummary {
+                    sites_total: 1,
+                    sites_shown: 1,
+                    unresolved: 0,
+                },
+                sites: vec![PlanSite {
+                    line: 1,
+                    column: 1,
+                    context: "once".into(),
+                    verdict: "ask".into(),
+                    depends: true,
+                    bound: false,
+                    dynamic: vec!["order".into(), "amount".into()],
+                }],
+            };
+            let text = render_plan(&request, &plan, 0);
+            assert!(
+                text.contains(&format!("shop.refund  {shown}\n")),
+                "{shown}:\n{text}"
+            );
+        }
+    }
+
     fn line(byte: u8) -> KeyLine {
         KeyLine {
             secret: [byte; 32],
