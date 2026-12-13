@@ -919,3 +919,34 @@ async fn app_006_a_listed_runs_tools_come_only_from_its_sealed_requests() {
         .count();
     assert!(invalid >= 1, "the edited request was not journaled");
 }
+
+// F7 of the review of #368: a join is recorded once it answered as the run.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_join_that_answers_journal_error_is_not_recorded() {
+    // c1's run waits, is approved, and its journal is then changed (a
+    // writer dropped the trigger that forbids it): a resubmission joins
+    // it, its resume reads the broken chain and answers `journal_error`,
+    // and no join is recorded.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    setup.approve(&requests[0]).await;
+    edit_store(setup.path(), "DROP TRIGGER journal_entries_no_update", &[]).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE journal_entries SET data = json_set(data, '$.at_ms', 1) \
+         WHERE run_id = ?1 AND kind = 'call'",
+        &[&run],
+    )
+    .await;
+    assert!(changed >= 1, "no call entry for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    let shown = setup.json(&["runs", "show", &run]).await;
+    assert_eq!(shown.get("joined"), None, "{shown}");
+}

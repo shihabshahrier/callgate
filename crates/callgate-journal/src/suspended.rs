@@ -1194,6 +1194,43 @@ mod tests {
         assert!(store.joins("run_2").await.expect("joins").is_empty());
     }
 
+    /// F7 of the review of #368: a run keeps at most `MAX_JOINS_SHOWN`
+    /// rows; each join past them adds 1 to its last row's count, oldest
+    /// rows first and unchanged.
+    async fn counts_joins_past_the_bound(store: &dyn SuspendedStore) {
+        let shown = u64::from(MAX_JOINS_SHOWN);
+        for at_ms in 0..shown + 2 {
+            store
+                .put_join(&SuspendedJoin {
+                    run_id: "run_1".to_owned(),
+                    at_ms,
+                    conversation: "c1".to_owned(),
+                    count: 1,
+                })
+                .await
+                .expect("join");
+        }
+        let joins = store.joins("run_1").await.expect("joins");
+        assert_eq!(joins.len() as u64, shown);
+        assert!(joins[..joins.len() - 1].iter().all(|join| join.count == 1));
+        let last = joins.last().expect("a last row");
+        assert_eq!((last.at_ms, last.count), (shown - 1, 3));
+    }
+
+    #[tokio::test]
+    async fn app_006_joins_past_the_bound_are_counted_in_memory() {
+        counts_joins_past_the_bound(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_joins_past_the_bound_are_counted_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        counts_joins_past_the_bound(&store).await;
+    }
+
     #[tokio::test]
     async fn app_006_a_waiting_run_is_found_by_its_script_in_memory() {
         finds_scripts(&MemoryStore::new()).await;
