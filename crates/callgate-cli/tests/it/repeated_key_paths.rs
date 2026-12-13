@@ -1308,10 +1308,8 @@ impl RawResponse {
                 let body = std::mem::take(&mut self.body);
                 return serde_json::from_str(&body).ok();
             }
-            if !self.more().await {
-                if sse {
-                    return None;
-                }
+            if !self.more().await && sse {
+                return None;
             }
         }
     }
