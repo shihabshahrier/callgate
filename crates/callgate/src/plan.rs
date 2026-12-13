@@ -251,10 +251,15 @@ async fn decide(
         && !added.is_empty()
     {
         unknowns.run_taint = added.to_vec();
-        if let Previewed::Policy(known) = calls.preview(&call, &run, &unknowns).await
-            && (known.evaluation.verdict != Verdict::Deny || known.depends)
-        {
-            preview.depends = true;
+        if let Previewed::Policy(known) = calls.preview(&call, &run, &unknowns).await {
+            if known.evaluation.verdict != Verdict::Deny || known.depends {
+                preview.depends = true;
+            } else {
+                // Still certain: the rule that makes it so is this
+                // evaluation's, true without the script's own taint, and the
+                // refusal names it (R5 of the re-check of #288).
+                preview.evaluation = known.evaluation;
+            }
         }
     }
     match previewed {
