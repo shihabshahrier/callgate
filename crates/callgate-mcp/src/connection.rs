@@ -252,6 +252,7 @@ impl Server {
         let limit = self.config.timeout;
         let routes = Arc::new(Routes::default());
         let oversized = Arc::new(Oversized::default());
+        oversized.redacting(start.stderr);
         let connecting = connect(
             &self.config,
             start,

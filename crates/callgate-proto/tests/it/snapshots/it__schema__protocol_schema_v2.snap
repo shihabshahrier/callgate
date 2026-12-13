@@ -348,6 +348,38 @@ expression: schema
         }
       ]
     },
+    "ToolCall": {
+      "additionalProperties": false,
+      "description": "One call of a `calls` batch: the fields of a single `call`.",
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "The call's arguments (a JSON object).",
+          "type": "object"
+        },
+        "position": {
+          "$ref": "#/$defs/Position",
+          "description": "Where in the script the call is."
+        },
+        "seq": {
+          "description": "Sequence number, echoed by the host's `result`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool": {
+          "description": "The tool, as `server.tool`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "seq",
+        "tool",
+        "arguments",
+        "position"
+      ],
+      "type": "object"
+    },
     "WorkerMessage": {
       "description": "A message from a worker to the host.",
       "oneOf": [
@@ -414,6 +446,29 @@ expression: schema
             "tool",
             "arguments",
             "position"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Every call of one `asyncio.gather` (EXE-006; ruling 1 on the\ntestability review of #229): the host decides all of them before it\ndispatches any, and answers each with a `result`, in `seq` order. The\nworker blocks until the last of them is answered. Never empty.",
+          "properties": {
+            "calls": {
+              "description": "The calls, in the order the script made them: each with the\nfields of one `call`, and the next sequence numbers.",
+              "items": {
+                "$ref": "#/$defs/ToolCall"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "type": {
+              "const": "calls",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "calls"
           ],
           "type": "object"
         },
@@ -559,5 +614,5 @@ expression: schema
   "title": "callgate sandbox protocol",
   "x-max-message-bytes": 8388608,
   "x-max-nesting-depth": 64,
-  "x-protocol-version": 1
+  "x-protocol-version": 2
 }

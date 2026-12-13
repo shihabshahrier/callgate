@@ -129,7 +129,7 @@ async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> 
             ),
         ));
     }
-    let reader = runs::open(&journal)
+    let reader = runs::open(&journal, Some(&path))
         .await
         .map_err(|error| Refusal::io(error.to_string()))?;
     let prefix = args.get_one::<String>("run").expect("clap requires RUN");

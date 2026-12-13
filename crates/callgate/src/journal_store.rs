@@ -270,8 +270,16 @@ mod tests {
             .unwrap_or_else(|error| panic!("copy {OLD_NAME}{side}: {error}"));
         }
         drop(journal);
-        // An empty rollback journal, which SQLite reads as none.
-        touch(&dir.join(format!("{OLD_NAME}-journal")));
+        // An empty rollback journal, which SQLite reads as none. Private,
+        // as every store file must be (#299, ruling B).
+        let rollback = dir.join(format!("{OLD_NAME}-journal"));
+        touch(&rollback);
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &rollback,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("chmod");
 
         let (old, new) = (dir.join(OLD_NAME), dir.join(DEFAULT_NAME));
         let migration = migrate_from(&old, &new)

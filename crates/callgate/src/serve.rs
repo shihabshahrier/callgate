@@ -352,7 +352,7 @@ pub(crate) fn admit(
 
 /// Creates the directory of the journal at `path` when it is missing,
 /// readable only by this user (the journal holds call arguments).
-pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -365,7 +365,10 @@ pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
             )
         })?;
     }
-    Ok(())
+    // Refused when others can reach callgate's own journal directory, or
+    // a store file is wider than 600 (#299), before anything is made in it.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, Some(config), &cwd)
 }
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
@@ -450,7 +453,7 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let store = Arc::new(open_store(path, &loaded.path, loaded.journal.durability).await?);
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
@@ -751,10 +754,11 @@ pub fn worker_path() -> PathBuf {
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
+    config: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
     crate::journal_store::migrate(path).map_err(ServeError)?;
-    journal_dir(path).map_err(ServeError)?;
+    journal_dir(path, config).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await
         .map_err(|error| {
