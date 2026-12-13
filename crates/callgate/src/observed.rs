@@ -203,7 +203,7 @@ async fn merge(
 ) {
     let mut by_tool: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
     for sample in samples {
-        if let Normalized::Value(value) = normalize(&sample.result, None) {
+        if let Normalized::Value(value) = normalize(&sample.result) {
             by_tool
                 .entry((sample.tool, sample.pin))
                 .or_default()

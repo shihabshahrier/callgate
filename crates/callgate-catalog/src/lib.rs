@@ -12,7 +12,7 @@
 
 mod arguments;
 mod bounds;
-mod compile;
+mod checks;
 pub mod lock;
 mod normalize;
 pub mod observed;
@@ -21,8 +21,13 @@ mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
 pub use bounds::{MAX_SCHEMA_CONTAINERS, OverBound, check_bounds};
-pub use compile::{MAX_VALIDATION_COST, SCHEMA_STACK_BYTES, start_schema_threads};
-pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted, parse_structure};
+pub use checks::{
+    CheckFuture, CheckPath, Failure, MAX_VALIDATION_COST, Problem, SchemaCheck, SchemaOutcome,
+    schema_hash,
+};
+pub use normalize::{
+    MAX_ERROR_CHARS, Normalized, OutputSchemas, normalize, normalize_redacted, parse_structure,
+};
 pub use observed::Observed;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{

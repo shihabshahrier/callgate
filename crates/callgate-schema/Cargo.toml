@@ -24,7 +24,11 @@ callgate-confine.workspace = true
 callgate-proto.workspace = true
 # JSON Schema compiling and checking, only ever in this process.
 jsonschema.workspace = true
-serde_json.workspace = true
+# `unbounded_depth`: a schema and a value are parsed as deep as the host's
+# bounds allow (a value up to 65,536 levels, by the validation budget), on
+# the worker's 256 MiB stack, not to serde_json's default of 128.
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The main thread's stack limit, raised before the worker re-execs itself.

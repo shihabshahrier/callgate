@@ -638,6 +638,7 @@ dependencies = [
  "callgate-mcp",
  "callgate-policy",
  "callgate-proto",
+ "callgate-schema",
  "callgate-secrets",
  "callgate-testkit",
  "criterion",
@@ -666,8 +667,8 @@ dependencies = [
  "base64 0.23.1",
  "callgate-gate",
  "callgate-proto",
+ "callgate-schema",
  "insta",
- "jsonschema",
  "proptest",
  "rmcp",
  "rstest",
@@ -843,6 +844,7 @@ dependencies = [
  "callgate-proto",
  "jsonschema",
  "nix",
+ "serde",
  "serde_json",
 ]
 

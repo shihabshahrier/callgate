@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
+use callgate_catalog::{
+    ArgumentsError, Catalog, InputSchemas, Note, ObservedType, OutputSchemas, SchemaCheck,
+};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
@@ -31,7 +33,7 @@ use callgate_mcp::{
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approvals::{Approver, Ask, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
@@ -63,9 +65,12 @@ pub(crate) struct Calls {
     run_ids: RunIds,
     /// What is redacted from every answer, tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
-    /// The tools' input schemas, compiled, that every call is checked
-    /// against before the gate (#113).
+    /// The tools' input schemas, that every call is checked against before
+    /// the gate (#113), in a schema worker (#347).
     schemas: InputSchemas,
+    /// The tools' output schemas, that a result's `structuredContent` is
+    /// vetted against (TYP-003), in a schema worker (#347).
+    outputs: OutputSchemas,
     /// The spans of runs and calls, when telemetry is on (JRN-006).
     telemetry: Telemetry,
     /// The configured servers `[servers]` excludes, with why (CON-006):
@@ -172,6 +177,7 @@ impl fmt::Debug for Calls {
 }
 
 impl Calls {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dispatcher: Arc<Dispatcher>,
         gate: Gate,
@@ -180,6 +186,7 @@ impl Calls {
         run_ids: RunIds,
         secrets: Arc<LoadedSecrets>,
         pins: Arc<Pins>,
+        schemas: Arc<dyn SchemaCheck>,
     ) -> Self {
         Self {
             listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
@@ -188,7 +195,8 @@ impl Calls {
             journal,
             run_ids,
             secrets,
-            schemas: InputSchemas::new(),
+            schemas: InputSchemas::new(schemas.clone()),
+            outputs: OutputSchemas::new(schemas),
             telemetry: Telemetry::off(),
             excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
@@ -1327,9 +1335,10 @@ impl Calls {
         };
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
-        if let Err(refusal) =
-            self.schemas
-                .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+        if let Err(refusal) = self
+            .schemas
+            .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+            .await
         {
             let error = self.schema_error(name, server, refusal);
             let call =
@@ -1427,6 +1436,7 @@ impl Calls {
             client,
             sources,
             sampled: tool.output_schema.is_none(),
+            output_schema: tool.output_schema.clone(),
             why,
             suspend,
             floor,
@@ -1475,6 +1485,7 @@ impl Calls {
             client,
             sources,
             sampled,
+            output_schema,
             why,
             suspend,
             floor,
@@ -1621,6 +1632,7 @@ impl Calls {
             progress,
             sources,
             sampled,
+            output_schema,
             permit,
             rules,
         }))
@@ -1633,6 +1645,27 @@ impl Calls {
         sent: tokio::sync::oneshot::Sender<()>,
     ) -> CallEnd {
         self.send_shaped(ready, Shaped::whole, Some(sent)).await
+    }
+
+    /// `result` as its caller may read it: its `structuredContent` dropped
+    /// unless the tool has no output schema, or the content is valid
+    /// against it (TYP-003), checked in a schema worker (#347). The rest of
+    /// the result then stands, as the normalizer reads it.
+    async fn vetted(
+        &self,
+        mut result: CallToolResult,
+        output_schema: Option<&Map<String, Value>>,
+    ) -> CallToolResult {
+        if let (Some(schema), Some(structured)) = (output_schema, &result.structured_content)
+            && result.is_error != Some(true)
+            && !self
+                .outputs
+                .vouches(&Value::Object(schema.clone()), structured)
+                .await
+        {
+            result.structured_content = None;
+        }
+        result
     }
 
     /// The second part of [`complete_shaped`](Self::complete_shaped): a call
@@ -1658,6 +1691,7 @@ impl Calls {
             progress,
             sources,
             sampled,
+            output_schema,
             permit,
             rules,
         } = ready;
@@ -1691,7 +1725,11 @@ impl Calls {
                 } else {
                     (CallStatus::Ok, None)
                 };
+                // The journal records what the server sent; the caller gets
+                // it vetted against the tool's output schema (TYP-003), in a
+                // schema worker (#347).
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
+                let result = self.vetted(result, output_schema.as_deref()).await;
                 let shaped = shape(result);
                 (
                     status,
@@ -2048,6 +2086,9 @@ pub(crate) struct Begun<'a> {
     /// Whether its tool has no `outputSchema`, so a successful result is a
     /// sample of its observed type (TYP-004).
     sampled: bool,
+    /// Its tool's `outputSchema`, which its `structuredContent` is vetted
+    /// against (TYP-003).
+    output_schema: Option<Arc<Map<String, Value>>>,
     /// For an ask, the call that first added each label of the run's taint
     /// when the gate decided.
     why: Vec<Taint>,
@@ -2119,6 +2160,7 @@ pub(crate) struct Ready<'a> {
     progress: Option<&'a dyn ProgressSink>,
     sources: Vec<String>,
     sampled: bool,
+    output_schema: Option<Arc<Map<String, Value>>>,
     permit: Permit,
     rules: Vec<String>,
 }
@@ -2781,6 +2823,8 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            // The schema work in this process: a unit test has no worker.
+            Arc::new(callgate_schema::InProcess::new()),
         )
         .conversations(store, Duration::from_secs(3600), Some([7; 32]))
     }

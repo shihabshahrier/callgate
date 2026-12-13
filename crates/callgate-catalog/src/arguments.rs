@@ -4,29 +4,30 @@
 //!
 //! - Schemas compile as `jsonschema` reads them: draft 2020-12 unless their
 //!   `$schema` names another, with no reference fetched, linear-time
-//!   patterns and format assertions off.
-//! - A schema that does not compile fails every call to its tool: the check
-//!   fails closed and is never skipped.
-//! - Compiled schemas are cached by the SHA-256 of their JSON, so a tool's
-//!   schema compiles once per listing that changes it, in a cache bounded by
-//!   entries and by the objects and arrays of the schemas it keeps compiled
-//!   (`SchemaCache`). A compile that fails inside callgate (a panic) is not
-//!   cached.
-//! - Compiling and checking run on the schema threads (`compile.rs`), and
-//!   arguments nested so deep that checking them could pass the threads'
-//!   stack ([`MAX_VALIDATION_COST`](crate::MAX_VALIDATION_COST)) are refused before they are checked.
+//!   patterns and format assertions off. That happens in a schema worker,
+//!   never in callgate's process ([`SchemaCheck`]; #347, ADR-019), which
+//!   keeps each schema it compiled.
+//! - A schema past the bounds ([`check_bounds`]), one that does not compile,
+//!   and one whose compile passes the worker's limits fail every call to
+//!   their tool, remembered by the SHA-256 of their JSON so they are not
+//!   sent again: the check fails closed and is never skipped. A check that
+//!   passes the worker's limits, or fails inside it, refuses that call.
+//! - Arguments nested so deep that checking them is past
+//!   [`MAX_VALIDATION_COST`](crate::MAX_VALIDATION_COST) are refused before
+//!   they are sent.
 //! - An error names the JSON pointer of the first problem and what was
 //!   expected, with the value itself masked, and quotes at most
 //!   [`MAX_VALUE_CHARS`] characters of it, escaped.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 use callgate_proto::text::{Redact, redact_and_cut_chars};
 
-use crate::compile::{
-    CompileError, Formats, SchemaCache, compile, key_of, on_schema_thread, within_cost,
+use crate::bounds::{MAX_SCHEMA_CONTAINERS, check_bounds, count_containers};
+use crate::checks::{
+    CheckPath, Failure, Refusals, SchemaCheck, SchemaOutcome, schema_hash, within_cost,
 };
 
 /// Most characters of a value an error quotes.
@@ -65,111 +66,133 @@ pub enum ArgumentsError {
     },
 }
 
-/// Compiled input schemas, by the hash of their JSON.
-#[derive(Default)]
+/// A call's arguments checked against its tool's input schema, in a
+/// schema worker ([`SchemaCheck`]).
 pub struct InputSchemas {
-    compiled: Mutex<SchemaCache<Arc<Compiled>>>,
+    checker: Arc<dyn SchemaCheck>,
+    refused: Refusals,
 }
 
 impl std::fmt::Debug for InputSchemas {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InputSchemas").finish_non_exhaustive()
+        f.debug_struct("InputSchemas")
+            .field("checker", &self.checker)
+            .finish_non_exhaustive()
     }
-}
-
-enum Compiled {
-    Valid(crate::compile::Compiled),
-    /// Why it does not compile, as the validator said it: the server's
-    /// schema may be quoted, so it is redacted and cut when it is shown.
-    Invalid(String),
 }
 
 impl InputSchemas {
-    /// An empty cache.
-    pub fn new() -> Self {
-        Self::default()
+    /// Checks made by `checker`.
+    pub fn new(checker: Arc<dyn SchemaCheck>) -> Self {
+        Self {
+            checker,
+            refused: Refusals::default(),
+        }
     }
 
     /// Checks `arguments` against `schema`.
-    pub fn check(
+    pub async fn check(
         &self,
         schema: &Map<String, Value>,
         arguments: &Value,
     ) -> Result<(), ArgumentsError> {
-        self.check_redacted(schema, arguments, None)
+        self.check_redacted(schema, arguments, None).await
     }
 
     /// [`check`](Self::check), with what the error quotes (the server's
     /// schema, the caller's value) redacted with `redact` before it is cut
     /// (CRD-003, #146).
-    pub fn check_redacted(
+    pub async fn check_redacted(
         &self,
         schema: &Map<String, Value>,
         arguments: &Value,
         redact: Option<&dyn Redact>,
     ) -> Result<(), ArgumentsError> {
+        let refuse = |reason: &str| ArgumentsError::SchemaInvalid {
+            reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
+        };
         let schema = Value::Object(schema.clone());
-        let compiled = self.compiled(&schema);
-        let compiled = match compiled.as_ref() {
-            Compiled::Valid(compiled) => compiled,
-            Compiled::Invalid(reason) => {
-                return Err(ArgumentsError::SchemaInvalid {
-                    reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
-                });
+        check_bounds(&schema).map_err(|over| refuse(&over.to_string()))?;
+        let hash = schema_hash(&schema);
+        if let Some(reason) = self.refused.get(&hash) {
+            return Err(refuse(&reason));
+        }
+        let containers = count_containers(&schema, MAX_SCHEMA_CONTAINERS);
+        within_cost(arguments, containers)
+            .map_err(|depth| ArgumentsError::TooDeep { depth, containers })?;
+        let outcome = self
+            .checker
+            .check(
+                &hash,
+                &schema.to_string(),
+                false,
+                &arguments.to_string(),
+                CheckPath::Arguments,
+            )
+            .await;
+        match outcome {
+            SchemaOutcome::Valid => Ok(()),
+            SchemaOutcome::Invalid(Some(problem)) => {
+                // The value shown is read from the caller's own arguments,
+                // at the pointer: never the worker's text (#347).
+                let Some(at) = arguments.pointer(&problem.pointer) else {
+                    return Err(refuse(CHECK_PROBLEM_ELSEWHERE));
+                };
+                Err(ArgumentsError::Invalid {
+                    pointer: problem.pointer.clone(),
+                    message: bounded(&problem.message, MAX_MESSAGE_CHARS, redact),
+                    value: bounded(&at.to_string(), MAX_VALUE_CHARS, redact),
+                })
             }
-        };
-        if let Err(depth) = within_cost(arguments, compiled.containers) {
-            return Err(ArgumentsError::TooDeep {
-                depth,
-                containers: compiled.containers,
-            });
+            SchemaOutcome::Invalid(None) => Err(refuse(CHECK_NO_PROBLEM)),
+            SchemaOutcome::Refused(reason) => {
+                self.refused.insert(hash, reason.clone());
+                Err(refuse(&reason))
+            }
+            SchemaOutcome::CompileFailed(failure) => {
+                let reason = compile_failed(&failure);
+                if failure.limit {
+                    self.refused.insert(hash, reason.clone());
+                }
+                Err(refuse(&reason))
+            }
+            SchemaOutcome::CheckFailed(failure) => Err(refuse(&check_failed(&failure))),
         }
-        // Checked on a schema thread: the first problem, as text.
-        let validator = compiled.validator.clone();
-        let arguments = arguments.clone();
-        let first = on_schema_thread(move || {
-            validator.iter_errors(&arguments).next().map(|error| {
-                (
-                    error.instance_path().to_string(),
-                    error.masked_with("the value").to_string(),
-                    error.instance().to_string(),
-                )
-            })
-        })
-        .map_err(|reason| ArgumentsError::SchemaInvalid { reason })?;
-        let Some((pointer, message, value)) = first else {
-            return Ok(());
-        };
-        Err(ArgumentsError::Invalid {
-            pointer,
-            message: bounded(&message, MAX_MESSAGE_CHARS, redact),
-            value: bounded(&value, MAX_VALUE_CHARS, redact),
-        })
     }
+}
 
-    fn compiled(&self, schema: &Value) -> Arc<Compiled> {
-        let key = key_of(schema);
-        let mut cache = self
-            .compiled
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(compiled) = cache.get(&key) {
-            return compiled;
-        }
-        // Bounded first, then compiled on a schema thread (#334). A failure
-        // inside callgate is answered, and not kept (finding 8 of the review
-        // of #338).
-        let compiled = Arc::new(match compile(schema, Formats::Off) {
-            Ok(compiled) => Compiled::Valid(compiled),
-            Err(CompileError::Schema(reason)) => Compiled::Invalid(reason),
-            Err(CompileError::Callgate(reason)) => return Arc::new(Compiled::Invalid(reason)),
-        });
-        let containers = match compiled.as_ref() {
-            Compiled::Valid(valid) => valid.containers,
-            Compiled::Invalid(_) => 0,
-        };
-        cache.insert(key, compiled.clone(), containers);
-        compiled
+/// What a worker that named a problem outside the arguments makes the
+/// check say: it fails closed.
+const CHECK_PROBLEM_ELSEWHERE: &str = "checking the arguments against this tool's schema \
+                                       failed: the schema worker named a place that is not in \
+                                       them";
+
+/// What a worker that found the arguments invalid without saying where
+/// makes the check say.
+const CHECK_NO_PROBLEM: &str = "checking the arguments against this tool's schema failed: the \
+                                schema worker named no problem";
+
+/// Why a compile that passed a limit or failed refuses the schema.
+pub(crate) fn compile_failed(failure: &Failure) -> String {
+    if failure.limit {
+        format!("compiling it passed the limit of {}", failure.what)
+    } else {
+        format!("compiling it failed: {}", failure.what)
+    }
+}
+
+/// Why a check that passed a limit or failed refuses the call.
+fn check_failed(failure: &Failure) -> String {
+    if failure.limit {
+        format!(
+            "checking the arguments against this tool's schema passed the limit of {}",
+            failure.what
+        )
+    } else {
+        format!(
+            "checking the arguments against this tool's schema failed: {}",
+            failure.what
+        )
     }
 }
 

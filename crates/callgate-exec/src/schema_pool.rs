@@ -29,7 +29,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use callgate_proto::schema::{
-    CheckPath, Problem, SchemaAnswer, SchemaRequest, check_schema_ready, decode_schema_answer,
+    CheckFuture, CheckPath, Failure, SchemaAnswer, SchemaCheck, SchemaOutcome, SchemaRequest,
+    check_schema_ready, decode_schema_answer,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -91,24 +92,14 @@ impl SchemaFailure {
     pub fn is_limit(&self) -> bool {
         !matches!(self, Self::Failed(_))
     }
-}
 
-/// A check's verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SchemaVerdict {
-    /// The value is valid.
-    Valid,
-    /// It is not: the first problem on the arguments path, `None` on the
-    /// result path. Untrusted text.
-    Invalid(Option<Problem>),
-    /// The schema does not compile, its own fault: the library's reason,
-    /// untrusted text.
-    Refused(String),
-    /// Compiling passed a limit or failed: the schema is refused for it.
-    CompileFailed(SchemaFailure),
-    /// Checking passed a limit or failed: the value is refused (arguments)
-    /// or not vouched for (a result).
-    CheckFailed(SchemaFailure),
+    /// As a [`SchemaOutcome`] carries it.
+    fn failure(&self) -> Failure {
+        Failure {
+            limit: self.is_limit(),
+            what: self.to_string(),
+        }
+    }
 }
 
 /// The host's end of a schema worker's pipes: requests out, answers in,
@@ -318,28 +309,29 @@ impl SchemaPool {
         formats: bool,
         value: &str,
         path: CheckPath,
-    ) -> SchemaVerdict {
+    ) -> SchemaOutcome {
         let Ok(_permit) = self.permits.acquire().await else {
-            return SchemaVerdict::CheckFailed(SchemaFailure::Failed(
-                "the schema workers are stopped".into(),
-            ));
+            return SchemaOutcome::CheckFailed(failed("the schema workers are stopped"));
         };
         let mut worker = match self.checkout().await {
             Ok(worker) => worker,
             Err(error) => {
-                return SchemaVerdict::CheckFailed(SchemaFailure::Failed(format!(
+                return SchemaOutcome::CheckFailed(failed(&format!(
                     "no schema worker could start: {error}"
                 )));
             }
         };
-        let check = SchemaRequest::Check {
-            id: self.id(),
+        let check = |id| SchemaRequest::Check {
+            id,
             hash: hash.to_owned(),
             value: value.to_owned(),
             path,
         };
-        let verdict = match worker.exchange(&check, CHECK_CPU, CHECK_WALL).await {
-            Exchange::Failed(failure) => return SchemaVerdict::CheckFailed(failure),
+        let first = worker
+            .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
+            .await;
+        let answer = match first {
+            Exchange::Failed(failure) => return SchemaOutcome::CheckFailed(failure.failure()),
             Exchange::Answered(SchemaAnswer::Unknown { hash: asked, .. }) if asked == hash => {
                 let compile = SchemaRequest::Compile {
                     id: self.id(),
@@ -348,54 +340,45 @@ impl SchemaPool {
                     formats,
                 };
                 match worker.exchange(&compile, COMPILE_CPU, COMPILE_WALL).await {
-                    Exchange::Failed(failure) => return SchemaVerdict::CompileFailed(failure),
+                    Exchange::Failed(failure) => {
+                        return SchemaOutcome::CompileFailed(failure.failure());
+                    }
                     Exchange::Answered(SchemaAnswer::Refused { reason, .. }) => {
-                        SchemaVerdict::Refused(reason)
+                        self.checkin(worker);
+                        return SchemaOutcome::Refused(reason);
                     }
-                    Exchange::Answered(SchemaAnswer::Compiled { .. }) => {
-                        let again = SchemaRequest::Check {
-                            id: self.id(),
-                            hash: hash.to_owned(),
-                            value: value.to_owned(),
-                            path,
-                        };
-                        match worker.exchange(&again, CHECK_CPU, CHECK_WALL).await {
-                            Exchange::Failed(failure) => {
-                                return SchemaVerdict::CheckFailed(failure);
-                            }
-                            Exchange::Answered(answer) => match checked(answer) {
-                                Some(verdict) => verdict,
-                                None => {
-                                    worker.process.kill().await;
-                                    return SchemaVerdict::CheckFailed(SchemaFailure::Failed(
-                                        "the schema worker answered a check with something \
-                                         else"
-                                            .into(),
-                                    ));
-                                }
-                            },
-                        }
-                    }
+                    Exchange::Answered(SchemaAnswer::Compiled { .. }) => {}
                     Exchange::Answered(_) => {
                         worker.process.kill().await;
-                        return SchemaVerdict::CompileFailed(SchemaFailure::Failed(
-                            "the schema worker answered a compile with something else".into(),
+                        return SchemaOutcome::CompileFailed(failed(
+                            "the schema worker answered a compile with something else",
                         ));
                     }
                 }
-            }
-            Exchange::Answered(answer) => match checked(answer) {
-                Some(verdict) => verdict,
-                None => {
-                    worker.process.kill().await;
-                    return SchemaVerdict::CheckFailed(SchemaFailure::Failed(
-                        "the schema worker answered a check with something else".into(),
-                    ));
+                match worker
+                    .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
+                    .await
+                {
+                    Exchange::Failed(failure) => {
+                        return SchemaOutcome::CheckFailed(failure.failure());
+                    }
+                    Exchange::Answered(answer) => answer,
                 }
-            },
+            }
+            Exchange::Answered(answer) => answer,
+        };
+        let outcome = match answer {
+            SchemaAnswer::Valid { .. } => SchemaOutcome::Valid,
+            SchemaAnswer::Invalid { problem, .. } => SchemaOutcome::Invalid(problem),
+            _ => {
+                worker.process.kill().await;
+                return SchemaOutcome::CheckFailed(failed(
+                    "the schema worker answered a check with something else",
+                ));
+            }
         };
         self.checkin(worker);
-        verdict
+        outcome
     }
 
     /// An idle worker, or a new one.
@@ -424,12 +407,23 @@ impl SchemaPool {
     }
 }
 
-/// A check's answer as a verdict; `None` for an answer a check does not
-/// get.
-fn checked(answer: SchemaAnswer) -> Option<SchemaVerdict> {
-    match answer {
-        SchemaAnswer::Valid { .. } => Some(SchemaVerdict::Valid),
-        SchemaAnswer::Invalid { problem, .. } => Some(SchemaVerdict::Invalid(problem)),
-        _ => None,
+/// A failure that is not a limit, in callgate's own words.
+fn failed(what: &str) -> Failure {
+    Failure {
+        limit: false,
+        what: what.to_owned(),
+    }
+}
+
+impl SchemaCheck for SchemaPool {
+    fn check<'a>(
+        &'a self,
+        hash: &'a str,
+        schema: &'a str,
+        formats: bool,
+        value: &'a str,
+        path: CheckPath,
+    ) -> CheckFuture<'a> {
+        Box::pin(SchemaPool::check(self, hash, schema, formats, value, path))
     }
 }

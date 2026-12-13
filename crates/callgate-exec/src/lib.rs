@@ -33,6 +33,6 @@ pub use sandbox::{Probe, ProbeReport, ProbeResult, Sandbox};
 #[cfg(unix)]
 pub use schema_pool::{
     CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,
-    SchemaFailure, SchemaPool, SchemaVerdict,
+    SchemaFailure, SchemaPool,
 };
 pub use support::{LANDLOCK_ABI, Support, support};

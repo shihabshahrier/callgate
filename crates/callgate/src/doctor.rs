@@ -580,6 +580,42 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             );
         }
     }
+    // Every mode needs the schema worker (#347, ADR-019, point 6): it is
+    // started as `serve` starts it, and checks a trivial schema.
+    let schema_worker = crate::serve::schema_worker_path();
+    details.insert(
+        "schema_worker".into(),
+        json!(schema_worker.display().to_string()),
+    );
+    let schemas = callgate_exec::SchemaPool::new(Sandbox::new(&schema_worker), 1);
+    if let Err(error) = schemas.start().await {
+        return fail(
+            format!("the schema worker, callgate-schema-worker, did not start: {error}"),
+            "check that callgate-schema-worker sits next to callgate (or set \
+             CALLGATE_SCHEMA_WORKER)",
+            &details,
+        );
+    }
+    let schema = json!({"type": "object"});
+    let checked = schemas
+        .check(
+            &callgate_catalog::schema_hash(&schema),
+            &schema.to_string(),
+            false,
+            "{}",
+            callgate_catalog::CheckPath::Arguments,
+        )
+        .await;
+    if checked != callgate_catalog::SchemaOutcome::Valid {
+        return fail(
+            format!(
+                "the schema worker, callgate-schema-worker, started but did not check a \
+                 trivial schema: {checked:?}"
+            ),
+            "report it, with the output of `callgate doctor --json`",
+            &details,
+        );
+    }
     let message = format!(
         "a worker started in {} and ran a script in {}",
         took(startup),

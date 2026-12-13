@@ -18,6 +18,10 @@
 //! [`MAX_SCHEMA_ANSWER_BYTES`] from the header alone, and the host treats
 //! every string in them as untrusted text.
 
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +141,53 @@ pub enum SchemaAnswer {
 /// What a schema worker sends, which read a server's schema: the host
 /// decodes it with [`decode_schema_answer`].
 impl UntrustedParser for SchemaAnswer {}
+
+/// Why a schema worker did not answer a request: it passed a limit, or
+/// failed otherwise. The request fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Whether it passed one of the limits ruled on #347; else it crashed,
+    /// was killed from outside, or broke the protocol.
+    pub limit: bool,
+    /// The limit (`1 s of CPU time`, `10 s`, `512 MiB`), or what happened,
+    /// in callgate's own words.
+    pub what: String,
+}
+
+/// What a [`SchemaCheck`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchemaOutcome {
+    /// The value is valid against the schema.
+    Valid,
+    /// It is not: the first problem on the arguments path, `None` on the
+    /// result path.
+    Invalid(Option<Problem>),
+    /// The schema does not compile, its own fault: the library's reason.
+    Refused(String),
+    /// Compiling the schema passed a limit or failed.
+    CompileFailed(Failure),
+    /// Checking the value passed a limit or failed.
+    CheckFailed(Failure),
+}
+
+/// What [`SchemaCheck::check`] returns.
+pub type CheckFuture<'a> = Pin<Box<dyn Future<Output = SchemaOutcome> + Send + 'a>>;
+
+/// Compiles a schema and checks a value against it, away from the host's
+/// process. The host waits without blocking a thread.
+pub trait SchemaCheck: Send + Sync + fmt::Debug {
+    /// Checks `value` (JSON text) against `schema` (JSON text, keyed by
+    /// `hash`, its SHA-256 in lowercase hex), for `path`, with `format` asserting when
+    /// `formats`.
+    fn check<'a>(
+        &'a self,
+        hash: &'a str,
+        schema: &'a str,
+        formats: bool,
+        value: &'a str,
+        path: CheckPath,
+    ) -> CheckFuture<'a>;
+}
 
 impl SchemaRequest {
     /// This request as one frame.

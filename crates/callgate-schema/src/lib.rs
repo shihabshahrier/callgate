@@ -14,7 +14,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use callgate_proto::schema::{CheckPath, Problem, SchemaAnswer, cut_schema_text};
+use callgate_proto::schema::{
+    CheckFuture, CheckPath, Failure, Problem, SchemaAnswer, SchemaCheck, SchemaOutcome,
+    cut_schema_text,
+};
 use serde_json::Value;
 
 pub mod worker;
@@ -86,8 +89,7 @@ impl Schemas {
     /// `formats` decides whether `format` asserts (a result's output schema)
     /// or not (a call's arguments).
     pub fn compile(&mut self, hash: &str, schema: &str, formats: bool) -> Result<(), String> {
-        let schema: Value = serde_json::from_str(schema)
-            .map_err(|error| format!("the schema is not JSON: {error}"))?;
+        let schema = parse(schema).map_err(|error| format!("the schema is not JSON: {error}"))?;
         let mut options = jsonschema::options().with_pattern_options(
             jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
         );
@@ -125,7 +127,7 @@ impl Schemas {
         let Some(kept) = self.kept.get(hash) else {
             return Checked::Unknown;
         };
-        let value: Value = match serde_json::from_str(value) {
+        let value = match parse(value) {
             Ok(value) => value,
             Err(error) => {
                 return Checked::Invalid(Some(Problem {
@@ -163,6 +165,99 @@ impl Schemas {
     }
 }
 
+/// [`Schemas`] behind the host's [`SchemaCheck`], in this process: for
+/// tests, fuzzing and the differential test of criterion 9 on #347, never
+/// for a server's schema in `serve` (whose checks go to a schema worker).
+/// It answers as a worker would: `unknown` is followed by a compile and the
+/// check again.
+#[derive(Debug, Default)]
+pub struct InProcess(std::sync::Mutex<Schemas>);
+
+impl std::fmt::Debug for Schemas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Schemas")
+            .field("kept", &self.kept.len())
+            .finish()
+    }
+}
+
+impl InProcess {
+    /// An empty one.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What a check finds, at once, worked on a thread with the worker's
+    /// stack ([`worker::STACK_BYTES`]), as the worker would: the library
+    /// recurses.
+    pub fn outcome(
+        &self,
+        hash: &str,
+        schema: &str,
+        formats: bool,
+        value: &str,
+        path: CheckPath,
+    ) -> SchemaOutcome {
+        let failed = |what: String| SchemaOutcome::CheckFailed(Failure { limit: false, what });
+        std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .stack_size(usize::try_from(worker::STACK_BYTES).unwrap_or(usize::MAX))
+                .spawn_scoped(scope, || {
+                    self.outcome_here(hash, schema, formats, value, path)
+                }) {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| failed("the check panicked".into())),
+                Err(error) => failed(format!("no thread to check on: {error}")),
+            }
+        })
+    }
+
+    /// [`outcome`](Self::outcome), on this thread.
+    fn outcome_here(
+        &self,
+        hash: &str,
+        schema: &str,
+        formats: bool,
+        value: &str,
+        path: CheckPath,
+    ) -> SchemaOutcome {
+        let mut schemas = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut checked = schemas.check(hash, value, path);
+        if checked == Checked::Unknown {
+            if let Err(reason) = schemas.compile(hash, schema, formats) {
+                return SchemaOutcome::Refused(cut_schema_text(&reason));
+            }
+            checked = schemas.check(hash, value, path);
+        }
+        match checked {
+            Checked::Valid => SchemaOutcome::Valid,
+            Checked::Invalid(problem) => SchemaOutcome::Invalid(problem),
+            Checked::Unknown => SchemaOutcome::CheckFailed(Failure {
+                limit: false,
+                what: "the schema was not kept".into(),
+            }),
+        }
+    }
+}
+
+impl SchemaCheck for InProcess {
+    fn check<'a>(
+        &'a self,
+        hash: &'a str,
+        schema: &'a str,
+        formats: bool,
+        value: &'a str,
+        path: CheckPath,
+    ) -> CheckFuture<'a> {
+        let outcome = self.outcome(hash, schema, formats, value, path);
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
 /// A check's verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checked {
@@ -173,6 +268,18 @@ pub enum Checked {
     Invalid(Option<Problem>),
     /// No schema is kept under that hash.
     Unknown,
+}
+
+/// `text` as JSON, as deep as it nests: the host bounds the depth of what
+/// it sends (a schema by its containers, a value by the validation budget,
+/// at most 65,536 levels), and the worker's stack holds it (R3 of the
+/// review of #338 checks a value 128 deep, past serde_json's default).
+fn parse(text: &str) -> serde_json::Result<Value> {
+    let mut parser = serde_json::Deserializer::from_str(text);
+    parser.disable_recursion_limit();
+    let value = serde::Deserialize::deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value)
 }
 
 /// The objects and arrays in `value`, itself included, counted without

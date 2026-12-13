@@ -243,10 +243,6 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
-        // Every schema is compiled and checked on these threads, with their
-        // fixed stack (R2 of the review of #338): `serve` does not start
-        // without them.
-        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
@@ -257,7 +253,7 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let (calls, parts) = open(loaded, redaction).await?;
+        let (calls, parts) = open(loaded, redaction, schema_worker_path()).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
@@ -376,6 +372,7 @@ pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
 pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
+    schema_worker: PathBuf,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
@@ -571,6 +568,7 @@ pub(crate) async fn open(
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
+    let schemas = start_schema_workers(schema_worker, secrets_loaded.clone()).await?;
     let calls = Calls::new(
         dispatcher.clone(),
         gate,
@@ -579,6 +577,7 @@ pub(crate) async fn open(
         run_ids,
         secrets_loaded,
         pins,
+        schemas,
     )
     .telemetry(telemetry.clone())
     .calling_modes(loaded.calling_modes)
@@ -734,6 +733,44 @@ pub(crate) fn dispatcher(
             .with_stderr_redactor(seen.clone())
             .with_listing_limits(listing),
     ))
+}
+
+/// The schema workers every compile and check of a server's schema runs in
+/// (#347, ADR-019): one started now, so `serve` does not start without
+/// one (criterion 11), and up to one per CPU, at most
+/// [`MAX_SCHEMA_WORKERS`](callgate_exec::MAX_SCHEMA_WORKERS), as calls need
+/// them. A worker's stderr is redacted before an error quotes it.
+pub(crate) async fn start_schema_workers(
+    schema_worker: PathBuf,
+    secrets: Arc<LoadedSecrets>,
+) -> Result<Arc<dyn callgate_catalog::SchemaCheck>, ServeError> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(callgate_exec::MAX_SCHEMA_WORKERS);
+    let sandbox = callgate_exec::Sandbox::new(schema_worker).redacting(secrets);
+    let pool = callgate_exec::SchemaPool::new(sandbox, workers);
+    pool.start().await.map_err(|error| {
+        ServeError(format!(
+            "the schema worker, callgate-schema-worker, cannot start: {error}. Every tool \
+             schema is checked in it, so callgate does not start without it: check that \
+             callgate-schema-worker sits next to callgate (or set CALLGATE_SCHEMA_WORKER)"
+        ))
+    })?;
+    Ok(Arc::new(pool))
+}
+
+/// The `callgate-schema-worker` binary schemas are compiled and checked in
+/// (#347): `CALLGATE_SCHEMA_WORKER` when it is set, otherwise the one next
+/// to this executable.
+pub fn schema_worker_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_SCHEMA_WORKER") {
+        return PathBuf::from(path);
+    }
+    let name = format!("callgate-schema-worker{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
