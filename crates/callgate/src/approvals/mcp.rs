@@ -565,9 +565,7 @@ impl Approver {
                 // Every way the answer can fail the request is recorded
                 // (#350); an elicitation result that `take` refuses is
                 // recorded there.
-                if let Some(error) = answered_failure(&answered)
-                    && !(error == WENT_AWAY && self.engine().stopping())
-                {
+                if let Some(error) = answered_failure(&answered, self.engine().stopping()) {
                     self.failed(&row.approval_id, error).await;
                 }
                 match answered {
@@ -606,9 +604,9 @@ impl Approver {
                     None => std::future::pending().await,
                 }
             } => {
-                if !self.engine().stopping() {
-                    tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
-                    self.failed(&row.approval_id, WENT_AWAY).await;
+                tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
+                if let Some(error) = ended_failure(self.engine().stopping()) {
+                    self.failed(&row.approval_id, error).await;
                 }
                 let reason = Some("the call that asked ended".to_owned());
                 if let Err(error) = handle.cancel(reason).await {
@@ -1012,17 +1010,28 @@ fn refused(result: CallToolResult, invalid: bool) -> Refused {
 
 /// What a 2025-era client's answer to an elicitation failed the request
 /// with (#350), by the branch it takes: `None` for an elicitation result,
-/// which `take` judges, and records when it refuses it.
+/// which `take` judges, and records when it refuses it. The client's
+/// session ending (the responder dropped) is the client going away, which
+/// is not recorded once `serve` is `stopping` (the ruling of 05:20).
 fn answered_failure<E>(
     answered: &Result<Result<rmcp::model::ClientResult, rmcp::service::ServiceError>, E>,
+    stopping: bool,
 ) -> Option<&'static str> {
     match answered {
         Ok(Ok(rmcp::model::ClientResult::ElicitResult(_))) => None,
         Ok(Ok(_)) => Some(NOT_ELICITATION),
         Ok(Err(error)) if callgate_mcp::is_refused_answer(error) => Some(REFUSED_UNREAD),
         Ok(Err(_)) => Some(ANSWERED_WITH_ERROR),
-        Err(_) => Some(WENT_AWAY),
+        Err(_) => ended_failure(stopping),
     }
+}
+
+/// What the call that asked ending, while its request is pending, failed
+/// the request with: the client went away, unless `serve` is `stopping`,
+/// when the calls it cancels are its own doing (the ruling of 05:20 on
+/// #350).
+fn ended_failure(stopping: bool) -> Option<&'static str> {
+    (!stopping).then_some(WENT_AWAY)
 }
 
 #[cfg(test)]
@@ -1401,13 +1410,20 @@ mod tests {
 
         type Answered = Result<Result<rmcp::model::ClientResult, rmcp::service::ServiceError>, ()>;
         let went_away: Answered = Err(());
-        assert_eq!(answered_failure(&went_away), Some(WENT_AWAY));
+        assert_eq!(answered_failure(&went_away, false), Some(WENT_AWAY));
+        // While `serve` stops, its own ending of the session or the call is
+        // not the client going away; every other failure still is one.
+        assert_eq!(answered_failure(&went_away, true), None);
+        assert_eq!(ended_failure(false), Some(WENT_AWAY));
+        assert_eq!(ended_failure(true), None);
         let other: Answered = Ok(Ok(rmcp::model::ClientResult::empty(())));
-        assert_eq!(answered_failure(&other), Some(NOT_ELICITATION));
+        assert_eq!(answered_failure(&other, false), Some(NOT_ELICITATION));
+        assert_eq!(answered_failure(&other, true), Some(NOT_ELICITATION));
         let errored: Answered = Ok(Err(rmcp::service::ServiceError::McpError(
             rmcp::model::ErrorData::internal_error("SECRET-IN-ERROR", None),
         )));
-        assert_eq!(answered_failure(&errored), Some(ANSWERED_WITH_ERROR));
+        assert_eq!(answered_failure(&errored, false), Some(ANSWERED_WITH_ERROR));
+        assert_eq!(answered_failure(&errored, true), Some(ANSWERED_WITH_ERROR));
 
         let records = Arc::new(MemoryStore::new());
         let journal = Arc::new(Journal::new(records.clone(), JournalConfig::default()));
