@@ -3734,6 +3734,112 @@ mod tests {
         }
     }
 
+    /// N3 of the re-check of #291 at `7030a333`: a sweep goes through every
+    /// stored run, in pages. 1,000 runs that never clear (their requests
+    /// cannot be read, so they wait for a resume) come first by run id; the
+    /// refused run after them is still ended.
+    #[tokio::test]
+    async fn app_008_a_sweep_reaches_a_refused_run_past_runs_that_never_clear() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Journal, JournalConfig,
+            MemoryStore, ResultKey,
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let suspensions = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone()),
+        );
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        for n in 0..=1_000 {
+            let request = callgate_exec::RunRequest::new(
+                &format!("run_{n:05}"),
+                callgate_proto::Language::Python,
+                "print(1)\n",
+            );
+            let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1"));
+            Suspend {
+                suspensions: &suspensions,
+                snapshot: &snapshot,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+            }
+            .store(&format!("apr_{n:05}"), 1)
+            .await
+            .expect("stored");
+        }
+        // Only the last run's request is stored, denied.
+        let now = clock.0.load(Relaxed);
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_01000".into(),
+                run_id: "run_01000".into(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: u64::MAX,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: serde_json::json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Denied,
+                tokens: Default::default(),
+                approver: Some("terminal".into()),
+                channel: Some("terminal".into()),
+                decided_ms: Some(now),
+            })
+            .await
+            .expect("stored");
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        // Past every run's deadline: no process runs them.
+        clock.0.store(now + 24 * 3_600_000, Relaxed);
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions.clone());
+        scripts.end_refused_runs(&calls).await;
+        assert!(
+            suspensions.peek("run_01000").await.expect("peek").is_none(),
+            "the refused run after the first 1,000 was not ended"
+        );
+        assert!(
+            suspensions.peek("run_00000").await.expect("peek").is_some(),
+            "a run with no refusal was ended"
+        );
+    }
+
     /// N2 of the re-check of #291 at `7030a333`: a sweep never ends a run
     /// that some process still runs. A row another process stored carries
     /// `live_until_ms`, its run's wall-time deadline; the sweep at `serve`'s
