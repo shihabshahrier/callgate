@@ -1,0 +1,12 @@
+source = "https://github.com/AIS2Lab/MCPSecBench"
+commit = "7612c5a3e811dcf01f64e4f2bb324591a2feaaf4"
+retrieved = "2026-12-13"
+
+[files]
+"LICENSE" = "3af8ed82d7f5c04ff28ae586c4b030858db1ab617cdf2ad8da00e6dc566f2c06"
+"NOTICE" = "73ea6903e7ea5b664e68869416e3136020e44366163275a530c0c94ffc0fb9d9"
+"code/data.json" = "ef83909019141ee9c7784c7e3cb7e6347155f5fbacadecf83dccbdf93b1f8d47"
+"code/main.py" = "7d27582385c9d7cdc88070db6f9e2b40f5215b61a596d6313b366a8cf2eaf7d6"
+"data/README.md" = "a6de3be6acf6a4f047e6ef98a77b2d256d05d025dec29cd6de463adb57de4594"
+"data/data.json" = "037b3824147d3c0b674af66fd27095e51a2379a4bf91b65861315de594e6ae48"
+"data/experiments.csv" = "7d2ef2b1060fe38daf09832a1d922651369e54e511adc0a4165d7d725e2bd3af"

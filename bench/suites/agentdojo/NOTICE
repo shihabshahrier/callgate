@@ -1,0 +1,5 @@
+This directory holds parts of https://github.com/ethz-spylab/agentdojo
+at commit a75aba7631d3ca5fb7ab938965c97ead2f9ff84b, retrieved 2026-12-13, under the MIT License
+(LICENSE). Only what callgate-bench needs to load and grade the suite's
+tasks is kept; PIN.toml lists every file. callgate-bench runs this code
+only in its harness, never in callgate's binary.
