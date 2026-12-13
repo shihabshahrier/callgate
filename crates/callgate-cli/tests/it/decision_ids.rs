@@ -273,11 +273,20 @@ async fn gat_001_a_journal_with_dec_n_ids_still_reads() {
     // `runs list` and `runs show` read it: every call with its decision,
     // and any decision id shown as it was written.
     let setup = Setup::new("code", None);
+    let journal = setup.path().join("journal.db");
     std::fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/journal-dec-n-ids.db"),
-        setup.path().join("journal.db"),
+        &journal,
     )
     .expect("copy the fixture");
+    // Private, as every store file must be (#299, ruling B): the copy has
+    // the checkout's mode.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &journal,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .expect("chmod");
     let listed = setup.callgate(&["runs", "list", "--json"]);
     assert_eq!(listed.code, Some(0), "{}", listed.stderr);
     let runs: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
