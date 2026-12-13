@@ -105,18 +105,21 @@ pub struct Listing {
 pub async fn list(loaded: &Loaded) -> Result<Listing, GrantsError> {
     let store = store(loaded).await?;
     let now = now_ms();
-    let rows = store
+    let read = store
         .live_grants(now)
         .await
         .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+    // Rows copied under another key or that do not parse grant nothing,
+    // with or without the ring (N2, N3 of the re-check of #289).
+    let mut invalid = read.invalid;
     let Ok(ring) = crate::serve::read_approval_key_ring(loaded).await else {
         return Ok(Listing {
-            live: rows,
-            invalid: Vec::new(),
+            live: read.live,
+            invalid,
             checked: false,
         });
     };
-    let (live, invalid): (Vec<GrantRow>, Vec<GrantRow>) = rows.into_iter().partition(|grant| {
+    let (live, failed): (Vec<GrantRow>, Vec<GrantRow>) = read.live.into_iter().partition(|grant| {
         callgate_gate::approvals::check_for(
             &ring,
             GRANT_PURPOSE,
@@ -126,9 +129,10 @@ pub async fn list(loaded: &Loaded) -> Result<Listing, GrantsError> {
         )
         .is_ok()
     });
+    invalid.extend(failed.into_iter().map(|grant| grant.grant_id));
     Ok(Listing {
         live,
-        invalid: invalid.into_iter().map(|grant| grant.grant_id).collect(),
+        invalid,
         checked: true,
     })
 }

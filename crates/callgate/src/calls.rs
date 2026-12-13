@@ -169,8 +169,8 @@ const DEFAULT_CONVERSATION_GRANT: Duration = Duration::from_secs(60 * 60);
 /// another purpose's token.
 pub(crate) const GRANT_PURPOSE: &str = "grant";
 
-/// Most grant ids one process remembers having journaled as failing their
-/// seal before it starts again (R7 of the re-check of #289).
+/// Most grant rows one process journals as failing their seal (R7 and N4
+/// of the re-checks of #289): the last record says `capped`.
 const MAX_NOTED_INVALID_GRANTS: usize = 4096;
 
 fn grant_id(approval_id: &str, item: u32) -> String {
@@ -422,20 +422,28 @@ impl Calls {
         } else {
             "grt_malformed".to_owned()
         };
-        {
+        // At most `MAX_NOTED_INVALID_GRANTS` records a process, the last
+        // marked `capped`; later ones are logged only, and nothing is
+        // forgotten, so no row is journaled twice (N4 of the re-check of
+        // #289 at `ca1ab657`).
+        let capped = {
             let mut noted = lock(&self.invalid_grants);
-            if noted.len() >= MAX_NOTED_INVALID_GRANTS && !noted.contains(&shown) {
-                noted.clear();
-            }
-            if !noted.insert(shown.clone()) {
+            if noted.contains(&shown) {
                 return;
             }
-        }
+            if noted.len() >= MAX_NOTED_INVALID_GRANTS {
+                tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal; it grants nothing (no longer journaled: the cap is reached)");
+                return;
+            }
+            noted.insert(shown.clone());
+            noted.len() == MAX_NOTED_INVALID_GRANTS
+        };
         tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal; it grants nothing");
         self.journal
             .grant_invalid(GrantInvalid {
                 run_id: run_id.to_owned(),
                 grant_id: shown,
+                capped,
             })
             .await;
     }
@@ -461,8 +469,13 @@ impl Calls {
             }
         };
         let policy_hash = self.gate.policy_hash().to_string();
+        // Rows copied under another key or that do not parse (N2, N3 of the
+        // re-check of #289 at `ca1ab657`): said, as a forged row is.
+        for id in &found.invalid {
+            self.note_invalid_grant(run_id, id).await;
+        }
         let mut live = Vec::new();
-        for grant in found {
+        for grant in found.live {
             let covers = match grant.scope.as_str() {
                 "run" => grant.keys == [run_id],
                 "conversation" => own
@@ -648,7 +661,7 @@ impl Calls {
             // Made already (this run saw the answer before, or another
             // process did): recorded then.
             if let Ok(kept) = self.grants.grants_for(&grant.tool, now).await
-                && kept.iter().any(|row| row.grant_id == grant.grant_id)
+                && kept.live.iter().any(|row| row.grant_id == grant.grant_id)
             {
                 continue;
             }

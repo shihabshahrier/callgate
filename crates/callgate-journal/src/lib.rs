@@ -57,7 +57,9 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use conversations::Conversations;
-pub use grants::{GrantRow, GrantStore, Reseal, RevokeSeal, Revoked, Sealing};
+pub use grants::{
+    GrantRow, GrantStore, GrantsRead, MALFORMED_GRANT, Reseal, RevokeSeal, Revoked, Sealing,
+};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
@@ -707,6 +709,9 @@ pub struct GrantInvalid {
     pub run_id: String,
     /// The grant's id as the row names it, bounded by the caller.
     pub grant_id: String,
+    /// Whether it is the last such record this process writes (N4 of the
+    /// re-check of #289 at `ca1ab657`): later ones are logged only.
+    pub capped: bool,
 }
 
 /// An approval request, decided or expired (APP-003; data.md, "Phase 2
@@ -2132,11 +2137,13 @@ impl Writer {
                 }),
                 None,
             ),
-            Body::GrantInvalid(invalid) => (
-                EntryKind::GrantInvalid,
-                json!({"grant_id": invalid.grant_id}),
-                None,
-            ),
+            Body::GrantInvalid(invalid) => {
+                let mut data = json!({"grant_id": invalid.grant_id});
+                if invalid.capped {
+                    data["capped"] = json!(true);
+                }
+                (EntryKind::GrantInvalid, data, None)
+            }
             Body::ApprovalInvalid(invalid) => (
                 EntryKind::ApprovalInvalid,
                 json!({

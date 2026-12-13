@@ -52,6 +52,28 @@ impl std::fmt::Debug for Sealing<'_> {
     }
 }
 
+/// What a read of the live grants found (N2 and N3 of the re-check of
+/// #289 at `ca1ab657`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GrantsRead {
+    /// The rows live by their columns and by their parsed rows.
+    pub live: Vec<GrantRow>,
+    /// The ids of rows that grant nothing whatever their seals: a row whose
+    /// columns `grant_id`, `tool` or `run_id` are not its sealed `data`'s
+    /// (copied under another key), by the column's id; a row that does not
+    /// parse, as `grt_malformed`.
+    pub invalid: Vec<String>,
+}
+
+/// The id a row that does not parse is named by.
+pub const MALFORMED_GRANT: &str = "grt_malformed";
+
+/// Whether a stored row's columns are its parsed row's (N2 of the
+/// re-check of #289 at `ca1ab657`): a row copied under another key fails.
+fn columns_match(grant: &GrantRow, grant_id: &str, tool: &str, run_id: &str) -> bool {
+    grant.grant_id == grant_id && grant.tool == tool && grant.run_id == run_id
+}
+
 /// Whether a revoked grant's row was sealed again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeSeal {
@@ -286,11 +308,11 @@ pub trait GrantStore: Send + Sync {
     /// when this kept it.
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError>;
     /// The grants of `tool` live at `now_ms`, by their columns and by
-    /// their rows.
-    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<Vec<GrantRow>, StoreError>;
+    /// their rows, and the rows of it that grant nothing ([`GrantsRead`]).
+    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError>;
     /// Every grant live at `now_ms`, by id, by their columns and by their
-    /// rows.
-    async fn live_grants(&self, now_ms: u64) -> Result<Vec<GrantRow>, StoreError>;
+    /// rows, and the rows that grant nothing ([`GrantsRead`]).
+    async fn live_grants(&self, now_ms: u64) -> Result<GrantsRead, StoreError>;
     /// Revokes grant `grant_id`, by `revoker` at `now_ms`, if its row says
     /// it is live: its column always, and its row too, sealed again, when
     /// `sealing` is given and the row verifies first. `None` when no row
@@ -332,24 +354,30 @@ impl GrantStore for MemoryStore {
         Ok(true)
     }
 
-    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
-        Ok(self
-            .grants()
-            .0
-            .values()
-            .filter(|grant| grant.tool == tool && grant.live(now_ms))
-            .cloned()
-            .collect())
+    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
+        Ok(GrantsRead {
+            live: self
+                .grants()
+                .0
+                .values()
+                .filter(|grant| grant.tool == tool && grant.live(now_ms))
+                .cloned()
+                .collect(),
+            invalid: Vec::new(),
+        })
     }
 
-    async fn live_grants(&self, now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
-        Ok(self
-            .grants()
-            .0
-            .values()
-            .filter(|grant| grant.live(now_ms))
-            .cloned()
-            .collect())
+    async fn live_grants(&self, now_ms: u64) -> Result<GrantsRead, StoreError> {
+        Ok(GrantsRead {
+            live: self
+                .grants()
+                .0
+                .values()
+                .filter(|grant| grant.live(now_ms))
+                .cloned()
+                .collect(),
+            invalid: Vec::new(),
+        })
     }
 
     async fn revoke_grant(
@@ -394,17 +422,31 @@ impl GrantStore for MemoryStore {
     }
 }
 
-/// The rows of `rows` (each with its `data`) that are live at `now_ms` by
-/// what their rows say, whatever the columns that picked them said.
-fn live_rows(rows: &[sqlx::sqlite::SqliteRow], now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
-    let mut live = Vec::new();
+/// Of `rows` (each with its `grant_id`, `tool`, `run_id` and `data`), those
+/// live at `now_ms` by what their rows say, whatever the columns that
+/// picked them said; and the rows that grant nothing: a row whose columns
+/// are not its `data`'s (N2 of the re-check of #289 at `ca1ab657`), or that
+/// does not parse (N3), never failing the whole read.
+fn live_rows(rows: &[sqlx::sqlite::SqliteRow], now_ms: u64) -> GrantsRead {
+    let mut read = GrantsRead::default();
     for row in rows {
-        let grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
-        if grant.live(now_ms) {
-            live.push(grant);
+        let id = row.get::<String, _>("grant_id");
+        let Ok(grant) = GrantRow::from_json(&row.get::<String, _>("data")) else {
+            read.invalid.push(MALFORMED_GRANT.to_owned());
+            continue;
+        };
+        if !columns_match(
+            &grant,
+            &id,
+            &row.get::<String, _>("tool"),
+            &row.get::<String, _>("run_id"),
+        ) {
+            read.invalid.push(id);
+        } else if grant.live(now_ms) {
+            read.live.push(grant);
         }
     }
-    Ok(live)
+    read
 }
 
 fn millis(ms: u64) -> Result<i64, StoreError> {
@@ -430,29 +472,30 @@ impl GrantStore for SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
+    async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
         let rows = sqlx::query(
-            "SELECT data FROM grants WHERE tool = ?1 AND revoked_ms IS NULL
-             AND (expires_at_ms IS NULL OR expires_at_ms > ?2) ORDER BY grant_id",
+            "SELECT grant_id, tool, run_id, data FROM grants WHERE tool = ?1
+             AND revoked_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms > ?2)
+             ORDER BY grant_id",
         )
         .bind(tool)
         .bind(millis(now_ms)?)
         .fetch_all(self.pool())
         .await
         .map_err(crate::store::sql)?;
-        live_rows(&rows, now_ms)
+        Ok(live_rows(&rows, now_ms))
     }
 
-    async fn live_grants(&self, now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
+    async fn live_grants(&self, now_ms: u64) -> Result<GrantsRead, StoreError> {
         let rows = sqlx::query(
-            "SELECT data FROM grants WHERE revoked_ms IS NULL
+            "SELECT grant_id, tool, run_id, data FROM grants WHERE revoked_ms IS NULL
              AND (expires_at_ms IS NULL OR expires_at_ms > ?1) ORDER BY grant_id",
         )
         .bind(millis(now_ms)?)
         .fetch_all(self.pool())
         .await
         .map_err(crate::store::sql)?;
-        live_rows(&rows, now_ms)
+        Ok(live_rows(&rows, now_ms))
     }
 
     async fn revoke_grant(
@@ -469,11 +512,12 @@ impl GrantStore for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(crate::store::sql)?;
-        let row = sqlx::query("SELECT revoked_ms, data FROM grants WHERE grant_id = ?1")
-            .bind(grant_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(crate::store::sql)?;
+        let row =
+            sqlx::query("SELECT tool, run_id, revoked_ms, data FROM grants WHERE grant_id = ?1")
+                .bind(grant_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(crate::store::sql)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -481,7 +525,24 @@ impl GrantStore for SqliteStore {
         if !grant.live(now_ms) {
             return Ok(None);
         }
-        let mut revoked = revoke_row(&grant, revoker, now_ms, sealing);
+        // By the column, checked as a read checks it (N2 of the re-check
+        // of #289 at `ca1ab657`): a row copied under this id is forged, so
+        // its column is set and it is never sealed again.
+        let copied = !columns_match(
+            &grant,
+            grant_id,
+            &row.get::<String, _>("tool"),
+            &row.get::<String, _>("run_id"),
+        );
+        let mut revoked = if copied {
+            Revoked {
+                grant: grant.clone(),
+                seal: RevokeSeal::Forged,
+                newly: true,
+            }
+        } else {
+            revoke_row(&grant, revoker, now_ms, sealing)
+        };
         // The column always; the row only as sealed again. A column already
         // set (a revocation without the key ring, R5) keeps its time.
         let before = row.get::<Option<i64>, _>("revoked_ms");
@@ -499,24 +560,34 @@ impl GrantStore for SqliteStore {
     }
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
-        let mut tx = self.pool().begin().await.map_err(crate::store::sql)?;
-        let rows =
-            sqlx::query("SELECT grant_id, data FROM grants WHERE run_id = ?1 ORDER BY grant_id")
-                .bind(run_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(crate::store::sql)?;
+        // `BEGIN IMMEDIATE`, as every read-then-write transaction of this
+        // store (N7 of the re-check of #289 at `ca1ab657`).
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(crate::store::sql)?;
+        let rows = sqlx::query(
+            "SELECT grant_id, tool, run_id, data FROM grants WHERE run_id = ?1 ORDER BY grant_id",
+        )
+        .bind(run_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(crate::store::sql)?;
         let mut ended = Vec::new();
         for row in rows {
-            // A row that does not parse is left as it is: it grants nothing
-            // anyway.
+            // A row that does not parse, or whose columns are not its
+            // row's, is left as it is: it grants nothing anyway, and reads
+            // name it.
             let Ok(grant) = GrantRow::from_json(&row.get::<String, _>("data")) else {
                 continue;
             };
-            if !run_grant_of(&grant, run_id) {
+            let id = row.get::<String, _>("grant_id");
+            if !columns_match(&grant, &id, &row.get::<String, _>("tool"), run_id)
+                || !run_grant_of(&grant, run_id)
+            {
                 continue;
             }
-            let id = row.get::<String, _>("grant_id");
             sqlx::query("DELETE FROM grants WHERE grant_id = ?1")
                 .bind(&id)
                 .execute(&mut *tx)
@@ -639,17 +710,27 @@ mod tests {
                 .await
                 .expect("insert");
             assert_eq!(
-                store.grants_for("gh.create_pull_request", 2_000).await,
+                store
+                    .grants_for("gh.create_pull_request", 2_000)
+                    .await
+                    .map(|read| read.live),
                 Ok(vec![pr.clone()]),
                 "{name}"
             );
             assert_eq!(
-                store.grants_for("gh.create_pull_request", 10_000).await,
+                store
+                    .grants_for("gh.create_pull_request", 10_000)
+                    .await
+                    .map(|read| read.live),
                 Ok(vec![]),
                 "{name}: expired at its time"
             );
             assert_eq!(
-                store.live_grants(10_000).await.map(|live| live.len()),
+                store
+                    .live_grants(10_000)
+                    .await
+                    .map(|read| read.live)
+                    .map(|live| live.len()),
                 Ok(1),
                 "{name}: the run-long grant is live"
             );
@@ -668,7 +749,10 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                store.grants_for("gh.create_pull_request", 3_000).await,
+                store
+                    .grants_for("gh.create_pull_request", 3_000)
+                    .await
+                    .map(|read| read.live),
                 Ok(vec![]),
                 "{name}"
             );
@@ -721,6 +805,7 @@ mod tests {
             let live: Vec<String> = store
                 .live_grants(0)
                 .await
+                .map(|read| read.live)
                 .expect("live")
                 .into_iter()
                 .map(|grant| grant.grant_id)
@@ -794,7 +879,11 @@ mod tests {
             .expect("revoke");
         assert_eq!(memory.sweep_grants(5_000).await, Ok(2));
         assert_eq!(
-            memory.live_grants(5_000).await.map(|live| live.len()),
+            memory
+                .live_grants(5_000)
+                .await
+                .map(|read| read.live)
+                .map(|live| live.len()),
             Ok(1)
         );
     }
