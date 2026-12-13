@@ -589,6 +589,7 @@ dependencies = [
  "callgate-proto",
  "callgate-secrets",
  "futures-util",
+ "getrandom 0.4.3",
  "http",
  "libc",
  "reqwest",
