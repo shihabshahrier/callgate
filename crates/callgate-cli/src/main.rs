@@ -701,11 +701,14 @@ fn serve(
             // flight get their answers if they finish within rmcp's 2 s
             // drain (when the client leaves instead, rmcp gives them up to
             // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal.
+            // process groups of their own, and flushes the journal. The
+            // service is told first, so the calls it cancels are not taken
+            // for clients that went away (#350).
             None => {
                 front
                     .serve_stdio_until(async {
                         stop_signal().await;
+                        service.begin_stop();
                     })
                     .await
             }
@@ -714,6 +717,7 @@ fn serve(
                     outln!("listening {}", server.url());
                     let _ = io::stdout().flush();
                     stop_signal().await;
+                    service.begin_stop();
                     server.shutdown().await
                 }
                 Err(err) => Err(err),

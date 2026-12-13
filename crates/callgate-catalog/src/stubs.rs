@@ -25,6 +25,19 @@ use serde_json::{Map, Value};
 /// Deepest schema nesting turned into types; anything deeper is `Any`.
 pub const MAX_DEPTH: usize = 16;
 
+/// Most nodes the generator enters for one tool's stub, its input and
+/// output schemas together, whatever led to each (TYP-001, #349). The
+/// generator follows every `allOf` member and `$ref` again at each level,
+/// so a small schema can ask for `fan^depth` visits; past the budget it
+/// stops, and the tool's stub is the one a refused schema gets: no
+/// parameters, `Any`, and [`TOO_LARGE`] in its docstring.
+pub const MAX_STUB_VISITS: usize = 65_536;
+
+/// What the docstring of a tool over [`MAX_STUB_VISITS`] says: callgate's
+/// own words, no server text.
+const TOO_LARGE: &str =
+    "Its schema is too large to describe; see `get_tool` for the schema itself.";
+
 /// Longest description kept in a function's or class's docstring, in
 /// characters.
 const MAX_DOC_CHARS: usize = 500;
@@ -121,6 +134,39 @@ pub fn python_stub_with(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> String {
+    module_stub(server, tools, notes, lock).text
+}
+
+/// One tool's stub, and whether its schemas were over [`MAX_STUB_VISITS`],
+/// so that it is the stub a refused schema gets (#349). One walk decides
+/// both (F3 of the design review of #353).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStub {
+    /// The stub, as [`python_tool_stub_with`] writes it.
+    pub text: String,
+    /// Whether the tool's schemas were over the budget.
+    pub over_budget: bool,
+}
+
+/// [`python_tool_stub_with`], with whether the tool went over the stub
+/// budget: what `get_tool` needs to show the schemas themselves.
+pub fn python_tool_stub_checked(
+    server: &str,
+    tool: &Tool,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> ToolStub {
+    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock)
+}
+
+/// The module stub of [`python_stub_with`]; `over_budget` when any of its
+/// tools was over the budget.
+fn module_stub(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> ToolStub {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -162,11 +208,15 @@ pub fn python_stub_with(
         out.push_str("\n\n");
         out.push_str(&class.render());
     }
+    let over_budget = functions.iter().any(|function| function.over_budget);
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
     }
-    out
+    ToolStub {
+        text: out,
+        over_budget,
+    }
 }
 
 /// One tool as one line of Python (DIS-002's `signature` detail): its
@@ -321,6 +371,9 @@ struct Function {
     params: Vec<String>,
     returns: String,
     doc: String,
+    /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
+    /// refused schema gets (#349).
+    over_budget: bool,
 }
 
 impl Function {
@@ -430,6 +483,12 @@ struct Module {
     classes: Vec<Class>,
     /// Module-level names in use: imports, functions and classes.
     taken: HashSet<String>,
+    /// The names the tool being written has claimed in `taken`, in order:
+    /// what a walk stopped at the budget gives back (#349, F1 of the
+    /// design review of #353). Never a copy of `taken`.
+    claimed: Vec<String>,
+    /// Nodes entered for the tool being written (#349).
+    visits: usize,
 }
 
 /// Where a schema's local `$ref`s point: its root's `$defs` (or
@@ -463,8 +522,52 @@ impl<'a> Root<'a> {
 }
 
 impl Module {
-    /// The stub of one tool, named `name`, with `note` in its docstring.
+    /// Counts a node the generator enters: whether the tool's walk is still
+    /// within [`MAX_STUB_VISITS`].
+    fn enter(&mut self) -> bool {
+        self.visits = self.visits.saturating_add(1);
+        self.visits <= MAX_STUB_VISITS
+    }
+
+    /// The stub of one tool, named `name`, with `note` in its docstring:
+    /// written within [`MAX_STUB_VISITS`], or, past it, the stub a refused
+    /// schema gets, with nothing the stopped walk made kept (#349).
+    ///
+    /// The stopped walk's classes are dropped, and only the names it
+    /// claimed are given back: the cost is the walk's, not the module's.
     fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
+        let classes = self.classes.len();
+        self.claimed.clear();
+        self.visits = 0;
+        let function = self.walked(server, tool, name, note);
+        if self.visits <= MAX_STUB_VISITS {
+            return function;
+        }
+        self.classes.truncate(classes);
+        for claimed in self.claimed.drain(..) {
+            self.taken.remove(&claimed);
+        }
+        Function {
+            name: name.to_owned(),
+            params: Vec::new(),
+            returns: Ty::Any.render(),
+            doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
+            over_budget: true,
+        }
+    }
+
+    /// Takes `name` at module level, if it is free: whether it was.
+    fn claim(&mut self, name: &str) -> bool {
+        if self.taken.insert(name.to_owned()) {
+            self.claimed.push(name.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The stub of one tool, its schemas walked ([`function`](Self::function)).
+    fn walked(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
         // A schema over the bound is refused (R5 of the review of #338): no
         // parameter is read from it, and the docstring says why.
@@ -568,24 +671,7 @@ impl Module {
             }
         }
 
-        let mut doc = tool
-            .description
-            .as_deref()
-            .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "No description.".to_owned());
-        doc.push_str(&format!(
-            "\n\nCalls `{}.{}`.",
-            clean(server),
-            clean(&tool.name)
-        ));
-        if name != tool.name.as_ref() {
-            doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
-        }
-        if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
-            doc.push_str("\n\n");
-            doc.push_str(&clean(&note.sentence));
-        }
+        let mut doc = tool_doc(server, tool, name, note, None);
         if let Some(sentence) = observed_sentence {
             doc.push_str("\n\n");
             doc.push_str(&sentence);
@@ -614,13 +700,14 @@ impl Module {
             params,
             returns: returns.render(),
             doc,
+            over_budget: false,
         }
     }
 
     /// The type of `schema`, at `depth`. `hint` names a class made for it
     /// when the schema has no `title`.
     fn ty(&mut self, schema: &Value, root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return Ty::Any;
         }
         let Some(object) = schema.as_object() else {
@@ -659,17 +746,36 @@ impl Module {
             return self.ty(&Value::Object(base), root, hint, depth);
         }
         if let Some(Value::Array(types)) = object.get("type") {
-            let parts: Vec<Ty> = types
-                .iter()
-                .map(|kind| {
-                    let mut single = object.clone();
-                    single.insert("type".into(), kind.clone());
-                    self.ty(&Value::Object(single), root, hint, depth)
-                })
-                .collect();
+            // Each listed kind is a node of its own, read from this schema
+            // as it is: never a copy of the schema per kind, which made a
+            // long list cost its length squared (#349). Past the budget the
+            // walk stops.
+            let mut parts = Vec::with_capacity(types.len());
+            for kind in types {
+                if !self.enter() {
+                    parts.push(Ty::Any);
+                    break;
+                }
+                parts.push(self.kinded(schema, object, Some(kind.as_str()), root, hint, depth));
+            }
             return Ty::union(parts);
         }
         let kind = object.get("type").map(|kind| kind.as_str());
+        self.kinded(schema, object, kind, root, hint, depth)
+    }
+
+    /// The type of `schema` (`object`) read as having `kind` (`None`: no
+    /// `type`; `Some(None)`: a `type` that is not a string), its `$ref`,
+    /// `const`, `enum` and `type` list already read ([`ty`](Self::ty)).
+    fn kinded(
+        &mut self,
+        schema: &Value,
+        object: &Map<String, Value>,
+        kind: Option<Option<&str>>,
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Ty {
         let has_properties = object
             .get("properties")
             .and_then(Value::as_object)
@@ -788,7 +894,7 @@ impl Module {
         required: &mut Vec<String>,
         depth: usize,
     ) {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return;
         }
         let Some(object) = schema.as_object() else {
@@ -897,7 +1003,7 @@ impl Module {
                 Some(_) => continue,
                 None if self.taken.contains(&candidate) => continue,
                 None => {
-                    self.taken.insert(candidate.clone());
+                    self.claim(&candidate);
                     return candidate;
                 }
             }
@@ -954,12 +1060,62 @@ impl Module {
             } else {
                 format!("{base}_{n}")
             };
-            if self.taken.insert(candidate.clone()) {
+            if self.claim(&candidate) {
                 return candidate;
             }
         }
         unreachable!("some suffix is free")
     }
+}
+
+/// The start of a tool's docstring: its description, what it calls, its
+/// name here when it differs, its note's sentence, and `extra`, a sentence
+/// of callgate's own.
+fn tool_doc(
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+    extra: Option<&str>,
+) -> String {
+    let mut doc = tool
+        .description
+        .as_deref()
+        .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "No description.".to_owned());
+    doc.push_str(&format!(
+        "\n\nCalls `{}.{}`.",
+        clean(server),
+        clean(&tool.name)
+    ));
+    if name != tool.name.as_ref() {
+        doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
+    }
+    if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
+        doc.push_str("\n\n");
+        doc.push_str(&clean(&note.sentence));
+    }
+    if let Some(extra) = extra {
+        doc.push_str("\n\n");
+        doc.push_str(extra);
+    }
+    doc
+}
+
+/// How many nodes the stub generator enters for `tool`'s stub, its input
+/// and output schemas together ([`MAX_STUB_VISITS`]; #349). A count past
+/// the budget means the stub is the one a refused schema gets. For tests
+/// and diagnostics: the walk stops soon after the budget, so this costs at
+/// most about the budget.
+pub fn stub_visits(tool: &Tool) -> usize {
+    let mut module = Module::default();
+    for name in IMPORTS {
+        module.taken.insert((*name).to_owned());
+    }
+    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
+    module.function("svc", tool, &name, None);
+    module.visits
 }
 
 /// The class docstring of an object schema: its description, else nothing.
