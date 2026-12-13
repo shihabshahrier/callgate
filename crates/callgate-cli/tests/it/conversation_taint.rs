@@ -2337,3 +2337,118 @@ async fn gat_005_a_request_state_retry_of_a_direct_call_from_another_conversatio
     );
     assert_send_asked(&setup, "rd-c-after").await;
 }
+
+// --- APP-004 x GAT-005: a grant is keyed by its run's own conversation ---------------------
+//
+// [tester] F1 of the architect's review of #289 (13 Dec): a conversation
+// grant is keyed by the asking run's own conversation alone. That holds for
+// a live run a `requestState` retry from another conversation joined
+// (`join_retry`), and for a stored run resumed from another conversation:
+// each decides with the union of the conversations' taint, but its grant is
+// keyed by the conversation it started in, never by that union.
+
+/// The MCP channel's flat answer (APP-005): a conversation grant on what
+/// was offered.
+fn grant_the_conversation() -> Value {
+    json!({"action": "accept", "content": {"answer": "grant", "scope": "conversation"}})
+}
+
+/// The live grants in the store: each one's scope and keys.
+async fn grant_keys(setup: &Setup) -> Vec<(String, Vec<String>)> {
+    use callgate_journal::GrantStore as _;
+    let store = callgate_journal::SqliteStore::open(setup.path().join("journal.db"))
+        .await
+        .expect("store");
+    store
+        .live_grants(0)
+        .await
+        .expect("grants")
+        .into_iter()
+        .map(|grant| (grant.scope, grant.keys))
+        .collect()
+}
+
+/// Whether the call asked (`input_required`) rather than answering.
+fn asked(response: &rmcp::model::CallToolResponse) -> bool {
+    matches!(response, rmcp::model::CallToolResponse::InputRequired(_))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_retried_calls_grant_is_keyed_by_its_own_conversation_alone() {
+    // `join_retry`: in passthrough `svc.probe` asks. Asked in `gk-a` with
+    // `input_required`, the client retries naming `gk-c`, answering with a
+    // conversation grant. The retry joins `gk-c` to the live run, so the
+    // run's taint reaches it, but the grant is keyed by `gk-a` alone. So
+    // `gk-a`'s next probe is covered, and `gk-c`'s asks.
+    use crate::approval_mcp::{complete, input_required, once, retry, the_request};
+    let setup = Setup::new("passthrough", &mcp_channel("5m", ""));
+    let (child, client) = serve_asking(&setup).await;
+    let probe = |conversation: &str| named("svc__probe", json!({}), conversation);
+    let first = input_required(once(&client, probe("gk-a")).await);
+    let (_, state) = the_request(&first);
+    let granted = complete(
+        once(
+            &client,
+            retry(probe("gk-c"), &state, grant_the_conversation()),
+        )
+        .await,
+    );
+    let kept = grant_keys(&setup).await;
+    let in_a = once(&client, probe("gk-a")).await;
+    let in_c = once(&client, probe("gk-c")).await;
+    stop_asking(child, client).await;
+    assert_ne!(
+        granted.is_error,
+        Some(true),
+        "the grant's own call: {granted:?}"
+    );
+    assert_eq!(
+        kept,
+        [("conversation".to_owned(), vec!["gk-a".to_owned()])],
+        "the grant is keyed by the run's own conversation alone"
+    );
+    assert!(!asked(&in_a), "gk-a's next probe asked: {in_a:?}");
+    assert!(asked(&in_c), "gk-a's grant covered gk-c: {in_c:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_resumed_runs_grant_is_keyed_by_its_own_conversation_alone() {
+    // A resumed run: a script in `gr-a` asks for `svc.probe` and is stored
+    // (`short_wait = "0s"`). After a restart, the client retries naming
+    // `gr-c`, answering with a conversation grant: the stored run resumes,
+    // joined to both conversations. The grant is keyed by `gr-a`, where the
+    // run started, alone. So a script in `gr-a` probes without asking, and
+    // one in `gr-c` asks.
+    use crate::approval_mcp::{complete, input_required, once, retry, the_request};
+    const PROBE: &str = "svc.probe()\nprint('probed')\n";
+    let setup = Setup::new("code", &mcp_channel("0s", ""));
+    let execute = |conversation: &str| named("execute_code", json!({"code": PROBE}), conversation);
+    let (child, client) = serve_asking(&setup).await;
+    let first = input_required(once(&client, execute("gr-a")).await);
+    let (_, state) = the_request(&first);
+    stop_asking(child, client).await;
+    let (child, client) = serve_asking(&setup).await;
+    let resumed = complete(
+        once(
+            &client,
+            retry(execute("gr-c"), &state, grant_the_conversation()),
+        )
+        .await,
+    );
+    let kept = grant_keys(&setup).await;
+    let in_a = once(&client, execute("gr-a")).await;
+    let in_c = once(&client, execute("gr-c")).await;
+    stop_asking(child, client).await;
+    let resumed = serde_json::to_value(resumed).expect("json");
+    assert_eq!(
+        resumed["structuredContent"]["output"], "probed\n",
+        "the resumed run: {resumed}"
+    );
+    assert_eq!(
+        kept,
+        [("conversation".to_owned(), vec!["gr-a".to_owned()])],
+        "the grant is keyed by the conversation the run started in, alone"
+    );
+    assert!(!asked(&in_a), "gr-a's next script asked: {in_a:?}");
+    assert!(asked(&in_c), "gr-a's grant covered gr-c: {in_c:?}");
+}
