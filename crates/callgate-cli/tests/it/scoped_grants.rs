@@ -2078,9 +2078,11 @@ async fn row_data(setup: &Setup, id: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_grants_sealed_expiry_holds_when_only_its_column_is_cleared() {
-    // A writer to the store clears the column `expires_at_ms` and leaves
-    // the sealed row alone: the seal verifies, and the row still says the
-    // grant expires at 30 minutes. At 31 the call asks.
+    // While `serve` runs (its start would sweep the row by its `data`), a
+    // writer to the store clears the column `expires_at_ms` and leaves the
+    // sealed row alone: the seal verifies, and the row still says the
+    // grant expires at 30 minutes. At 31 the call, on the same `serve`,
+    // asks.
     let setup = Setup::new("passthrough", "");
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
@@ -2095,11 +2097,9 @@ async fn app_004_a_grants_sealed_expiry_holds_when_only_its_column_is_cleared() 
         .grant(&request, "conversation", &["owner"], Some("30m"))
         .await;
     assert_ne!(asked.await.expect("task")["isError"], json!(true));
-    stop(child, client).await;
     edit_store(&setup, &["UPDATE grants SET expires_at_ms = NULL"]).await;
 
     set_clock(&clock, 31 * 60);
-    let (child, client) = setup.serve(&env).await;
     let late = direct(&client, "c-1", "gh__create_pull_request", pr("late"));
     let again = watch.another(Duration::from_secs(8)).await;
     if let Some(again) = &again {
@@ -2113,23 +2113,31 @@ async fn app_004_a_grants_sealed_expiry_holds_when_only_its_column_is_cleared() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_revoked_grant_stays_revoked_when_only_its_column_is_cleared() {
-    // After `grants revoke`, a writer clears the column `revoked_ms` and
-    // leaves the sealed row, which says revoked: the call asks.
+    // While `serve` runs, the grant is revoked, then a writer clears the
+    // column `revoked_ms` and leaves the sealed row, which says revoked:
+    // the call, on the same `serve`, asks.
     let setup = Setup::new("passthrough", "");
     let mut watch = granted_in_c1(&setup).await;
     let id = setup.grants()[0]["grant_id"]
         .as_str()
         .expect("a grant id")
         .to_owned();
+    let (child, client) = setup.serve(&[]).await;
     let revoked = setup.callgate(&["grants", "revoke", &id]);
     assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
     edit_store(&setup, &["UPDATE grants SET revoked_ms = NULL"]).await;
-    let (request, answer) = asks_in_c1(
-        &setup,
-        &mut watch,
+    let after = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
         json!({"owner": "acme", "title": "after"}),
-    )
-    .await;
+    );
+    let request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &request {
+        watch.deny(request).await;
+    }
+    let answer = after.await.expect("task");
+    stop(child, client).await;
     assert!(request.is_some(), "the revoked grant came back: {answer}");
     assert_eq!(titles(&setup), [json!("asked")]);
 }
