@@ -20,7 +20,7 @@ use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, Outcome, Permit, Previewed, RunState, args_hash,
+    Answered, Call, Decision, Gate, Outcome, Permit, PlanUnanswered, Previewed, RunState, args_hash,
 };
 use callgate_journal::{
     CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
@@ -1463,33 +1463,43 @@ impl Calls {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
+        // APP-001: a site of the run's approved plan that binds this call
+        // answers its ask, and is spent; a resumed call asked already, so
+        // no plan covers it. Decided before the check, so the ask's one
+        // record says why the plan did not answer (the ruling of 13 Dec on
+        // #288), and here, so a batch never asks a person about a call its
+        // plan answers. A site answers only the question it was shown:
+        // each rule that asks now must be among its rules (ruling 7).
+        let mut planned = None;
+        if let (Some(approver), None, Some(plan)) = (&self.approver, resume, self.plan_of(run_id))
+            && let Some(asking) = self.gate.asking(&call, &state).await
+        {
+            let engine = approver.engine();
+            let called = Called {
+                run_id,
+                tool: &namespaced,
+                arguments: call.args(),
+            };
+            match engine
+                .plan_answer(&plan, &called, &asking, engine.now_ms())
+                .await
+            {
+                Ok(approval) => planned = Some(approval),
+                Err(Some(miss)) => {
+                    call = call.plan_unanswered(PlanUnanswered {
+                        approval_id: plan,
+                        miss,
+                    });
+                }
+                Err(None) => {}
+            }
+        }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
         // the gate decided with (ruling 5 on #215).
         let why = match &outcome {
             Outcome::NeedsApproval(_) => self.run_why(run_id),
             _ => Vec::new(),
-        };
-        // APP-001: a site of the run's approved plan that binds this call
-        // answers its ask, and is spent; a resumed call asked already, so
-        // no plan covered it. Decided here, so a batch never asks a person
-        // about a call its plan answers.
-        // A site answers only the question it was shown: each rule that asks
-        // now must be among its rules (ruling 7 on #288).
-        let planned = match (&outcome, &self.approver, resume, self.plan_of(run_id)) {
-            (Outcome::NeedsApproval(ticket), Some(approver), None, Some(plan)) => {
-                let engine = approver.engine();
-                let called = Called {
-                    run_id,
-                    tool: &namespaced,
-                    arguments: call.args(),
-                };
-                let asking = self.gate.asking_rules(ticket.decision());
-                engine
-                    .permit_plan(&plan, &called, &asking, engine.now_ms())
-                    .await
-            }
-            _ => None,
         };
         Started::Begun(Box::new(Begun {
             run_id,

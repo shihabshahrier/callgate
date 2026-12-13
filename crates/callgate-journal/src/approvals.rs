@@ -209,6 +209,12 @@ pub trait ApprovalStore: Send + Sync {
     /// request is not approved.
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
 
+    /// Whether item `item` of request `approval_id` was used already
+    /// ([`spend_approval`](Self::spend_approval)). Read only: an approved
+    /// plan's site that a rule keeps from answering a call is not spent by
+    /// it, but the call's decision says whether it was (APP-001).
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
+
     /// Claims decided request `approval_id` once, as `claim`, by
     /// compare-and-set, whatever its answer: `true` for the first claim, and
     /// `false` for any later one or while it is pending (APP-001: a plan's
@@ -281,6 +287,13 @@ impl ApprovalStore for MemoryStore {
             .get(approval_id)
             .is_some_and(|row| row.state == ApprovalState::Approved);
         Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
+    }
+
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        Ok(self
+            .approvals()
+            .spent
+            .contains(&(approval_id.to_owned(), item)))
     }
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
@@ -401,6 +414,18 @@ impl ApprovalStore for SqliteStore {
         .await
         .map_err(sql)?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT 1 FROM approval_spends WHERE approval_id = ?1 AND item = ?2",
+        )
+        .bind(approval_id)
+        .bind(i64::from(item))
+        .fetch_optional(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(row.is_some())
     }
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {

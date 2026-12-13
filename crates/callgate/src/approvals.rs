@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
+use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, PlanSite, PlanSummary, PlanView, Request,
     Spend, Taint, approve, check, check_seal, render, render_plan, seal, sign,
@@ -722,16 +723,102 @@ impl Approvals {
     /// The proof that request `approval_id`, the approved plan of run
     /// `call.run_id`, approves `call` (APP-001; gate.md, "Plan preview",
     /// step 5): the first of its bound sites with the call's tool and
-    /// arguments that is not spent yet, which this spends. `None` when none
-    /// is left: each site covers one call (I3), so a second identical call
-    /// asks when it runs. A token that does not verify is journaled as
-    /// `approval_invalid`, as [`permit`](Self::permit) does.
+    /// arguments that is not spent yet, which this spends. Each site covers
+    /// one call (I3), so a second identical call asks when it runs. A token
+    /// that does not verify is journaled as `approval_invalid`, as
+    /// [`permit`](Self::permit) does.
     ///
     /// A site answers only the question it was asked (ruling 7 on #288):
     /// each rule in `asking`, the rules that ask in this decision, must be
-    /// among the rules the site was shown with. And the plan answers only
-    /// until `timeout` after it was approved (ruling 6): after that, `None`,
-    /// and nothing is journaled, since no check failed.
+    /// among the rules the site was shown with. The plan answers only until
+    /// `timeout` after it was approved (ruling 6).
+    ///
+    /// `Err` says why it did not answer, checked in the ruled order
+    /// (13 Dec on #288): expired, unbound, spent, rules. `Err(None)` when
+    /// the plan cannot be read or is no approved plan of the run, or a
+    /// token failed its check, journaled apart.
+    pub(crate) async fn plan_answer(
+        &self,
+        approval_id: &str,
+        call: &Called<'_>,
+        asking: &[String],
+        now_ms: u64,
+    ) -> Result<Approval, Option<PlanMiss>> {
+        let row = match self.store.approval(approval_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(None),
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's approval cannot be read");
+                return Err(None);
+            }
+        };
+        if row.kind != Kind::Plan.as_str()
+            || row.state != ApprovalState::Approved
+            || row.run_id != call.run_id
+        {
+            return Err(None);
+        }
+        // Run out of time: no check failed, so nothing is journaled.
+        if plan_ends_ms(&row).is_none_or(|ends| ends <= now_ms) {
+            return Err(Some(PlanMiss::Expired));
+        }
+        let Some(args) = self
+            .journal()
+            .ok()
+            .and_then(|journal| journal.bind_arguments(call.arguments).ok())
+            .map(|(_, args)| args.to_string())
+        else {
+            return Err(None);
+        };
+        let candidates: Vec<&ApprovalItem> = row
+            .items
+            .iter()
+            .filter(|item| binds(&row, item) && item.tool == call.tool && item.args == args)
+            .collect();
+        if candidates.is_empty() {
+            return Err(Some(PlanMiss::Unbound));
+        }
+        // A site the rules keep from answering, and not spent yet.
+        let mut kept_by_rules = false;
+        for item in candidates {
+            let shown: Vec<&str> = item.detail["rules"]
+                .as_array()
+                .map(|rules| rules.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !asking.iter().all(|rule| shown.contains(&rule.as_str())) {
+                match self.store.approval_spent(approval_id, item.item).await {
+                    Ok(spent) => kept_by_rules |= !spent,
+                    Err(error) => {
+                        tracing::warn!(approval_id, error = %error, "a plan's site cannot be read");
+                        return Err(None);
+                    }
+                }
+                continue;
+            }
+            match self
+                .permit_item(approval_id, item.item, call, now_ms, Used::Quiet)
+                .await
+            {
+                Ok(approval) => return Ok(approval),
+                // Spent by an earlier call: the next identical site may be
+                // left.
+                Err(PermitError::Invalid(Invalid::AlreadyUsed)) => {}
+                Err(error) => {
+                    tracing::warn!(approval_id, error = ?error, "a plan's site permits nothing");
+                    return Err(None);
+                }
+            }
+        }
+        Err(Some(if kept_by_rules {
+            PlanMiss::Rules
+        } else {
+            PlanMiss::Spent
+        }))
+    }
+
+    /// [`plan_answer`](Self::plan_answer)'s approval, without why there
+    /// is none: what the engine's tests ask.
+    #[cfg(test)]
     pub(crate) async fn permit_plan(
         &self,
         approval_id: &str,
@@ -739,49 +826,9 @@ impl Approvals {
         asking: &[String],
         now_ms: u64,
     ) -> Option<Approval> {
-        let row = match self.store.approval(approval_id).await {
-            Ok(Some(row)) => row,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::warn!(approval_id, error = %error, "a plan's approval cannot be read");
-                return None;
-            }
-        };
-        if row.kind != Kind::Plan.as_str()
-            || row.state != ApprovalState::Approved
-            || row.run_id != call.run_id
-            || plan_ends_ms(&row).is_none_or(|ends| ends <= now_ms)
-        {
-            return None;
-        }
-        let (_, args) = self.journal().ok()?.bind_arguments(call.arguments).ok()?;
-        let args = args.to_string();
-        let candidates = row.items.iter().filter(|item| {
-            let shown: Vec<&str> = item.detail["rules"]
-                .as_array()
-                .map(|rules| rules.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            binds(&row, item)
-                && item.tool == call.tool
-                && item.args == args
-                && asking.iter().all(|rule| shown.contains(&rule.as_str()))
-        });
-        for item in candidates {
-            match self
-                .permit_item(approval_id, item.item, call, now_ms, Used::Quiet)
-                .await
-            {
-                Ok(approval) => return Some(approval),
-                // Spent by an earlier call: the next identical site may be
-                // left.
-                Err(PermitError::Invalid(Invalid::AlreadyUsed)) => {}
-                Err(error) => {
-                    tracing::warn!(approval_id, error = ?error, "a plan's site permits nothing");
-                    return None;
-                }
-            }
-        }
-        None
+        self.plan_answer(approval_id, call, asking, now_ms)
+            .await
+            .ok()
     }
 
     /// Claims the plan of request `approval_id` (APP-001), by

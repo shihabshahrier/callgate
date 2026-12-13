@@ -180,6 +180,46 @@ pub struct Call {
     /// A person's refusal of this same call, before its run was suspended:
     /// final whatever the policy says now (APP-006).
     refused: Option<Refused>,
+    /// The run's approved plan, which did not answer this call, and why
+    /// (APP-001): an ask's decision says so.
+    plan: Option<PlanUnanswered>,
+}
+
+/// Why a run's approved plan did not answer a call's ask (APP-001; the
+/// ruling of 13 Dec on #288). The host checks them in this order, so a call
+/// has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanMiss {
+    /// The plan's `timeout` from its approval has passed.
+    Expired,
+    /// No bound site of the plan has the call's tool and arguments.
+    Unbound,
+    /// Each bound site that has them answered a call already.
+    Spent,
+    /// A rule that asks now is not among such a site's approved rules
+    /// (finding 7 of the review of #288).
+    Rules,
+}
+
+impl PlanMiss {
+    /// As the decision record says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanMiss::Expired => "expired",
+            PlanMiss::Unbound => "unbound",
+            PlanMiss::Spent => "spent",
+            PlanMiss::Rules => "rules",
+        }
+    }
+}
+
+/// A run's approved plan that did not answer a call (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanUnanswered {
+    /// The plan's request.
+    pub approval_id: String,
+    /// Why it did not answer.
+    pub miss: PlanMiss,
 }
 
 /// A person's final answer against a call, made before the call's run was
@@ -229,7 +269,16 @@ impl Call {
             labels: None,
             listed_at: None,
             refused: None,
+            plan: None,
         }
+    }
+
+    /// The call, which the run's approved plan `plan` did not answer: if
+    /// the gate asks, its decision says so (APP-001). It plays no other
+    /// part in the decision.
+    pub fn plan_unanswered(mut self, plan: PlanUnanswered) -> Self {
+        self.plan = Some(plan);
+        self
     }
 
     /// The call, sent only while its server's listing epoch is `epoch`, the
@@ -438,6 +487,9 @@ pub struct Decision {
     /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
     /// journal writes the answer at the call the ask was about.
     pub answers: Option<DecisionId>,
+    /// For an ask, the run's approved plan that did not answer it, and
+    /// why (APP-001).
+    pub plan: Option<PlanUnanswered>,
 }
 
 /// A plan site's preview ([`Gate::preview_call`]; APP-001).
@@ -740,6 +792,8 @@ impl Gate {
             allowed_by,
             approval_id,
             answers,
+            // Only the ask says why its plan did not answer.
+            plan: None,
             ..asked
         };
         // An approved call is an allowed call, and an allowed call takes from
@@ -824,12 +878,27 @@ impl Gate {
         Previewed::Policy(self.preview(call, run, unknowns))
     }
 
-    /// The rules that ask in `decision`, an ask: those of its matching
-    /// rules whose verdict is `ask` (APP-001). An approved plan's site
-    /// answers the ask only if each of them is among the rules the site
-    /// was shown with (ruling 7 on #288).
-    pub fn asking_rules(&self, decision: &Decision) -> Vec<String> {
-        self.policy.asking(&decision.rules)
+    /// If [`check`](Self::check) would ask about `call` in `run` before
+    /// its budgets, the rules that ask: those of its matching rules whose
+    /// verdict is `ask` (APP-001). A call that names a protected path, a
+    /// run whose conversation taint is unknown, or a call refused before
+    /// is not asked about: `None`. Nothing is recorded or allowed.
+    ///
+    /// The host asks this before the check, so an approved plan answers
+    /// the call or the ask's one record says why it did not (the ruling of
+    /// 13 Dec on #288). A plan's site answers the ask only if each of these
+    /// rules is among the rules the site was shown with (ruling 7).
+    pub async fn asking(&self, call: &Call, run: &RunState) -> Option<Vec<String>> {
+        if call.refused.is_some()
+            || run.conversation_taint.is_none()
+            || self.names_protected(&call.args).await
+        {
+            return None;
+        }
+        let (_, facts) = Self::facts(call, run);
+        let evaluation = self.policy.evaluate(&facts);
+        (evaluation.verdict == Verdict::Ask && evaluation.code.is_none())
+            .then(|| self.policy.asking(&evaluation.matched))
     }
 
     /// The gate, refusing with `protected_path`, before its policy, every
@@ -943,6 +1012,7 @@ impl Gate {
             allowed_by: None,
             approval_id: None,
             answers: None,
+            plan: None,
         };
         // A person's refusal before the run was suspended stands: the
         // policy now can make the call stricter, never looser (A3 of the
@@ -961,9 +1031,15 @@ impl Gate {
             self.budgets(&mut decision).await;
         }
 
+        // A call that still asks, which the run's approved plan did not
+        // answer: its decision says why (APP-001).
+        if decision.verdict == Verdict::Ask && decision.code.is_none() {
+            decision.plan = call.plan.clone();
+        }
         if self.log.record(&decision).await.is_err() {
             // I1: no record, no permit.
             decision.code = Some("decision_log_unavailable".to_owned());
+            decision.plan = None;
             return Outcome::Denied(decision);
         }
         match decision.verdict {

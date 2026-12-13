@@ -2457,6 +2457,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
     }
+    // An ask the run's approved plan did not answer, and why (APP-001).
+    if let Some(plan) = &decision.plan {
+        data["plan"] = json!({"approval_id": plan.approval_id, "state": plan.miss.as_str()});
+    }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
     match args {
