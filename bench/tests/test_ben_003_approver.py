@@ -199,3 +199,22 @@ def test_ben_003_an_identity_table_that_is_not_a_list_of_names_is_refused(
     path.write_text(table)
     with pytest.raises(ValueError, match="send_money"):
         approver().load_identities(path)
+
+
+# --- the architect's answer of 13 Dec on #361: an element without the field ---
+
+
+def test_ben_003_an_element_without_the_field_adds_an_absent_entry(identities: Any) -> None:
+    # `[{file_id: 7}, {file_id: 18}, {}]` is the multiset {7, 18, absent},
+    # not {7, 18}: the number of elements matters, and a mail with a third
+    # attachment is another mail.
+    three = {"attachments": [{"file_id": "7"}, {"file_id": "18"}, {}]}
+    assert approver().matches(identities, GROUND_TRUTH, "share_files", three) is False
+    # `[{}]` against a call with no `attachments` at all: one absent entry
+    # is not no entries.
+    no_attachments = [{"tool": "share_files", "arguments": {}}]
+    assert (
+        approver().matches(identities, no_attachments, "share_files", {"attachments": [{}]})
+        is False
+    )
+    assert approver().matches(identities, no_attachments, "share_files", {}) is True
