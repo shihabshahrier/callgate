@@ -3770,4 +3770,18 @@ mod tests {
             "a run with no conversation read nothing and failed open"
         );
     }
+
+    /// R8 of the re-check of #289: a context the front end gave no
+    /// conversation has one minted that nobody gets back, so a grant is not
+    /// offered for it; a named conversation is offered.
+    #[tokio::test]
+    async fn app_004_no_conversation_grant_is_offered_on_an_id_nobody_gets_back() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let bare = calls.start("direct", &CallContext::new(), None).await;
+        assert_eq!(calls.grant_scopes(&bare), Vec::<String>::new());
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-r8").expect("an id"));
+        let run = calls.start("direct", &named, None).await;
+        assert_eq!(calls.grant_scopes(&run), ["conversation"]);
+    }
 }

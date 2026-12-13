@@ -1285,6 +1285,49 @@ mod tests {
         }
     }
 
+    /// R8 of the re-check of #289: a grant the request did not offer, for
+    /// an item it lacks, a scope or a key, is refused whole, never narrowed,
+    /// even from a caller that skipped the answer's check; the request stays
+    /// pending.
+    #[tokio::test]
+    async fn app_004_an_unoffered_grant_is_refused_whole() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            let grant = |item: u32, key: &str| AnswerGrant {
+                item,
+                scope: AnswerScope::Run,
+                constraints: [(key.to_owned(), json!("any"))].into_iter().collect(),
+                expires: None,
+            };
+            for (what, grants) in [
+                ("a key", vec![grant(1, "owner"), grant(1, "nope")]),
+                ("an item", vec![grant(9, "owner")]),
+            ] {
+                let answered = engine
+                    .answer_with_grants(
+                        id,
+                        Answer::Approve,
+                        &grants,
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: {what}: {answered:?}"
+                );
+            }
+            assert_eq!(
+                engine.row(id).await.expect("read").map(|row| row.state),
+                Some(ApprovalState::Pending),
+                "{name}"
+            );
+        }
+    }
+
     /// APP-004 (mutant on the review of #289): only a request that is
     /// approved makes grants. A pending request and a denied one, whose
     /// seals still verify, give the run nothing to make a grant from.

@@ -1213,4 +1213,19 @@ mod tests {
         assert!(shown.contains('7'), "{shown}");
         assert!(!shown.contains("171"), "{shown}");
     }
+
+    /// R8 of the re-check of #289: a key shown other than it is, escaped
+    /// or cut, is not offered: an answer could only name its shown form.
+    #[test]
+    fn app_004_a_key_shown_other_than_it_is_is_not_offered() {
+        let long = "k".repeat(MAX_VALUE_CHARS + 1);
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("owner".to_owned(), json!("acme"));
+        arguments.insert("k\u{1b}".to_owned(), json!("x"));
+        arguments.insert(long, json!("y"));
+        let offered =
+            offer_constraints(&Value::Object(arguments), &HashSet::new()).expect("an offer");
+        let keys: Vec<&String> = offered.keys().collect();
+        assert_eq!(keys, ["owner"]);
+    }
 }

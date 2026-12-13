@@ -2627,3 +2627,42 @@ async fn app_004_a_grant_row_that_fails_its_seal_is_journaled_once_and_listed_ap
     assert_eq!(listed["invalid"], json!([id]), "{listed}");
     assert_eq!(listed["seals_checked"], json!(true), "{listed}");
 }
+
+// R8 of the re-check of #289: a grant's record is stored before its row.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grants_record_is_stored_before_its_row() {
+    // The store refuses every grant row (a trigger). A grant answered then
+    // is recorded, and has no row: never a row with no record.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    stop(child, client).await;
+    edit_store(
+        &setup,
+        &["CREATE TRIGGER no_grants BEFORE INSERT ON grants \
+           BEGIN SELECT RAISE(ABORT, 'no grants'); END"],
+    )
+    .await;
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "asked"}),
+    );
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let asked = asked.await.expect("task");
+    stop(child, client).await;
+    assert_ne!(asked["isError"], json!(true), "{asked}");
+    assert_eq!(all_rows(&setup).await, 0);
+    let grants = grant_records(&journal_entries(setup.path()).await);
+    assert_eq!(
+        grants.len(),
+        1,
+        "the record was not stored first: {grants:?}"
+    );
+}
