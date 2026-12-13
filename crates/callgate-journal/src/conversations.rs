@@ -1,0 +1,479 @@
+//! Conversation taint (GAT-005; gate.md, "Taint tracking"; data.md,
+//! "Storage"): for each conversation, the source labels that reached the
+//! model in it, and when it was last active.
+//!
+//! - **Kept in the store,** so it survives a restart and every replica on
+//!   the same store sees it (criteria 3 and 4).
+//! - **It expires** after `ttl_ms` with no activity (`[taint]
+//!   conversation_ttl`, criterion 6): a conversation is alive while
+//!   `now < active + ttl`, and an expired one has no taint. Every MCP request
+//!   in the conversation is activity ([`Conversations::touch_conversation`];
+//!   the decision on #134), and so is taint joining it.
+//! - **The caller's clock:** each method takes `now_ms` from the host's
+//!   clock; nothing here reads one, and the gate reads neither the store nor
+//!   a clock (criterion 11). A clock that went back never shortens a
+//!   conversation: its activity only moves forward.
+//! - **The key** is the conversation id as the host keys it (the client's
+//!   id, `mac:<hex>`, or a minted `conv_…`); it is stored as it is.
+//!
+//! A conversation with no taint has no row: touching it changes nothing,
+//! so a stream of fresh conversations that read nothing stores nothing.
+//! Expired rows are deleted a few at a time as taint is added.
+
+use std::collections::BTreeSet;
+
+use async_trait::async_trait;
+use sqlx::Row;
+
+use crate::store::{MemoryStore, SqliteStore, StoreError, sql};
+
+pub(crate) const SCHEMA: &[&str] = &[
+    // GAT-005: one row per conversation that has taint. `taint` is a JSON
+    // array of labels, sorted, one of each.
+    "CREATE TABLE IF NOT EXISTS conversations (
+        key       TEXT    NOT NULL PRIMARY KEY,
+        taint     TEXT    NOT NULL,
+        active_ms INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS conversations_active ON conversations (active_ms)",
+];
+
+/// Expired rows deleted at most each time taint is added, so the work per
+/// call stays bounded however many conversations expired.
+const SWEEP: i64 = 32;
+
+/// Conversation taint, kept per conversation key (GAT-005).
+#[async_trait]
+pub trait Conversations: Send + Sync {
+    /// Activity in conversation `key` at `now_ms`: an alive conversation's
+    /// expiry restarts. An expired one, or one with no taint, is left as it
+    /// is.
+    async fn touch_conversation(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError>;
+
+    /// The taint of conversation `key` at `now_ms`, sorted: none when it
+    /// expired or has none. Reading is not activity.
+    async fn conversation_taint(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Adds `labels` to conversation `key`'s taint at `now_ms` (an expired
+    /// conversation starts again from none), and records the activity. All
+    /// in one transaction, so concurrent writers, in this process or
+    /// another on the same store, lose no label.
+    async fn add_conversation_taint(
+        &self,
+        key: &str,
+        labels: &[String],
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError>;
+}
+
+/// The earliest activity at which a conversation is still alive at `now_ms`.
+fn alive_after(now_ms: i64, ttl_ms: i64) -> i64 {
+    now_ms.saturating_sub(ttl_ms)
+}
+
+/// `labels` joined to `had`, sorted, one of each.
+fn joined(had: &[String], labels: &[String]) -> Vec<String> {
+    had.iter()
+        .chain(labels)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A conversation's row: its taint and last activity.
+pub(crate) type ConversationRow = (Vec<String>, i64);
+
+#[async_trait]
+impl Conversations for MemoryStore {
+    async fn touch_conversation(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut rows = self.conversations();
+        if let Some((_, active)) = rows.get_mut(key)
+            && *active > alive_after(now_ms, ttl_ms)
+        {
+            *active = (*active).max(now_ms);
+        }
+        Ok(())
+    }
+
+    async fn conversation_taint(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .conversations()
+            .get(key)
+            .filter(|(_, active)| *active > alive_after(now_ms, ttl_ms))
+            .map(|(taint, _)| taint.clone())
+            .unwrap_or_default())
+    }
+
+    async fn add_conversation_taint(
+        &self,
+        key: &str,
+        labels: &[String],
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        let after = alive_after(now_ms, ttl_ms);
+        let mut rows = self.conversations();
+        let row = match rows.get(key) {
+            Some((taint, active)) if *active > after => {
+                (joined(taint, labels), (*active).max(now_ms))
+            }
+            _ => (joined(&[], labels), now_ms),
+        };
+        rows.insert(key.to_owned(), row);
+        rows.retain(|_, (_, active)| *active > after);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Conversations for SqliteStore {
+    async fn touch_conversation(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        // One statement, so no transaction: only an alive row moves.
+        sqlx::query(
+            "UPDATE conversations SET active_ms = MAX(active_ms, ?)
+             WHERE key = ? AND active_ms > ?",
+        )
+        .bind(now_ms)
+        .bind(key)
+        .bind(alive_after(now_ms, ttl_ms))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(())
+    }
+
+    async fn conversation_taint(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Vec<String>, StoreError> {
+        let row = sqlx::query("SELECT taint FROM conversations WHERE key = ? AND active_ms > ?")
+            .bind(key)
+            .bind(alive_after(now_ms, ttl_ms))
+            .fetch_optional(self.pool())
+            .await
+            .map_err(sql)?;
+        match row {
+            None => Ok(Vec::new()),
+            Some(row) => labels_of(&row.try_get::<String, _>("taint").map_err(sql)?),
+        }
+    }
+
+    async fn add_conversation_taint(
+        &self,
+        key: &str,
+        labels: &[String],
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), StoreError> {
+        let after = alive_after(now_ms, ttl_ms);
+        // `BEGIN IMMEDIATE` takes the write lock before the read, so two
+        // writers (two replicas included) never both read the old taint
+        // and each store their own labels over the other's.
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let row = sqlx::query("SELECT taint, active_ms FROM conversations WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(sql)?;
+        let (had, active) = match row {
+            Some(row) => {
+                let active: i64 = row.try_get("active_ms").map_err(sql)?;
+                if active > after {
+                    let taint: String = row.try_get("taint").map_err(sql)?;
+                    (labels_of(&taint)?, active.max(now_ms))
+                } else {
+                    (Vec::new(), now_ms)
+                }
+            }
+            None => (Vec::new(), now_ms),
+        };
+        let taint = serde_json::to_string(&joined(&had, labels))
+            .map_err(|error| StoreError::new(error.to_string()))?;
+        sqlx::query(
+            "INSERT INTO conversations (key, taint, active_ms) VALUES (?, ?, ?)
+             ON CONFLICT (key) DO UPDATE
+             SET taint = excluded.taint, active_ms = excluded.active_ms",
+        )
+        .bind(key)
+        .bind(taint)
+        .bind(active)
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
+        sqlx::query(
+            "DELETE FROM conversations WHERE key IN
+             (SELECT key FROM conversations WHERE active_ms <= ? LIMIT ?)",
+        )
+        .bind(after)
+        .bind(SWEEP)
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
+        tx.commit().await.map_err(sql)?;
+        Ok(())
+    }
+}
+
+/// A stored taint: a JSON array of labels.
+fn labels_of(text: &str) -> Result<Vec<String>, StoreError> {
+    serde_json::from_str(text).map_err(|error| {
+        StoreError::new(format!(
+            "a conversation's stored taint is not a list of labels: {error}"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: i64 = 60_000;
+
+    fn labels(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    /// What every backend does, by GAT-005's criteria 6 and 7.
+    async fn keeps_taint_as_ruled(store: &dyn Conversations) {
+        let ttl = MINUTE;
+        // No row: no taint, and touching stores nothing.
+        store.touch_conversation("c", 0, ttl).await.expect("touch");
+        assert!(
+            store
+                .conversation_taint("c", 0, ttl)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        // Labels join, sorted, one of each; another key is unaffected.
+        store
+            .add_conversation_taint("c", &labels(&["untrusted", "finance"]), 0, ttl)
+            .await
+            .expect("add");
+        store
+            .add_conversation_taint("c", &labels(&["untrusted", "private"]), 1_000, ttl)
+            .await
+            .expect("add");
+        assert_eq!(
+            store
+                .conversation_taint("c", 1_000, ttl)
+                .await
+                .expect("read"),
+            ["finance", "private", "untrusted"]
+        );
+        assert!(
+            store
+                .conversation_taint("d", 1_000, ttl)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        // Alive until a full TTL passes with no activity (the last at 1 s).
+        assert_eq!(
+            store
+                .conversation_taint("c", 60_999, ttl)
+                .await
+                .expect("read")
+                .len(),
+            3
+        );
+        assert!(
+            store
+                .conversation_taint("c", 61_000, ttl)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        // Touching within the TTL keeps it alive past the first expiry;
+        // reading is not activity.
+        store
+            .touch_conversation("c", 60_000, ttl)
+            .await
+            .expect("touch");
+        assert_eq!(
+            store
+                .conversation_taint("c", 119_999, ttl)
+                .await
+                .expect("read")
+                .len(),
+            3
+        );
+        assert!(
+            store
+                .conversation_taint("c", 120_000, ttl)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        // Touching an expired conversation does not bring it back, and taint
+        // added after expiry starts from none.
+        store
+            .touch_conversation("c", 130_000, ttl)
+            .await
+            .expect("touch");
+        assert!(
+            store
+                .conversation_taint("c", 130_000, ttl)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        store
+            .add_conversation_taint("c", &labels(&["egress-only"]), 130_000, ttl)
+            .await
+            .expect("add");
+        assert_eq!(
+            store
+                .conversation_taint("c", 130_000, ttl)
+                .await
+                .expect("read"),
+            ["egress-only"]
+        );
+
+        // A clock that went back neither shortens a conversation nor revives
+        // an expired one.
+        store
+            .touch_conversation("c", 100_000, ttl)
+            .await
+            .expect("touch");
+        assert_eq!(
+            store
+                .conversation_taint("c", 189_999, ttl)
+                .await
+                .expect("read")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn gat_005_memory_conversations_keep_taint_as_ruled() {
+        keeps_taint_as_ruled(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_005_sqlite_conversations_keep_taint_as_ruled_and_persist() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("open");
+        keeps_taint_as_ruled(&store).await;
+        store
+            .add_conversation_taint("kept", &labels(&["untrusted"]), 0, MINUTE)
+            .await
+            .expect("add");
+        crate::Store::close(&store).await;
+        // Another process on the same file (a restart, or a replica).
+        let reopened = SqliteStore::open(&path).await.expect("reopen");
+        assert_eq!(
+            reopened
+                .conversation_taint("kept", 1_000, MINUTE)
+                .await
+                .expect("read"),
+            ["untrusted"]
+        );
+    }
+
+    #[tokio::test]
+    async fn gat_005_concurrent_writers_lose_no_label() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let one = std::sync::Arc::new(SqliteStore::open(&path).await.expect("open"));
+        let two = std::sync::Arc::new(SqliteStore::open(&path).await.expect("open"));
+        let mut tasks = Vec::new();
+        for i in 0..40 {
+            let store = if i % 2 == 0 { one.clone() } else { two.clone() };
+            tasks.push(tokio::spawn(async move {
+                store
+                    .add_conversation_taint("shared", &[format!("l{i:02}")], 0, MINUTE)
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await.expect("joined").expect("added");
+        }
+        assert_eq!(
+            one.conversation_taint("shared", 0, MINUTE)
+                .await
+                .expect("read")
+                .len(),
+            40
+        );
+    }
+
+    #[tokio::test]
+    async fn gat_005_expired_conversations_are_swept_a_few_at_a_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        for i in 0..(SWEEP * 2 + 5) {
+            store
+                .add_conversation_taint(&format!("old-{i}"), &labels(&["untrusted"]), 0, MINUTE)
+                .await
+                .expect("add");
+        }
+        let count = |store: &SqliteStore| {
+            let pool = store.pool().clone();
+            async move {
+                sqlx::query("SELECT COUNT(*) AS n FROM conversations")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count")
+                    .get::<i64, _>("n")
+            }
+        };
+        assert_eq!(count(&store).await, SWEEP * 2 + 5);
+        // Each later add deletes at most `SWEEP` expired rows.
+        store
+            .add_conversation_taint("new-1", &labels(&["private"]), 2 * MINUTE, MINUTE)
+            .await
+            .expect("add");
+        assert_eq!(count(&store).await, SWEEP + 5 + 1);
+        store
+            .add_conversation_taint("new-2", &labels(&["private"]), 2 * MINUTE, MINUTE)
+            .await
+            .expect("add");
+        store
+            .add_conversation_taint("new-3", &labels(&["private"]), 2 * MINUTE, MINUTE)
+            .await
+            .expect("add");
+        assert_eq!(count(&store).await, 3);
+    }
+}

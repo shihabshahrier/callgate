@@ -10,10 +10,10 @@
 //! 2. **Annotations, from a server the operator trusts**
 //!    (`trust_annotations = true`). A missing hint takes the MCP
 //!    specification's default: `readOnlyHint` false, `destructiveHint`
-//!    true, `openWorldHint` true. An open-world tool's results come from the
-//!    world, so it is `untrusted`, read or write; a tool that is not
-//!    read-only is `write`, and `destructive` unless it says otherwise, and
-//!    `egress` when it is open-world.
+//!    true, `openWorldHint` true. An open-world tool is `untrusted` and
+//!    `egress`, read or write: its results come from the world, and its
+//!    arguments go out to it (#345); a tool that is not read-only is
+//!    `write`, and `destructive` unless it says otherwise.
 //! 3. **The pessimistic default:** the worst case for every built-in
 //!    source and sink a tool can have without saying so, all six: sources
 //!    `untrusted` and `private`, sinks `write`, `egress`, `public` and
@@ -103,16 +103,19 @@ impl Hints {
         let destructive = self.destructive.unwrap_or(true);
         let open_world = self.open_world.unwrap_or(true);
         let mut labels = BTreeSet::new();
+        // An open-world tool reads from the world and sends its arguments
+        // into it, read-only or not: a fetch's URL, a search's query. A
+        // hint cannot tell "reads from the service" from "sends its
+        // arguments anywhere", so it takes the worse reading (the ruling
+        // on #345, replacing the read-only row of R2 on #207).
         if open_world {
             labels.insert("untrusted".to_owned());
+            labels.insert("egress".to_owned());
         }
         if !read_only {
             labels.insert("write".to_owned());
             if destructive {
                 labels.insert("destructive".to_owned());
-            }
-            if open_world {
-                labels.insert("egress".to_owned());
             }
         }
         labels
@@ -745,8 +748,12 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        // Read-only, open world by default: its results are untrusted.
-        assert_eq!(of(Some(hints(Some(true), None, None))), ["untrusted"]);
+        // Read-only, open world by default: its results are untrusted, and
+        // its arguments go out to the world (the ruling on #345).
+        assert_eq!(
+            of(Some(hints(Some(true), None, None))),
+            ["egress", "untrusted"]
+        );
         assert_eq!(
             of(Some(hints(Some(true), None, Some(false)))),
             Vec::<String>::new()
@@ -879,7 +886,10 @@ mod tests {
         let trusted = labels.resolve("x.y", true, Some(hints(Some(true), None, None)));
         assert_eq!(
             trusted.uses(&json!({}), Caller::Direct),
-            [used("untrusted", Kind::Source, Origin::Annotations, None)]
+            [
+                used("egress", Kind::Sink, Origin::Annotations, None),
+                used("untrusted", Kind::Source, Origin::Annotations, None),
+            ]
         );
         assert_eq!(
             labels

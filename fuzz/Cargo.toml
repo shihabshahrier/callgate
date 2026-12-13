@@ -24,11 +24,22 @@ callgate-proto = { path = "../crates/callgate-proto" }
 # And `callgate.lock`'s reader (CON-004).
 callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
+# GAT-002 (#297): the protected paths read every string a call holds.
+callgate-gate = { path = "../crates/callgate-gate" }
+# The protected-path oracle's readers normalize as servers do (#309).
+unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
 # CRD-003 (#290): the redactor's numbers.
 callgate-secrets = { path = "../crates/callgate-secrets" }
+# sse_events reads what callgate passes on as rmcp does, with sse-stream
+# (F1 of the review of #339).
+bytes = "1"
+futures-util = "0.3"
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
+sse-stream = "0.2.6"
+# The repeated_keys target reads JSON with its own serde visitor (#336).
+serde = "1"
 serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
@@ -134,6 +145,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "protected_paths"
+path = "fuzz_targets/protected_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "policy_fixtures"
 path = "fuzz_targets/policy_fixtures.rs"
 test = false
@@ -150,6 +168,13 @@ bench = false
 [[bin]]
 name = "redact_json"
 path = "fuzz_targets/redact_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repeated_keys"
+path = "fuzz_targets/repeated_keys.rs"
 test = false
 doc = false
 bench = false

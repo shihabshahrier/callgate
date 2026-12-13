@@ -251,6 +251,9 @@ impl Dispatcher {
             .map_err(|ended| match ended {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+                Ended::Refused(refusal) => {
+                    refused_answer(server.name(), &refusal, redactor.as_deref())
+                }
             })?;
             let Page {
                 page,
@@ -306,6 +309,23 @@ impl Dispatcher {
         permit: Permit,
         call: Call,
         progress: Option<&dyn ProgressSink>,
+    ) -> Result<CallToolResult, DispatchError> {
+        self.call_sending(permit, call, progress, None).await
+    }
+
+    /// [`call_reporting`](Self::call_reporting), telling `sent` once the
+    /// request is handed to the server's connection: from then on it goes
+    /// out even if this future is dropped (and its drop then sends
+    /// `notifications/cancelled`). A call that ends before that, refused or
+    /// failed on the way, drops `sent` untold. A script's batch delivers
+    /// none of its refusals before each of its allowed calls is out (F1 of
+    /// the re-check of #285).
+    pub async fn call_sending(
+        &self,
+        permit: Permit,
+        call: Call,
+        progress: Option<&dyn ProgressSink>,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<CallToolResult, DispatchError> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one,
         // the same tool (#30) with the same arguments.
@@ -402,12 +422,13 @@ impl Dispatcher {
                 ),
             ),
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
+            Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
         let response = match progress {
             None => request(
                 server,
                 redactor.as_deref(),
-                call_once(&lease.peer, &lease.oversized, params),
+                call_once(&lease.peer, &lease.oversized, params, sent),
             )
             .await?
             .map_err(ended)?,
@@ -425,6 +446,7 @@ impl Dispatcher {
                     params,
                     sink,
                     redactor.as_deref(),
+                    sent,
                 );
                 let (response, dropped) = request(server, redactor.as_deref(), followed)
                     .await?
@@ -654,6 +676,7 @@ async fn call_followed(
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -661,6 +684,9 @@ async fn call_followed(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut route = routes.follow(handle.progress_token.clone());
     let mut abandoned = Abandoned {
         peer: peer.clone(),
@@ -708,6 +734,7 @@ async fn call_once(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: CallToolRequestParams,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -715,6 +742,10 @@ async fn call_once(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    // Handed to the connection: it goes out (`call_sending`).
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut abandoned = Abandoned {
         peer: peer.clone(),
         id: Some(handle.id.clone()),
@@ -1189,6 +1220,23 @@ fn json_kind(value: &Value) -> &'static str {
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
     }
+}
+
+/// `protocol_error`: `server`'s answer was refused before rmcp read it: it
+/// repeats a key in one of its objects, so it reads two ways, or it nests
+/// too deep (TRU-003, the ruling on #336; F4 of the review of #339). A key
+/// is the server's text: named through `redactor`, escaped and cut at 64
+/// characters, with no part of a secret at the cut (F3).
+fn refused_answer(
+    server: &str,
+    refusal: &crate::keys::Refusal,
+    redactor: Option<&dyn crate::LineRedactor>,
+) -> DispatchError {
+    DispatchError::new(
+        "protocol_error",
+        Some(server),
+        format!("its answer was refused: {}", refusal.reason(redactor)),
+    )
 }
 
 #[cfg(test)]

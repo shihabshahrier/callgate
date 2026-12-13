@@ -25,6 +25,7 @@
 
 mod approvals;
 mod chain;
+mod conversations;
 mod observed;
 mod pending;
 mod results;
@@ -54,14 +55,19 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use conversations::Conversations;
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
-pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
+pub use results::{
+    MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, STUBS_SEQUENCE, SealedResult,
+};
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
 };
-pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
+pub use suspended::{
+    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -106,6 +112,31 @@ pub struct RunRecord {
     mode: Option<String>,
     client: Option<String>,
     conversation: Option<String>,
+    replay: Option<ReplayFacts>,
+}
+
+/// What a replay needs to start a script run again, beside its script and
+/// its stubs (JRN-005, item 1 and OQ1 on #222): the seed and clock the
+/// worker got, the SHA-256 of its stubs, and every limit in effect beside
+/// `wall_ms`. `run_started` holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayFacts {
+    /// The seed the worker's randomness started from.
+    pub seed: u64,
+    /// The worker's clock at the run's start, ms since the Unix epoch.
+    pub clock_ms: u64,
+    /// The SHA-256 of the run's stubs, as the result store keeps them.
+    pub stubs_hash: [u8; 32],
+    /// `[execute.limits] cpu_ms`.
+    pub cpu_ms: u64,
+    /// `[execute.limits] memory_mb`.
+    pub memory_mb: u64,
+    /// `[execute.limits] output_kb`.
+    pub output_kb: u64,
+    /// `[execute.limits] recursion`.
+    pub recursion: u32,
+    /// `[limits] calls_per_run`.
+    pub calls_per_run: u32,
 }
 
 impl RunRecord {
@@ -130,6 +161,7 @@ impl RunRecord {
             mode: None,
             client: None,
             conversation: None,
+            replay: None,
         }
     }
 
@@ -178,6 +210,12 @@ impl RunRecord {
     /// The conversation the run belongs to.
     pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
         self.conversation = Some(conversation_id.into());
+        self
+    }
+
+    /// What a replay of the script needs beside it (JRN-005).
+    pub fn replay(mut self, facts: ReplayFacts) -> Self {
+        self.replay = Some(facts);
         self
     }
 }
@@ -510,6 +548,9 @@ pub struct RunFinished {
     end: RunEnd,
     output_size: Option<u64>,
     output: Option<String>,
+    printed_bytes: Option<u64>,
+    output_redacted: bool,
+    failure: Option<String>,
     limit: Option<String>,
     code: Option<String>,
     cause: Option<String>,
@@ -525,6 +566,9 @@ impl RunFinished {
             end,
             output_size: None,
             output: None,
+            printed_bytes: None,
+            output_redacted: false,
+            failure: None,
             limit: None,
             code: None,
             cause: None,
@@ -566,6 +610,31 @@ impl RunFinished {
     /// Bytes of output returned to the model.
     pub fn output_size(mut self, bytes: u64) -> Self {
         self.output_size = Some(bytes);
+        self
+    }
+
+    /// How many bytes the script printed in all, before `output` was cut
+    /// at `output_kb` (JRN-005, OQ3 on #222): a replay compares the output
+    /// as shown and this size. Not `output_size`, the answer's size (the
+    /// architect's ruling on #277).
+    pub fn printed_bytes(mut self, bytes: u64) -> Self {
+        self.printed_bytes = Some(bytes);
+        self
+    }
+
+    /// Redaction changed what the script printed, so `output` is not what a
+    /// replay, which loads no secret, would print (JRN-005; F2 of the review
+    /// of #277). `callgate replay` refuses such a run.
+    pub fn output_redacted(mut self) -> Self {
+        self.output_redacted = true;
+        self
+    }
+
+    /// How the script failed in its worker: `syntax`,
+    /// `unsupported_feature`, `runtime` or `limit` (JRN-005; F1 of the
+    /// review of #277). A replay matches only a run that ended the same way.
+    pub fn failure(mut self, kind: impl Into<String>) -> Self {
+        self.failure = Some(kind.into());
         self
     }
 
@@ -1243,6 +1312,42 @@ impl Journal {
         }
     }
 
+    /// Records `stubs`, the stubs and names script run `run_id` starts
+    /// with, as its stubs row in the store's `results` table, sealed under
+    /// the result key (JRN-005, OQ1 on #222): a replay binds the names the
+    /// run had, whatever the catalog says since. Queued as a call's outcome
+    /// is; a row that cannot be sealed or stored fails the run.
+    pub async fn record_stubs(&self, run_id: &str, stubs: &Value) {
+        let Some(key) = self.config.result_key.clone() else {
+            fail_run(
+                &self.shared,
+                run_id,
+                &format!(
+                    "the stubs of run {run_id} cannot be recorded: there is no \
+                     `{RESULT_KEY_SECRET}`"
+                ),
+            );
+            return;
+        };
+        let sealed = serde_json::to_vec(stubs)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                key.seal_stubs(run_id, &bytes)
+                    .map_err(|error| error.to_string())
+            });
+        match sealed {
+            Ok(sealed) => {
+                let row = SealedResult {
+                    run_id: run_id.to_owned(),
+                    sequence: STUBS_SEQUENCE,
+                    sealed,
+                };
+                self.enqueue(run_id.to_owned(), Body::Recorded(row)).await;
+            }
+            Err(message) => fail_run(&self.shared, run_id, &message),
+        }
+    }
+
     /// `outcome`, call `sequence` of `run_id`, as its sealed row: its JSON
     /// as given, sealed under the result key; or why it cannot be.
     async fn seal(
@@ -1331,12 +1436,8 @@ impl Journal {
     }
 
     /// Whether `entry`, a `read_output` entry of run `run_id`, records read
-    /// `sequence` of `handle` from `offset` for at most `limit` bytes
-    /// (APP-006, A5 of the review of #280 and E3 of its re-review): the
-    /// same handle as the journal shows it and the same limit, and, for a
-    /// read that found its output, the same offset. What decides whether a
-    /// recorded read may answer a resumed run's read. An entry with no
-    /// limit records no read a replay can match.
+    /// `sequence` of `handle` from `offset` for at most `limit` bytes, as
+    /// this journal redacts ([`records_read`]).
     pub fn records_read(
         &self,
         entry: &Entry,
@@ -1346,21 +1447,12 @@ impl Journal {
         offset: u64,
         limit: u64,
     ) -> bool {
-        let data = &entry.data;
-        entry.kind == EntryKind::ReadOutput
-            && entry.run_id == run_id
-            && data["sequence"].as_u64() == Some(sequence)
-            && data["handle"].as_str() == Some(&shown(&self.config, handle, MAX_HANDLE_CHARS))
-            && data["limit"].as_u64() == Some(limit)
-            && (data["status"] != "ok" || data["offset"].as_u64() == Some(offset))
+        records_read(&self.config, entry, run_id, sequence, handle, offset, limit)
     }
 
     /// Whether `entry`, a `call` entry of run `run_id`, records call
-    /// `sequence` to `tool` with `arguments` (ruling 2 on #221): a call
-    /// record by its idempotency key, or by the key's MAC when its arguments
-    /// were redacted; a call refused before the gate by its tool and its
-    /// arguments' hash, or their MAC. What decides whether a recorded result
-    /// may answer a resumed run's call.
+    /// `sequence` to `tool` with `arguments`, as this journal redacts and
+    /// MACs ([`records_call`]).
     pub fn records_call(
         &self,
         entry: &Entry,
@@ -1369,36 +1461,7 @@ impl Journal {
         tool: &str,
         arguments: &Value,
     ) -> bool {
-        let data = &entry.data;
-        if entry.kind != EntryKind::Call
-            || entry.run_id != run_id
-            || data["sequence"].as_u64() != Some(sequence)
-        {
-            return false;
-        }
-        let hash = args_hash(arguments);
-        let (_, redacted) = redact_arguments(&self.config, arguments);
-        if data["status"] == "rejected" {
-            let same_args = if redacted {
-                self.config.mac_key.is_some_and(|key| {
-                    data["args_mac"].as_str()
-                        == Some(&mac(&key, canonical_json(arguments).as_bytes()))
-                })
-            } else {
-                data["args_hash"].as_str() == Some(&hash.to_string())
-            };
-            let shown = shown(&self.config, tool, MAX_REJECTED_TOOL_CHARS);
-            return same_args && data["tool"].as_str() == Some(&shown);
-        }
-        if redacted {
-            self.config.mac_key.is_some_and(|key| {
-                let input = key_input(run_id, sequence, tool, &hash);
-                data["idempotency_key_mac"].as_str() == Some(&mac(&key, input.as_bytes()))
-            })
-        } else {
-            data["idempotency_key"].as_str()
-                == Some(&idempotency_key(run_id, sequence, tool, &hash))
-        }
+        records_call(&self.config, entry, run_id, sequence, tool, arguments)
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1746,6 +1809,12 @@ impl Writer {
                 let run = *run;
                 let mut data = json!({"language": run.language, "user": run.user, "at_ms": at_ms});
                 // Set only: runs recorded before these fields keep their shape.
+                // Whether redaction changed the script: then the script kept
+                // is not the one that ran, and a replay refuses it (JRN-005).
+                let redacted = run
+                    .script
+                    .as_ref()
+                    .is_some_and(|script| self.redact_text(script) != *script);
                 let script = run.script.map(|script| self.redact_text(&script));
                 let script_hash = script.as_ref().map(|s| hex_sha256(s.as_bytes()));
                 let whole = script.as_ref().map(String::len);
@@ -1789,8 +1858,23 @@ impl Writer {
                     ("script_hash", script_hash.map(Value::from)),
                     ("script_truncated", truncated.map(|_| Value::Bool(true))),
                     ("script_bytes", truncated.map(Value::from)),
+                    ("script_redacted", redacted.then_some(Value::Bool(true))),
                 ] {
                     if let (Some(value), Value::Object(data)) = (value, &mut data) {
+                        data.insert(key.to_owned(), value);
+                    }
+                }
+                if let (Some(facts), Value::Object(data)) = (run.replay, &mut data) {
+                    for (key, value) in [
+                        ("seed", json!(facts.seed)),
+                        ("clock_ms", json!(facts.clock_ms)),
+                        ("stubs_hash", json!(hex(&facts.stubs_hash))),
+                        ("cpu_ms", json!(facts.cpu_ms)),
+                        ("memory_mb", json!(facts.memory_mb)),
+                        ("output_kb", json!(facts.output_kb)),
+                        ("recursion", json!(facts.recursion)),
+                        ("calls_per_run", json!(facts.calls_per_run)),
+                    ] {
                         data.insert(key.to_owned(), value);
                     }
                 }
@@ -1968,7 +2052,17 @@ impl Writer {
                         fields.insert("approval_id".into(), json!(approval_id));
                     }
                     if let Some(output) = &finished.output {
-                        fields.insert("output".into(), json!(self.redact_text(output)));
+                        let kept = self.redact_text(output);
+                        if finished.output_redacted || kept != *output {
+                            fields.insert("output_redacted".into(), json!(true));
+                        }
+                        fields.insert("output".into(), json!(kept));
+                    }
+                    if let Some(bytes) = finished.printed_bytes {
+                        fields.insert("printed_bytes".into(), json!(bytes));
+                    }
+                    if let Some(failure) = &finished.failure {
+                        fields.insert("failure".into(), json!(failure));
                     }
                 }
                 (EntryKind::RunFinished, data, None)
@@ -2038,8 +2132,13 @@ impl Writer {
                     "arguments": arguments,
                     "verdict": item.verdict,
                     "rules": item.rules,
+                    // A call's label names its tool; a conversation's has
+                    // `from: "conversation"` and no tool (#332).
                     "why": item.why.iter().map(|taint| {
-                        let mut why = json!({"label": taint.label, "tool": taint.tool});
+                        let mut why = match taint.tool() {
+                            Some(tool) => json!({"label": taint.label, "tool": tool}),
+                            None => json!({"label": taint.label, "from": "conversation"}),
+                        };
                         if let Some(run_id) = &taint.run_id {
                             why["run_id"] = json!(run_id);
                         }
@@ -2258,6 +2357,7 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "reason": decision.reason,
         "labels": labels_data(&decision.labels),
         "run_taint": decision.run_taint,
+        "conversation_taint": decision.conversation_taint,
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
@@ -2321,6 +2421,80 @@ fn labels_data(labels: &[LabelUse]) -> Value {
             })
             .collect(),
     )
+}
+
+/// Whether `entry`, a `read_output` entry of run `run_id`, records read
+/// `sequence` of `handle` from `offset` for at most `limit` bytes
+/// (APP-006, A5 of the review of #280 and E3 of its re-review): the
+/// same handle as the journal shows it and the same limit, and, for a
+/// read that found its output, the same offset. What decides whether a
+/// recorded read may answer a resumed run's read. An entry with no
+/// limit records no read a replay can match.
+/// `config` is the journal's: how it redacted and MACed what it kept.
+/// `callgate replay`, which loads no secret, passes the default (JRN-005).
+pub fn records_read(
+    config: &JournalConfig,
+    entry: &Entry,
+    run_id: &str,
+    sequence: u64,
+    handle: &str,
+    offset: u64,
+    limit: u64,
+) -> bool {
+    let data = &entry.data;
+    entry.kind == EntryKind::ReadOutput
+        && entry.run_id == run_id
+        && data["sequence"].as_u64() == Some(sequence)
+        && data["handle"].as_str() == Some(&shown(config, handle, MAX_HANDLE_CHARS))
+        && data["limit"].as_u64() == Some(limit)
+        && (data["status"] != "ok" || data["offset"].as_u64() == Some(offset))
+}
+
+/// Whether `entry`, a `call` entry of run `run_id`, records call
+/// `sequence` to `tool` with `arguments` (ruling 2 on #221): a call
+/// record by its idempotency key, or by the key's MAC when its arguments
+/// were redacted; a call refused before the gate by its tool and its
+/// arguments' hash, or their MAC. What decides whether a recorded result
+/// may answer a resumed run's call.
+/// `config` is the journal's: how it redacted and MACed what it kept. With
+/// the default (no secret, no MAC key), a call whose arguments were
+/// redacted matches nothing (JRN-005).
+pub fn records_call(
+    config: &JournalConfig,
+    entry: &Entry,
+    run_id: &str,
+    sequence: u64,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    let data = &entry.data;
+    if entry.kind != EntryKind::Call
+        || entry.run_id != run_id
+        || data["sequence"].as_u64() != Some(sequence)
+    {
+        return false;
+    }
+    let hash = args_hash(arguments);
+    let (_, redacted) = redact_arguments(config, arguments);
+    if data["status"] == "rejected" {
+        let same_args = if redacted {
+            config.mac_key.is_some_and(|key| {
+                data["args_mac"].as_str() == Some(&mac(&key, canonical_json(arguments).as_bytes()))
+            })
+        } else {
+            data["args_hash"].as_str() == Some(&hash.to_string())
+        };
+        let shown = shown(config, tool, MAX_REJECTED_TOOL_CHARS);
+        return same_args && data["tool"].as_str() == Some(&shown);
+    }
+    if redacted {
+        config.mac_key.is_some_and(|key| {
+            let input = key_input(run_id, sequence, tool, &hash);
+            data["idempotency_key_mac"].as_str() == Some(&mac(&key, input.as_bytes()))
+        })
+    } else {
+        data["idempotency_key"].as_str() == Some(&idempotency_key(run_id, sequence, tool, &hash))
+    }
 }
 
 /// `arguments` with each path in `paths` replaced by `"[redacted]"`, and
@@ -3406,6 +3580,7 @@ mod tests {
                     lease_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
+                    also: Vec::new(),
                 })
                 .await
                 .expect("stored");
@@ -3482,6 +3657,123 @@ mod tests {
                 .status,
             "waiting"
         );
+    }
+
+    /// F3 of the architect's re-check of #285: an approval past its expiry
+    /// can no longer be used, so `runs list` shows its run `expired` once
+    /// no request is open and no approval is usable, and `doctor` does not
+    /// count it as a run a resume could continue. An approval still usable,
+    /// or a request still open, keeps the run `waiting`. A journal from
+    /// before `suspended_requests` reads each run's one request the same.
+    #[tokio::test]
+    async fn exe_006_an_unused_approval_past_its_expiry_lists_as_expired() {
+        use crate::{AlsoWaits, SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // Each run: its requests, as (state, expiry), the row's first.
+        let runs: [(&str, &[(&str, u64)]); 6] = [
+            ("run_U", &[("approved", past)]),
+            ("run_A", &[("approved", later)]),
+            ("run_UE", &[("approved", past), ("pending", past)]),
+            ("run_UP", &[("approved", past), ("pending", later)]),
+            // Refused, so `serve` ends them too: never counted (the
+            // tester's re-check of #285).
+            ("run_D", &[("denied", later)]),
+            ("run_DE", &[("denied", later), ("pending", past)]),
+        ];
+        for (run_id, requests) in runs {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            let id = |n: usize| format!("apr_{run_id}_{n}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: id(0),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: (1..requests.len())
+                        .map(|n| AlsoWaits {
+                            approval_id: id(n),
+                            sequence: u64::try_from(n).expect("small") + 1,
+                        })
+                        .collect(),
+                })
+                .await
+                .expect("stored");
+            for (n, (state, expires)) in requests.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                     VALUES (?1, ?2, ?3, '{}')",
+                )
+                .bind(id(n))
+                .bind(state)
+                .bind(i64::try_from(*expires).expect("ms"))
+                .execute(store.pool())
+                .await
+                .expect("a request");
+            }
+        }
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms: NOW_MS,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_U").await, "expired");
+        assert_eq!(status("run_A").await, "waiting");
+        assert_eq!(status("run_UE").await, "expired");
+        assert_eq!(status("run_UP").await, "waiting");
+        assert_eq!(status("run_D").await, "denied");
+        assert_eq!(status("run_DE").await, "denied");
+        // A resume could continue run_A (approved in time) and run_UP (one
+        // request open); the other two end when `serve` next sees them.
+        assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 2);
+
+        // A journal from before a stored run could wait on several requests.
+        sqlx::query("DROP TABLE suspended_requests")
+            .execute(store.pool())
+            .await
+            .expect("dropped");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let query = RunQuery {
+            now_ms: NOW_MS,
+            since_ms: None,
+            status: None,
+            run_id: Some("run_U".to_owned()),
+            limit: 1,
+        };
+        assert_eq!(
+            reader.runs(&query).await.expect("runs")[0].status,
+            "expired"
+        );
+        // Each run reads its row's request alone: run_UP's is the unused
+        // approval, so only run_A is one a resume could continue.
+        assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 1);
     }
 
     /// APP-006 criterion 9: a run whose last state waits for a person lists

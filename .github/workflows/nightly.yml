@@ -24,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every target in fuzz/Cargo.toml (TRU-003; testing.md, "Fuzzing").
+        # Every target in fuzz/Cargo.toml (TRU-003; testing.md, "Fuzzing"):
+        # `cargo xtask check-fuzz` fails for one missing here.
         target:
           - sandbox_host_parser
           - sandbox_round_trip
@@ -42,6 +43,10 @@ jobs:
           - traceparent
           - policy_fixtures
           - policy_call
+          - redact_json
+          - schema_paths
+          - protected_paths
+          - repeated_keys
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

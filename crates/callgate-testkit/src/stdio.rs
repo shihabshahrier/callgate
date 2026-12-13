@@ -178,6 +178,10 @@ pub enum ResponseSpec {
     Huge(usize),
     /// A text result with the process's `argv[0]` ([`Response::Argv0`]).
     Argv0,
+    /// Writes the call's `content` to its `path` ([`Response::WriteFile`]).
+    WriteFile,
+    /// File operations by `op` ([`Response::FsOps`]).
+    FsOps,
     /// `lines` on the process's stderr, then `then` ([`Response::Stderr`]).
     Stderr {
         /// What to write.
@@ -192,6 +196,13 @@ pub enum ResponseSpec {
         notices: Vec<Notice>,
         /// The response after it.
         then: Box<ResponseSpec>,
+    },
+    /// The call held `hold_ms` milliseconds, then the text `in_flight=<n>`,
+    /// the most calls of this kind the server held at once
+    /// ([`Response::InFlight`]).
+    InFlight {
+        /// How long each call is held.
+        hold_ms: u64,
     },
 }
 
@@ -221,11 +232,16 @@ impl ResponseSpec {
             ResponseSpec::Env(name) => Response::env(name.clone()),
             ResponseSpec::Huge(bytes) => Response::huge(*bytes),
             ResponseSpec::Argv0 => Response::Argv0,
+            ResponseSpec::WriteFile => Response::WriteFile,
+            ResponseSpec::FsOps => Response::FsOps,
             ResponseSpec::Stderr { lines, then } => {
                 Response::stderr(lines.iter().cloned(), then.to_response())
             }
             ResponseSpec::Notify { notices, then } => {
                 Response::notify(notices.iter().cloned(), then.to_response())
+            }
+            ResponseSpec::InFlight { hold_ms } => {
+                Response::InFlight(Duration::from_millis(*hold_ms))
             }
         }
     }

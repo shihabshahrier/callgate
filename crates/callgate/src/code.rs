@@ -245,8 +245,9 @@ impl CodeMode {
                 None,
                 |run_id, result| {
                     // A kept result carries its run's taint, this call's
-                    // labels, to a script that reads it (GAT-004).
-                    let taint = calls.run_why(run_id);
+                    // labels, and its conversation's floor, to a script that
+                    // reads it (GAT-004; #332).
+                    let taint = calls.output_why(run_id);
                     let keep: Keep<'_> =
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint));
                     normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
@@ -255,15 +256,10 @@ impl CodeMode {
             .await
     }
 
-    async fn execute_code(
-        &self,
-        code: &str,
-        conversation: Option<&str>,
-        from: &CallContext,
-    ) -> CallToolResult {
-        self.scripts
-            .run(&self.calls, code, conversation, from)
-            .await
+    /// A script's run belongs to its request's conversation, which the
+    /// client names, never the model (ruling 1 on #209).
+    async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
+        self.scripts.run(&self.calls, code, from).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -283,6 +279,10 @@ impl CodeMode {
 
 #[async_trait]
 impl Surface for CodeMode {
+    async fn activity(&self, from: &CallContext) {
+        self.calls.conversation_activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         Ok(self.tools.clone())
     }
@@ -297,7 +297,7 @@ impl Surface for CodeMode {
             Some(approver) => {
                 let mode = self.clone();
                 approver
-                    .respond(from, Some(self), move |from| async move {
+                    .respond(from, Some(self), &*self.calls, move |from| async move {
                         Ok(mode.answer(request, &from).await)
                     })
                     .await
@@ -311,6 +311,12 @@ impl Surface for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
+        self.scripts
+            .next_open(&self.calls, run_id, approval_id)
+            .await
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();
@@ -346,10 +352,7 @@ impl CodeMode {
             Ok(MetaToolCall::CallTool { tool, arguments }) => {
                 Ok(self.call_tool(tool, arguments, from).await)
             }
-            Ok(MetaToolCall::ExecuteCode {
-                code,
-                conversation_id,
-            }) => Ok(self.execute_code(code, conversation_id, from).await),
+            Ok(MetaToolCall::ExecuteCode { code }) => Ok(self.execute_code(code, from).await),
             // Offered only where runs can wait for a person (APP-006).
             Ok(MetaToolCall::ResumeRun { .. }) if !self.scripts.resumes() => Err(unknown_tool(
                 RESUME_RUN,
@@ -450,12 +453,11 @@ pub enum MetaToolCall<'a> {
         /// Its arguments; `{}` when `None`.
         arguments: Option<&'a JsonObject>,
     },
-    /// `execute_code`.
+    /// `execute_code`. It takes no conversation id: the client names the
+    /// conversation, never the model (ruling 1 on #209).
     ExecuteCode {
         /// The script.
         code: &'a str,
-        /// The conversation it belongs to, when the client says.
-        conversation_id: Option<&'a str>,
     },
     /// `resume_run` (APP-006).
     ResumeRun {
@@ -524,18 +526,10 @@ impl<'a> MetaToolCall<'a> {
                 Ok(Self::CallTool { tool, arguments })
             }
             EXECUTE_CODE => {
-                let args = Args::of(
-                    EXECUTE_CODE,
-                    arguments,
-                    &["code", "language", "conversation_id"],
-                )?;
+                let args = Args::of(EXECUTE_CODE, arguments, &["code", "language"])?;
                 let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
                 args.language()?;
-                let conversation_id = args.string("conversation_id")?;
-                Ok(Self::ExecuteCode {
-                    code,
-                    conversation_id,
-                })
+                Ok(Self::ExecuteCode { code })
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
@@ -752,7 +746,11 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                 prints what you need. Use it for loops, filtering, joining results or more \
                 than two calls: large results stay in the script, and only what it prints \
                 comes back, with the run id and each call's status. Every call in the script \
-                is checked against the user's policy. The clock is frozen at the run's start.",
+                is checked against the user's policy. Independent calls can run at once: \
+                `a, b = await asyncio.gather(svc.x(), svc.y())`, at most 64 together, each \
+                call written inside `gather(...)`; a refused call raises at the `await` and \
+                the others' results are lost (no `return_exceptions`). The clock is frozen at \
+                the run's start.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -765,10 +763,6 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                         "enum": ["python"],
                         "default": "python",
                         "description": "The script's language."
-                    },
-                    "conversation_id": {
-                        "type": "string",
-                        "description": "The conversation this run belongs to, if the client tracks one."
                     }
                 },
                 "required": ["code"],

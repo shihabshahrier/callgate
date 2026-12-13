@@ -25,7 +25,12 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod journal_store;
+
 pub mod policy_test;
+
+pub mod protected;
+pub mod replay;
 
 pub mod review;
 
@@ -64,6 +69,8 @@ mod script;
 mod sizes;
 mod suspend;
 mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_store;
 mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).

@@ -162,6 +162,78 @@ pub struct StoreError {
     message: String,
 }
 
+/// Why the store at `path` may not be opened (#299, as ruled): one of its
+/// files (`journal.db`, `-wal`, `-shm`, a rollback `-journal`) is wider
+/// than 600, as one an
+/// earlier callgate wrote. The store holds the journal, the approvals, the
+/// sealed results and the observed types, so its files are the user's
+/// alone, as the `file` secrets backend's file is, wherever they sit. A
+/// file is never tightened silently, which would hide that it was
+/// readable. Every opener refuses it, the read-only ones too. (The host
+/// checks the directory, where it is callgate's own.) Unix only.
+pub fn store_privacy(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = Path::new(&name);
+            if let Ok(metadata) = std::fs::metadata(file) {
+                let found = metadata.permissions().mode() & 0o777;
+                if found & 0o077 != 0 {
+                    return Some(format!(
+                        "the journal file {} is readable by other users (mode {found:03o}); \
+                         run `chmod 600 {}`",
+                        file.display(),
+                        file.display()
+                    ));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// [`store_privacy`] as an error.
+pub(crate) fn private_store(path: &Path) -> Result<(), StoreError> {
+    store_privacy(path).map_or(Ok(()), |problem| Err(StoreError::new(problem)))
+}
+
+/// Creates the store file `path`, empty and mode 600, when it does not
+/// exist yet, so whichever process opens the store first leaves it the
+/// user's alone: SQLite then gives its `-wal` and `-shm` files the
+/// database file's mode (#299). An existing file is left as it is.
+pub(crate) fn create_private(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(StoreError::new(format!(
+                    "cannot create the journal {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl StoreError {
     /// An error with this message.
     pub fn new(message: impl Into<String>) -> Self {
@@ -185,6 +257,7 @@ impl std::error::Error for StoreError {}
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     counters: Mutex<HashMap<String, CounterRow>>,
+    conversations: Mutex<HashMap<String, crate::conversations::ConversationRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
@@ -220,6 +293,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
+        self.conversations.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn observed_rows(
@@ -328,6 +407,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::approvals::SCHEMA)
         .chain(crate::results::SCHEMA)
         .chain(crate::suspended::SCHEMA)
+        .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
         .copied()
 }
@@ -386,6 +466,8 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         durability: Durability,
     ) -> Result<SqliteStore, StoreError> {
+        private_store(path.as_ref())?;
+        create_private(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)
@@ -460,6 +542,18 @@ fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, Sto
         prev_hash: row.try_get("prev_hash").map_err(sql)?,
         hash: row.try_get("hash").map_err(sql)?,
     })
+}
+
+/// What a journal's store of suspended runs holds (APP-006), by its tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredRuns {
+    /// No `suspended` table: a journal from before APP-006.
+    None,
+    /// `suspended` alone: each stored run waits for one request.
+    Single,
+    /// `suspended` and `suspended_requests`: a stored run may wait for
+    /// several (K4 of the review of #285).
+    Several,
 }
 
 /// A SQLite journal opened read-only (`callgate runs`, JRN-002). It never
@@ -542,7 +636,7 @@ pub struct RunEntries {
 /// script or an output is parsed but never returned, then filtered, sorted
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
-    ($where:literal, $requests:literal) => {
+    ($where:literal, $requests:expr) => {
         concat!("WITH scoped AS (
     SELECT * FROM journal_entries ", $where, "
 ), finals AS (
@@ -646,18 +740,55 @@ async fn pause_between_reads() {
     }
 }
 
-/// [`runs_query`] over every run. Each stored run's request comes from the
-/// `suspended` and `approvals` tables (Q6 on #280).
-const RUNS_ALL: &str = runs_query!(
+/// Each stored run's requests, from the `suspended`, `suspended_requests`
+/// and `approvals` tables, as one state (Q6 on #280; K4 of the review of
+/// #285): `pending` while any is open at `?1`; else `approved` when any
+/// approval can still be used at `?1`, since a resume replays the run; else
+/// `denied` when any was; else `expired`, an approval past its expiry
+/// included (F3 of the re-check of #285). A run with one request reads as
+/// that request.
+macro_rules! stored_requests {
+    () => {
+        "LEFT JOIN (SELECT r.run_id,
+                CASE
+                    WHEN SUM(a.state = 'pending' AND a.expires_at_ms > ?1) > 0 THEN 'pending'
+                    WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'
+                    WHEN SUM(a.state = 'denied') > 0 THEN 'denied'
+                    ELSE 'expired'
+                END AS request_state,
+                MAX(a.expires_at_ms) AS request_expires
+            FROM (SELECT run_id, approval_id FROM suspended
+                  UNION ALL SELECT run_id, approval_id FROM suspended_requests) AS r
+            JOIN approvals AS a ON a.approval_id = r.approval_id
+            GROUP BY r.run_id)
+         AS req ON req.run_id = runs.run_id"
+    };
+}
+
+/// [`runs_query`] over every run, with each stored run's requests
+/// ([`stored_requests`]).
+const RUNS_ALL: &str = runs_query!("", stored_requests!());
+/// [`runs_query`] over run `?7` alone.
+const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!());
+/// [`RUNS_ALL`], for a journal from before a stored run could wait for
+/// several requests: each stored run's one request.
+const RUNS_ALL_SINGLE: &str = runs_query!(
     "",
-    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+    "LEFT JOIN (SELECT s.run_id,
+                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                            ELSE a.state END AS request_state,
+                       a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id"
 );
-/// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!(
+/// [`RUNS_ONE`], for a journal from before a stored run could wait for
+/// several requests.
+const RUNS_ONE_SINGLE: &str = runs_query!(
     "WHERE run_id = ?7",
-    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+    "LEFT JOIN (SELECT s.run_id,
+                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                            ELSE a.state END AS request_state,
+                       a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id"
 );
@@ -678,6 +809,7 @@ impl JournalReader {
     /// Opens the journal at `path` read-only. A file that does not exist is
     /// an error, and is not created.
     pub async fn open(path: impl AsRef<Path>) -> Result<JournalReader, StoreError> {
+        private_store(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .read_only(true)
@@ -711,7 +843,7 @@ impl JournalReader {
         if !self.has_journal().await? {
             return Ok(Vec::new());
         }
-        let stored_runs = self.has_suspended_table().await?;
+        let stored_runs = self.stored_runs().await?;
         Self::runs_on(&self.pool, query, stored_runs).await
     }
 
@@ -734,7 +866,7 @@ impl JournalReader {
             run_id: Some(run_id.to_owned()),
             limit: 1,
         };
-        let stored_runs = self.has_suspended_table().await?;
+        let stored_runs = self.stored_runs().await?;
         // A deferred transaction: its first read fixes the snapshot (WAL)
         // that the second reads too.
         let mut transaction = self.pool.begin().await.map_err(sql)?;
@@ -752,13 +884,15 @@ impl JournalReader {
     async fn runs_on<'c>(
         executor: impl sqlx::SqliteExecutor<'c>,
         query: &RunQuery,
-        stored_runs: bool,
+        stored_runs: StoredRuns,
     ) -> Result<Vec<RunRow>, StoreError> {
         let text = match (query.run_id.is_some(), stored_runs) {
-            (true, true) => RUNS_ONE,
-            (false, true) => RUNS_ALL,
-            (true, false) => RUNS_ONE_BEFORE,
-            (false, false) => RUNS_ALL_BEFORE,
+            (true, StoredRuns::Several) => RUNS_ONE,
+            (false, StoredRuns::Several) => RUNS_ALL,
+            (true, StoredRuns::Single) => RUNS_ONE_SINGLE,
+            (false, StoredRuns::Single) => RUNS_ALL_SINGLE,
+            (true, StoredRuns::None) => RUNS_ONE_BEFORE,
+            (false, StoredRuns::None) => RUNS_ALL_BEFORE,
         };
         let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let mut statement = sqlx::query(text)
@@ -865,6 +999,36 @@ impl JournalReader {
         Ok(found)
     }
 
+    /// The sealed row stored for `sequence` of run `run_id` in the
+    /// `results` table (JRN-004), if there is one: a call's outcome, or at
+    /// [`STUBS_SEQUENCE`](crate::STUBS_SEQUENCE) the run's stubs. Read, never
+    /// opened: `callgate replay` opens it with the result key (JRN-005). A
+    /// store with no `results` table has none.
+    pub async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Ok(sequence) = i64::try_from(sequence) else {
+            return Ok(None);
+        };
+        let table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'results'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table.is_none() {
+            return Ok(None);
+        }
+        sqlx::query_scalar("SELECT sealed FROM results WHERE run_id = ? AND sequence = ?")
+            .bind(run_id)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(sql)
+    }
+
     /// The runs whose id starts with `prefix`, sorted, at most `limit`.
     pub async fn ids_with_prefix(
         &self,
@@ -910,35 +1074,65 @@ impl JournalReader {
     /// Whether the journal has the store of suspended runs: one written
     /// before it has none.
     async fn has_suspended_table(&self) -> Result<bool, StoreError> {
-        let table: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'suspended'",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(sql)?;
-        Ok(table > 0)
+        Ok(self.stored_runs().await? != StoredRuns::None)
     }
 
-    /// How many runs are suspended for approval and not claimed yet, with
-    /// their request still open at `now_ms` (APP-006): stored runs a
-    /// `resume_run` could still continue. A run whose request expired ends
-    /// when `serve` next sees it (A8 of the review of #280), so it is not
-    /// one. A journal from before the store of suspended runs has none.
-    pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
-        if !self.has_suspended_table().await? {
-            return Ok(0);
-        }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM suspended AS s
-             LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
-             WHERE s.taken = 0
-               AND NOT COALESCE(
-                   a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1), 0)",
+    /// What the journal's store of suspended runs holds, by its tables: a
+    /// journal written before a stored run could wait for several requests
+    /// has no `suspended_requests`, and one written before APP-006 has
+    /// neither.
+    async fn stored_runs(&self) -> Result<StoredRuns, StoreError> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name IN ('suspended', 'suspended_requests')",
         )
-        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(sql)?;
+        let has = |name: &str| tables.iter().any(|table| table == name);
+        Ok(match (has("suspended"), has("suspended_requests")) {
+            (true, true) => StoredRuns::Several,
+            (true, false) => StoredRuns::Single,
+            (false, _) => StoredRuns::None,
+        })
+    }
+
+    /// How many runs are suspended for approval and not claimed yet that a
+    /// `resume_run` could still continue at `now_ms` (APP-006): with a
+    /// request still open, or an approval still usable, as `standing` reads
+    /// them (a request row that cannot be found is replayed as unanswered,
+    /// so it counts too). A run whose every request was denied, expired, or
+    /// was approved and expired unused (F3 of the re-check of #285) ends
+    /// when `serve` next sees it (A3 and A8 of the review of #280), so it is
+    /// not one. A journal from before the store of suspended runs has none.
+    pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        // A run that waits for several requests (K4 of the review of #285)
+        // is one while any of them has not expired.
+        let text = match self.stored_runs().await? {
+            StoredRuns::None => return Ok(0),
+            StoredRuns::Single => {
+                "SELECT COUNT(*) FROM suspended AS s
+                 LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
+                 WHERE s.taken = 0
+                   AND (a.approval_id IS NULL
+                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+            }
+            StoredRuns::Several => {
+                "SELECT COUNT(*) FROM suspended AS s
+                 WHERE s.taken = 0 AND EXISTS (
+                     SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                    UNION ALL SELECT approval_id FROM suspended_requests
+                                              WHERE run_id = s.run_id) AS r
+                     LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
+                     WHERE a.approval_id IS NULL
+                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+            }
+        };
+        let count: i64 = sqlx::query_scalar(text)
+            .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 }
@@ -1076,6 +1270,60 @@ impl Store for SqliteStore {
 mod tests {
     use super::*;
 
+    /// #299, as ruled: a store whose files are wider than 600 is refused
+    /// by every opener, the read-only reader too, naming the fix, and never
+    /// tightened; a new store is made private.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jrn_001_a_wide_store_file_is_refused_by_every_opener() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod")
+        };
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        set(dir.path(), 0o700);
+        let store = SqliteStore::open(&path)
+            .await
+            .expect("a private store opens");
+        store.pool.close().await;
+        assert_eq!(mode(&path), 0o600);
+        assert!(store_privacy(&path).is_none());
+
+        // The directory is the host's to judge (ruling (B) on #299): the
+        // store's own files are what this checks.
+        set(dir.path(), 0o755);
+        assert!(store_privacy(&path).is_none());
+        assert!(JournalReader::open(&path).await.is_ok());
+        set(dir.path(), 0o700);
+
+        for file in [path.clone(), dir.path().join("journal.db-wal")] {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file)
+                .expect("file");
+            set(&file, 0o644);
+            let problem = store_privacy(&path).expect("refused");
+            assert!(
+                problem.contains(&format!("chmod 600 {}", file.display())),
+                "{problem}"
+            );
+            assert!(JournalReader::open(&path).await.is_err());
+            // Never tightened silently.
+            assert_eq!(mode(&file), 0o644);
+            set(&file, 0o600);
+        }
+        assert!(JournalReader::open(&path).await.is_ok());
+    }
+
     /// D2 of the architect's review of #300: a journal `serve` made, with
     /// a run in it, whose `journal_entries` table is lost (a damaged or
     /// partly restored file). The other tables `serve` makes are still
@@ -1180,6 +1428,7 @@ mod tests {
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
             "DROP TABLE results",
+            "DROP TABLE conversations",
             "DROP TABLE observed_types",
             "DROP TABLE observed_salt",
         ] {
@@ -1194,7 +1443,7 @@ mod tests {
         .fetch_all(&store.pool)
         .await
         .expect("tables");
-        assert_eq!(left, ["suspended"]);
+        assert_eq!(left, ["suspended", "suspended_requests"]);
         store.pool.close().await;
         let reader = JournalReader::open(&path).await.expect("open");
         let query = RunQuery {

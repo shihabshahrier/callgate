@@ -16,10 +16,15 @@
 //!   least stack each needs, at the bound): compiling a chain of `$ref`s
 //!   at 4,096 containers needs 95 KiB bare and 21.6 MiB with each hop
 //!   inside 30 `allOf` and `unevaluatedProperties: false`, `#` and `/#`
-//!   references alike; validating at a cost of 65,450 needs 18.6 MiB
-//!   through `anyOf` and 51.1 MiB through `oneOf`, the deepest measured
-//!   (about 820 bytes per unit; `not`, `allOf` and `if` take about 160).
-//!   256 MiB is five times that;
+//!   references alike. Checking a call's arguments is the deepest: a ring
+//!   of definitions whose every hop is wrapped 58 times in
+//!   `{"oneOf": [<next>, false]}`, against arguments 16 deep ending in a
+//!   scalar that fails, needs 79.5 MiB at a cost of 63,728, linear at
+//!   about 1.3 KiB per unit, so about 82 MiB at the budget (F1 of the
+//!   re-review of #338). Checking a result of that shape (`is_valid`)
+//!   needs 7.9 MiB; `oneOf` with a second branch that is a schema object
+//!   51.1 MiB, `anyOf` 18.6 MiB, and `not`, `allOf` and `if` about 160
+//!   bytes per unit. 256 MiB is 3.1 times the deepest;
 //! - a job that panics answers that job alone (the thread goes on), and
 //!   the failure is never cached: only a schema's own error is.
 //!
@@ -39,8 +44,10 @@ use sha2::{Digest, Sha256};
 use crate::bounds::{MAX_SCHEMA_CONTAINERS, check_bounds, count_containers, value_depth};
 use crate::normalize::MAX_PATTERN_BYTES;
 
-/// The stack of each schema thread: five times the deepest work measured
-/// within the bounds in a debug build (see the module's docs).
+/// The stack of each schema thread: at least twice, and 3.1 times, the
+/// deepest work measured within the bounds in a debug build, checking a
+/// call's arguments against a ring of `oneOf` wrappers (see the module's
+/// docs).
 pub const SCHEMA_STACK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Most validation work one value may take: its depth times its schema's
@@ -54,6 +61,67 @@ const SCHEMA_THREADS: usize = 2;
 
 /// Most compiled schemas one cache keeps before it starts again.
 pub(crate) const MAX_CACHED: usize = 4096;
+
+/// Most objects and arrays the schemas one cache keeps compiled may hold
+/// together before it starts again (ruling on F2b of the re-review of
+/// #338). A compiled schema takes 0.3 to 2.2 MiB of memory for each schema
+/// at the bound, so this keeps a cache near 150 MiB, where 4,096 schemas at
+/// the bound would hold 8 to 10 GB.
+pub(crate) const MAX_CACHED_CONTAINERS: usize = 262_144;
+
+/// A cache of schemas by [`key_of`], bounded twice: at most [`MAX_CACHED`]
+/// entries, and at most [`MAX_CACHED_CONTAINERS`] objects and arrays in the
+/// schemas it keeps compiled (an entry for a schema that does not compile
+/// holds no compiled schema, and weighs nothing). An entry that would pass
+/// either bound empties the cache first, so it starts again; a schema
+/// dropped that way compiles again, to the same verdict, when it is next
+/// used.
+pub(crate) struct SchemaCache<V> {
+    entries: HashMap<[u8; 32], V>,
+    containers: usize,
+}
+
+impl<V> Default for SchemaCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            containers: 0,
+        }
+    }
+}
+
+impl<V: Clone> SchemaCache<V> {
+    /// The entry for `key`, if the cache keeps one.
+    pub(crate) fn get(&self, key: &[u8; 32]) -> Option<V> {
+        self.entries.get(key).cloned()
+    }
+
+    /// Keeps `value` for `key`, a compiled schema of `containers` objects
+    /// and arrays (0 for one that does not compile), starting again first
+    /// when either bound would be passed.
+    pub(crate) fn insert(&mut self, key: [u8; 32], value: V, containers: usize) {
+        // Two threads compiled the same schema: it is kept, and counted,
+        // once, and passes no bound it did not pass already.
+        if let Some(kept) = self.entries.get_mut(&key) {
+            *kept = value;
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED
+            || self.containers.saturating_add(containers) > MAX_CACHED_CONTAINERS
+        {
+            self.entries.clear();
+            self.containers = 0;
+        }
+        self.entries.insert(key, value);
+        self.containers = self.containers.saturating_add(containers);
+    }
+
+    /// How many entries it keeps.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// What a job that failed inside callgate answers.
 pub(crate) const FAILED: &str = "checking it failed inside callgate";
@@ -239,34 +307,32 @@ pub(crate) fn key_of(schema: &Value) -> [u8; 32] {
 
 /// Compiled output schemas by [`key_of`]; `None` for one that does not
 /// compile by its own fault.
-type Cache = HashMap<[u8; 32], Option<Arc<Compiled>>>;
+type Cache = SchemaCache<Option<Arc<Compiled>>>;
 
 /// Output schemas, compiled once each: a result is checked against its
 /// tool's output schema on every call (TYP-003), so compiling stays off
 /// that path after the first. A failure that is callgate's is not kept.
 pub(crate) fn output_validator(schema: &Value) -> Option<Arc<Compiled>> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new(Cache::default()));
     let key = key_of(schema);
     if let Some(compiled) = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
     {
-        return compiled.clone();
+        return compiled;
     }
     let compiled = match compile(schema, Formats::Default) {
         Ok(compiled) => Some(Arc::new(compiled)),
         Err(CompileError::Schema(_)) => None,
         Err(CompileError::Callgate(_)) => return None,
     };
-    let mut cache = cache
+    let containers = compiled.as_ref().map_or(0, |c| c.containers);
+    cache
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= MAX_CACHED {
-        cache.clear();
-    }
-    cache.insert(key, compiled.clone());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, compiled.clone(), containers);
     compiled
 }
 
@@ -419,5 +485,178 @@ mod tests {
             Err(FAILED.to_owned())
         );
         assert_eq!(on_schema_thread(|| 7), Ok(7));
+    }
+
+    /// F1 of the re-review of #338: the deepest work measured within the
+    /// bounds is a ring whose hops are each wrapped 58 times in
+    /// `{"oneOf": [<next>, false]}`, checked as the arguments check does
+    /// (`iter_errors`) against a value 16 deep whose leaf fails: about
+    /// 82 MiB of stack at the budget, linear in the cost. At a quarter of the
+    /// budget it fits in an eighth of `SCHEMA_STACK_BYTES`, so the whole
+    /// budget fits in half of it: R2's "at least twice" (an abort here is a
+    /// stack too small for its margin).
+    #[test]
+    fn gat_002_the_deepest_work_at_a_quarter_of_the_budget_fits_an_eighth_of_the_stack() {
+        let hop = |next: usize| {
+            let mut hop = json!({"$ref": format!("#/$defs/d{next}")});
+            for _ in 0..58 {
+                hop = json!({"oneOf": [hop, false]});
+            }
+            hop
+        };
+        let each = count_containers(&hop(1), usize::MAX);
+        let quarter = usize::try_from(MAX_VALIDATION_COST / 4).expect("cost") / 16;
+        let hops = ((quarter - 5) / each).max(1);
+        let mut defs = Map::new();
+        for i in 0..hops {
+            defs.insert(format!("d{i}"), hop(i + 1));
+        }
+        defs.insert(
+            format!("d{hops}"),
+            json!({"type": "object", "properties": {"c": {"$ref": "#/$defs/d0"}}}),
+        );
+        let schema = json!({"type": "object", "$defs": defs, "$ref": "#/$defs/d0"});
+        let mut value = json!(1);
+        for _ in 0..16 {
+            value = json!({"c": value});
+        }
+        let containers = count_containers(&schema, usize::MAX);
+        let cost = u64::try_from(containers * value_depth(&value)).expect("cost");
+        assert!(
+            cost <= MAX_VALIDATION_COST / 4 && cost > MAX_VALIDATION_COST / 5,
+            "{cost}"
+        );
+        let (first, valid) = std::thread::Builder::new()
+            .stack_size(SCHEMA_STACK_BYTES / 8)
+            .spawn(move || {
+                let validator = jsonschema::options()
+                    .should_validate_formats(false)
+                    .build(&schema)
+                    .expect("compiles");
+                let first = validator.iter_errors(&value).next().map(|e| e.to_string());
+                (first, validator.is_valid(&value))
+            })
+            .expect("spawn")
+            .join()
+            .expect("the check on an eighth of the stack");
+        assert!(
+            first.is_some() && !valid,
+            "the leaf did not fail: {first:?}"
+        );
+    }
+
+    /// `n` distinct schemas of 4,001 containers each, which `{}` fails.
+    fn sized(what: &str, n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let properties: Map<String, Value> =
+                    (0..3998).map(|p| (format!("p{p}"), json!({}))).collect();
+                json!({"title": format!("{what} {i}"), "type": "object",
+                       "properties": properties, "required": ["p0"]})
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gat_002_a_schema_cache_counts_each_schema_once_and_failures_as_nothing() {
+        // F2b of the re-review of #338: the sum is of the schemas the cache
+        // keeps compiled. The same key kept twice (two threads compiled it)
+        // counts once, and an entry for a schema that does not compile
+        // holds nothing compiled.
+        let mut cache: SchemaCache<u8> = SchemaCache::default();
+        let per = MAX_CACHED_CONTAINERS / 4;
+        for key in 0..4u8 {
+            cache.insert([key; 32], 0, per);
+        }
+        // Full to the sum: one schema kept again neither empties it nor
+        // counts twice.
+        cache.insert([0; 32], 1, per);
+        assert_eq!(cache.len(), 4, "kept again, it started again");
+        assert_eq!(cache.get(&[0; 32]), Some(1), "the later value is kept");
+        assert_eq!(cache.get(&[3; 32]), Some(0));
+        // At the sum exactly: an entry that weighs nothing still fits, so
+        // nothing was counted twice.
+        for key in 4..=200u8 {
+            cache.insert([key; 32], 0, 0);
+        }
+        assert_eq!(
+            cache.len(),
+            201,
+            "counted twice, or a failure weighed something"
+        );
+        cache.insert([201; 32], 0, 1);
+        assert_eq!(cache.len(), 1, "it did not start again past the sum");
+        assert_eq!(cache.get(&[201; 32]), Some(0));
+        assert_eq!(cache.get(&[0; 32]), None);
+        let mut cache: SchemaCache<u8> = SchemaCache::default();
+        for key in 0..MAX_CACHED {
+            let key = u16::try_from(key).expect("fits").to_be_bytes();
+            let mut full = [0u8; 32];
+            full[..2].copy_from_slice(&key);
+            cache.insert(full, 0, 0);
+        }
+        assert_eq!(cache.len(), MAX_CACHED);
+        cache.insert([0xff; 32], 0, 0);
+        assert_eq!(cache.len(), 1, "it did not start again past the entries");
+    }
+
+    /// F2b of the re-review of #338 (ruled): each schema cache is bounded by
+    /// the sum of its entries' containers, at most 262,144, starting again
+    /// past it, as well as by entries. 70 schemas of 4,001 containers
+    /// (280,070) pass the sum, so the first is dropped and compiles again,
+    /// with the same verdict; the last, added after the cache started
+    /// again, is kept. On the output path and the input path.
+    #[test]
+    fn gat_002_a_schema_cache_holds_at_most_262144_containers() {
+        let schemas = sized("the output cache's sum", 70);
+        assert_eq!(count_containers(&schemas[0], usize::MAX), 4001);
+        for schema in &schemas {
+            assert!(!output_valid(schema, &json!({})));
+        }
+        assert!(!output_valid(&schemas[0], &json!({})), "the same verdict");
+        assert_eq!(
+            hooks::compiles(&key_of(&schemas[0])),
+            2,
+            "the output cache kept a schema past 262,144 containers"
+        );
+        assert!(!output_valid(&schemas[69], &json!({})));
+        assert_eq!(
+            hooks::compiles(&key_of(&schemas[69])),
+            1,
+            "the last was dropped"
+        );
+
+        let schemas = sized("the input cache's sum", 70);
+        let checker = crate::InputSchemas::new();
+        let check = |schema: &Value| {
+            let Value::Object(object) = schema.clone() else {
+                unreachable!()
+            };
+            checker.check(&object, &json!({}))
+        };
+        for schema in &schemas {
+            assert!(matches!(
+                check(schema),
+                Err(crate::ArgumentsError::Invalid { .. })
+            ));
+        }
+        assert!(matches!(
+            check(&schemas[0]),
+            Err(crate::ArgumentsError::Invalid { .. })
+        ));
+        assert_eq!(
+            hooks::compiles(&key_of(&schemas[0])),
+            2,
+            "the input cache kept a schema past 262,144 containers"
+        );
+        assert!(matches!(
+            check(&schemas[69]),
+            Err(crate::ArgumentsError::Invalid { .. })
+        ));
+        assert_eq!(
+            hooks::compiles(&key_of(&schemas[69])),
+            1,
+            "the last was dropped"
+        );
     }
 }

@@ -362,10 +362,12 @@ async fn gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels() {
 
 /// gate.md's hint table on a trusted server, with the MCP defaults for
 /// missing hints (`readOnlyHint` false, `destructiveHint` true,
-/// `openWorldHint` true). Each label comes from `annotations`.
+/// `openWorldHint` true). Each label comes from `annotations`. An
+/// open-world tool gets `egress` whether or not it is read-only (#345).
 #[rstest]
 #[case::no_hints(Value::Null, &[("untrusted", "source"), ("write", "sink"), ("destructive", "sink"), ("egress", "sink")])]
-#[case::read_only(json!({"readOnlyHint": true}), &[("untrusted", "source")])]
+#[case::read_only(json!({"readOnlyHint": true}), &[("untrusted", "source"), ("egress", "sink")])]
+#[case::read_only_open_world(json!({"readOnlyHint": true, "openWorldHint": true}), &[("untrusted", "source"), ("egress", "sink")])]
 #[case::read_only_closed_world(json!({"readOnlyHint": true, "openWorldHint": false}), &[])]
 #[case::read_only_ignores_destructive(json!({"readOnlyHint": true, "destructiveHint": true, "openWorldHint": false}), &[])]
 #[case::write_closed_world(json!({"readOnlyHint": false, "openWorldHint": false}), &[("write", "sink"), ("destructive", "sink")])]
