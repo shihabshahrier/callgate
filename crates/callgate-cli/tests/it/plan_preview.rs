@@ -1462,3 +1462,209 @@ reason  = "A refund is never a script's first call."
         "{answer}"
     );
 }
+
+// --- finding 6: why a plan did not answer a call, on the call's decision -----------------------
+//
+// The architect's answer of 13 Dec on #288: when a run has an approved plan
+// and the plan does not answer a call's ask, that call's decision record
+// carries `plan: {"approval_id": <the plan's id>, "state": <reason>}`. The
+// reason is one of `expired`, `unbound`, `spent` or `rules`, checked in that
+// order. There is no argument, site text or rule id in it. There is no
+// `plan` field when the plan answered, the call did not ask, or the run has
+// no approved plan.
+
+/// The decision records of calls to `tool`, in the journal's order. A call
+/// that asks has its `ask` decision, then, once answered, an `allow` one with
+/// `allowed_by`.
+async fn decisions_of(setup: &Setup, tool: &str) -> Vec<Value> {
+    crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Decision && e.data["tool"] == tool)
+        .map(|e| e.data)
+        .collect()
+}
+
+/// The `ask` decisions of calls to `tool`, in order.
+async fn asks_of(setup: &Setup, tool: &str) -> Vec<Value> {
+    decisions_of(setup, tool)
+        .await
+        .into_iter()
+        .filter(|d| d["verdict"] == "ask")
+        .collect()
+}
+
+/// `decision`'s `plan` field is exactly `{"approval_id": plan_id, "state":
+/// state}`.
+fn assert_plan_state(decision: &Value, plan_id: &str, state: &str) {
+    assert_eq!(decision["verdict"], "ask", "{decision}");
+    assert_eq!(
+        decision["plan"],
+        json!({"approval_id": plan_id, "state": state}),
+        "{decision}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_call_the_plan_could_not_bind_records_unbound() {
+    // A dynamic site has no binding. The plan answers the bound email, which
+    // has no `plan` field. The refund asks, and its decision says `unbound`.
+    let setup = Setup::new("");
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "shop.email_customer(to='a@example.com', body='x')\n\
+         order = 'o-' + '1'\n\
+         shop.refund(order=order, amount=5)\n",
+    )
+    .await;
+    assert_eq!(kinds(&requests), ["plan", "call"], "{answer}");
+    assert_eq!(received, ["email_customer", "refund"], "{answer}");
+    let plan_id = requests[0]["id"].as_str().expect("id");
+    let emails = decisions_of(&setup, "shop.email_customer").await;
+    assert!(
+        emails.iter().any(|d| d["allowed_by"] == "plan"),
+        "{emails:?}"
+    );
+    assert!(
+        emails.iter().all(|d| d.get("plan").is_none()),
+        "the plan answered it: {emails:?}"
+    );
+    let refunds = asks_of(&setup, "shop.refund").await;
+    assert_eq!(refunds.len(), 1, "{refunds:?}");
+    assert_plan_state(&refunds[0], plan_id, "unbound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_bound_site_answered_once_records_spent() {
+    // The bound refund is answered by the plan. The same call again, through
+    // an alias the plan could not follow, finds that site already answered:
+    // it asks, and its decision says `spent`, not `unbound` (a bound site has
+    // its tool and arguments).
+    let setup = Setup::new("");
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "shop.refund(order='o-1', amount=5)\n\
+         f = shop.refund\n\
+         f(order='o-1', amount=5)\n",
+    )
+    .await;
+    assert_eq!(kinds(&requests), ["plan", "call"], "{answer}");
+    assert_eq!(received, ["refund", "refund"], "{answer}");
+    let plan_id = requests[0]["id"].as_str().expect("id");
+    let allowed_by: Vec<Value> = decisions_of(&setup, "shop.refund")
+        .await
+        .into_iter()
+        .filter_map(|d| d.get("allowed_by").cloned())
+        .collect();
+    assert_eq!(allowed_by, [json!("plan"), json!("approval")]);
+    let refunds = asks_of(&setup, "shop.refund").await;
+    assert_eq!(refunds.len(), 2, "{refunds:?}");
+    assert!(
+        refunds[0].get("plan").is_none(),
+        "the plan answered it: {}",
+        refunds[0]
+    );
+    assert_plan_state(&refunds[1], plan_id, "spent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_rule_the_plan_did_not_show_records_rules() {
+    // Finding 7's case: the bound reply asks again at runtime because
+    // `tainted-replies`, a rule not among the item's approved `rules`, asks.
+    // Its decision says `rules`, and names no rule in `plan`; the decision's
+    // own `rules` name the asking rules.
+    let rules = format!(
+        "{TAINT_RULE}\n[[rule]]\nid      = \"replies-ask\"\ntools   = [\"shop.reply\"]\n\
+         verdict = \"ask\"\nreason  = \"Replies need a person.\"\n"
+    );
+    let setup = Setup::with_rules("", &rules);
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "f = shop.read_message\nprint(f(id='m-1'))\nshop.reply(to='c-1', text='Hello')\n",
+    )
+    .await;
+    assert_eq!(kinds(&requests), ["plan", "call"], "{answer}");
+    assert_eq!(received, ["read_message", "reply"], "{answer}");
+    let plan_id = requests[0]["id"].as_str().expect("id");
+    let replies = asks_of(&setup, "shop.reply").await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_plan_state(&replies[0], plan_id, "rules");
+    assert!(
+        replies[0]["rules"]
+            .as_array()
+            .is_some_and(|r| r.contains(&json!("tainted-replies"))),
+        "{}",
+        replies[0]
+    );
+}
+
+/// The test clock's start, and a time past the plan's 60 s from its approval.
+const PLAN_T1: &str = "2031-05-06T07:08:09Z";
+const PLAN_T1_PLUS_2M: &str = "2031-05-06T07:10:09Z";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_call_past_the_plans_time_records_expired() {
+    // `serve`, `approvals watch` and every answer read one test clock
+    // (`CALLGATE_TEST_CLOCK`). The plan is approved at T1. The script's first
+    // call, `slow.wait`, is allowed and takes 4 s; meanwhile the clock moves
+    // to T1 + 2 min, past the plan's `timeout` (60 s) from its approval. The
+    // bound refund then asks, and its decision says `expired`: checked first,
+    // so not `unbound`, though the site is bound.
+    let slow = StdioMock::new(
+        &Scenario::from_json(
+            &json!({
+                "name": "slow",
+                "tools": [{"name": "wait", "description": "Waits.", "inputSchema": {"type": "object"}}],
+                "responses": {"wait": {"delayed": {"delay_ms": 4000, "then": {"text": "waited"}}}}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario"),
+    );
+    let more = format!(
+        "[server.slow]\ncommand = {:?}\nargs = {:?}\n",
+        slow.program().display().to_string(),
+        slow.args()
+    );
+    let rules = "[[label]]\ntools = [\"slow.*\"]\nadd   = []\n\n\
+                 [[rule]]\nid      = \"waits\"\ntools   = [\"slow.wait\"]\nverdict = \"allow\"\n";
+    let setup = Setup::with_rules(&more, rules);
+    let clock = setup.path().join("clock");
+    std::fs::write(&clock, PLAN_T1).expect("clock");
+    let clock_path = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_path.as_str())];
+    let answer_now = |verb: &str, id: &str| {
+        let keys = Keys::env();
+        let all: Vec<(&str, &str)> = keys.iter().copied().chain(env.iter().copied()).collect();
+        let run = callgate_with_env(setup.path(), setup.path(), &all, &["approvals", verb, id]);
+        assert_eq!(run.code, Some(0), "approvals {verb}: {}", run.stderr);
+    };
+
+    let (child, client) = setup.serve(&env).await;
+    let mut watch = setup
+        .command(&["approvals", "watch", "--json"], &env)
+        .spawn()
+        .expect("start approvals watch");
+    let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let script = script_in_background(
+        &client,
+        "print(slow.wait())\nprint(shop.refund(order='o-1', amount=5))\n",
+    );
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    answer_now("approve", &plan_id);
+    std::fs::write(&clock, PLAN_T1_PLUS_2M).expect("clock");
+    let asked = next_request(&mut lines).await;
+    answer_now("approve", asked["id"].as_str().expect("id"));
+    let answer = script.await.expect("the script's task");
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    assert_eq!(asked["kind"], "call", "{asked}");
+    assert_eq!(asked["items"][0]["tool"], "shop.refund", "{asked}");
+    assert!(text(&answer).contains("refunded"), "{}", text(&answer));
+    let refunds = asks_of(&setup, "shop.refund").await;
+    assert_eq!(refunds.len(), 1, "{refunds:?}");
+    assert_plan_state(&refunds[0], &plan_id, "expired");
+}
