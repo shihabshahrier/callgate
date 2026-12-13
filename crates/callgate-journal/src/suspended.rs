@@ -1013,6 +1013,96 @@ mod tests {
         }
     }
 
+    /// N1 of the re-check of #368: a waiting run, its other request, its
+    /// script key and its requests are stored all or none. With each of
+    /// the four tables refusing writes in turn (a trigger), the write fails
+    /// and leaves no row in any of them; with none refusing, all are there.
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_stored_with_its_requests_all_or_none() {
+        let approval = |id: &str| crate::approvals::ApprovalRow {
+            approval_id: id.to_owned(),
+            run_id: "run_1".to_owned(),
+            user: "local".to_owned(),
+            kind: "call".to_owned(),
+            text: "a request".to_owned(),
+            created_ms: 0,
+            expires_at_ms: 10_000,
+            items: Vec::new(),
+            state: crate::approvals::ApprovalState::Pending,
+            tokens: std::collections::BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        };
+        let mut waiting = row("run_1", "apr_1");
+        waiting.also = vec![AlsoWaits {
+            approval_id: "apr_2".to_owned(),
+            sequence: 3,
+        }];
+        let script = SuspendedScript {
+            run_id: "run_1".to_owned(),
+            user: "local".to_owned(),
+            conversation: "c1".to_owned(),
+            script_mac: "m1".to_owned(),
+        };
+        let tables = [
+            "suspended",
+            "suspended_requests",
+            "suspended_scripts",
+            "approvals",
+        ];
+        let count = async |store: &SqliteStore| -> Vec<i64> {
+            let mut counts = Vec::new();
+            for table in tables {
+                counts.push(
+                    // The four table names above, never input.
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*) FROM {table}"
+                    )))
+                    .fetch_one(store.pool())
+                    .await
+                    .expect("count"),
+                );
+            }
+            counts
+        };
+        for refused in tables {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER refuse BEFORE INSERT ON {refused} \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )))
+            .execute(store.pool())
+            .await
+            .expect("trigger");
+            let stored = store
+                .store_waiting(
+                    &waiting,
+                    Some(&script),
+                    &[approval("apr_1"), approval("apr_2")],
+                )
+                .await;
+            assert!(stored.is_err(), "{refused}: stored");
+            assert_eq!(count(&store).await, [0, 0, 0, 0], "{refused}: rows left");
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        store
+            .store_waiting(
+                &waiting,
+                Some(&script),
+                &[approval("apr_1"), approval("apr_2")],
+            )
+            .await
+            .expect("stored");
+        assert_eq!(count(&store).await, [1, 1, 1, 2]);
+    }
+
     /// A claim by `who` at `now_ms`.
     fn claim(who: &str, now_ms: u64) -> Claim {
         Claim {

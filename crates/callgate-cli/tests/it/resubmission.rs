@@ -821,36 +821,35 @@ async fn app_006_a_resubmission_that_cannot_read_its_stored_run_runs_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_run_whose_script_key_cannot_be_stored_is_not_left_stored() {
-    // The store refuses every script key (a trigger). The script's run
-    // stops with `journal_error` and its request is withdrawn, so no
-    // stored run is left that the script sent again could not find. Once
-    // the store takes keys again, the script runs anew.
+async fn app_006_a_run_whose_request_cannot_be_stored_leaves_nothing_to_find() {
+    // N1 of the re-check of #368: the store refuses every request (a
+    // trigger), so the run, its request and its script key are not stored,
+    // all or none: the script stops with `journal_error`, nothing is
+    // pending. The same script then starts one run, which sends `ping`
+    // once and asks once.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     stop(child, client).await;
     edit_store(
         setup.path(),
-        "CREATE TRIGGER no_script_keys BEFORE INSERT ON suspended_scripts \
-         BEGIN SELECT RAISE(ABORT, 'no script keys'); END",
+        "CREATE TRIGGER no_requests BEFORE INSERT ON approvals \
+         BEGIN SELECT RAISE(ABORT, 'no requests'); END",
         &[],
     )
     .await;
     let (child, client) = setup.serve().await;
     let refused = submit(&client, Some("c1"), SCRIPT).await;
     assert_eq!(code_of(&refused), "journal_error", "{refused}");
-    assert_eq!(
-        setup.pending().await.len(),
-        0,
-        "its request is still pending"
-    );
+    assert_eq!(setup.pending().await.len(), 0, "a request was left");
     stop(child, client).await;
+    let pings = setup.called("ping");
 
-    edit_store(setup.path(), "DROP TRIGGER no_script_keys", &[]).await;
+    edit_store(setup.path(), "DROP TRIGGER no_requests", &[]).await;
     let (child, client) = setup.serve().await;
     let again = submit(&client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "approval_pending", "{again}");
+    assert_eq!(setup.called("ping"), pings + 1, "ping sent more than once");
     assert_eq!(setup.pending().await.len(), 1);
 }
 
