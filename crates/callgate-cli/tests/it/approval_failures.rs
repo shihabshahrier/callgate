@@ -27,6 +27,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use callgate_journal::{Entry, EntryKind, SqliteStore, Store as _, verify_chain};
@@ -738,6 +739,35 @@ async fn app_005_an_http_session_that_ends_before_it_answers_is_one_went_away_ea
     }
 }
 
+/// A 2025-era client whose person never answers, and which says when an
+/// elicitation reaches it, so a test acts while the dialog is up (finding 2
+/// of the tester's read of `f2ea83e6` on #359).
+#[derive(Clone)]
+struct Watching(Arc<tokio::sync::Notify>);
+
+impl ClientHandler for Watching {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(can_elicit(), Implementation::new("watching", "0"))
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        self.0.notify_one();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        Err(ErrorData::internal_error("nobody answered", None))
+    }
+}
+
+/// Waits up to 30 s for `asked`'s client to get its elicitation.
+async fn dialog_up(asked: &tokio::sync::Notify) {
+    tokio::time::timeout(Duration::from_secs(30), asked.notified())
+        .await
+        .expect("the client got the elicitation within 30 s");
+}
+
 /// `svc.refund` through `call_tool`, sent so that it can be cancelled.
 async fn cancellable_refund(
     peer: &rmcp::Peer<RoleClient>,
@@ -757,11 +787,13 @@ async fn app_005_a_client_that_cancels_its_call_is_the_client_going_away() {
     // that request: one `the client went away`, and the request expires
     // with `delivery_failures: {"mcp": 1}`.
     let setup = with_svc_secret(Setup::new("channels = [\"mcp\"]\ntimeout = \"4s\"", ""));
-    let (child, client) = setup.serve_with(Silent, Revision::V2025_11_25).await;
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let (child, client) = setup
+        .serve_with(Watching(asked.clone()), Revision::V2025_11_25)
+        .await;
     let handle = cancellable_refund(client.peer()).await;
-    setup.one_pending().await;
-    // The elicitation is out before the call is cancelled.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The call is cancelled while the dialog is up.
+    dialog_up(&asked).await;
     handle
         .cancel(Some("the client gave up".to_owned()))
         .await
@@ -798,14 +830,17 @@ async fn app_005_the_callback_approving_while_the_dialog_is_up_is_no_failure() {
         "[\"mcp\", \"callback\"]",
         "60s",
     ));
-    let (child, client) = setup.serve_with(Silent, Revision::V2025_11_25).await;
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let (child, client) = setup
+        .serve_with(Watching(asked.clone()), Revision::V2025_11_25)
+        .await;
     let peer = client.peer().clone();
     let call = tokio::spawn(async move { peer.call_tool(refund()).await });
     let request: Value =
         serde_json::from_slice(&receiver.delivery(1).await.body).expect("a JSON request");
     let id = request["id"].as_str().expect("id").to_owned();
-    // The elicitation is out before the callback answers.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The callback answers while the dialog is up.
+    dialog_up(&asked).await;
     let (status, body) = answer(&listen, &id, &json!({"id": id, "answer": "approve"})).await;
     assert_eq!(status, 204, "{body}");
     let result = tokio::time::timeout(Duration::from_secs(30), call)
