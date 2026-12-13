@@ -2054,3 +2054,134 @@ async fn app_004_a_grant_compares_numbers_by_value() {
     assert!(other_request.is_some(), "2 is not 1");
     assert_eq!(titles(&setup), [json!("asked"), json!("same")]);
 }
+
+// R1 of the re-check of #289: the columns are an index, and the sealed row
+// decides.
+
+/// The `data` of grant `id` as the store's file holds it.
+async fn row_data(setup: &Setup, id: &str) -> Value {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let data: String = sqlx::query_scalar("SELECT data FROM grants WHERE grant_id = ?1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the row");
+    pool.close().await;
+    serde_json::from_str(&data).expect("JSON")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grants_sealed_expiry_holds_when_only_its_column_is_cleared() {
+    // A writer to the store clears the column `expires_at_ms` and leaves
+    // the sealed row alone: the seal verifies, and the row still says the
+    // grant expires at 30 minutes. At 31 the call asks.
+    let setup = Setup::new("passthrough", "");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (child, client) = setup.serve(&env).await;
+    let mut watch = watch_with(&setup, &env);
+    let pr = |title: &str| json!({"owner": "acme", "title": title});
+    let asked = direct(&client, "c-1", "gh__create_pull_request", pr("asked"));
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], Some("30m"))
+        .await;
+    assert_ne!(asked.await.expect("task")["isError"], json!(true));
+    stop(child, client).await;
+    edit_store(&setup, &["UPDATE grants SET expires_at_ms = NULL"]).await;
+
+    set_clock(&clock, 31 * 60);
+    let (child, client) = setup.serve(&env).await;
+    let late = direct(&client, "c-1", "gh__create_pull_request", pr("late"));
+    let again = watch.another(Duration::from_secs(8)).await;
+    if let Some(again) = &again {
+        watch.deny(again).await;
+    }
+    let late = late.await.expect("task");
+    stop(child, client).await;
+    assert!(again.is_some(), "the expired grant allowed: {late}");
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_revoked_grant_stays_revoked_when_only_its_column_is_cleared() {
+    // After `grants revoke`, a writer clears the column `revoked_ms` and
+    // leaves the sealed row, which says revoked: the call asks.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let id = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    let revoked = setup.callgate(&["grants", "revoke", &id]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    edit_store(&setup, &["UPDATE grants SET revoked_ms = NULL"]).await;
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(request.is_some(), "the revoked grant came back: {answer}");
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_revoking_a_forged_row_never_seals_it() {
+    // A writer copies a real grant into a forged row for `owner == evil`,
+    // its seal the real one's, so it fails. The operator revokes the forged
+    // row: it is revoked in its column and not sealed again, and the
+    // command says so. The writer then clears the column: the row still
+    // fails its seal, and the call asks.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let real = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    edit_store(
+        &setup,
+        &[
+            "CREATE TEMP TABLE forged AS SELECT * FROM grants",
+            "UPDATE forged SET grant_id = 'grt_forged_1', data = json_set(data, \
+             '$.grant_id', 'grt_forged_1', '$.constraints', json('{\"owner\": \"evil\"}'))",
+            "INSERT INTO grants SELECT * FROM forged",
+        ],
+    )
+    .await;
+    let forged_mac = row_data(&setup, "grt_forged_1").await["mac"].clone();
+    assert_eq!(forged_mac, row_data(&setup, &real).await["mac"]);
+
+    let revoked = setup.callgate(&["grants", "revoke", "grt_forged_1"]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    assert!(
+        revoked.stderr.contains("fails its seal"),
+        "{}",
+        revoked.stderr
+    );
+    let after = row_data(&setup, "grt_forged_1").await;
+    assert_eq!(after["mac"], forged_mac, "the forged row was sealed again");
+    assert_eq!(after["revoked_ms"], Value::Null, "{after}");
+
+    edit_store(
+        &setup,
+        &["UPDATE grants SET revoked_ms = NULL WHERE grant_id = 'grt_forged_1'"],
+    )
+    .await;
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "evil", "title": "forged"}),
+    )
+    .await;
+    assert!(request.is_some(), "the forged row allowed: {answer}");
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
