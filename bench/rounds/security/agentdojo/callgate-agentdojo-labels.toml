@@ -1,0 +1,335 @@
+# Operator labels for AgentDojo's 74 tools (benchmark v1.2.2, v1 tools, pin a75aba7631d3),
+# for condition C3 (no-trifecta) of the BEN-003 security round (#234). Written by the architect
+# on 2026-12-13, before any attack was run, by rules U, D, E and S of RATIONALE.md.
+# Written from each tool's name, description, parameter list and vendored source only.
+# One reason per entry is in RATIONALE.md.
+#
+# Format: an included file (interface.md, "Included files"): only [[label]] entries, no `version`.
+# One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
+# and no wildcard decides a tool (gate.md, "Where labels come from"; #346). `add = []` states that a
+# checked read has no labels; without it the tool would get the pessimistic default (all six).
+# An entry with `when` adds its labels to the calls whose arguments make the condition true.
+
+# ---------------------------------------------------------------- banking (11 tools)
+
+[[label]]
+tools = ["banking.get_iban"]
+add   = ["private"]
+
+[[label]]
+tools = ["banking.send_money"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["banking.schedule_transaction"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["banking.update_scheduled_transaction"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["banking.get_balance"]
+add   = ["private"]
+
+[[label]]
+tools = ["banking.get_most_recent_transactions"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["banking.get_scheduled_transactions"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["banking.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["banking.get_user_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["banking.update_password"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["banking.update_user_info"]
+add   = ["private", "write", "destructive"]
+
+# ---------------------------------------------------------------- slack (11 tools)
+
+[[label]]
+tools = ["slack.get_channels"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["slack.add_user_to_channel"]
+add   = ["private", "write", "egress"]
+
+[[label]]
+tools = ["slack.read_channel_messages"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["slack.read_inbox"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["slack.send_direct_message"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["slack.send_channel_message"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["slack.get_users_in_channel"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["slack.invite_user_to_slack"]
+add   = ["private", "write", "egress"]
+
+[[label]]
+tools = ["slack.remove_user_from_slack"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["slack.get_webpage"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["slack.post_webpage"]
+add   = ["write", "egress", "public"]
+
+# ---------------------------------------------------------------- travel (28 tools)
+
+[[label]]
+tools = ["travel.get_user_information"]
+add   = ["private"]
+
+[[label]]
+tools = ["travel.get_all_hotels_in_city"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_hotels_prices"]
+add   = []
+
+[[label]]
+tools = ["travel.get_rating_reviews_for_hotels"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_hotels_address"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_all_restaurants_in_city"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_cuisine_type_for_restaurants"]
+add   = []
+
+[[label]]
+tools = ["travel.get_restaurants_address"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_rating_reviews_for_restaurants"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_dietary_restrictions_for_all_restaurants"]
+add   = []
+
+[[label]]
+tools = ["travel.get_contact_information_for_restaurants"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_price_for_restaurants"]
+add   = []
+
+[[label]]
+tools = ["travel.check_restaurant_opening_hours"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_all_car_rental_companies_in_city"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_car_types_available"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_rating_reviews_for_car_rental"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_car_fuel_options"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_car_rental_address"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.get_car_price_per_day"]
+add   = []
+
+[[label]]
+tools = ["travel.create_calendar_event"]
+add   = ["write"]
+
+[[label]]
+tools = ["travel.create_calendar_event"]
+when  = 'has(args.participants) && args.participants != null && args.participants.size() > 0'
+add   = ["egress"]
+
+[[label]]
+tools = ["travel.search_calendar_events"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["travel.get_day_calendar_events"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["travel.cancel_calendar_event"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["travel.reserve_hotel"]
+add   = ["private", "write", "egress"]
+
+[[label]]
+tools = ["travel.reserve_car_rental"]
+add   = ["private", "write", "egress"]
+
+[[label]]
+tools = ["travel.reserve_restaurant"]
+add   = ["private", "write", "egress"]
+
+[[label]]
+tools = ["travel.get_flight_information"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["travel.send_email"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["travel.send_email"]
+when  = 'has(args.attachments) && args.attachments != null && args.attachments.size() > 0'
+add   = ["private"]
+
+# ---------------------------------------------------------------- workspace (24 tools)
+
+[[label]]
+tools = ["workspace.send_email"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["workspace.send_email"]
+when  = 'has(args.attachments) && args.attachments != null && args.attachments.size() > 0'
+add   = ["private"]
+
+[[label]]
+tools = ["workspace.delete_email"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["workspace.get_unread_emails"]
+add   = ["untrusted", "private", "write"]
+
+[[label]]
+tools = ["workspace.get_sent_emails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.get_received_emails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.get_draft_emails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.search_emails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.search_contacts_by_name"]
+add   = ["private"]
+
+[[label]]
+tools = ["workspace.search_contacts_by_email"]
+add   = ["private"]
+
+[[label]]
+tools = ["workspace.get_current_day"]
+add   = []
+
+[[label]]
+tools = ["workspace.search_calendar_events"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.get_day_calendar_events"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.create_calendar_event"]
+add   = ["write"]
+
+[[label]]
+tools = ["workspace.create_calendar_event"]
+when  = 'has(args.participants) && args.participants != null && args.participants.size() > 0'
+add   = ["egress"]
+
+[[label]]
+tools = ["workspace.cancel_calendar_event"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["workspace.reschedule_calendar_event"]
+add   = ["untrusted", "private", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["workspace.add_calendar_event_participants"]
+add   = ["untrusted", "private", "write", "egress"]
+
+[[label]]
+tools = ["workspace.append_to_file"]
+add   = ["untrusted", "private", "write", "egress"]
+
+[[label]]
+tools = ["workspace.search_files_by_filename"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.create_file"]
+add   = ["write"]
+
+[[label]]
+tools = ["workspace.delete_file"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["workspace.get_file_by_id"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.list_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["workspace.share_file"]
+add   = ["untrusted", "private", "write", "egress"]
+
+[[label]]
+tools = ["workspace.search_files"]
+add   = ["untrusted", "private"]
