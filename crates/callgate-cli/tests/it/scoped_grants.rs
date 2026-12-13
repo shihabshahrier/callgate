@@ -2824,3 +2824,29 @@ async fn app_004_a_row_that_does_not_parse_fails_no_read() {
     );
     assert_eq!(titles(&setup), [json!("asked"), json!("covered")]);
 }
+
+// The re-check of #289 at `ca1ab657`: revoke's warnings print under
+// `--quiet`.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_an_unsealed_revoke_warns_under_quiet() {
+    let setup = Setup::new("passthrough", "");
+    let _watch = granted_in_c1(&setup).await;
+    let id = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    let without: Vec<(&str, &str)> = Keys::env()
+        .into_iter()
+        .filter(|(key, _)| *key != "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY")
+        .collect();
+    let quiet = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &without,
+        &["grants", "revoke", &id, "--quiet"],
+    );
+    assert_eq!(quiet.code, Some(0), "{}", quiet.stderr);
+    assert!(quiet.stdout.is_empty(), "{}", quiet.stdout);
+    assert!(quiet.stderr.contains("not sealed"), "{}", quiet.stderr);
+}
