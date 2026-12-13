@@ -950,3 +950,59 @@ async fn app_006_a_join_that_answers_journal_error_is_not_recorded() {
     let shown = setup.json(&["runs", "show", &run]).await;
     assert_eq!(shown.get("joined"), None, "{shown}");
 }
+
+// F5 of the review of #368 (a ruling): after a refusal, the first
+// resubmission answers it, and the next starts a run.
+
+/// `approvals deny <id>`.
+async fn deny(setup: &Setup, id: &str) {
+    let run = setup
+        .command(&["approvals", "deny", id])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("deny");
+    assert!(run.status.success(), "deny {id}");
+}
+
+/// The same script three times in c1, the run's one request refused by
+/// `refuse` in between: the first resubmission answers `code`, ending the
+/// run, and starts nothing; the second starts a new run.
+async fn refusal_then_new_run(setup: &Setup, code: &str, refuse: impl AsyncFnOnce(&str)) {
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    refuse(&requests[0]).await;
+    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    let refused_calls = setup.called("ping");
+    let refused_runs = setup.runs().await.len();
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), code, "{refused}");
+    assert_eq!(refused_calls, 1, "the first resubmission ran the script");
+    assert_eq!(refused_runs, 1, "the first resubmission started a run");
+    let (second, _) = pending_run(&again);
+    assert_ne!(second, run, "{again}");
+    assert_eq!(setup.called("ping"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resubmission_after_a_denial_answers_it_then_the_next_runs() {
+    let setup = Setup::new("0s");
+    refusal_then_new_run(&setup, "approval_denied", async |id| deny(&setup, id).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resubmission_after_an_expiry_answers_it_then_the_next_runs() {
+    let setup = Setup::new("0s");
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    std::fs::write(
+        &path,
+        config.replace("timeout = \"1h\"", "timeout = \"1s\""),
+    )
+    .expect("config");
+    refusal_then_new_run(&setup, "approval_expired", async |_| {
+        tokio::time::sleep(Duration::from_millis(2_000)).await;
+    })
+    .await;
+}
