@@ -193,3 +193,55 @@ async fn gat_002_a_schema_used_for_arguments_and_results_keeps_both_verdicts() {
         );
     }
 }
+
+/// A doubling shape whose every failing leaf is reported at a long path:
+/// `levels` levels, each `allOf` of the next twice under a property named
+/// by `key_bytes` bytes, against a value that many levels deep. Finding
+/// the first problem collects 2^`levels` errors of `levels` × `key_bytes`
+/// bytes each, so it holds 512 MiB in well under a second of CPU time.
+fn long_paths(levels: usize, key_bytes: usize) -> (String, String) {
+    let key = "k".repeat(key_bytes);
+    let mut defs = Map::new();
+    for i in 0..levels {
+        let step = json!({"properties": {&key: {"$ref": format!("#/$defs/n{}", i + 1)}}});
+        defs.insert(format!("n{i}"), json!({"allOf": [step.clone(), step]}));
+    }
+    defs.insert(format!("n{levels}"), json!({"type": "string"}));
+    let mut value = json!(0);
+    for _ in 0..levels {
+        value = json!({&key: value});
+    }
+    (
+        json!({"$defs": defs, "$ref": "#/$defs/n0"}).to_string(),
+        value.to_string(),
+    )
+}
+
+/// F2 of the review of #372: a check that grows fails closed on the
+/// memory limit, which the worker counts itself on every platform, and
+/// the pool names it by the worker's exit status. The next request gets a
+/// fresh worker.
+#[tokio::test]
+async fn gat_002_a_check_that_holds_more_than_512_mib_fails_closed_on_memory() {
+    let pool = pool(1);
+    let (schema, value) = long_paths(24, 16_000);
+    let verdict = pool
+        .check(&hash(40), &schema, false, &value, CheckPath::Arguments)
+        .await;
+    let SchemaOutcome::CheckFailed(failure) = verdict else {
+        panic!("not failed closed: {verdict:?}");
+    };
+    assert!(failure.limit, "{failure:?}");
+    assert_eq!(failure.what, "512 MiB");
+    assert_eq!(
+        pool.check(
+            &hash(41),
+            r#"{"type":"object"}"#,
+            false,
+            "{}",
+            CheckPath::Arguments
+        )
+        .await,
+        SchemaOutcome::Valid
+    );
+}
