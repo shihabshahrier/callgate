@@ -8,7 +8,7 @@
   input and a pending ask do not count. In a gathered batch, the certain denials count in `seq`
   order when the batch is decided, and an asking call counts when it is refused; no call waits
   for an ask. The calls before the one that ends the run keep their outcomes, and the calls
-  after it are not sent (an allowed one ends `abandoned`, `run_ended`, reported as not sent; an
+  after it are not sent (an allowed one ends `abandoned` with the new reason `not_sent`; an
   asking one is never asked, and an approval found after the end is not acted on). A resumed
   run counts the denials it is served, with the limit it started with. `callgate replay`
   replays such a run to the same end. The answer names each

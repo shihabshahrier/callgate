@@ -693,17 +693,19 @@ async fn stubs(
 }
 
 /// The calls the run ended before it answered (APP-008; F4 of the design
-/// review of #291): each one's result is `abandoned` for `run_ended`, since
-/// a denial before it ended the run. The script never got them, so there
-/// is no outcome to serve: a replay that ends at that denial ends where the
-/// run did.
+/// review of #291): each one's result is `abandoned` for `not_sent`, a call
+/// callgate decided and never sent (R5 of its re-check). The script never
+/// got them, so there is no outcome to serve: a replay that ends at that
+/// denial ends where the run did. A call out when its run ended
+/// (`run_ended`, `run_wall_time`) is not one: it may have reached its
+/// server, and its missing result refuses the replay (`results_missing`).
 fn ended_unanswered(entries: &[Entry]) -> BTreeSet<u64> {
     entries
         .iter()
         .filter(|entry| {
             entry.kind == EntryKind::Result
                 && entry.data["status"] == "abandoned"
-                && entry.data["reason"] == "run_ended"
+                && entry.data["reason"] == crate::calls::NOT_SENT
         })
         .filter_map(|entry| entry.data["sequence"].as_u64())
         .collect()

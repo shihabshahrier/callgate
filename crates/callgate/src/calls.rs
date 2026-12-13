@@ -54,6 +54,12 @@ const SEQUENCE: u64 = 1;
 /// name (ruling 4 on #215). Runs and approval bindings name it.
 pub(crate) const LOCAL_USER: &str = "local";
 
+/// The reason of a call's `abandoned` result when callgate decided it and
+/// never sent it (R5 of the re-check of #291): no server ever saw it, so a
+/// replay serves it as never answered. `run_ended` and `run_wall_time` are
+/// for a call out when its run ended, which may have reached its server.
+pub(crate) const NOT_SENT: &str = "not_sent";
+
 /// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
@@ -1969,7 +1975,8 @@ impl Calls {
     }
 
     /// Call `seq` of run `run_id` was in flight when the run ended for
-    /// `reason`: its end, with no result (decision on #107).
+    /// `reason`: its end, with no result (decision on #107). [`NOT_SENT`]
+    /// for a call decided and never sent.
     pub(crate) async fn abandoned(&self, run_id: &str, seq: u64, reason: &str) {
         self.journal
             .result(ResultRecord::abandoned(run_id, seq, reason))

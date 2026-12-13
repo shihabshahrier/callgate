@@ -23,7 +23,7 @@
 //!   tool call: it is not gated, and the journal records it as a
 //!   `read_output` entry that names the output's run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -53,8 +53,9 @@ use serde_json::{Map, Value, json};
 
 use crate::approvals::{Approver, EachWaited, PauseClock, Waited};
 use crate::calls::{
-    Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, OnRecord, Printed, Ready, Resolved,
-    Started, counts_as_denial, dispatch_error, quarantined_tool, too_many_denials, unknown_tool,
+    Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, NOT_SENT, OnRecord, Printed, Ready,
+    Resolved, Started, counts_as_denial, dispatch_error, quarantined_tool, too_many_denials,
+    unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::{Lookup, RunListing};
@@ -299,6 +300,7 @@ impl Scripts {
             run_id: &run_id,
             summary: Mutex::new(Vec::new()),
             in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
             outputs: &self.outputs,
             scope: &scope,
             pause: PauseClock::default(),
@@ -512,13 +514,13 @@ impl Scripts {
             _ => return None,
         };
         // The calls it waited on: each asked, and has no result, or the
-        // `abandoned` one for `run_ended` that ending the run recorded for
-        // it (F4 of the design review of #291).
+        // `abandoned` one for `not_sent` that ending the run recorded for
+        // it (F4 of the design review of #291; R5 of its re-check).
         let answered: std::collections::BTreeSet<u64> = entries
             .iter()
             .filter(|entry| {
                 entry.kind == callgate_journal::EntryKind::Result
-                    && !(entry.data["status"] == "abandoned" && entry.data["reason"] == "run_ended")
+                    && !(entry.data["status"] == "abandoned" && entry.data["reason"] == NOT_SENT)
             })
             .filter_map(|entry| entry.data["sequence"].as_u64())
             .collect();
@@ -766,6 +768,7 @@ impl Scripts {
             listing,
             summary: Mutex::new(Vec::new()),
             in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
             outputs: &self.outputs,
             scope: &scope,
             pause: PauseClock::default(),
@@ -860,15 +863,26 @@ impl Scripts {
             }) => "run_wall_time",
             _ => "run_ended",
         };
+        let sent = host
+            .sent
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (seq, tool) in in_flight {
-            calls.abandoned(&run_id, seq, reason).await;
+            // A call decided and never sent (an ask still waiting) is
+            // `not_sent`, and callgate knows its outcome: there is none. One
+            // handed to the dispatcher may have reached its server (R5 of the
+            // re-check of #291).
+            let sent = sent.contains(&seq);
+            calls
+                .abandoned(&run_id, seq, if sent { reason } else { NOT_SENT })
+                .await;
             summary.push(Summary {
                 seq,
                 tool,
                 status: "abandoned",
                 error_code: None,
                 size: None,
-                unknown: outcome_unknown("abandoned", None),
+                unknown: sent && outcome_unknown("abandoned", None),
             });
         }
         summary.sort_by_key(|call| call.seq);
@@ -1395,7 +1409,7 @@ async fn end_refused(
                     .record_refused_end(run_id, wait.sequence, &error)
                     .await;
             } else {
-                calls.abandoned(run_id, wait.sequence, "run_ended").await;
+                calls.abandoned(run_id, wait.sequence, NOT_SENT).await;
             }
         }
     }
@@ -1620,6 +1634,11 @@ struct Host<'a> {
     summary: Mutex<Vec<Summary>>,
     /// Calls made and not answered yet, by sequence number.
     in_flight: Mutex<BTreeMap<u64, String>>,
+    /// The calls handed to the dispatcher, by sequence number: one out of
+    /// this set when its run ends was decided and never sent (`not_sent`,
+    /// R5 of the re-check of #291), and one in it may have reached its
+    /// server.
+    sent: Mutex<BTreeSet<u64>>,
     outputs: &'a Outputs,
     scope: &'a Scope,
     /// The time the run waits for people, which its wall time does not
@@ -1790,16 +1809,16 @@ impl Denials {
 
 impl Host<'_> {
     /// Call `seq` of `tool`, decided but not sent, as the run ends at a
-    /// denial before it (APP-008; ruling 3 on #291): it ends as a call cut
-    /// off with its run does (EXE-006), `abandoned` with `reason:
-    /// run_ended`, its span cut off as it is dropped. Callgate knows it was
-    /// never sent, so its outcome is not unknown.
+    /// denial before it (APP-008; ruling 3 on #291): `abandoned` with
+    /// `reason: not_sent` (R5 of the re-check of #291), its span cut off as
+    /// it is dropped. Callgate knows it was never sent, so its outcome is
+    /// not unknown.
     async fn cut_off(&self, seq: u64, tool: &str) {
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&seq);
-        self.calls.abandoned(self.run_id, seq, "run_ended").await;
+        self.calls.abandoned(self.run_id, seq, NOT_SENT).await;
         self.summary
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1815,14 +1834,14 @@ impl Host<'_> {
 
     /// A denial at `seq` after the one that ended the run: its decision is
     /// journaled and counted, and the script never gets it. Its result is
-    /// `abandoned` for `run_ended`, as a call cut off is, so a replay knows
-    /// the run never answered it (F4 of the design review of #291).
+    /// `abandoned` for `not_sent`, so a replay knows the run never answered
+    /// it (F4 of the design review of #291; R5 of its re-check).
     async fn denial_cut_off(&self, seq: u64) {
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&seq);
-        self.calls.abandoned(self.run_id, seq, "run_ended").await;
+        self.calls.abandoned(self.run_id, seq, NOT_SENT).await;
     }
 
     /// Whether `outcome`, served or live, is a denial toward the run's
@@ -2635,6 +2654,12 @@ impl Host<'_> {
         out: tokio::sync::oneshot::Sender<()>,
         ends: &BatchEnds<'_>,
     ) {
+        // Marked before it goes: a call that may have reached its server is
+        // never recorded as not sent.
+        self.sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq);
         let end = self.calls.send(*ready, out).await;
         let outcome = self.outcome(seq, tool, end, output_schema.as_ref());
         self.settled_outcome(seq, outcome, ends.done).await;
