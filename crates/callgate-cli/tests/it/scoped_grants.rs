@@ -2014,7 +2014,9 @@ async fn app_004_a_grants_time_runs_from_when_it_was_given() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_grant_compares_numbers_by_value() {
-    // A grant on `n == 1` covers `n` sent as `1.0`, and not `n == 2`.
+    // A grant on `n == 1` covers `n` sent as `1`, and neither `n` sent as
+    // `1.0` (not its canonical text, so it equals nothing: N5 of the
+    // re-check of #289 at `ca1ab657`) nor `n == 2`.
     let setup = Setup::new("passthrough", "");
     let (child, client) = setup.serve(&[]).await;
     let mut watch = setup.watch();
@@ -2031,7 +2033,7 @@ async fn app_004_a_grant_compares_numbers_by_value() {
         &client,
         "c-1",
         "gh__create_pull_request",
-        json!({"title": "same", "n": 1.0}),
+        json!({"title": "same", "n": 1}),
     );
     let same_request = watch.another(Duration::from_secs(5)).await;
     if let Some(request) = &same_request {
@@ -2049,9 +2051,21 @@ async fn app_004_a_grant_compares_numbers_by_value() {
         watch.deny(request).await;
     }
     let _ = other.await.expect("task");
+    let written = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"title": "written", "n": 1.0}),
+    );
+    let written_request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &written_request {
+        watch.deny(request).await;
+    }
+    let written = written.await.expect("task");
     stop(child, client).await;
-    assert!(same_request.is_none(), "1.0 equals 1: {same}");
+    assert!(same_request.is_none(), "1 equals 1: {same}");
     assert!(other_request.is_some(), "2 is not 1");
+    assert!(written_request.is_some(), "1.0 is not 1's text: {written}");
     assert_eq!(titles(&setup), [json!("asked"), json!("same")]);
 }
 
