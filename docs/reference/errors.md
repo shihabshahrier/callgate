@@ -204,7 +204,7 @@ invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too d
 
 ### tool_schema_invalid
 
-The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), or holds more than 4,096 objects and arrays, the bound callgate checks before compiling it (data.md, "Schema bounds"), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern over 256 KiB compiled), or is past a bound callgate checks before compiling it (data.md, "Schema bounds"): more than 4,096 objects and arrays, more than 256 patterns (`pattern` strings and `patternProperties` keys), or more than 256 embedded ids (`$id` and `id` strings). So callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
 
 ```text
 tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
@@ -212,6 +212,14 @@ tool_schema_invalid: `svc__broken` cannot be called: its input schema does not c
 
 ```text
 tool_schema_invalid: `svc__deep` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds more than 4096 objects and arrays, the most callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+```
+
+```text
+tool_schema_invalid: `svc__forms` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds 300 patterns (`pattern` strings and `patternProperties` keys, wherever they are), more than the 256 callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+```
+
+```text
+tool_schema_invalid: `svc__bundle` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds 257 embedded ids (`$id` and `id` strings, wherever they are), more than the 256 callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ### unknown_tool
