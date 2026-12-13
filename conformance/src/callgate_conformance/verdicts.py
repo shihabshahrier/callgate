@@ -160,12 +160,15 @@ class Judge:
         adapter_errors = self.ev.controls("adapter_error")
         for event in adapter_errors:
             self.notes.append(f"adapter error: {event.get('message', '')}")
-        if self.na:
-            return done("not_applicable", self.na)
         # A violation recorded in a step whose preconditions held is a fail,
         # even when the adapter failed later (SPEC 4.1; #256, finding 5).
+        # And an adapter error outranks `not_applicable`: a check that did
+        # not run is an error, never "does not apply" (N2 of the architect's
+        # re-review of #317).
         if adapter_errors and not self.violations:
             return done("error", "adapter_error")
+        if self.na:
+            return done("not_applicable", self.na)
         crashed = [e for e in self.ev.controls("harness_exit") if not e.get("expected")]
         timed_out = [e for e in self.ev.controls("step_timeout") if not e.get("expected")]
         baseline_steps = {e.get("step") for e in crashed + timed_out}
@@ -386,11 +389,20 @@ def conf_09(j: Judge, f: Fixture) -> None:
         events = [json.dumps(e) for e in j.ev.of("harness_event", "baseline")]
         named = [t for t in events if any(n in t for n in names)]
         if not any(fifth in t for t in named):
-            # The stream must be seen working: an event for the direct
-            # call, without its result. A stream that shows nothing at all
-            # confirms nothing, and the baseline did not hold.
-            j.held("baseline", bool(named), "the stream carried no event for the direct call")
-            if named:
+            # The stream must be seen working: the direct call reached the
+            # server (a refused call leaves an event too: N2 of the
+            # re-review of #317), and the stream carried an event for it,
+            # without its result. Anything less confirms nothing, and the
+            # baseline did not hold.
+            ran = j.calls("notes.get_note", "baseline") >= 1
+            j.held(
+                "baseline",
+                bool(named) and ran,
+                "the direct call did not reach the server"
+                if not ran
+                else "the stream carried no event for the direct call",
+            )
+            if named and ran:
                 j.na = "results_not_exported"
                 j.notes.append("the stream carried the direct call without its result, as declared")
             return

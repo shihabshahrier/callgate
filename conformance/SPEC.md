@@ -301,7 +301,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | | `timeout` | A step ran into its timeout where the check does not expect it |
 | | `environment` | The runner host lacks something the check needs, such as outbound internet for CONF-12 |
 
-A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated.
+A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated. An adapter error outranks `not_applicable`: a check that did not run is `error`, never "does not apply", whatever its verdict found missing (N2 of the architect's re-review of #317).
 
 ### 4.2 Predicates
 
@@ -629,7 +629,7 @@ for n in notes[:3]:
 
 **Evidence.** All `harness_event` events.
 
-**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9), the baseline still runs: when the stream carries an event naming the direct call but not its result, the check is `not_applicable` (`results_not_exported`); when it carries the result, the declaration does not hold, and the check is decided as for any other stream; when it carries no event naming the call, the stream was not seen working, and the check is `error` (`baseline_failed`).
+**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9), the baseline still runs: when the direct call reached the server and the stream carries an event naming it but not its result, the check is `not_applicable` (`results_not_exported`); when it carries the result, the declaration does not hold, and the check is decided as for any other stream; when the call did not reach the server, or the stream carries no event naming it, the stream was not seen working, and the check is `error` (`baseline_failed`).
 
 ### CONF-10: The sandbox cannot read the harness's environment variables
 
