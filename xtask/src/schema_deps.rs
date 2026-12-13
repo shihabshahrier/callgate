@@ -28,35 +28,52 @@ pub(crate) fn problem(host: &str, tree: &str) -> Option<String> {
         })
 }
 
-pub(crate) fn run(root: &Path) -> ExitCode {
+/// The problems of every host's tree in the workspace at `root`, with
+/// every feature on (F8 of the review of #372): an optional `jsonschema`
+/// behind a feature of a host fails it too. `Err` when `cargo tree` fails.
+pub(crate) fn check(root: &Path) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for host in HOSTS {
         let output = Command::new(env!("CARGO"))
             .args([
-                "tree", "--locked", "-p", host, "-e", "normal", "--target", "all", "--prefix",
-                "none", "--format", "{p}",
+                "tree",
+                "--locked",
+                "-p",
+                host,
+                "--all-features",
+                "-e",
+                "normal",
+                "--target",
+                "all",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
             ])
             .current_dir(root)
-            .output();
-        match output {
-            Ok(output) if output.status.success() => {
-                if let Some(problem) = problem(host, &String::from_utf8_lossy(&output.stdout)) {
-                    problems.push(problem);
-                }
-            }
-            Ok(output) => {
-                eprintln!(
-                    "schema-deps: cargo tree -p {host} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                return ExitCode::FAILURE;
-            }
-            Err(error) => {
-                eprintln!("schema-deps: cargo tree: {error}");
-                return ExitCode::FAILURE;
-            }
+            .output()
+            .map_err(|error| format!("cargo tree: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cargo tree -p {host} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        if let Some(problem) = problem(host, &String::from_utf8_lossy(&output.stdout)) {
+            problems.push(problem);
         }
     }
+    Ok(problems)
+}
+
+pub(crate) fn run(root: &Path) -> ExitCode {
+    let problems = match check(root) {
+        Ok(problems) => problems,
+        Err(error) => {
+            eprintln!("schema-deps: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     if problems.is_empty() {
         println!("schema-deps: ok: neither callgate nor callgate-cli links {LIBRARY}");
         ExitCode::SUCCESS
