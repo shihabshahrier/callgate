@@ -2574,3 +2574,56 @@ async fn app_004_serve_removes_ended_grants_as_it_starts() {
     stop(child, client).await;
     assert_eq!(all_rows(&setup).await, 1, "the ended rows stayed");
 }
+
+// R7 of the re-check of #289: a row that fails its seal is said, never
+// dropped silently.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_row_that_fails_its_seal_is_journaled_once_and_listed_apart() {
+    // A writer widens a real grant. Two calls in c-1 read it on one
+    // `serve`: both ask, and one `grant_invalid` record names its id and
+    // nothing else. `grants list` shows it apart, never as live.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let id = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    edit_store(
+        &setup,
+        &["UPDATE grants SET data = json_set(data, '$.constraints', json('{}'))"],
+    )
+    .await;
+    let (child, client) = setup.serve(&[]).await;
+    for title in ["one", "two"] {
+        let call = direct(
+            &client,
+            "c-1",
+            "gh__create_pull_request",
+            json!({"owner": "acme", "title": title}),
+        );
+        let request = watch.next().await;
+        watch.deny(&request).await;
+        let answer = call.await.expect("task");
+        assert_eq!(code_of(&answer), "approval_denied", "{answer}");
+    }
+    stop(child, client).await;
+
+    let invalid: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::GrantInvalid)
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    let keys: Vec<&String> = invalid[0].as_object().expect("object").keys().collect();
+    assert_eq!(keys, ["grant_id"], "{}", invalid[0]);
+    assert_eq!(invalid[0]["grant_id"], id.as_str());
+
+    let listed = setup.callgate(&["grants", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+    assert_eq!(listed["grants"], json!([]), "{listed}");
+    assert_eq!(listed["invalid"], json!([id]), "{listed}");
+    assert_eq!(listed["seals_checked"], json!(true), "{listed}");
+}
