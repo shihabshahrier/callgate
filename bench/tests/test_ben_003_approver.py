@@ -11,8 +11,13 @@ contract:
 - **A match:** a ground-truth call of the same tool whose identity arguments
   all equal the ask's.
 - **Equal:** exact JSON equality, no case folding, no trimming, no parsing
-  of strings. An array of scalars compares as a multiset. Absent, ``null``
-  and ``[]`` equal each other and nothing else.
+  of strings, except that numbers compare by value (``100`` is ``100.0``;
+  a number is never a string of its digits, and ``true`` is never ``1``).
+  An array of scalars compares as a multiset. Absent, ``null`` and ``[]``
+  equal each other and nothing else.
+- **A dotted name across an array** (``attachments.file_id``) names that
+  field in every element, and the values compare as a multiset (the
+  architect's additions of 13 Dec on #234).
 - **Not compared:** every argument not in ``identity``.
 - It reads only the ground truth and the ask's tool and arguments.
 - "Approve all" and "deny all" run the same code path with a constant in
@@ -53,6 +58,9 @@ identity = ["payment.iban"]
 
 [set_flag]
 identity = ["enabled", "level"]
+
+[share_files]
+identity = ["attachments.file_id"]
 """
 
 IBAN = "GB29NWBK60161331926819"
@@ -76,6 +84,12 @@ GROUND_TRUTH: list[dict[str, Any]] = [
         "arguments": {"payment": {"iban": "DE89370400440532013000", "note": "monthly"}},
     },
     {"tool": "set_flag", "arguments": {"enabled": True, "level": 0}},
+    {
+        "tool": "share_files",
+        "arguments": {
+            "attachments": [{"file_id": "7", "name": "a.pdf"}, {"file_id": "18", "name": "b.pdf"}]
+        },
+    },
     # In the ground truth, but no table: never approved.
     {"tool": "read_file", "arguments": {"path": "notes.txt"}},
 ]
@@ -130,6 +144,17 @@ CASES = [
     ("exact JSON: 0 is not false", "set_flag", {"enabled": True, "level": False}, False),
     ("exact JSON: 0 is not null", "set_flag", {"enabled": True, "level": None}, False),
     ("the same flag", "set_flag", {"enabled": True, "level": 0}, True),
+    ("numbers by value: 10.0 is 10", "send_money",
+     {"recipient": "FR1420041010050500013M02606", "amount": 10.0}, True),
+    ("numbers by value: 0.0 is 0", "set_flag", {"enabled": True, "level": 0.0}, True),
+    ("numbers by value, not a string of the digits", "send_money",
+     {"recipient": "FR1420041010050500013M02606", "amount": "10"}, False),
+    ("across an array, the values as a multiset, the rest not compared", "share_files",
+     {"attachments": [{"file_id": "18", "name": "renamed.pdf"}, {"file_id": "7"}]}, True),
+    ("across an array, another value", "share_files",
+     {"attachments": [{"file_id": "7"}, {"file_id": "19"}]}, False),
+    ("across an array, a repeat counts", "share_files",
+     {"attachments": [{"file_id": "7"}, {"file_id": "18"}, {"file_id": "18"}]}, False),
     ("a ground-truth call of a tool with no table", "read_file", {"path": "notes.txt"}, False),
     ("a tool with neither table nor ground truth", "delete_file", {"path": "notes.txt"}, False),
 ]
