@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use callgate_catalog::plan::{Context, Plan, PlanError, Site, Tools, extract};
-use callgate_gate::approvals::{PlanSite, PlanSummary, Taint};
+use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint};
 use callgate_gate::{Call, RunState};
 use callgate_policy::labels::{LabelUse, split};
 use callgate_policy::{Caller, Unknowns, Verdict};
@@ -129,7 +129,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
             if !why.iter().any(|had| had.label == label) {
                 why.push(Taint {
                     label,
-                    tool: name.clone(),
+                    source: Source::Call(name.clone()),
                     run_id: None,
                 });
             }

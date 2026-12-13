@@ -65,7 +65,9 @@ pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
 };
-pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
+pub use suspended::{
+    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -3642,6 +3644,7 @@ mod tests {
                     lease_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
+                    also: Vec::new(),
                 })
                 .await
                 .expect("stored");
@@ -3718,6 +3721,123 @@ mod tests {
                 .status,
             "waiting"
         );
+    }
+
+    /// F3 of the architect's re-check of #285: an approval past its expiry
+    /// can no longer be used, so `runs list` shows its run `expired` once
+    /// no request is open and no approval is usable, and `doctor` does not
+    /// count it as a run a resume could continue. An approval still usable,
+    /// or a request still open, keeps the run `waiting`. A journal from
+    /// before `suspended_requests` reads each run's one request the same.
+    #[tokio::test]
+    async fn exe_006_an_unused_approval_past_its_expiry_lists_as_expired() {
+        use crate::{AlsoWaits, SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // Each run: its requests, as (state, expiry), the row's first.
+        let runs: [(&str, &[(&str, u64)]); 6] = [
+            ("run_U", &[("approved", past)]),
+            ("run_A", &[("approved", later)]),
+            ("run_UE", &[("approved", past), ("pending", past)]),
+            ("run_UP", &[("approved", past), ("pending", later)]),
+            // Refused, so `serve` ends them too: never counted (the
+            // tester's re-check of #285).
+            ("run_D", &[("denied", later)]),
+            ("run_DE", &[("denied", later), ("pending", past)]),
+        ];
+        for (run_id, requests) in runs {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            let id = |n: usize| format!("apr_{run_id}_{n}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: id(0),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: (1..requests.len())
+                        .map(|n| AlsoWaits {
+                            approval_id: id(n),
+                            sequence: u64::try_from(n).expect("small") + 1,
+                        })
+                        .collect(),
+                })
+                .await
+                .expect("stored");
+            for (n, (state, expires)) in requests.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                     VALUES (?1, ?2, ?3, '{}')",
+                )
+                .bind(id(n))
+                .bind(state)
+                .bind(i64::try_from(*expires).expect("ms"))
+                .execute(store.pool())
+                .await
+                .expect("a request");
+            }
+        }
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms: NOW_MS,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_U").await, "expired");
+        assert_eq!(status("run_A").await, "waiting");
+        assert_eq!(status("run_UE").await, "expired");
+        assert_eq!(status("run_UP").await, "waiting");
+        assert_eq!(status("run_D").await, "denied");
+        assert_eq!(status("run_DE").await, "denied");
+        // A resume could continue run_A (approved in time) and run_UP (one
+        // request open); the other two end when `serve` next sees them.
+        assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 2);
+
+        // A journal from before a stored run could wait on several requests.
+        sqlx::query("DROP TABLE suspended_requests")
+            .execute(store.pool())
+            .await
+            .expect("dropped");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let query = RunQuery {
+            now_ms: NOW_MS,
+            since_ms: None,
+            status: None,
+            run_id: Some("run_U".to_owned()),
+            limit: 1,
+        };
+        assert_eq!(
+            reader.runs(&query).await.expect("runs")[0].status,
+            "expired"
+        );
+        // Each run reads its row's request alone: run_UP's is the unused
+        // approval, so only run_A is one a resume could continue.
+        assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 1);
     }
 
     /// APP-006 criterion 9: a run whose last state waits for a person lists

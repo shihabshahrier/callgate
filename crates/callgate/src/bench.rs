@@ -27,6 +27,7 @@ use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::script::Scripts;
 use crate::serve::{Parts, Redaction, open};
+use crate::sizes::Shaped;
 
 /// The calls of a loaded config, as `serve` makes them, without a front end.
 pub struct Bench {
@@ -110,9 +111,10 @@ impl Bench {
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
         let begun = Instant::now();
-        let end = self.calls.call(dispatch, arguments).await;
+        let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
         let took = begun.elapsed();
         let (answer, end) = match end {
             CallEnd::Answered(result, _) => (result, RunEnd::Done),
@@ -272,8 +274,9 @@ mod tests {
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
-        match bench.calls.call(dispatch, json!({})).await {
+        match bench.calls.call(dispatch, json!({}), Shaped::whole).await {
             CallEnd::Rejected(error) => {
                 assert_eq!(error.code(), ErrorCode::NotCallableFromCode, "{error}");
             }
