@@ -1355,18 +1355,27 @@ async fn open_tools(
 /// `resume_run`'s answer with no run id: `runs`, and one line saying how
 /// many and what to call next (#341, criterion 6).
 fn listed(runs: Vec<Value>) -> CallToolResult {
-    let text = match runs.len() {
-        0 => "No run of this conversation waits for approval or has a kept answer. Call               `resume_run` with a `run_id` from an `approval_pending` answer or an approval               request."
-            .to_owned(),
-        1 => "1 run of this conversation is stored. Call `resume_run` with its `run_id` to               continue it or get its answer."
-            .to_owned(),
-        n => format!(
-            "{n} runs of this conversation are stored. Call `resume_run` with a `run_id` to              continue one or get its answer."
-        ),
-    };
+    let text = listing_text(runs.len());
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(json!({"runs": runs}));
     result
+}
+
+/// What `resume_run` with no `run_id` says of `count` stored runs.
+fn listing_text(count: usize) -> String {
+    match count {
+        0 => "No run of this conversation waits for approval or has a kept answer. Call \
+              `resume_run` with a `run_id` from an `approval_pending` answer or an approval \
+              request."
+            .to_owned(),
+        1 => "1 run of this conversation is stored. Call `resume_run` with its `run_id` to \
+              continue it or get its answer."
+            .to_owned(),
+        n => format!(
+            "{n} runs of this conversation are stored. Call `resume_run` with a `run_id` to \
+             continue one or get its answer."
+        ),
+    }
 }
 
 /// `journal_error`: the store of suspended runs could not be read, so
