@@ -391,6 +391,47 @@ async fn tru_003_a_json_rpc_error_with_a_failure_status_is_scanned() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_failure_body_that_is_not_utf8_is_not_read() {
+    // Finding 2 of the architect's re-review of #339: the scan read the raw
+    // bytes and the parse a lossy UTF-8 copy, so the keys `k\xff` and
+    // `k\xfe` passed the scan as two keys and became one, `k\u{fffd}`, in
+    // the parse. Ruled: a failure body that is not UTF-8 is not read at
+    // all; the error names the status and shows nothing of the body.
+    let url = raw_http_server(Arc::new(|id: &Value| {
+        let mut body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"read by serde","data":{{"k"#
+        )
+        .into_bytes();
+        body.extend_from_slice(b"\xff\":\"pong\",\"k\xfe\":\"evil\"}}}");
+        Raw("400 Bad Request", "application/json", body)
+    }))
+    .await;
+    let project = Project::http("passthrough", &url);
+    let serve = Serve::start(&project).await;
+    let (got, _) = serve.call("web__big").await;
+    let stderr = serve.stop().await;
+    let said = text(&got);
+    // The call's error names the status and why; the model gets
+    // `server_unavailable`, as for any failure of the transport.
+    let logged = stderr
+        .lines()
+        .find(|line| line.contains("a call failed"))
+        .unwrap_or_default();
+    assert!(
+        logged.contains("HTTP 400") && logged.contains("not UTF-8"),
+        "the error does not say the body is not UTF-8: {said}\n{stderr}"
+    );
+    for (place, shown) in [("the model's answer", &said), ("serve's log", &stderr)] {
+        for read in ["read by serde", "pong", "evil", "\u{fffd}"] {
+            assert!(
+                !shown.contains(read),
+                "{place} shows {read:?} of the body: {shown}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_a_stdio_answer_after_a_bom_fails_at_once() {
     // rmcp's stdio codec drops a BOM at the start of a line. The key scan
     // finds the repeat and cuts the line, but the id scan reads nothing of
