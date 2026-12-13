@@ -1617,6 +1617,105 @@ async fn app_001_a_rule_the_plan_did_not_show_records_rules() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_rule_added_to_an_approved_site_in_the_store_answers_nothing() {
+    // R3 of the re-check of #288: finding 7's case, with the store edited
+    // after the plan's approval. While the run waits on `slow.wait`, a
+    // writer to the store adds `tainted-replies` to the reply item's
+    // `rules`, so the plan would answer the ask it was never shown. The
+    // item's seal no longer verifies: the reply asks as its own request,
+    // and `approval_invalid` (tampered) is journaled for the plan.
+    let slow = StdioMock::new(
+        &Scenario::from_json(
+            &json!({
+                "name": "slow",
+                "tools": [{"name": "wait", "description": "Waits.", "inputSchema": {"type": "object"}}],
+                "responses": {"wait": {"delayed": {"delay_ms": 4000, "then": {"text": "waited"}}}}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario"),
+    );
+    let more = format!(
+        "[server.slow]\ncommand = {:?}\nargs = {:?}\n",
+        slow.program().display().to_string(),
+        slow.args()
+    );
+    let rules = format!(
+        "{TAINT_RULE}\n[[rule]]\nid      = \"replies-ask\"\ntools   = [\"shop.reply\"]\n\
+         verdict = \"ask\"\nreason  = \"Replies need a person.\"\n\n\
+         [[label]]\ntools = [\"slow.*\"]\nadd   = []\n\n\
+         [[rule]]\nid      = \"waits\"\ntools   = [\"slow.wait\"]\nverdict = \"allow\"\n"
+    );
+    let setup = Setup::with_rules(&more, &rules);
+    let (child, client) = setup.serve(&[]).await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = script_in_background(
+        &client,
+        "f = shop.read_message\nprint(f(id='m-1'))\nprint(slow.wait())\n\
+         shop.reply(to='c-1', text='Hello')\n",
+    );
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    setup.answer("approve", &plan_id);
+
+    // The run is in `slow.wait`: the reply item gains the rule it asks by.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let (data,): (String,) = sqlx::query_as("SELECT data FROM approvals WHERE approval_id = ?")
+        .bind(&plan_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the plan's row");
+    let mut row: Value = serde_json::from_str(&data).expect("json");
+    let mut edited = 0;
+    for item in row["items"].as_array_mut().expect("items") {
+        if item["tool"] == "shop.reply"
+            && let Some(rules) = item["detail"]["rules"].as_array_mut()
+        {
+            rules.push(json!("tainted-replies"));
+            edited += 1;
+        }
+    }
+    assert_eq!(edited, 1, "{row}");
+    sqlx::query("UPDATE approvals SET data = ? WHERE approval_id = ?")
+        .bind(row.to_string())
+        .bind(&plan_id)
+        .execute(&pool)
+        .await
+        .expect("edit the store");
+    pool.close().await;
+
+    let asked = next_request(&mut lines).await;
+    assert_eq!(asked["kind"], "call", "{asked}");
+    assert_eq!(asked["items"][0]["tool"], "shop.reply", "{asked}");
+    setup.answer("approve", asked["id"].as_str().expect("id"));
+    let answer = script.await.expect("the script's task");
+    let _ = watch.start_kill();
+    stop(child, client).await;
+    assert!(
+        matches!(answer, Answer::Result(_)),
+        "the script did not finish: {}",
+        answer.text()
+    );
+    assert_eq!(setup.received(), ["read_message", "reply"]);
+    let invalid: Vec<Value> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::ApprovalInvalid)
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(invalid.len(), 1, "{invalid:?}");
+    assert_eq!(invalid[0]["approval_id"], json!(plan_id), "{invalid:?}");
+    assert_eq!(invalid[0]["reason"], "tampered", "{invalid:?}");
+}
+
 /// The test clock's start, and a time past the plan's 60 s from its approval.
 const PLAN_T1: &str = "2031-05-06T07:08:09Z";
 const PLAN_T1_PLUS_2M: &str = "2031-05-06T07:10:09Z";
