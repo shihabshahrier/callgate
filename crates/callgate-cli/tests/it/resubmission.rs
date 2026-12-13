@@ -886,8 +886,7 @@ async fn app_006_a_stored_run_whose_request_is_missing_is_not_joined() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_listed_runs_tools_come_only_from_its_sealed_requests() {
     // A writer to the store renames the tool of c1's pending request.
-    // The listing shows no tool for that run, and the edited request is
-    // journaled as `approval_invalid` in it.
+    // The listing shows no tool for that run, and writes nothing.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
@@ -916,7 +915,9 @@ async fn app_006_a_listed_runs_tools_come_only_from_its_sealed_requests() {
         .into_iter()
         .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::ApprovalInvalid)
         .count();
-    assert!(invalid >= 1, "the edited request was not journaled");
+    // A listing reads only (N3 of the re-check of #368): whoever next acts
+    // on that request journals it.
+    assert_eq!(invalid, 0, "the listing wrote into the run's chain");
 }
 
 // F7 of the review of #368: a join is recorded once it answered as the run.
@@ -1142,4 +1143,126 @@ async fn app_006_a_stored_row_that_does_not_decode_ends_and_the_next_resubmissio
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_stored_run_without_its_request_ends_and_the_next_resubmission_runs() {
     unjoinable_then_runs("DELETE FROM approvals WHERE approval_id = ?1", true).await;
+}
+
+// N4, N5 and F7 of the re-check of #368.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_listing_that_cannot_read_a_stored_run_answers_journal_error() {
+    // c1's run waits and its row then does not decode: `resume_run {}`
+    // answers `journal_error`, never "no run waits".
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    edit_store(
+        setup.path(),
+        "UPDATE suspended SET sequence = 'not a number' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&listed), "journal_error", "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_sixteen_rows_that_hide_the_waiting_run_start_nothing() {
+    // A writer copies c1's waiting run under sixteen lower run ids, with
+    // its script key: none opens as its own run, and the real one is past
+    // the lookup's limit. The script sent again answers `journal_error`
+    // and runs nothing, never a second run.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    for n in 0..16 {
+        let decoy = format!("run_0000000000000000000000{n:04}");
+        assert!(decoy < run, "{decoy} is not lower than {run}");
+        let ids = [decoy.as_str(), run.as_str()];
+        edit_store(
+            setup.path(),
+            "INSERT INTO suspended (run_id, user, approval_id, sequence, taken, sealed, answer, \
+             wall_ms, claimer, lease_until_ms) SELECT ?1, user, approval_id, sequence, taken, \
+             sealed, answer, wall_ms, claimer, lease_until_ms FROM suspended WHERE run_id = ?2",
+            &ids,
+        )
+        .await;
+        edit_store(
+            setup.path(),
+            "INSERT INTO suspended_scripts (run_id, user, conversation, script_mac) \
+             SELECT ?1, user, conversation, script_mac FROM suspended_scripts WHERE run_id = ?2",
+            &ids,
+        )
+        .await;
+    }
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    assert_eq!(setup.called("ping"), 1, "a second run started");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_refusal_join_is_recorded_and_a_run_resuming_one_is_not() {
+    // A kept refusal answered to a resubmission is the run's own answer:
+    // recorded. A join of a run another process holds answers
+    // `run_resuming`: not recorded.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (refused, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    deny(&setup, &requests[0]).await;
+    stop(child, client).await;
+    let (child, client) = setup.serve().await;
+    let answer = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_denied", "{answer}");
+    let shown = setup.json(&["runs", "show", &refused]).await;
+    assert_eq!(shown["joined"].as_array().map(Vec::len), Some(1), "{shown}");
+
+    let (child, client) = setup.serve().await;
+    let (held, requests) = pending_run(&submit(&client, Some("c2"), SCRIPT).await);
+    stop(child, client).await;
+    setup.approve(&requests[0]).await;
+    edit_store(
+        setup.path(),
+        "UPDATE suspended SET taken = 1, claimer = 'another', lease_until_ms = 99999999999999 \
+         WHERE run_id = ?1",
+        &[&held],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let resuming = submit(&client, Some("c2"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resuming), "run_resuming", "{resuming}");
+    let shown = setup.json(&["runs", "show", &held]).await;
+    assert_eq!(shown.get("joined"), None, "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_runs_show_says_how_many_more_joins_the_last_row_counts() {
+    // A run's last join row counts 3: the text says `(and 2 more)`.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    edit_store(
+        setup.path(),
+        "UPDATE suspended_joins SET count = 3 WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let shown = setup
+        .command(&["runs", "show", &run])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("runs show");
+    let text = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        text.contains("joined: ") && text.contains("(and 2 more)"),
+        "{text}"
+    );
 }

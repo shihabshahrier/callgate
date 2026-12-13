@@ -4427,4 +4427,15 @@ mod tests {
             assert!(!text(count).contains("  "), "{}", text(count));
         }
     }
+
+    /// The re-check of #368: a listed tool's name is `server.tool`, each
+    /// side of the first `.` non-empty.
+    #[test]
+    fn app_006_a_listed_tool_name_has_both_sides_of_its_dot() {
+        assert!(listed_tool("svc.refund"));
+        assert!(listed_tool("svc.a.b"));
+        for bad in ["...", ".refund", "svc.", "svcrefund", "svc.re fund"] {
+            assert!(!listed_tool(bad), "{bad}");
+        }
+    }
 }
