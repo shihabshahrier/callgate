@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
@@ -2905,6 +2905,65 @@ async fn app_001_a_plans_request_state_retry_runs_the_script_on_another_serve() 
             1,
             "{kill_a}"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_over_its_bounds_is_retried_on_another_serve() {
+    // R1 of the re-check of #288: the request stores a plan within its
+    // bounds (64 bound sites, each shown whole in 2,048 bytes, 256 others
+    // listed), and the retry on another `serve` compares that with the plan
+    // derived again, bounded the same way. One case per bound: the plan is
+    // approved on serve A, A is killed, and serve B runs the script under
+    // the plan. It is never refused as another plan: B pings, makes the
+    // refunds the plan binds, and asks about the first site it does not
+    // bind, as the plan said it would.
+    let binds = (1..=65).fold(String::from("print(svc.ping())\n"), |code, n| {
+        code + &format!("svc.refund(order='o-{n}')\n")
+    });
+    let long = format!("o-{}", "x".repeat(2_100));
+    let whole = format!("print(svc.ping())\nsvc.refund(order='{long}')\n");
+    let listed = (1..=257).fold(String::from("print(svc.ping())\n"), |code, n| {
+        code + &format!("svc.refund(order='o-' + '{n}')\n")
+    });
+    let mut refunds_64 = vec!["ping".to_owned()];
+    refunds_64.extend(std::iter::repeat_n("refund".to_owned(), 64));
+    for (what, code, ran) in [
+        ("65 bindable sites", binds.as_str(), refunds_64),
+        (
+            "arguments over 2,048 bytes",
+            whole.as_str(),
+            vec!["ping".to_owned()],
+        ),
+        (
+            "257 unbound sites",
+            listed.as_str(),
+            vec!["ping".to_owned()],
+        ),
+    ] {
+        let setup = Setup::with_channels(MCP, "5m", false, "");
+        let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+        let plan = input_required(once(&client_a, execute(code)).await);
+        let (message, state) = the_request(&plan);
+        assert!(
+            message.contains("Plan approval needed"),
+            "{what}: {message}"
+        );
+        kill(child_a, client_a).await;
+
+        let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+        let answer = once(&client_b, retry(execute(code), &state, approve())).await;
+        let asked = match answer {
+            CallToolResponse::InputRequired(asked) => asked,
+            other => panic!("{what}: the retry did not run the plan: {other:?}"),
+        };
+        let (message, _) = the_request(&asked);
+        stop(child_b, client_b).await;
+        assert!(
+            !message.contains("Plan approval needed") && message.contains("svc.refund"),
+            "{what}: {message}"
+        );
+        assert_eq!(setup.calls(), ran, "{what}: the downstream log");
     }
 }
 
