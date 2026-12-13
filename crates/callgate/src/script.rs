@@ -3822,7 +3822,7 @@ mod tests {
         let stored = std::sync::atomic::AtomicBool::new(false);
         for n in 0..=1_000 {
             let request = callgate_exec::RunRequest::new(
-                &format!("run_{n:05}"),
+                format!("run_{n:05}"),
                 callgate_proto::Language::Python,
                 "print(1)\n",
             );
