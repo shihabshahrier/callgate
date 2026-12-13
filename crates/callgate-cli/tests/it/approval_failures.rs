@@ -17,8 +17,11 @@
 //!    ignores the records, and each comes before its request's `approval`.
 //! 8. data.md names the values, `capped`, the bound and `delivery_failures`.
 //!
-//! Not here: `the client was not asked` and `the client went away`. A test
-//! cannot make the first happen. Over stdio the second ends `serve` with it.
+//! Not here: `the client was not asked`, which a test cannot make happen
+//! (a unit test in `approvals/mcp.rs` covers it). `the client went away` is
+//! tested over `serve --http` and by a cancelled call (the architect's
+//! ruling of 05:20 on #350); over stdio the client going away ends `serve`
+//! with it.
 //! Criterion 7 is the builder's list in the PR. Criterion 6's replay waits
 //! for JRN-005's `callgate replay`.
 
