@@ -31,9 +31,15 @@ const MAX_CARRIED_CHARS: usize = 1_024;
 /// Why a message is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// One of its objects repeats this key: its first characters, raw,
-    /// named only through [`Refusal::named`].
-    RepeatedKey(String),
+    /// One of its objects repeats this key: its first
+    /// [`MAX_CARRIED_CHARS`] characters, raw, named only through
+    /// [`Refusal::named`]; `cut` when the key was longer.
+    RepeatedKey {
+        /// The key's first characters, raw.
+        key: String,
+        /// Whether the key was cut to its first characters.
+        cut: bool,
+    },
     /// It nests [`MAX_NESTING`] + 1 deep or more.
     TooDeep,
 }
@@ -45,7 +51,27 @@ impl Refusal {
     /// (F3); or the nesting.
     pub fn named(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
-            Self::RepeatedKey(key) => quoted(key, redactor),
+            Self::RepeatedKey { key, cut } => {
+                // A key cut before it was redacted may end in the start of
+                // a secret the redactor cannot match: that start is dropped
+                // as `quoted` drops one at its own cut (F1 of the re-review
+                // of #339), and the cut is marked.
+                match redactor {
+                    Some(redactor) if *cut => {
+                        let mut redacted = redactor.redact(key);
+                        let mut end = redacted
+                            .len()
+                            .saturating_sub(redactor.partial_suffix(&redacted));
+                        while !redacted.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        redacted.truncate(end);
+                        redacted.push('…');
+                        quoted(&redacted, Some(redactor))
+                    }
+                    _ => quoted(key, redactor),
+                }
+            }
             Self::TooDeep => format!("nesting deeper than {MAX_NESTING}"),
         }
     }
@@ -54,7 +80,7 @@ impl Refusal {
     /// it reads two ways", or that it nests too deep.
     pub fn reason(&self, redactor: Option<&dyn LineRedactor>) -> String {
         match self {
-            Self::RepeatedKey(_) => format!(
+            Self::RepeatedKey { .. } => format!(
                 "it repeats the key `{}` in one of its objects, so it reads two ways",
                 self.named(redactor)
             ),
@@ -384,17 +410,21 @@ impl KeyScan {
             && let Some(repeated) = keys.replace(key)
         {
             self.repeated_depth = self.depth;
-            self.refuse(Refusal::RepeatedKey(carried(&repeated)));
+            self.refuse(carried(&repeated));
         }
     }
 }
 
-/// The first [`MAX_CARRIED_CHARS`] characters of `key`, raw.
-fn carried(key: &[u16]) -> String {
-    String::from_utf16_lossy(key)
-        .chars()
-        .take(MAX_CARRIED_CHARS)
-        .collect()
+/// The refusal for repeated `key`: its first [`MAX_CARRIED_CHARS`]
+/// characters, raw, and whether it had more.
+fn carried(key: &[u16]) -> Refusal {
+    let whole = String::from_utf16_lossy(key);
+    let mut chars = whole.chars();
+    let key: String = chars.by_ref().take(MAX_CARRIED_CHARS).collect();
+    Refusal::RepeatedKey {
+        key,
+        cut: chars.next().is_some(),
+    }
 }
 
 /// Why `message` is refused: an object of it repeats a key, at any depth,
