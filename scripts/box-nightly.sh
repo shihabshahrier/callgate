@@ -289,15 +289,20 @@ fi
 # (fuzz/seeds/<target>, TRU-003) are read as a second corpus; libFuzzer
 # writes new inputs to the first only.
 fuzz_one() { # fuzz_one <target>
-    local target=$1 status=0 seeds=()
+    local target=$1 status=0 seeds=() flags=()
     mkdir -p "$home/corpus/$target"
     rm -rf "$clone/fuzz/artifacts/$target"
     if [ -d "$clone/fuzz/seeds/$target" ]; then
         seeds=("$clone/fuzz/seeds/$target")
     fi
+    # The target's own libFuzzer flags (fuzz/flags/<target>, one line),
+    # after CI's, so they win (a tighter timeout or memory cap; #338).
+    if [ -f "$clone/fuzz/flags/$target" ]; then
+        read -ra flags < "$clone/fuzz/flags/$target"
+    fi
     (cd "$clone" && timeout --kill-after=60 $((fuzz_seconds + 900)) \
         "$cargo" +"$nightly" fuzz run "$target" "$home/corpus/$target" "${seeds[@]}" -- \
-        -max_total_time="$fuzz_seconds" -rss_limit_mb=2048) > "$logs/fuzz-$target.log" 2>&1 || status=$?
+        -max_total_time="$fuzz_seconds" -rss_limit_mb=2048 "${flags[@]}") > "$logs/fuzz-$target.log" 2>&1 || status=$?
     echo "$status" > "$logs/fuzz-$target.status"
 }
 running=0

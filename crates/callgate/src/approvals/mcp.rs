@@ -175,6 +175,18 @@ struct State {
 pub(crate) type Replay =
     Box<dyn FnOnce(CallContext) -> Pin<Box<dyn Future<Output = CallToolResult> + Send>> + Send>;
 
+/// Joins a retry's conversations to the run whose waiting call it answers
+/// (GAT-005; L1 of the re-check of #281): the answer the retry gets
+/// carries the run's output, so the run's taint must reach the retry's
+/// conversations before it does, as it does for a resume from another
+/// conversation.
+#[async_trait::async_trait]
+pub(crate) trait Joins: Send + Sync {
+    /// Joins `from`'s conversations to run `run_id`. `Err` when the run's
+    /// taint cannot reach them: the retry's answer is then withheld.
+    async fn join(&self, run_id: &str, from: &CallContext) -> Result<(), ()>;
+}
+
 /// Claims runs stored while they asked, for the retries that resume them
 /// (Q3 on #280): code mode, whose scripts are stored.
 #[async_trait::async_trait]
@@ -193,14 +205,16 @@ pub(crate) trait Resume: Send + Sync {
 
 impl Approver {
     /// The answer to a `tools/call` from `from`, made by `call`: a retry
-    /// with a `requestState` answers its waiting call, or resumes its stored
-    /// run through `resume`; a 2026-07-28 client that can be asked runs the
+    /// with a `requestState` answers its waiting call, whose run `joins`
+    /// joins to the retry's conversations first, or resumes its stored run
+    /// through `resume`; a 2026-07-28 client that can be asked runs the
     /// call as a task, which returns `input_required` when it asks; any
     /// other call is made as it is.
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,
         from: &CallContext,
         resume: Option<&dyn Resume>,
+        joins: &dyn Joins,
         call: F,
     ) -> Result<CallToolResponse, ErrorData>
     where
@@ -211,7 +225,7 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         };
         if let Some(retry) = from.retry() {
-            return self.retry(mcp, retry, from, resume).await;
+            return self.retry(mcp, retry, from, resume, joins).await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
@@ -250,13 +264,18 @@ impl Approver {
         }
     }
 
-    /// The retry of a call that returned `input_required`.
+    /// The retry of a call that returned `input_required`. A call of this
+    /// process that waits for it, or ended and is kept, gives the retry its
+    /// result once its run joined the retry's conversations (`joins`; L1
+    /// of the re-check of #281): before the answer is taken, so a run that
+    /// goes on decides its later calls with their taint too.
     async fn retry(
         self: &Arc<Self>,
         mcp: &McpChannel,
         retry: &Retry,
         from: &CallContext,
         resume: Option<&dyn Resume>,
+        joins: &dyn Joins,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(state) = self.verified(&retry.state) else {
             return Ok(refusal("the requestState does not verify").into());
@@ -264,6 +283,14 @@ impl Approver {
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        if waiting.is_some()
+            && let Err(withheld) = self.joined(&id, from, joins).await
+        {
+            if let Some(waiting) = waiting {
+                lock(&mcp.waiting).insert(id, waiting);
+            }
+            return Ok(withheld.into());
+        }
         // A stored run whose call no longer runs here (it was suspended
         // after the short wait, or callgate restarted): the retry's answer
         // decides the request, and the retry resumes the run (Q3 on #280).
@@ -352,6 +379,28 @@ impl Approver {
             Some(waiting) => self.drive(mcp, waiting).await,
             None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
         }
+    }
+
+    /// Joins the run whose call asked request `id` to `from`'s
+    /// conversations ([`Joins`]): `Err` with the answer that withholds the
+    /// call's result (`taint_unavailable`) when the run's taint cannot
+    /// reach them, or the request cannot be read to name the run.
+    async fn joined(
+        &self,
+        id: &str,
+        from: &CallContext,
+        joins: &dyn Joins,
+    ) -> Result<(), CallToolResult> {
+        let withheld = || error_result(&crate::calls::taint_unavailable_answer());
+        let run_id = match self.engine().row(id).await {
+            Ok(Some(row)) => row.run_id,
+            Ok(None) => return Err(withheld()),
+            Err(error) => {
+                tracing::warn!(error = %error, "an approval request cannot be read");
+                return Err(withheld());
+            }
+        };
+        joins.join(&run_id, from).await.map_err(|()| withheld())
     }
 
     /// How request `id` ended, for a retry no call is kept for at `now_ms`:
@@ -853,6 +902,16 @@ mod tests {
     use callgate_journal::ApprovalItem;
 
     use super::*;
+
+    /// The calls these tests make start no run, so a retry joins nothing.
+    struct NoRun;
+
+    #[async_trait::async_trait]
+    impl Joins for NoRun {
+        async fn join(&self, _: &str, _: &CallContext) -> Result<(), ()> {
+            Ok(())
+        }
+    }
     use crate::approvals::answer::Grant;
 
     fn row() -> ApprovalRow {
@@ -986,7 +1045,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
-            .respond(&from, None, move |context| async move {
+            .respond(&from, None, &NoRun, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
                 input.send_replace(Some(asked));
                 let _ = released.await;
@@ -1093,7 +1152,7 @@ mod tests {
                 .with_ask(ClientAsk::InputRequired)
                 .with_retry(retry);
             let response = approver
-                .respond(&from, None, |_| async { panic!("no call is made") })
+                .respond(&from, None, &NoRun, |_| async { panic!("no call is made") })
                 .await
                 .expect("a response");
             let CallToolResponse::Complete(result) = response else {

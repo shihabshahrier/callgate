@@ -13,6 +13,9 @@ axum.workspace = true
 base64.workspace = true
 # The canonical JSON of a lock's pins (`home`), the same function callgate uses.
 callgate-gate.workspace = true
+# A recorded run read back from a journal's store, as a regression test
+# (`replay`, JRN-005 item 5): its entries and its sealed rows.
+callgate-journal.workspace = true
 # The worker protocol's version, which the fake worker announces as the real
 # one does.
 callgate-proto.workspace = true
