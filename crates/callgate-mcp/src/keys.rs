@@ -15,9 +15,6 @@ use std::collections::HashSet;
 use crate::LineRedactor;
 use crate::error::quoted;
 
-/// Most bytes of a repeated key a refusal names, its escapes included.
-pub const MAX_NAMED_KEY_BYTES: usize = 1_024;
-
 /// Most objects and arrays a message nests (F4 of the architect's review of
 /// #339): serde_json reads at most 127 levels into a value and refuses 128,
 /// so a message nested 128 deep or more is refused, as a repeated key is.
@@ -452,15 +449,27 @@ pub fn repeated_key(message: &[u8]) -> Option<String> {
 pub(crate) const REFUSED_ANSWER: &str = "callgate refused the client's answer: it repeats a key in \
                                          one of its objects, or nests too deep, so it was not read";
 
+/// Whether `error`, a client's answer to callgate's own request, is the one
+/// callgate made of an answer it refused (F7; [`REFUSED_ANSWER`]): the
+/// answer repeated a key or nested too deep, and was not read.
+pub fn is_refused_answer(error: &rmcp::service::ServiceError) -> bool {
+    matches!(error, rmcp::service::ServiceError::McpError(data) if data.message == REFUSED_ANSWER)
+}
+
 /// The method a client's message with a repeated key is replaced by, so
 /// the front end answers its request with `-32600` (invalid request).
 pub(crate) const REFUSED_METHOD: &str = "callgate/refused-repeated-key";
 
 /// A client's stdio input, read a line at a time before rmcp: a line that
-/// repeats a key becomes a request for [`REFUSED_METHOD`] with the same id,
-/// which the front end refuses, or is dropped when it has no id (TRU-003,
-/// the ruling on #336). A line longer than the bound on one message passes
-/// as it is, for rmcp to refuse.
+/// repeats a key, or nests too deep, is replaced or dropped as
+/// [`refused_line`] says (TRU-003, the ruling on #336; F6 and F7 of the
+/// architect's review of #339). In short: a request becomes a request for
+/// [`REFUSED_METHOD`] with its id, which the front end refuses with
+/// `-32600`; an answer to one of callgate's own requests becomes a
+/// JSON-RPC error for that request ([`REFUSED_ANSWER`]), so it fails at
+/// once; a line whose id cannot be told becomes `[]`; a notification is
+/// dropped. A line longer than the bound on one message passes as it is,
+/// for rmcp to refuse.
 pub(crate) struct RefusingLines<R> {
     inner: R,
     line: Vec<u8>,

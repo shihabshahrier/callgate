@@ -41,7 +41,7 @@ pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 pub use http::BoundedBody;
 #[doc(hidden)]
 pub use keys::{
-    KeyScan, MAX_NAMED_KEY_BYTES, MAX_NESTING, Refusal, refusal, refuse_lines, repeated_key,
+    KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,
 };
 pub use line::scan_lines as scan_stdio_lines;
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
