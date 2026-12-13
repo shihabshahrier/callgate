@@ -1146,6 +1146,20 @@ async fn spent(client: &Client, conversation: &str) -> bool {
     code_of(&direct(client, conversation, "ping", json!({})).await) == "too_many_denials"
 }
 
+/// Each approval item spent in the store, `(approval_id, item)`.
+async fn approval_spends(setup: &Setup) -> Vec<(String, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query_as("SELECT approval_id, item FROM approval_spends ORDER BY approval_id, item")
+        .fetch_all(&pool)
+        .await
+        .expect("read the spends")
+}
+
 /// `callgate replay <run> --json`: its exit code and its document.
 fn replayed(setup: &Setup, run_id: &str) -> (Option<i32>, Value) {
     let run = setup.callgate(&["replay", run_id, "--json"]);
@@ -1482,6 +1496,13 @@ async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
         "each request is journaled as decided"
     );
     assert!(spent_after, "approval 3 reset the conversation's count");
+    // R3 of the re-check of #291: nothing is spent in the store before
+    // the call's turn comes, so approval 3's item never is.
+    assert_eq!(
+        approval_spends(&setup).await,
+        Vec::<(String, i64)>::new(),
+        "approval 3 was spent"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
