@@ -7,4 +7,5 @@ mod in_process;
 mod normalize;
 mod schema_bounds;
 mod search;
+mod stub_budget;
 mod stubs;

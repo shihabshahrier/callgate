@@ -4,6 +4,7 @@
 mod approval_answers;
 mod approval_channels;
 mod approval_expiry;
+mod approval_failures;
 mod approval_flows;
 mod approval_key;
 mod approval_mcp;
@@ -73,6 +74,7 @@ mod server_processes;
 mod size_controls;
 mod smoke;
 mod store_modes;
+mod stub_budget;
 mod support;
 mod telemetry;
 mod time_source;

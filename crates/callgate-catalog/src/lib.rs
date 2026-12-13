@@ -32,7 +32,7 @@ pub use normalize::{
 pub use observed::Observed;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
-    MAX_DEPTH, Note, ObservedType, python_functions, python_noted_stub, python_noted_tool_stub,
-    python_stub, python_stub_pinned, python_stub_with, python_tool_stub, python_tool_stub_pinned,
-    python_tool_stub_with,
+    MAX_DEPTH, MAX_STUB_VISITS, Note, ObservedType, ToolStub, python_functions, python_noted_stub,
+    python_noted_tool_stub, python_stub, python_stub_pinned, python_stub_with, python_tool_stub,
+    python_tool_stub_checked, python_tool_stub_pinned, python_tool_stub_with, stub_visits,
 };

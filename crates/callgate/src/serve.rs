@@ -192,6 +192,8 @@ pub(crate) struct Parts {
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
+    /// Set when `serve` begins its own shutdown (#350).
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -301,9 +303,22 @@ impl Service {
         self.front.clone()
     }
 
+    /// Says that `serve` is beginning its own shutdown, before it stops
+    /// serving: the calls it then cancels are not clients going away, so
+    /// an approval request one of them asked records no failure (#350).
+    /// [`stop`](Self::stop) says so too.
+    pub fn begin_stop(&self) {
+        if let Some(parts) = &self.parts {
+            parts
+                .stopping
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Stops the downstream servers, then waits until the journal has
     /// stored every record, and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
+        self.begin_stop();
         let Some(parts) = self.parts else {
             return Ok(());
         };
@@ -497,6 +512,7 @@ pub(crate) async fn open(
         )),
         _ => None,
     };
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let approver = ring.map(|ring| {
         let engine = crate::approvals::Approvals::new(
             ring,
@@ -504,7 +520,8 @@ pub(crate) async fn open(
             journal.clone(),
             loaded.approvals.timeout,
         )
-        .clocked(clock.clone());
+        .clocked(clock.clone())
+        .stopping_with(stopping.clone());
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
             approver = approver.resuming(resume_ring.clone());
@@ -611,6 +628,7 @@ pub(crate) async fn open(
             telemetry,
             observations,
             suspensions,
+            stopping,
         },
     ))
 }
