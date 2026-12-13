@@ -778,11 +778,22 @@ pub fn schema_worker_path() -> Result<PathBuf, String> {
 /// review of #372): a bare name would resolve in the working directory,
 /// where anyone who can write a file there chooses what runs.
 fn beside_this_binary(name: &str, env: &str) -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os(env) {
+    beside(std::env::var_os(env), std::env::current_exe(), name, env)
+}
+
+/// The path `set` (the variable `env`'s value), else the binary `name` in
+/// the directory of `exe`, this executable: an `Err` when `exe` is.
+fn beside(
+    set: Option<std::ffi::OsString>,
+    exe: std::io::Result<PathBuf>,
+    name: &str,
+    env: &str,
+) -> Result<PathBuf, String> {
+    if let Some(path) = set {
         return Ok(PathBuf::from(path));
     }
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let exe = std::env::current_exe().map_err(|error| {
+    let exe = exe.map_err(|error| {
         format!("cannot find callgate's own binary, so not {name} beside it: {error}; set {env}")
     })?;
     exe.parent().map(|dir| dir.join(&file)).ok_or_else(|| {
@@ -1218,5 +1229,30 @@ mod tests {
         let error = decode_mac_key(&short).expect_err("16 bytes");
         assert!(!error.to_string().contains(&short), "{error}");
         assert!(decode_mac_key("not base64!").is_err());
+    }
+
+    /// F10 of the review of #372: a worker's path is the variable's, else
+    /// the binary beside callgate's own; when callgate cannot find its own,
+    /// it is an error naming the variable, never a bare name the working
+    /// directory would resolve.
+    #[test]
+    fn gat_002_a_worker_is_never_found_by_a_bare_name() {
+        let name = "callgate-schema-worker";
+        let env = "CALLGATE_SCHEMA_WORKER";
+        assert_eq!(
+            beside(
+                Some("/opt/w".into()),
+                Err(std::io::Error::other("gone")),
+                name,
+                env
+            ),
+            Ok(PathBuf::from("/opt/w"))
+        );
+        let found =
+            beside(None, Ok(PathBuf::from("/usr/bin/callgate")), name, env).expect("beside");
+        assert_eq!(found.parent(), Some(std::path::Path::new("/usr/bin")));
+        let lost =
+            beside(None, Err(std::io::Error::other("gone")), name, env).expect_err("no bare name");
+        assert!(lost.contains(env), "{lost}");
     }
 }
