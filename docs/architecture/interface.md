@@ -68,7 +68,7 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
 | `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
 | `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
-| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or, while the request is pending, the `approval_pending` error again: `details` holds `approval_id`, `run_id` and `expires_at`. While another process resumes the run, `run_resuming`, with `details.retry_after_ms`. A run that waited and finished gives its final answer (errors.md) |
+| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or, while the request is pending, the `approval_pending` error again: `details` holds `approval_id`, `run_id` and `expires_at`, and, for a run waiting on several requests (a batch's asking calls), `approvals` (the first 16 still open, each with its call's `seq`) and `approvals_total` (errors.md). While another process resumes the run, `run_resuming`, with `details.retry_after_ms`. A run that waited and finished gives its final answer (errors.md) |
 
 No meta-tool takes a conversation id: the conversation comes from the client, never from arguments the model writes. gate.md ("Taint tracking") lists where callgate reads it (decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 
@@ -178,7 +178,7 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 2. Otherwise, prefer `structuredContent` when it is present and valid against `outputSchema`, or when the tool has no output schema.
    - The schema is compiled with `jsonschema`, which fetches no remote or file `$ref` (ADR-012) and checks `pattern` with the linear-time `regex` engine.
    - A schema that does not compile, or holds more than 4,096 objects and arrays, vouches for nothing; so does a result whose depth times the schema's objects and arrays is over 65,536, which is not checked (data.md, "Schema bounds").
-3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text.
+3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text. A key the text repeats in one object keeps its last value, serde_json's rule, and redaction runs on that reading (#336; a repeated key in the protocol message itself, `structuredContent` included, is refused before this: data.md, "One reading per message").
 4. Otherwise:
    - no content is `null`;
    - text blocks join with `\n`;

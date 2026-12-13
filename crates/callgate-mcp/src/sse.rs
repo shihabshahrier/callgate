@@ -13,6 +13,13 @@
 //!
 //! An event's size is counted as rmcp counts it: the bytes of its lines that
 //! are not comments, plus one for each line's end, and the line being read.
+//!
+//! An event within the bound is scanned for a repeated key or too deep a
+//! nesting (#336) in the data `sse-stream` itself reads from the bytes passed
+//! on, never in a second framing of the stream: two framers that disagree
+//! (a BOM before the first field, for one) are a bypass by construction (F1
+//! of the architect's review of #339). An event over the bound is never
+//! scanned, so the scan's memory stays within the bound (F2).
 
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -29,6 +36,50 @@ use crate::listing::MAX_MESSAGE_BYTES;
 /// What the error for an answer over the bound says, in its place.
 pub(crate) const TOO_LARGE: &str = "callgate dropped the answer: it is over the 16 MiB bound on \
                                     one message";
+
+/// What a request gets in place of an answer refused before rmcp read it
+/// (#336): the request's own error names why ([`crate::keys::Refusal`]).
+pub(crate) const REFUSED: &str =
+    "callgate dropped the answer: it repeats a key in one of its objects, or nests too deep";
+
+/// The refused answer to request `id`, as an error rmcp reads for it, so
+/// rmcp lets the request go.
+pub(crate) fn refused(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(ErrorData::internal_error(REFUSED, None), Some(id))
+}
+
+/// The refusal of the first message `sse-stream` reads from `bytes`, the
+/// bytes of whole events about to be passed on, and the id of the answer
+/// it is, if it is one. `first`: they are the first bytes of the response,
+/// whose first line `sse-stream` reads after a BOM; else a leading empty
+/// line stands for the lines before them, so it reads them as rmcp will.
+fn refusal_in(bytes: &Bytes, first: bool) -> Option<(crate::keys::Refusal, Option<RequestId>)> {
+    use futures_util::{FutureExt as _, StreamExt as _};
+    let before = if first { "" } else { "\n" };
+    let chunks = futures_util::stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from_static(before.as_bytes())),
+        Ok(bytes.clone()),
+    ]);
+    let mut events = sse_stream::SseStream::from_bytes_stream(chunks);
+    // The chunks are all here: every event is ready at once.
+    while let Some(Some(Ok(event))) = events.next().now_or_never() {
+        let Some(data) = event.data else {
+            continue;
+        };
+        let mut scan = crate::keys::KeyScan::new();
+        for &byte in data.as_bytes() {
+            scan.byte(byte);
+        }
+        if let Some(refusal) = scan.refused().cloned() {
+            let id = (!scan.has_method())
+                .then(|| scan.top_level_id())
+                .flatten()
+                .and_then(|id| serde_json::from_value::<RequestId>(id).ok());
+            return Some((refusal, id));
+        }
+    }
+    None
+}
 
 /// The answer to request `id` over the bound, as an error rmcp reads for
 /// it.
@@ -78,6 +129,9 @@ pub(crate) struct Events {
     /// The event's data, scanned.
     message: Message,
     data_lines: usize,
+    /// Whether bytes of this response were passed on already: `sse-stream`
+    /// drops a BOM only before the first line it reads.
+    passed: bool,
     /// The answer of an event over the bound, once reported.
     answered: Option<RequestId>,
 }
@@ -90,7 +144,7 @@ impl Events {
         Self::bounded(MAX_MESSAGE_BYTES, server, oversized)
     }
 
-    fn bounded(bound: usize, server: &str, oversized: Arc<Oversized>) -> Self {
+    pub(crate) fn bounded(bound: usize, server: &str, oversized: Arc<Oversized>) -> Self {
         Self {
             bound,
             server: server.into(),
@@ -104,6 +158,7 @@ impl Events {
             over: false,
             message: Message::default(),
             data_lines: 0,
+            passed: false,
             answered: None,
         }
     }
@@ -117,10 +172,43 @@ impl Events {
     }
 
     /// The response ended: an event it left unfinished is passed on as it
-    /// is, for the SSE parser to treat as it does.
+    /// is, for the SSE parser to treat as it does, once what that parser
+    /// reads of it is scanned.
     pub(crate) fn finish(&mut self, out: &mut VecDeque<Bytes>) {
         if !self.over && !self.event.is_empty() {
-            out.push_back(Bytes::from(std::mem::take(&mut self.event)));
+            let event = std::mem::take(&mut self.event);
+            self.pass(event, out);
+        }
+    }
+
+    /// Passes `event`, whole events' bytes, on, unless what `sse-stream`
+    /// reads of them is refused (#336; F1 of the review of #339): then an
+    /// answer's request gets an error in its place, and anything else is
+    /// dropped.
+    fn pass(&mut self, event: Vec<u8>, out: &mut VecDeque<Bytes>) {
+        let first = !self.passed;
+        let event = Bytes::from(event);
+        match refusal_in(&event, first) {
+            None => {
+                self.passed = true;
+                out.push_back(event);
+            }
+            Some((refusal, id)) => {
+                handle(
+                    &self.server,
+                    &self.oversized,
+                    Seen::Refused {
+                        id: id.clone(),
+                        refusal,
+                    },
+                );
+                if let Some(id) = id {
+                    let error =
+                        serde_json::to_string(&refused(id)).unwrap_or_else(|_| String::from("{}"));
+                    self.passed = true;
+                    out.push_back(Bytes::from(format!("data: {error}\n\n")));
+                }
+            }
         }
     }
 
@@ -145,6 +233,9 @@ impl Events {
                     };
                 }
                 self.line = self.line.saturating_add(1);
+                // The bound is checked before the byte is kept, so the event
+                // never grows past it (F2 of the review of #339).
+                self.check();
                 if !self.comment && !self.over {
                     self.event.push(byte);
                 }
@@ -244,6 +335,7 @@ impl Events {
                 Some(id) => {
                     let error = serde_json::to_string(&too_large(id))
                         .unwrap_or_else(|_| String::from("{}"));
+                    self.passed = true;
                     out.push_back(Bytes::from(format!("data: {error}\n\n")));
                 }
                 None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
@@ -259,7 +351,8 @@ impl Events {
                 );
             }
             self.event.push(b'\n');
-            out.push_back(Bytes::from(std::mem::take(&mut self.event)));
+            let event = std::mem::take(&mut self.event);
+            self.pass(event, out);
         }
         self.event.clear();
         self.retained = 0;

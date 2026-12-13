@@ -144,36 +144,17 @@ impl Protected {
             files.extend(STATE_FILES.iter().map(|name| state.join(name)));
             own.push(("state", state));
         }
-        // What a shared directory is measured against, each as configured
-        // and canonical.
-        let both = |path: PathBuf| [canonical(&path), path];
-        let work: Vec<PathBuf> = config
-            .parent()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .chain([absolute(parts.cwd)])
-            .flat_map(both)
-            .collect();
-        let homes: Vec<PathBuf> = parts
-            .home
-            .map(|home| both(absolute(home)).to_vec())
-            .unwrap_or_default();
-        let defaults: Vec<PathBuf> = parts
-            .defaults
-            .iter()
-            .flat_map(|dir| both(absolute(dir)))
-            .collect();
-        let is_shared = |dir: &Path| {
-            let forms = both(dir.to_path_buf());
-            let own = forms
+        let sharing = Sharing::new(
+            config.parent(),
+            &absolute(parts.cwd),
+            parts.home.map(absolute).as_deref(),
+            &parts
+                .defaults
                 .iter()
-                .any(|form| defaults.iter().any(|default| form.starts_with(default)));
-            !own && forms.iter().any(|form| {
-                form.parent().is_none()
-                    || work.iter().any(|path| path.starts_with(form))
-                    || homes.contains(form)
-            })
-        };
+                .map(|dir| absolute(dir))
+                .collect::<Vec<_>>(),
+        );
+        let is_shared = |dir: &Path| sharing.is_shared(dir);
         let mut dirs = Vec::new();
         let mut shared = Vec::new();
         // The config's own directory is shared unless it is callgate's
@@ -290,6 +271,123 @@ fn both_forms(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// What a shared directory is measured against (ruling (B) on #297), each
+/// path as configured and canonical.
+struct Sharing {
+    /// The config's directory and the working directory.
+    work: Vec<PathBuf>,
+    homes: Vec<PathBuf>,
+    /// callgate's own default directories, never shared.
+    defaults: Vec<PathBuf>,
+}
+
+impl Sharing {
+    /// The rule for `config` (the config's directory, if any), `cwd`,
+    /// `home` and `defaults`, all absolute.
+    fn new(config: Option<&Path>, cwd: &Path, home: Option<&Path>, defaults: &[PathBuf]) -> Self {
+        let both = |path: &Path| [canonical(path), path.to_path_buf()];
+        Sharing {
+            work: config.into_iter().chain([cwd]).flat_map(both).collect(),
+            homes: home.map(|home| both(home).to_vec()).unwrap_or_default(),
+            defaults: defaults.iter().flat_map(|dir| both(dir)).collect(),
+        }
+    }
+
+    /// Whether `dir` is shared: the config's directory or the working
+    /// directory, an ancestor of either, the home or `/`, unless it lies in
+    /// one of callgate's own default directories.
+    fn is_shared(&self, dir: &Path) -> bool {
+        let forms = [canonical(dir), dir.to_path_buf()];
+        let own = forms.iter().any(|form| {
+            self.defaults
+                .iter()
+                .any(|default| form.starts_with(default))
+        });
+        !own && forms.iter().any(|form| {
+            form.parent().is_none()
+                || self.work.iter().any(|path| path.starts_with(form))
+                || self.homes.contains(form)
+        })
+    }
+}
+
+/// Whether the store at `journal` may be opened (#299, as ruled): no store
+/// file wider than 600, and, when the journal's directory is callgate's own
+/// (not shared, ruling (B) on #297), no directory that group or world can
+/// reach (any of mode 077). A shared directory, such as the project's, is
+/// not checked: the store's files hold the data, and they are 600 there
+/// too. `config` is the main config file when there is one; without one
+/// (`runs --store`), only callgate's own default directories are checked.
+/// Relative paths are read against `cwd`. Unix only. Every command that
+/// opens the store asks this first.
+pub fn journal_access(journal: &Path, config: Option<&Path>, cwd: &Path) -> Result<(), String> {
+    if let Some(problem) = callgate_journal::store_privacy(journal) {
+        return Err(problem);
+    }
+    let absolute = |path: &Path| {
+        lexical(&if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        })
+    };
+    let journal = absolute(journal);
+    let Some(dir) = journal.parent() else {
+        return Ok(());
+    };
+    let defaults: Vec<PathBuf> = config::default_journal_path()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(config::own_config_dir())
+        .map(|dir| absolute(&dir))
+        .collect();
+    let config_dir = config.map(absolute);
+    let home = config::home().map(|home| absolute(&home));
+    let sharing = Sharing::new(
+        config_dir.as_deref().and_then(Path::parent),
+        &absolute(cwd),
+        home.as_deref(),
+        &defaults,
+    );
+    // Without a config (`runs --store`), the shared rule cannot be judged:
+    // only callgate's own default directories are checked then, so a
+    // project's journal `serve` accepts is not refused from elsewhere.
+    let own_default = || {
+        let forms = [canonical(dir), dir.to_path_buf()];
+        forms
+            .iter()
+            .any(|form| defaults.iter().any(|default| form.starts_with(default)))
+    };
+    if sharing.is_shared(dir) || (config.is_none() && !own_default()) {
+        return Ok(());
+    }
+    open_dir(dir).map_or(Ok(()), Err)
+}
+
+/// Why `dir` is refused when group or world can reach it (any of mode 077).
+fn open_dir(dir: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir).ok()?.permissions().mode() & 0o777;
+        (mode & 0o077 != 0).then(|| {
+            format!(
+                "the journal directory {} is open to other users (mode {mode:03o}); \
+                 run `chmod 700 {}`",
+                dir.display(),
+                dir.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 /// `path` with `side` added to its file name: `journal.db-wal`.

@@ -23,6 +23,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -202,6 +203,12 @@ pub enum Response {
     /// then answers with the inner response: a server that reports progress
     /// or logs while it works (EXP-001). Send errors are ignored.
     Notify(Vec<Notice>, Box<Response>),
+    /// Holds the call for this long, then answers with the text
+    /// `in_flight=<n>`: the most `tools/call` requests of this kind this
+    /// server has held at once since it started. A server that shows whether
+    /// its client overlapped its calls, whatever the machine's load
+    /// (EXE-006, ruling 4 on #229).
+    InFlight(Duration),
     /// Writes the call's `content` argument (a string) to the file its
     /// `path` argument names, creating or replacing it, and answers
     /// `wrote <n> bytes`: a filesystem-like server, for the tests of
@@ -607,6 +614,8 @@ impl MockServerBuilder {
                 freeze_after_calls: self.freeze_after_calls,
                 page_size: self.page_size,
                 generated: self.generated,
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
             }),
         };
         for tool in self.tools {
@@ -647,6 +656,9 @@ struct Inner {
     freeze_after_calls: Option<u64>,
     page_size: Option<usize>,
     generated: Option<GeneratedTools>,
+    /// [`Response::InFlight`] calls held now, and the most at once.
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -1194,6 +1206,21 @@ impl ServerHandler for MockServer {
                 Response::Argv0 => {
                     let argv0 = std::env::args_os().next().unwrap_or_default();
                     let text = format!("argv0: {}", argv0.to_string_lossy());
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+                }
+                Response::InFlight(hold) => {
+                    let now = self.inner.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.inner.peak_in_flight.fetch_max(now, Ordering::SeqCst);
+                    let held = tokio::select! {
+                        () = tokio::time::sleep(hold) => true,
+                        () = context.ct.cancelled() => false,
+                    };
+                    self.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    if !held {
+                        return Err(ErrorData::internal_error("cancelled", None));
+                    }
+                    let peak = self.inner.peak_in_flight.load(Ordering::SeqCst);
+                    let text = format!("in_flight={peak}");
                     return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
                 }
                 Response::Huge(bytes) => {

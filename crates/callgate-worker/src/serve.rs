@@ -5,6 +5,7 @@
 //! Frames are read from stdin and written to stdout whole, one at a time;
 //! the worker is single-threaded, so a `log` never splits another frame.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::process::ExitCode;
@@ -84,7 +85,18 @@ fn serve() -> Result<(), Fatal> {
         protocol: PROTOCOL_VERSION,
         engines: vec![Language::Python],
     })?;
+    // The results of the last run's calls that it never read (a gather
+    // that raised, its error caught): the host may have sent them before
+    // it read the run's end. Exactly these are dropped before the next
+    // `start`; anything else stays a violation (K2 of the review of #285).
+    let mut unread = BTreeSet::new();
     while let Some(message) = recv()? {
+        if let HostMessage::Result { seq, .. } = &message
+            && unread.remove(seq)
+        {
+            continue;
+        }
+        unread.clear();
         check_start(&message)?;
         let HostMessage::Start {
             language,
@@ -98,7 +110,7 @@ fn serve() -> Result<(), Fatal> {
         else {
             unreachable!("check_start accepts only `start`");
         };
-        let outcome = match language {
+        let ended = match language {
             Language::Python => script::run(&code, &stubs, limits, seed, clock_ms)?,
             Language::Javascript => {
                 return Err(Fatal::Protocol(
@@ -106,7 +118,8 @@ fn serve() -> Result<(), Fatal> {
                 ));
             }
         };
-        send(&outcome)?;
+        send(&ended.message)?;
+        unread = ended.unread;
     }
     Ok(())
 }
