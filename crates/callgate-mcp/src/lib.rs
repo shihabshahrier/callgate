@@ -38,7 +38,7 @@ pub use front::{
 pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 // TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.
 #[doc(hidden)]
-pub use http::BoundedBody;
+pub use http::{BoundedBody, read_sse_events};
 #[doc(hidden)]
 pub use keys::{
     KeyScan, MAX_NESTING, Refusal, is_refused_answer, refusal, refuse_lines, repeated_key,

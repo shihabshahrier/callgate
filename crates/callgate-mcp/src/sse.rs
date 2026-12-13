@@ -144,7 +144,7 @@ impl Events {
         Self::bounded(MAX_MESSAGE_BYTES, server, oversized)
     }
 
-    fn bounded(bound: usize, server: &str, oversized: Arc<Oversized>) -> Self {
+    pub(crate) fn bounded(bound: usize, server: &str, oversized: Arc<Oversized>) -> Self {
         Self {
             bound,
             server: server.into(),

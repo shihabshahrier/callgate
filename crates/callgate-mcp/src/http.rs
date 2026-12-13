@@ -187,8 +187,63 @@ impl BoundedHttp {
     /// The SSE events of `response`, each bounded.
     fn events(&self, response: reqwest::Response) -> BoxStream<'static, Result<Sse, SseError>> {
         let events = Events::new(&self.server, self.oversized.clone());
-        SseStream::from_bytes_stream(Bounded::new(response.bytes_stream(), events)).boxed()
+        fused_events(response.bytes_stream(), events)
     }
+}
+
+/// The `data` of every event callgate's own reader hands rmcp from
+/// `bytes`, an HTTP server's SSE response, fed in chunks cut at `cuts`, its
+/// events bounded at `bound`, polled to the end ([`fused_events`]): the
+/// splitter, the scan, `sse-stream` and the fuse, as `serve` reads them.
+/// For the `sse_events` fuzz target (finding 4 of the architect's
+/// re-review of #339).
+pub fn read_sse_events(bytes: &[u8], cuts: &[usize], bound: usize) -> Vec<String> {
+    use futures_util::FutureExt as _;
+    let mut chunks = Vec::new();
+    let mut at = 0;
+    for &cut in cuts.iter().chain(std::iter::once(&bytes.len())) {
+        let cut = cut.clamp(at, bytes.len());
+        if cut > at {
+            chunks.push(Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(
+                &bytes[at..cut],
+            )));
+        }
+        at = cut;
+    }
+    let events = Events::bounded(bound, "fuzz", Arc::new(Oversized::default()));
+    let mut read = fused_events(futures_util::stream::iter(chunks), events);
+    let mut data = Vec::new();
+    while let Some(Some(event)) = read.next().now_or_never() {
+        if let Ok(event) = event {
+            data.extend(event.data);
+        }
+    }
+    data
+}
+
+/// The SSE events of `bytes`, each bounded and scanned ([`Events`]), and
+/// fused: after the first error the stream yields nothing more (finding 4
+/// of the architect's re-review of #339). `sse-stream` keeps the data lines
+/// of an event it failed in, so a reader that polled past the error would
+/// be handed two events' data joined, which no scan read as one message.
+/// rmcp 3.9.0 stops at the first error; callgate's guarantee does not rest
+/// on that.
+fn fused_events<E>(
+    bytes: impl futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+    events: Events,
+) -> BoxStream<'static, Result<Sse, SseError>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    SseStream::from_bytes_stream(Bounded::new(bytes, events))
+        .scan(false, |failed, event| {
+            if *failed {
+                return std::future::ready(None);
+            }
+            *failed = event.is_err();
+            std::future::ready(Some(event))
+        })
+        .boxed()
 }
 
 /// An HTTP server's answer body, which it controls, read no further than a
@@ -713,6 +768,54 @@ impl StreamableHttpClient for BoundedHttp {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// Finding 4 of the architect's re-review of #339: after `sse-stream`'s
+    /// first error the stream yields nothing more, so no reader is ever
+    /// handed the data of two events joined. The input is the architect's:
+    /// a field line `sse-stream` fails on inside an event whose data goes on
+    /// in the next one; read past the error, the two join into a message
+    /// with a repeated key. Every split of it into two chunks too.
+    #[tokio::test]
+    async fn tru_003_the_sse_stream_ends_at_its_first_error() {
+        let stream = concat!(
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"k\":\"pong\",\n",
+            "foo\n",
+            "\n",
+            "data: \"k\":\"evil\"}}\n",
+            "\n",
+        )
+        .as_bytes();
+        let mut errors = 0;
+        for cut in 0..=stream.len() {
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> =
+                [&stream[..cut], &stream[cut..]]
+                    .into_iter()
+                    .filter(|chunk| !chunk.is_empty())
+                    .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                    .collect();
+            let events = Events::new("web", Arc::new(Oversized::default()));
+            let read: Vec<Result<Sse, SseError>> =
+                fused_events(futures_util::stream::iter(chunks), events)
+                    .collect()
+                    .await;
+            if let Some(at) = read.iter().position(Result::is_err) {
+                errors += 1;
+                assert_eq!(
+                    at + 1,
+                    read.len(),
+                    "cut {cut}: read past the error: {read:?}"
+                );
+            }
+            for event in read.iter().flatten() {
+                let data = event.data.as_deref().unwrap_or_default();
+                assert!(!data.contains("evil"), "cut {cut}: handed {data:?}");
+            }
+        }
+        assert!(
+            errors > 0,
+            "no cut made sse-stream fail: the input no longer tests the fuse"
+        );
+    }
 
     /// The architect's review of #171: no body is decompressed, so a
     /// compression bomb has nothing to inflate, and the bound counts the
