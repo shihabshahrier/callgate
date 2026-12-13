@@ -3879,4 +3879,42 @@ mod tests {
             .await;
         assert_eq!(calls.grant_scopes("run_named"), ["run", "conversation"]);
     }
+
+    /// R3 of the re-check of #289, deterministic (choice 3 of the re-check
+    /// at `ca1ab657`): a run grant stays when its run is stored to wait for
+    /// a person, and leaves the store when the run finishes.
+    #[tokio::test]
+    async fn app_004_a_run_grant_stays_while_its_run_is_stored_and_goes_when_it_finishes() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let grant = GrantRow {
+            grant_id: "grt_1_1".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            item: 1,
+            run_id: "run_r3".to_owned(),
+            tool: "gh.create_pull_request".to_owned(),
+            constraints: serde_json::Map::new(),
+            rules: vec!["prs".to_owned()],
+            labels: Vec::new(),
+            scope: "run".to_owned(),
+            keys: vec!["run_r3".to_owned()],
+            expires_at_ms: None,
+            approver: "local".to_owned(),
+            channel: "terminal".to_owned(),
+            created_ms: 0,
+            revoked_ms: None,
+            revoker: None,
+            policy_hash: "p".to_owned(),
+            tool_hash: "t".to_owned(),
+            mac: String::new(),
+        };
+        calls.grants.insert_grant(&grant).await.expect("insert");
+        let live = async || calls.grants.live_grants(0).await.expect("read").live.len();
+        let answer = CallToolResult::success(vec![rmcp::model::ContentBlock::text("waits")]);
+        calls.suspend_script("run_r3", &answer).await;
+        assert_eq!(live().await, 1, "stored to wait, the run's grant went");
+        calls
+            .finish_script("run_r3", RunEnd::Done, &answer, None, None)
+            .await;
+        assert_eq!(live().await, 0, "finished, the run's grant stayed");
+    }
 }

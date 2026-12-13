@@ -2333,16 +2333,19 @@ async fn app_004_a_run_grant_covers_its_run_after_a_resume() {
     // then finishes storing it (a moment: what a run that ended would do to
     // its grants happens there). Stopped, no live run is left to take the
     // answer: the resume below is the only way on.
+    let mut suspended = false;
     for _ in 0..300 {
         let entries = journal_entries(setup.path()).await;
         if entries
             .iter()
             .any(|e| e.run_id == run_id && e.data["state"] == "suspended")
         {
+            suspended = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(suspended, "the run was not stored within 30 s");
     tokio::time::sleep(Duration::from_secs(2)).await;
     stop(child, client).await;
     let kept: Vec<(String, String)> = rows(&setup)
