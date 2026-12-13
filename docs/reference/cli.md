@@ -327,7 +327,7 @@ Lists and revokes the scoped grants approvers gave (APP-004; gate.md, "Grants").
 
 ### `callgate grants list [--config <FILE>] [--json]`
 
-Lists the grants live now, neither revoked nor expired, by id: each one's id, tool, constraints, scope, expiry and the rules it answers. Constraint values are untrusted text, escaped. With `--json`, `{"grants": [{"grant_id", "tool", "scope", "constraints", "rules", "expires_at", "approver", "channel", "run_id", "approval_id"}]}`, `expires_at` in RFC 3339 UTC, `null` for a run grant, which ends with its run and is then no longer listed.
+Lists the grants live now, neither revoked nor expired, by id: each one's id, tool, constraints, scope, expiry and the rules it answers. Constraint values are untrusted text, escaped. With the approval key ring it checks each row's seal: a row that fails it (a writer to the store made or changed it) grants nothing, so it is listed apart, by id, as failing its seal, never as live. Without the ring it says on stderr that the seals were not checked (R7 of the re-check of #289). With `--json`, `{"grants": [{"grant_id", "tool", "scope", "constraints", "rules", "labels", "expires_at", "approver", "channel", "run_id", "approval_id"}], "invalid": [<id>…], "seals_checked": <bool>}`, `expires_at` in RFC 3339 UTC. A run grant also ends with its run and is then no longer listed.
 
 ### `callgate grants revoke <ID> [--config <FILE>] [--json]`
 

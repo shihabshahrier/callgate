@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use callgate::config;
-use callgate::grants::{self, GrantRow, GrantsError, RevokeSeal};
+use callgate::grants::{self, GrantsError, RevokeSeal};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
@@ -106,8 +106,8 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         let loaded = load(args, output)?;
         match name {
             "list" => {
-                let live = grants::list(&loaded).await?;
-                print_list(&live, output);
+                let listing = grants::list(&loaded).await?;
+                print_list(&listing, output);
                 Ok(())
             }
             _ => {
@@ -157,14 +157,37 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     }
 }
 
-fn print_list(live: &[GrantRow], output: Output) {
+fn print_list(listing: &grants::Listing, output: Output) {
+    let live = &listing.live;
     if output.json {
         let listed: Vec<Value> = live.iter().map(grants::view).collect();
-        outln!("{}", escape::json(&json!({ "grants": listed }).to_string()));
+        outln!(
+            "{}",
+            escape::json(
+                &json!({
+                    "grants": listed,
+                    "invalid": listing.invalid,
+                    "seals_checked": listing.checked,
+                })
+                .to_string()
+            )
+        );
         return;
     }
     if output.quiet {
         return;
+    }
+    if !listing.checked {
+        eprintln!(
+            "callgate grants list: the approval key ring cannot be read, so the seals were not \
+             checked: a row a writer to the store made may be listed"
+        );
+    }
+    for id in &listing.invalid {
+        outln!(
+            "{}  fails its seal (a writer to the store made or changed it): grants nothing",
+            escape::line(id)
+        );
     }
     if live.is_empty() {
         outln!("no live grants");

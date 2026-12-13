@@ -86,13 +86,51 @@ fn now_ms() -> u64 {
     crate::clock::now_ms(crate::clock::from_env().as_ref())
 }
 
-/// Every grant live now in `loaded`'s store: neither revoked nor expired.
-pub async fn list(loaded: &Loaded) -> Result<Vec<GrantRow>, GrantsError> {
+/// What `grants list` shows (R7 of the re-check of #289).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    /// The grants live now: neither revoked nor expired, and sealed as
+    /// `serve` made them when `checked`.
+    pub live: Vec<GrantRow>,
+    /// The ids of rows otherwise live that fail their seal, so grant
+    /// nothing: a writer to the store made or changed them.
+    pub invalid: Vec<String>,
+    /// Whether the seals were checked: the key ring could be read.
+    pub checked: bool,
+}
+
+/// Every grant live now in `loaded`'s store: neither revoked nor expired,
+/// with its seal checked when the approval key ring can be read. A row
+/// that fails its seal covers nothing, so it is listed apart, never as live.
+pub async fn list(loaded: &Loaded) -> Result<Listing, GrantsError> {
     let store = store(loaded).await?;
-    store
-        .live_grants(now_ms())
+    let now = now_ms();
+    let rows = store
+        .live_grants(now)
         .await
-        .map_err(|error| GrantsError::new("io_error", error.to_string()))
+        .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+    let Ok(ring) = crate::serve::read_approval_key_ring(loaded).await else {
+        return Ok(Listing {
+            live: rows,
+            invalid: Vec::new(),
+            checked: false,
+        });
+    };
+    let (live, invalid): (Vec<GrantRow>, Vec<GrantRow>) = rows.into_iter().partition(|grant| {
+        callgate_gate::approvals::check_for(
+            &ring,
+            GRANT_PURPOSE,
+            &grant.mac,
+            &grant.sealed_bytes(),
+            now,
+        )
+        .is_ok()
+    });
+    Ok(Listing {
+        live,
+        invalid: invalid.into_iter().map(|grant| grant.grant_id).collect(),
+        checked: true,
+    })
 }
 
 /// Revokes live grant `grant_id` in `loaded`'s store, by the local user,

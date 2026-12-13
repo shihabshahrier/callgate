@@ -697,6 +697,18 @@ pub struct GrantRevoked {
     pub at_ms: u64,
 }
 
+/// A grant row that failed its seal (R7 of the re-check of #289): one
+/// `grant_invalid` record in the run whose call read it, with the grant's
+/// id as the row names it and nothing else of the row, which a writer to
+/// the store made or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantInvalid {
+    /// The run whose call read the row.
+    pub run_id: String,
+    /// The grant's id as the row names it, bounded by the caller.
+    pub grant_id: String,
+}
+
 /// An approval request, decided or expired (APP-003; data.md, "Phase 2
 /// records"): one `approval` record in the run that asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -930,6 +942,7 @@ pub enum EntryKind {
     Grant,
     /// A grant revoked (APP-004).
     GrantRevoked,
+    GrantInvalid,
 }
 
 impl EntryKind {
@@ -952,6 +965,7 @@ impl EntryKind {
             Self::RunState => "run_state",
             Self::Grant => "grant",
             Self::GrantRevoked => "grant_revoked",
+            Self::GrantInvalid => "grant_invalid",
         }
     }
 }
@@ -974,6 +988,7 @@ impl FromStr for EntryKind {
             "run_state" => Self::RunState,
             "grant" => Self::Grant,
             "grant_revoked" => Self::GrantRevoked,
+            "grant_invalid" => Self::GrantInvalid,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1210,6 +1225,7 @@ enum Body {
     Readmit(Box<CallRecord>),
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
+    GrantInvalid(GrantInvalid),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1349,6 +1365,14 @@ impl Journal {
     pub async fn grant_revoked(&self, record: GrantRevoked) {
         let run_id = record.grant_id.clone();
         self.enqueue(run_id, Body::GrantRevoked(record)).await;
+    }
+
+    /// Records a grant row that failed its seal, in the run whose call
+    /// read it (R7 of the re-check of #289). Does not wait for the store;
+    /// waits only while the queue is full.
+    pub async fn grant_invalid(&self, invalid: GrantInvalid) {
+        let run_id = invalid.run_id.clone();
+        self.enqueue(run_id, Body::GrantInvalid(invalid)).await;
     }
 
     /// Records an answer whose token authorized nothing. Does not wait for
@@ -2100,6 +2124,11 @@ impl Writer {
                     "revoker": self.redact_text(&record.revoker),
                     "at_ms": record.at_ms,
                 }),
+                None,
+            ),
+            Body::GrantInvalid(invalid) => (
+                EntryKind::GrantInvalid,
+                json!({"grant_id": invalid.grant_id}),
                 None,
             ),
             Body::ApprovalInvalid(invalid) => (

@@ -23,9 +23,9 @@ use callgate_gate::{
     Answered, Call, Decision, Gate, LiveGrant, Outcome, Permit, RunState, args_hash,
 };
 use callgate_journal::{
-    CallRecord, CallStatus, Conversations, GrantRecord, GrantRow, GrantStore, Journal, MemoryStore,
-    OutputRead, RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord,
-    RunStateKind, idempotency_key,
+    CallRecord, CallStatus, Conversations, GrantInvalid, GrantRecord, GrantRow, GrantStore,
+    Journal, MemoryStore, OutputRead, RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished,
+    RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -103,6 +103,9 @@ pub(crate) struct Calls {
     /// Scoped grants (APP-004), in the journal's store, so a conversation
     /// grant outlives a restart and applies on every replica.
     grants: Arc<dyn GrantStore>,
+    /// The grant rows journaled as failing their seal, by id, so each is
+    /// journaled once (R7 of the re-check of #289); bounded.
+    invalid_grants: Mutex<std::collections::HashSet<String>>,
     /// The most a run grant lasts from when it was given (R6 of the
     /// re-check of #289): a run's wall time and one wait for a person, so
     /// the row of a run whose `serve` was killed is not live for ever.
@@ -165,6 +168,10 @@ const DEFAULT_CONVERSATION_GRANT: Duration = Duration::from_secs(60 * 60);
 /// ring (F3 of the review of #289): never a binding's token, a seal, or
 /// another purpose's token.
 pub(crate) const GRANT_PURPOSE: &str = "grant";
+
+/// Most grant ids one process remembers having journaled as failing their
+/// seal before it starts again (R7 of the re-check of #289).
+const MAX_NOTED_INVALID_GRANTS: usize = 4096;
 
 fn grant_id(approval_id: &str, item: u32) -> String {
     let id = approval_id.strip_prefix("apr_").unwrap_or(approval_id);
@@ -236,6 +243,7 @@ impl Calls {
             taints: Mutex::default(),
             conversations: Arc::new(MemoryStore::new()),
             grants: Arc::new(MemoryStore::new()),
+            invalid_grants: Mutex::default(),
             run_grant_ms: callgate_journal::DEFAULT_WALL_MS
                 + u64::try_from(crate::config::DEFAULT_APPROVAL_TIMEOUT.as_millis())
                     .unwrap_or(u64::MAX),
@@ -399,6 +407,39 @@ impl Calls {
         })
     }
 
+    /// Warns of, and journals once in run `run_id` as `grant_invalid`, a
+    /// grant row that failed its seal (R7 of the re-check of #289): its id
+    /// as the row names it, if it has a grant id's form, and nothing else of
+    /// the row.
+    async fn note_invalid_grant(&self, run_id: &str, grant_id: &str) {
+        let shown = if grant_id.len() <= 96
+            && grant_id.starts_with("grt_")
+            && grant_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            grant_id.to_owned()
+        } else {
+            "grt_malformed".to_owned()
+        };
+        {
+            let mut noted = lock(&self.invalid_grants);
+            if noted.len() >= MAX_NOTED_INVALID_GRANTS && !noted.contains(&shown) {
+                noted.clear();
+            }
+            if !noted.insert(shown.clone()) {
+                return;
+            }
+        }
+        tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal; it grants nothing");
+        self.journal
+            .grant_invalid(GrantInvalid {
+                run_id: run_id.to_owned(),
+                grant_id: shown,
+            })
+            .await;
+    }
+
     /// The grants live for a call of run `run_id` to `tool`, whose pinned
     /// definition hashes to `tool_hash`, now (APP-004): of that tool,
     /// neither revoked nor expired by their sealed rows as well as by the
@@ -420,23 +461,29 @@ impl Calls {
             }
         };
         let policy_hash = self.gate.policy_hash().to_string();
-        found
-            .into_iter()
-            .filter(|grant| {
-                let covers = match grant.scope.as_str() {
-                    "run" => grant.keys == [run_id],
-                    "conversation" => own
-                        .as_deref()
-                        .is_some_and(|own| grant.keys.len() == 1 && grant.keys[0] == own),
-                    _ => false,
-                };
-                covers
-                    && grant.live(now)
-                    && grant.tool == tool
-                    && grant.policy_hash == policy_hash
-                    && grant.tool_hash == tool_hash
-                    && self.grant_sealed(grant, now)
-            })
+        let mut live = Vec::new();
+        for grant in found {
+            let covers = match grant.scope.as_str() {
+                "run" => grant.keys == [run_id],
+                "conversation" => own
+                    .as_deref()
+                    .is_some_and(|own| grant.keys.len() == 1 && grant.keys[0] == own),
+                _ => false,
+            };
+            if !(covers && grant.live(now) && grant.tool == tool) {
+                continue;
+            }
+            // A row a writer to the store made or changed (R7 of the
+            // re-check of #289): said once, never silently dropped.
+            if !self.grant_sealed(&grant, now) {
+                self.note_invalid_grant(run_id, &grant.grant_id).await;
+                continue;
+            }
+            if grant.policy_hash == policy_hash && grant.tool_hash == tool_hash {
+                live.push(grant);
+            }
+        }
+        live.into_iter()
             .map(|grant| LiveGrant {
                 grant_id: grant.grant_id,
                 tool: grant.tool,

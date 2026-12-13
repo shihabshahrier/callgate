@@ -651,7 +651,7 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
-    if !detail.grants.is_empty() {
+    if !detail.grants.is_empty() || !detail.grants_invalid.is_empty() {
         let _ = writeln!(out, "\ngrants:");
         let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
         for grant in &detail.grants {
@@ -694,6 +694,13 @@ fn show_text(detail: &Detail) -> String {
                     field(&grant["revoked"], "at"),
                 );
             }
+        }
+        for invalid in &detail.grants_invalid {
+            let _ = writeln!(
+                out,
+                "  {}  a grant row failed its seal and granted nothing",
+                field(invalid, "grant_id"),
+            );
         }
     }
     if !detail.states.is_empty() {
