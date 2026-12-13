@@ -2633,6 +2633,13 @@ mod tests {
                     other => other.clone(),
                 }
             }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
         }
         let config = JournalConfig::default()
             .secret_values(Arc::new(Whole))
