@@ -242,8 +242,18 @@ async fn exe_006_a_batched_ask_names_the_read_that_tainted_the_run() {
     let script = script_in_background(
         &client,
         "import asyncio\nsvc.ping()\ntry:\n\
-         \x20   print(await asyncio.gather(svc.refund(order='o-1'), svc.refund(order='o-2')))\n\
+         \x20   print(await asyncio.gather(svc.refund(order='o-' + '1'), svc.refund(order='o-' + '2')))\n\
          except PermissionError:\n    print('denied')\n",
+    );
+    // The plan's request comes first (APP-001, ruling on #288): approved,
+    // it approves neither refund, whose argument is dynamic, and each asks
+    // when it runs.
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        setup.callgate(&["approvals", "approve", &plan_id]).code,
+        Some(0)
     );
     let mut ids = Vec::new();
     for _ in 0..2 {

@@ -340,6 +340,43 @@ async fn planned(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Value
     serde_json::to_value(answer).expect("json")
 }
 
+/// `execute_code` with `code`, each plan request it raises approved
+/// (APP-001, ruling on #288), whether or not it raises one: its answer.
+async fn past_plans(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Value {
+    let peer = client.peer().clone();
+    let arguments = object(json!({"code": code.as_ref()}));
+    let run = tokio::spawn(async move {
+        tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+    });
+    approve_plans_until(setup, &run).await;
+    let answer = run
+        .await
+        .expect("task")
+        .expect("execute_code: no answer in time")
+        .expect("execute_code");
+    serde_json::to_value(answer).expect("json")
+}
+
+/// Approves each plan request pending while `run` runs (APP-001).
+async fn approve_plans_until<T>(setup: &Setup, run: &tokio::task::JoinHandle<T>) {
+    let mut answered = std::collections::BTreeSet::new();
+    while !run.is_finished() {
+        for request in setup.pending() {
+            if request["kind"] == "plan"
+                && let Some(id) = request["id"].as_str()
+                && answered.insert(id.to_owned())
+            {
+                setup.approve(id);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// For a client that answers `input_required` (APP-005): the plan's request
 /// comes first, and the client approves it by its retry; the run goes on to
 /// its call that asks, whose `input_required` this is (APP-001, ruling on
@@ -2223,9 +2260,11 @@ async fn gathered_both_ways(
     let run = tokio::spawn(async move { peer.call_tool(execute(&script)).await });
     let mut approved = false;
     while !run.is_finished() {
-        if !approved && let [one] = live.pending().as_slice() {
+        // The plan's request first (APP-001, ruling on #288), then the
+        // refund's.
+        if let [one] = live.pending().as_slice() {
             live.approve(one["id"].as_str().expect("id"));
-            approved = true;
+            approved |= one["kind"] == "call";
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2238,7 +2277,7 @@ async fn gathered_both_ways(
 
     let suspended = configured("0s");
     let (child, client) = suspended.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    let waiting = past_plans(&suspended, &client, code).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = suspended.one_pending().await;
     stop(child, client).await;
@@ -2260,9 +2299,9 @@ async fn exe_006_a_gather_resumed_at_any_of_its_calls_matches_the_live_run() {
     // Criterion 7: a gather of `ping`, `refund` and `fetch`, with the
     // refund (the one call that asks) first, in the middle and last.
     for (place, gather) in [
-        ("first", "svc.refund(order='o-1'), svc.ping(), svc.fetch()"),
-        ("middle", "svc.ping(), svc.refund(order='o-1'), svc.fetch()"),
-        ("last", "svc.ping(), svc.fetch(), svc.refund(order='o-1')"),
+        ("first", "svc.refund(order='o-' + '1'), svc.ping(), svc.fetch()"),
+        ("middle", "svc.ping(), svc.refund(order='o-' + '1'), svc.fetch()"),
+        ("last", "svc.ping(), svc.fetch(), svc.refund(order='o-' + '1')"),
     ] {
         let code =
             format!("import asyncio\nprint(await asyncio.gather({gather}))\nprint('done')\n");
@@ -2299,7 +2338,7 @@ async fn exe_006_a_gather_with_a_slow_sibling_resumes_as_it_ran() {
         .expect("a valid scenario")
     };
     let code = "import asyncio\n\
-                print(await asyncio.gather(svc.refund(order='o-1'), svc.ping(), svc.fetch()))\n\
+                print(await asyncio.gather(svc.refund(order='o-' + '1'), svc.ping(), svc.fetch()))\n\
                 print('done')\n";
     let ((live_out, live_calls), (resumed_out, resumed_calls)) =
         gathered_both_ways(|short_wait| Setup::with_scenario(&slow(), short_wait), code).await;
@@ -2325,7 +2364,7 @@ async fn exe_006_a_resumed_gathers_ask_is_decided_with_the_taint_it_asked_with()
         setup
     };
     let code = "import asyncio\n\
-                print(await asyncio.gather(svc.refund(order='o-1'), svc.fetch()))\n\
+                print(await asyncio.gather(svc.refund(order='o-' + '1'), svc.fetch()))\n\
                 print('done')\n";
     let ((live_out, live_calls), (resumed_out, resumed_calls)) =
         gathered_both_ways(configured, code).await;
@@ -2937,19 +2976,17 @@ async fn jrn_003_a_resumed_runs_report_lists_its_served_calls_as_the_live_run_do
 /// `return_exceptions` yet); then `done`.
 const TWO_ASKS: &str = "import asyncio\n\
                         try:\n\
-                        \x20   print(await asyncio.gather(svc.refund(order='a'), svc.refund(order='b')))\n\
+                        \x20   print(await asyncio.gather(svc.refund(order='a' + ''), svc.refund(order='b' + '')))\n\
                         except PermissionError:\n\
                         \x20   print('PermissionError')\n\
                         print('done')\n";
 
-/// Starts [`TWO_ASKS`] with `short_wait = "0s"`: its `approval_pending`
-/// answer, which must come at once (a gather that waited live would hold
-/// the client's request until the approvals timeout), and its run id.
-async fn two_asks_suspended(client: &Client) -> (Value, String) {
-    let waiting = tokio::time::timeout(
-        Duration::from_secs(20),
-        call(client, "execute_code", json!({"code": TWO_ASKS})),
-    )
+/// Starts [`TWO_ASKS`] with `short_wait = "0s"`, past its plan (APP-001,
+/// ruling on #288): its `approval_pending` answer, which must come at once
+/// (a gather that waited live would hold the client's request until the
+/// approvals timeout), and its run id.
+async fn two_asks_suspended(setup: &Setup, client: &Client) -> (Value, String) {
+    let waiting = tokio::time::timeout(Duration::from_secs(20), past_plans(setup, client, TWO_ASKS))
     .await
     .unwrap_or_else(|_| panic!("a gather with two asks held its worker past short_wait"));
     let run_id = pending_details(&waiting)
@@ -3022,7 +3059,7 @@ async fn exe_006_a_gather_with_two_asks_suspends_once_and_resumes_when_both_are_
     for first in [0_usize, 1] {
         let setup = Setup::new("0s", false, "");
         let (child, client) = setup.serve(&[]).await;
-        let (waiting, run_id) = two_asks_suspended(&client).await;
+        let (waiting, run_id) = two_asks_suspended(&setup, &client).await;
         let ids = pending_for(&setup, &run_id, 2).await;
         for id in &ids {
             assert!(
@@ -3065,7 +3102,7 @@ async fn exe_006_a_gather_with_two_asks_approved_one_and_denied_the_other(
     // which sorts requests made in the same millisecond by their random ids.
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let (waiting, run_id) = two_asks_suspended(&client).await;
+    let (waiting, run_id) = two_asks_suspended(&setup, &client).await;
     let ids = by_seq(&waiting);
     assert_eq!(ids.len(), 2, "{waiting}");
     setup.approve(&ids[approved]);
@@ -3091,7 +3128,7 @@ async fn exe_006_a_gather_with_two_asks_resumes_across_a_restart_between_its_ans
     // resume replays and each refund goes out once.
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let (_, run_id) = two_asks_suspended(&client).await;
+    let (_, run_id) = two_asks_suspended(&setup, &client).await;
     let ids = pending_for(&setup, &run_id, 2).await;
     setup.approve(&ids[0]);
     kill(child, client).await;
@@ -3185,7 +3222,7 @@ async fn exe_006_one_approved_and_the_other_expired_ends_the_run_unreplayed() {
     // request and saying it was approved. Neither refund is sent.
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let (waiting, run_id) = two_asks_suspended(&client).await;
+    let (waiting, run_id) = two_asks_suspended(&setup, &client).await;
     stop(child, client).await;
     let ids = by_seq(&waiting);
     assert_eq!(ids.len(), 2, "{waiting}");
@@ -3273,7 +3310,7 @@ async fn k4_request_rows(dir: &Path, run_id: &str) -> i64 {
 /// seq 1 being `refund(order='a')` and seq 2 `refund(order='b')`.
 async fn k4_two_asks_stored(setup: &Setup) -> (Value, String, Vec<(String, u64)>) {
     let (child, client) = setup.serve(&[]).await;
-    let (waiting, run_id) = two_asks_suspended(&client).await;
+    let (waiting, run_id) = two_asks_suspended(setup, &client).await;
     let _ = pending_for(setup, &run_id, 2).await;
     stop(child, client).await;
     let mut open = k4_open(&waiting);
@@ -3328,7 +3365,7 @@ async fn k4_seq_of(dir: &Path, approval_id: &str) -> u64 {
 /// `serve` that is then stopped: the run id and the requests as (id, seq).
 async fn k4_stored(setup: &Setup, code: &str) -> (String, Vec<(String, u64)>) {
     let (child, client) = setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    let waiting = past_plans(setup, &client, code).await;
     let run_id = pending_details(&waiting)
         .and_then(|details| details["run_id"].as_str())
         .unwrap_or_else(|| panic!("not approval_pending: {waiting}"))
@@ -3466,7 +3503,13 @@ async fn exe_006_one_denied_waits_and_both_denied_ends_the_run() {
     assert_eq!(suspended_rows(setup.path(), &run_id).await, 0);
     assert_eq!(k4_request_rows(setup.path(), &run_id).await, 0);
     assert_eq!(setup.listed(&run_id)["status"], "denied");
-    let approvals = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Approval).await;
+    // The plan's own record aside (APP-001).
+    let approvals: Vec<_> =
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Approval)
+            .await
+            .into_iter()
+            .filter(|approval| approval["kind"] == "call")
+            .collect();
     assert_eq!(approvals.len(), 2, "one approval record per request");
 }
 
@@ -3722,6 +3765,7 @@ async fn exe_006_one_answer_within_the_short_wait_sends_nothing_yet() {
     let (child, client) = setup.serve(&[]).await;
     let peer = client.peer().clone();
     let running = tokio::spawn(async move { peer.call_tool(execute(TWO_ASKS)).await });
+    setup.approve_plan().await;
     let deadline = Instant::now() + Duration::from_secs(30);
     let pending = loop {
         let pending = setup.pending();
@@ -3751,7 +3795,13 @@ async fn exe_006_one_answer_within_the_short_wait_sends_nothing_yet() {
     stop(child, client).await;
     assert!(output(&done).contains("done"), "{done}");
     assert_eq!(refunded(&setup), ["a", "b"]);
-    let approvals = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Approval).await;
+    // The plan's own record aside (APP-001).
+    let approvals: Vec<_> =
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Approval)
+            .await
+            .into_iter()
+            .filter(|approval| approval["kind"] == "call")
+            .collect();
     assert_eq!(
         approvals.len(),
         2,
@@ -3768,6 +3818,7 @@ async fn exe_006_live_answers_match_the_resumed_run() {
     let (child, client) = live.serve(&[]).await;
     let peer = client.peer().clone();
     let running = tokio::spawn(async move { peer.call_tool(execute(TWO_CAUGHT)).await });
+    live.approve_plan().await;
     let deadline = Instant::now() + Duration::from_secs(30);
     let pending = loop {
         let pending = live.pending();
@@ -3885,7 +3936,7 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
     for short_wait in ["0s", "5m"] {
         let setup = Setup::with_channels(MCP, short_wait, false, "");
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
-        let asked = input_required(once(&client, execute(TWO_ASKS)).await);
+        let asked = past_the_plan(&client, TWO_ASKS).await;
         let (message_1, state_1) = the_request(&asked);
         assert_eq!(setup.pending().len(), 2, "{short_wait}");
         let second =
@@ -3936,7 +3987,7 @@ async fn exe_006_a_2026_client_declines_one_and_approves_the_other() {
     for short_wait in ["0s", "5m"] {
         let setup = Setup::with_channels(MCP, short_wait, false, "");
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
-        let asked = input_required(once(&client, execute(TWO_ASKS)).await);
+        let asked = past_the_plan(&client, TWO_ASKS).await;
         let (message_1, state_1) = the_request(&asked);
         // The client is asked about one request at a time, in no fixed
         // order: the refund that goes out is the one it was not asked first.
@@ -3994,7 +4045,7 @@ fn k4_many(n: usize) -> String {
 async fn exe_006_a_gather_of_64_asks() {
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": k4_many(64)})).await;
+    let waiting = past_plans(&setup, &client, k4_many(64)).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let pending = setup.pending();
     let run_id = pending[0]["run_id"].as_str().expect("run_id").to_owned();
@@ -4037,7 +4088,7 @@ async fn exe_006_approval_pending_for_a_large_batch_keeps_its_details() {
     for n in [8_usize, 16, 17, 26, 40, 41, 64] {
         let setup = Setup::new("0s", false, "");
         let (child, client) = setup.serve(&[]).await;
-        let waiting = call(&client, "execute_code", json!({"code": k4_many(n)})).await;
+        let waiting = past_plans(&setup, &client, k4_many(n)).await;
         stop(child, client).await;
         let content = &waiting["structuredContent"];
         assert_eq!(content["code"], "approval_pending", "{n}: {waiting}");
