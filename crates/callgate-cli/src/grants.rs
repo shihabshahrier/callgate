@@ -145,7 +145,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 if let Some(note) = note
                     && !output.quiet
                 {
-                    eprintln!("callgate grants revoke: {note}");
+                    errln!("callgate grants revoke: {note}");
                 }
                 Ok(())
             }
@@ -178,7 +178,7 @@ fn print_list(listing: &grants::Listing, output: Output) {
         return;
     }
     if !listing.checked {
-        eprintln!(
+        errln!(
             "callgate grants list: the approval key ring cannot be read, so the seals were not \
              checked: a row a writer to the store made may be listed"
         );
