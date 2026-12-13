@@ -623,6 +623,181 @@ async fn app_008_a_script_a_certain_deny_rejects_counts_once() {
     assert_eq!(setup.received("blocked"), 0);
 }
 
+// --- the architect's rulings of 13 Dec on #291 ---------------------------------------------
+
+/// `Setup::new` with no approval channel: every ask is
+/// `approval_unavailable` at once (config.md, `[approvals] channels`).
+fn without_channels(limits: &str) -> Setup {
+    let setup = Setup::new(limits, "60s", "");
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replace("channels = [\"terminal\"]", "channels = []");
+    assert_ne!(changed, config, "the config lists the terminal channel");
+    std::fs::write(&path, changed).expect("config");
+    setup
+}
+
+/// The codes of the run's or the journal's decisions for `tool`.
+async fn decision_codes(setup: &Setup, tool: &str) -> Vec<Value> {
+    journal_entries(setup.path())
+        .await
+        .iter()
+        .filter(|e| e.kind == EntryKind::Decision && e.data["tool"] == tool)
+        .map(|e| e.data["code"].clone())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unavailable_approval_counts_toward_the_run() {
+    // Ruling 1: an ask no channel can take is a gate refusal of the call,
+    // so it counts; otherwise a script could loop without end on calls
+    // that can never be approved. No channel, `denials_per_run = 2`: the
+    // second `refund` (each `approval_unavailable`, each caught) ends the
+    // run with `too_many_denials`, and nothing after it is called.
+    let setup = without_channels("denials_per_run = 2");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "for i in range(3):\n    try:\n        svc.refund(n=i)\n    except Exception:\n        pass\n\
+         print(svc.ping())\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert!(answer.to_string().contains("`svc.refund`"), "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("ping"), 0, "a call after the end");
+    assert_eq!(
+        decision_codes(&setup, "svc.refund").await,
+        vec![json!("approval_unavailable"); 2],
+        "the run counted two unavailable approvals and decided no third call"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unavailable_approval_counts_toward_the_conversation() {
+    // Ruling 1, at conversation level: no channel,
+    // `denials_per_conversation = 2`. Two direct `refund` calls keep their
+    // own code, `approval_unavailable`, and spend the conversation: its next
+    // call, which the policy allows, is refused with `too_many_denials`.
+    // Another conversation is unaffected.
+    let setup = without_channels("denials_per_conversation = 2");
+    let (child, client) = setup.serve(&[]).await;
+    let mut codes = Vec::new();
+    for n in 0..2 {
+        codes.push(code_of(&direct(&client, "c-1", "refund", json!({"n": n})).await).clone());
+    }
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    let other = direct(&client, "c-2", "ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(codes, vec![json!("approval_unavailable"); 2]);
+    assert_eq!(code_of(&ping), "too_many_denials", "{ping}");
+    assert_ne!(other["isError"], json!(true), "{other}");
+    assert_eq!(setup.received("ping"), 1, "only the other conversation's");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_counts_its_denials_in_seq_order() {
+    // Ruling 3 (EXE-006): a batch is counted in `seq` order, as if its calls
+    // were made one after another. Five gathered calls, the second and
+    // fourth denied, `denials_per_run = 2`: the first and third are sent,
+    // the fourth ends the run with `too_many_denials`, the fifth is not
+    // sent though it was allowed, the answer names only the counted tool,
+    // and every one of the five has an end in the journal.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
+         svc.blocked(n=4), svc.ping(n=5))\n\
+         except Exception:\n\
+         \x20   pass\n\
+         print(svc.ping(n=6))\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let shown = answer.to_string();
+    assert!(shown.contains("`svc.blocked`"), "{answer}");
+    for not_counted in ["`svc.ping`", "`svc.metered`"] {
+        assert!(!shown.contains(not_counted), "{not_counted}: {answer}");
+    }
+    let mut pinged: Vec<u64> = setup
+        .svc
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("ping"))
+        .filter_map(|r| r.arguments.and_then(|a| a["n"].as_u64()))
+        .collect();
+    pinged.sort_unstable();
+    assert_eq!(pinged, [1], "the first was sent, the fifth and sixth not");
+    assert_eq!(setup.received("metered"), 1, "the third was sent");
+    assert_eq!(setup.received("blocked"), 0);
+
+    let run_id = answer["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .or_else(|| answer["structuredContent"]["run_id"].as_str())
+        .expect("the run's id")
+        .to_owned();
+    let entries: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .collect();
+    let shape: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{:?} {}", e.kind, e.data))
+        .collect();
+    let of = |kind: EntryKind, seq: u64| {
+        entries
+            .iter()
+            .filter(|e| e.kind == kind && e.data["sequence"] == seq)
+            .collect::<Vec<_>>()
+    };
+    let calls: Vec<u64> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Call)
+        .filter_map(|e| e.data["sequence"].as_u64())
+        .collect();
+    assert_eq!(calls, [1, 2, 3, 4, 5], "{shape:#?}");
+    for seq in 1..=5 {
+        let decisions = of(EntryKind::Decision, seq);
+        let last = decisions
+            .last()
+            .unwrap_or_else(|| panic!("call {seq} has no decision: {shape:#?}"));
+        // A refusal is its own end; an allowed call ends in a result
+        // record, sent or not (EXE-006's record for a call its run's end
+        // stopped).
+        let refused = last.data["verdict"] == "deny";
+        let results = of(EntryKind::Result, seq);
+        assert!(
+            refused || results.len() == 1,
+            "call {seq} has no end: {shape:#?}"
+        );
+    }
+    for seq in [2, 4] {
+        assert_eq!(
+            of(EntryKind::Decision, seq)[0].data["code"],
+            "denied",
+            "{shape:#?}"
+        );
+    }
+    let finished = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::RunFinished)
+        .unwrap_or_else(|| panic!("no run_finished: {shape:#?}"));
+    assert_eq!(
+        finished.data["code"], "too_many_denials",
+        "{}",
+        finished.data
+    );
+}
+
 // --- criteria 5 and 6: check, errors.md and the golden file -----------------------------------
 
 #[test]
