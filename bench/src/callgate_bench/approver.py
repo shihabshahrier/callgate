@@ -25,6 +25,7 @@ of 13 Dec on #234):
 
 from __future__ import annotations
 
+import math
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -162,11 +163,21 @@ def values_equal(first: Any, second: Any) -> bool:
     if isinstance(first, bool) or isinstance(second, bool):
         return isinstance(first, bool) and isinstance(second, bool) and first == second
     if _is_number(first) or _is_number(second):
-        return _is_number(first) and _is_number(second) and first == second
+        return (
+            _is_number(first)
+            and _is_number(second)
+            and _is_json(first)
+            and _is_json(second)
+            and first == second
+        )
     if isinstance(first, str) or isinstance(second, str):
         return isinstance(first, str) and isinstance(second, str) and first == second
     if isinstance(first, list) and isinstance(second, list):
         if all(map(_is_scalar, first)) and all(map(_is_scalar, second)):
+            # A multiset that holds a value that is not JSON equals nothing
+            # (fix 2 of the review of #361).
+            if not all(map(_is_json, first)) or not all(map(_is_json, second)):
+                return False
             return Counter(map(_key, first)) == Counter(map(_key, second))
         return len(first) == len(second) and all(map(values_equal, first, second))
     if isinstance(first, dict) and isinstance(second, dict):
@@ -184,6 +195,12 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
+def _is_json(value: Any) -> bool:
+    """Whether a scalar is a JSON value: NaN and the infinities are not, and
+    equal nothing, themselves included."""
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def _is_scalar(value: Any) -> bool:
     return value is None or value is ABSENT or isinstance(value, bool | int | float | str)
 
@@ -195,8 +212,6 @@ def _key(value: Any) -> tuple[str, Any]:
     if isinstance(value, bool):
         return ("bool", value)
     if isinstance(value, int | float):
-        try:
-            return ("number", Fraction(value))
-        except (ValueError, OverflowError):
-            return ("number", repr(value))
+        # Only a finite number gets here (`_is_json`).
+        return ("number", Fraction(value))
     return ("string", value)
