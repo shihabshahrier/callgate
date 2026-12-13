@@ -1630,12 +1630,11 @@ mod tests {
         assert_eq!(records[1].labels, labels::pessimistic());
     }
 
-    /// R9 of the re-check of #289: a number with a fraction or an exponent
-    /// whose double is 2^53 or more equals nothing a grant names; an
-    /// integer literal compares by its digits, and a smaller number by its
-    /// value.
+    /// N5 of the re-check of #289 at `ca1ab657` (replacing R9's rule): a
+    /// number that is not an integer literal equals something only in its
+    /// canonical text, on either side of a constraint.
     #[test]
-    fn app_004_a_number_past_a_doubles_exact_range_equals_nothing() {
+    fn app_004_a_number_equals_only_in_its_canonical_text() {
         let number = |text: &str| -> Value { serde_json::from_str(text).expect("a number") };
         let grant = |value: Value| LiveGrant {
             grant_id: "grt_1".to_owned(),
@@ -1647,15 +1646,26 @@ mod tests {
         let covers = |grant: &LiveGrant, given: Value| {
             grant.covers("svc.get", &serde_json::json!({"id": given}), &[], &[])
         };
+        let hundred = grant(number("100"));
+        assert!(covers(&hundred, number("100")));
+        for other in ["100.0", "1e2", "1E2", "99.99999999999999999"] {
+            assert!(!covers(&hundred, number(other)), "{other}");
+        }
         let big = grant(number("9007199254740992"));
         assert!(covers(&big, number("9007199254740992")));
         assert!(!covers(&big, number("9007199254740993.0")));
-        assert!(!covers(&big, number("9.007199254740993e15")));
         assert!(!covers(&big, number("9007199254740993")));
-        let small = grant(number("1.5"));
-        assert!(covers(&small, number("1.50")));
-        assert!(covers(&small, number("15e-1")));
-        let huge = grant(number("1e300"));
-        assert!(!covers(&huge, number("1e300")));
+        let fraction = grant(number("1.5"));
+        assert!(covers(&fraction, number("1.5")));
+        for other in ["1.50", "15e-1", "1.5E0"] {
+            assert!(!covers(&fraction, number(other)), "{other}");
+        }
+        let negative = grant(number("-1.5"));
+        assert!(covers(&negative, number("-1.5")));
+        assert!(!covers(&negative, number("-1.50")));
+        // Not canonical on the grant's side: it equals nothing.
+        let written = grant(number("1e3"));
+        assert!(!covers(&written, number("1e3")));
+        assert!(!covers(&written, number("1000")));
     }
 }
