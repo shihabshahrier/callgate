@@ -460,7 +460,16 @@ impl ApprovalStore for SqliteStore {
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
+        // transaction that reads first cannot take it after another
+        // connection writes meanwhile (`SQLITE_BUSY`, which the busy
+        // timeout does not wait out), so of many requests expiring at once
+        // some were left pending (found by #350's 20 sessions).
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
         let due = sqlx::query(
             "SELECT data FROM approvals
              WHERE approval_id = ?1 AND state = 'pending' AND expires_at_ms <= ?2",
