@@ -1359,6 +1359,68 @@ async fn app_008_denies_after_the_nth_still_add_to_the_conversation() {
     assert_eq!(setup.received("blocked"), 0);
 }
 
+/// `svc.unlisted` asked about too, so two asks of one batch can be told
+/// apart.
+const UNLISTED_ASKS: &str =
+    "[[rule]]\nid      = \"unlisted-asks\"\ntools   = [\"svc.unlisted\"]\nverdict = \"ask\"\n";
+
+/// [ask 1, ask 2]: `refund`, then `unlisted`.
+const TWO_ASKS: &str = "import asyncio\n\
+                        try:\n\
+                        \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2))\n\
+                        except Exception:\n\
+                        \x20   pass\n";
+
+/// The `refund` request and the `unlisted` one, in either order.
+async fn refund_and_unlisted(watch: &mut Watch) -> (Value, Value) {
+    let (first, second) = (watch.next().await, watch.next().await);
+    if first.to_string().contains("svc.refund") {
+        (first, second)
+    } else {
+        (second, first)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_refusal_is_an_answer_in_seq_order_live_and_resumed() {
+    // R2 of the re-check of #291: [ask 1, ask 2], `denials_per_run = 1`, 1
+    // approved and 2 denied. Live, the answers are acted on in `seq` order:
+    // call 1 is sent, then the refusal ends the run. With the same answers
+    // after the short wait and a `resume_run`, the stored refusal is an
+    // answer too, not a certain denial at decision: the resumed run sends
+    // the same call and ends the same way.
+    let mut ends = Vec::new();
+    for resumed in [false, true] {
+        let setup = Setup::new("denials_per_run = 1", "60s", UNLISTED_ASKS);
+        if resumed {
+            with_approvals(&setup, "short_wait = \"0s\"");
+        }
+        let (child, client) = setup.serve(&[]).await;
+        let mut watch = setup.watch();
+        let answer = if resumed {
+            let pending = script(&client, "c-1", TWO_ASKS).await;
+            assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+            let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+            watch.answer(&refund, "approve").await;
+            watch.answer(&unlisted, "deny").await;
+            resumed_once_answered(&client, "c-1", &run_id_of(&pending)).await
+        } else {
+            let running = send(&client, "c-1", "execute_code", json!({"code": TWO_ASKS}));
+            let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+            watch.answer(&refund, "approve").await;
+            watch.answer(&unlisted, "deny").await;
+            running.await.expect("task")
+        };
+        stop(child, client).await;
+        let how = if resumed { "resumed" } else { "live" };
+        assert_eq!(code_of(&answer), "too_many_denials", "{how}: {answer}");
+        assert_eq!(setup.received("refund"), 1, "{how}: call 1 is sent");
+        assert_eq!(setup.received("unlisted"), 0, "{how}");
+        ends.push(code_of(&answer).clone());
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
     // [deny, ask 2, ask 3], `denials_per_run = 2`, ask 3 approved first and
