@@ -2521,25 +2521,52 @@ async fn all_rows(setup: &Setup) -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_run_grant_expires_with_its_runs_longest_life() {
-    // A run grant given with no `expires` expires a run's wall time (30 s
-    // by default) plus one wait for a person (`[approvals] timeout`, 60 s
-    // here) after it was given.
+    // On the test clock. A run grant asked to last an hour is cut to a
+    // run's wall time (30 s by default) plus one wait for a person
+    // (`[approvals] timeout`, 60 s here): it covers the next call, and once
+    // the clock passes its end the same call asks again. The clock moves
+    // while the run waits on two updates, each answered inside its own 60 s.
     let setup = Setup::new("code", "");
-    let (child, client) = setup.serve(&[]).await;
-    let mut watch = setup.watch();
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (child, client) = setup.serve(&env).await;
+    let mut watch = watch_with(&setup, &env);
     let script = script_in_background(
         &client,
-        "pr = gh.create_pull_request\npr(owner='acme', title='a')\npr(owner='acme', title='b')\n",
+        "pr = gh.create_pull_request\n\
+         pr(owner='acme', title='a')\n\
+         pr(owner='acme', title='b')\n\
+         gh.update_repo(repo='one')\n\
+         gh.update_repo(repo='two')\n\
+         pr(owner='acme', title='c')\n",
     );
     let first = watch.next().await;
-    watch.grant(&first, "run", &["owner"], None).await;
+    watch.grant(&first, "run", &["owner"], Some("1h")).await;
+    for at in [50, 100] {
+        let update = watch.next().await;
+        assert_eq!(update["items"][0]["tool"], "gh.update_repo", "{update}");
+        set_clock(&clock, at);
+        watch
+            .answer(json!({"id": update["id"], "answer": "approve"}))
+            .await;
+    }
+    let third = watch.next().await;
+    assert_eq!(third["items"][0]["arguments"]["title"], "c", "{third}");
+    watch.deny(&third).await;
     let _ = script.await.expect("the script's task");
     stop(child, client).await;
     let grants = grant_records(&journal_entries(setup.path()).await);
     assert_eq!(grants.len(), 1, "{grants:?}");
     let lasts = grants[0]["expires_at_ms"].as_u64().unwrap_or_default()
         - grants[0]["at_ms"].as_u64().unwrap_or_default();
-    assert_eq!(lasts, 30_000 + 60_000, "{}", grants[0]);
+    assert_eq!(
+        lasts,
+        30_000 + 60_000,
+        "not cut to the bound: {}",
+        grants[0]
+    );
     assert_eq!(titles(&setup), [json!("a"), json!("b")]);
 }
 
