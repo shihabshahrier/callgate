@@ -61,7 +61,7 @@ pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
 }
 
 /// The outcome `value` records ([`outcome_value`]), if it is one.
-fn outcome_of(value: &Value) -> Option<ToolOutcome> {
+pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
     }
@@ -145,11 +145,7 @@ impl Recorded {
         let mut taint: Vec<Taint> = Vec::new();
         let mut add = |label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|had| had.label == label) {
-                taint.push(Taint {
-                    label: label.to_owned(),
-                    tool: tool.to_owned(),
-                    run_id: run_id.map(str::to_owned),
-                });
+                taint.push(Taint::call(label, tool, run_id.map(str::to_owned)));
             }
         };
         for entry in entries {
@@ -1046,10 +1042,8 @@ mod tests {
             .await;
         let recorded = recorded(&journal).await;
 
-        let taint = |label: &str, tool: &str, run_id: Option<&str>| Taint {
-            label: label.to_owned(),
-            tool: tool.to_owned(),
-            run_id: run_id.map(str::to_owned),
+        let taint = |label: &str, tool: &str, run_id: Option<&str>| {
+            Taint::call(label.to_owned(), tool.to_owned(), run_id.map(str::to_owned))
         };
         // No `why`: a read's label names the function and its source run.
         assert_eq!(

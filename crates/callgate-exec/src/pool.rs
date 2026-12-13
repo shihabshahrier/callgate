@@ -416,12 +416,15 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
                 // A direct-only tool's refusal is a denial too (EXP-004),
-                // and so are a person's (APP-005) and a budget's (GAT-007).
+                // and so are a person's (APP-005), a budget's (GAT-007), an
+                // unreadable conversation taint's (GAT-005) and a protected
+                // path's (#297).
                 ErrorCode::Denied
                 | ErrorCode::ApprovalUnavailable
                 | ErrorCode::ApprovalDenied
                 | ErrorCode::NotCallableFromCode
                 | ErrorCode::BudgetExceeded
+                | ErrorCode::TaintUnavailable
                 | ErrorCode::ProtectedPath => CallErrorKind::Denied,
                 ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,

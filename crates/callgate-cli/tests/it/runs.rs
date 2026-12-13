@@ -384,8 +384,22 @@ async fn jrn_002_runs_list_json_has_the_documented_fields_newest_first() {
             entry["client"].as_str().is_some_and(|c| !c.is_empty()),
             "{id}: the client's name: {entry}"
         );
-        assert_eq!(entry["conversation_id"], Value::Null, "{id}: {entry}");
+        // GAT-005 (#209): a run is in the conversation of the session that
+        // served it, when the client names none: a minted `conv_` id.
+        let conversation = entry["conversation_id"].as_str().unwrap_or_default();
+        assert!(
+            conversation
+                .strip_prefix("conv_")
+                .is_some_and(|rest| rest.len() == 26),
+            "{id}: {entry}"
+        );
     }
+    // The passthrough run came from a second `serve`, another session; the
+    // other three share the first one's conversation.
+    let conversations: Vec<&Value> = entries.iter().map(|r| &r["conversation_id"]).collect();
+    assert_ne!(conversations[0], conversations[1], "{document}");
+    assert_eq!(conversations[1], conversations[2], "{document}");
+    assert_eq!(conversations[2], conversations[3], "{document}");
     let started: Vec<&str> = entries
         .iter()
         .filter_map(|r| r["started_at"].as_str())
@@ -655,6 +669,7 @@ fn assert_call_fields(call: &Value) {
             "rules",
             "labels",
             "run_taint",
+            "conversation_taint",
             "policy_hash"
         ]),
         "{call}"

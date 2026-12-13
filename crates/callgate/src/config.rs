@@ -21,6 +21,7 @@ use callgate_mcp::ServerConfig;
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
+use callgate_policy::presets;
 use callgate_policy::{
     LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
 };
@@ -110,7 +111,7 @@ const DEFAULT_LANGUAGE: &str = "python";
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
 /// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
 /// hard maximum.
-const EXECUTE_LIMITS: &[(&str, i64)] = &[
+pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("wall_ms", 600_000),
     ("cpu_ms", 600_000),
     ("memory_mb", 4096),
@@ -196,16 +197,11 @@ const fn later(
     }
 }
 
-/// `[policy] presets`, which warn by name.
-const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-006", 2);
-
-/// Every key, or value, that has no effect yet. Presets warn by name
-/// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
+/// Every key, or value, that has no effect yet, each warned for by
+/// [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
-    PRESETS_NOT_IN_EFFECT,
-    later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
@@ -315,8 +311,14 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
+/// lasts 24 hours with no activity.
+pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
 pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
+
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -338,8 +340,12 @@ const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 pub struct Summary {
     /// Downstream servers in `[server.*]`.
     pub servers: usize,
-    /// `[[rule]]` entries in the main file and every included file.
+    /// `[[rule]]` entries in the main file and every included file: the
+    /// operator's own, never a preset's.
     pub rules: usize,
+    /// The presets `[policy] presets` names, in the order written (GAT-006;
+    /// F3 of the review of #286).
+    pub presets: Vec<String>,
     /// Problems that do not make the config invalid, such as a rule whose
     /// condition reads taint, which evaluates fail-closed until taint
     /// arrives.
@@ -502,9 +508,12 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
 }
 
 /// The built-in presets `[policy] presets` may name (gate.md, "Presets";
-/// GAT-006). None is in effect before Phase 2: the gate loads only the
-/// config's own rules.
-pub const PRESETS: &[&str] = &["read-only", "ask-on-write", "no-trifecta", "strict"];
+/// GAT-006). Their rules load beside the config's own.
+pub const PRESETS: &[&str] = &callgate_policy::presets::NAMES;
+
+/// What separates a preset from its rule in a preset rule id; reserved, so
+/// no `[[rule]]` id may contain it (ruling 3 on #210).
+const PRESET_ID_SEPARATOR: char = callgate_policy::presets::ID_SEPARATOR;
 
 /// The presets `[policy] presets` names, in order; none when the file
 /// does not parse or names none.
@@ -706,10 +715,16 @@ fn analyze(
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
+    let presets = checker
+        .presets
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     checker.finish().map(|()| {
         (
             Summary {
                 warnings,
+                presets,
                 included: included.iter().map(|(_, path, _)| path.clone()).collect(),
                 ..summary
             },
@@ -795,8 +810,11 @@ pub struct TelemetrySettings {
 pub struct Loaded {
     /// The downstream servers, in the order the file lists them.
     pub servers: Vec<ServerConfig>,
-    /// Every `[[rule]]`, of the main file and the included ones, compiled.
+    /// Every `[[rule]]`, of the main file and the included ones, and the
+    /// rules of each preset `[policy] presets` names (GAT-006), compiled.
     pub policy: Policy,
+    /// The presets `[policy] presets` names, in order (GAT-006).
+    pub presets: Vec<String>,
     /// Every `[[label]]`, of the main file and the included ones, compiled
     /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
     /// are resolved with them before the gate decides.
@@ -848,6 +866,9 @@ pub struct Loaded {
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
     pub approvals: ApprovalSettings,
+    /// `[taint] conversation_ttl` (GAT-005): how long a conversation's taint
+    /// lasts with no activity.
+    pub conversation_ttl: Duration,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -1040,6 +1061,7 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         toml_array(&loaded.labels.declared(labels::Kind::Sink)),
     );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("policy.presets".into(), toml_array(&loaded.presets));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
     map.insert(
@@ -1087,6 +1109,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "approvals.short_wait".into(),
         toml_duration(approvals.short_wait),
+    );
+    map.insert(
+        "taint.conversation_ttl".into(),
+        toml_duration(loaded.conversation_ttl),
     );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
@@ -1430,6 +1456,7 @@ pub fn load_with(
     Ok(Loaded {
         servers,
         policy,
+        presets: presets(bytes),
         labels,
         trusted_servers,
         expose,
@@ -1457,6 +1484,9 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
+        conversation_ttl: table(root, "taint")
+            .and_then(|t| duration(t, "conversation_ttl"))
+            .unwrap_or(DEFAULT_CONVERSATION_TTL),
         approvals: ApprovalSettings {
             channels: table(root, "approvals")
                 .map(|t| strings(t, "channels"))
@@ -1668,6 +1698,8 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// The presets `[policy] presets` names, each once, in order (GAT-006).
+    presets: Vec<&'static str>,
     /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
     budgets: Vec<Budget>,
     /// Every valid `[server.*]` name, for the budget-pattern warning.
@@ -1685,6 +1717,9 @@ struct Checker {
     warnings: Vec<(usize, Diagnostic)>,
     /// The first rule whose verdict is `ask`, in file order.
     first_ask: Option<FirstAsk>,
+    /// The first loaded preset that can ask, for the same warning when no
+    /// rule of the config asks (ruling on #213).
+    first_preset_ask: Option<FirstAsk>,
     /// Whether `[approvals] channels` names a channel.
     channels_listed: bool,
 }
@@ -1711,6 +1746,7 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            presets: Vec::new(),
             budgets: Vec::new(),
             server_names: Vec::new(),
             budget_patterns: Vec::new(),
@@ -1719,6 +1755,7 @@ impl Checker {
             compiled_labels: None,
             warnings: Vec::new(),
             first_ask: None,
+            first_preset_ask: None,
             channels_listed: false,
         }
     }
@@ -1899,6 +1936,7 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            presets: Vec::new(),
             warnings: Vec::new(),
             included: Vec::new(),
         };
@@ -2162,10 +2200,6 @@ impl Checker {
     /// labels and rules, so it is checked for the top-level keys only.
     fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
         for entry in NOT_IN_EFFECT {
-            if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
-            {
-                continue;
-            }
             if included && !entry.table.is_empty() {
                 continue;
             }
@@ -2715,12 +2749,17 @@ impl Checker {
 
     /// The warning when the policy can ask and `[approvals] channels`
     /// names no channel (gate.md, "Channels"): every ask is then
-    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    /// `approval_unavailable` at once. At the first asking rule's verdict,
+    /// else at the first asking preset's name (ruling on #213).
     fn ask_without_channel(&mut self) {
         if self.channels_listed {
             return;
         }
-        let Some(ask) = self.first_ask.take() else {
+        let Some(ask) = self
+            .first_ask
+            .take()
+            .or_else(|| self.first_preset_ask.take())
+        else {
             return;
         };
         let diagnostic = Diagnostic {
@@ -3122,6 +3161,17 @@ impl Checker {
                     format!("{ctx} has no `id`"),
                     Some("give every rule a unique `id`; decisions record it".into()),
                 ),
+                // Ruling 3 on #210: `/` is reserved for preset rule ids
+                // (`<preset>/<rule>`), whether or not a preset is loaded, so
+                // a preset added later never collides with an operator's rule.
+                Some((id, span)) if id.contains(PRESET_ID_SEPARATOR) => {
+                    let message = format!(
+                        "rule id `{id}` contains `{PRESET_ID_SEPARATOR}`, which is reserved for \
+                         the rule ids of presets (`<preset>{PRESET_ID_SEPARATOR}<rule>`)"
+                    );
+                    let hint = "use another character, such as `-`";
+                    self.error(Some(span), message, Some(hint.into()));
+                }
                 Some((id, span)) => match self.rule_ids.get(&id) {
                     Some(first) => {
                         let first = first.clone();
@@ -3268,48 +3318,64 @@ impl Checker {
         rules.len()
     }
 
-    /// `[policy] presets`: each entry names a preset callgate has (#149).
-    /// None is in effect before Phase 2, so naming one warns, rather than
-    /// letting `check` print "ok, 0 rules" for a file of presets.
+    /// `[policy] presets`: each entry names a preset callgate has (#149),
+    /// once (ruling 4 on #210: the second occurrence is the error, as a
+    /// duplicate rule id would be). [`Checker::policy`] loads their rules
+    /// beside the config's own (GAT-006).
     fn presets(&mut self, value: &Value<'_>) {
         let what = "`presets` in [policy]";
         let Some(items) = self.array_of(value, what, "an array of strings") else {
             return;
         };
-        let mut named = Vec::new();
+        // Where each preset is first named.
+        let mut first: Vec<(&'static str, String)> = Vec::new();
         for item in items {
-            match item.get_ref() {
-                DeValue::String(name) if PRESETS.contains(&name.as_ref()) => {
-                    let name = format!("`{name}`");
-                    if !named.contains(&name) {
-                        named.push(name);
-                    }
-                }
-                DeValue::String(name) => self.error(
+            let DeValue::String(name) = item.get_ref() else {
+                self.wrong_type(item, &format!("each entry of {what}"), "a string");
+                continue;
+            };
+            let Some(&known) = PRESETS.iter().find(|known| **known == name.as_ref()) else {
+                self.error(
                     Some(item.span()),
                     format!("unknown preset `{name}` in [policy]"),
                     Some(format!("callgate's presets are {}", list(PRESETS))),
-                ),
-                _ => self.wrong_type(item, &format!("each entry of {what}"), "a string"),
+                );
+                continue;
+            };
+            if let Some((_, at)) = first.iter().find(|(named, _)| *named == known) {
+                let message = format!(
+                    "preset `{known}` is named twice in [policy]; it is first named at {at}"
+                );
+                self.error(
+                    Some(item.span()),
+                    message,
+                    Some(
+                        "name each preset once: its rules would be loaded twice, and rule ids \
+                         are unique"
+                            .into(),
+                    ),
+                );
+                continue;
+            }
+            first.push((known, self.location(&item.span())));
+            self.presets.push(known);
+            // The ruling on #213: a preset that can ask warns, as an operator's
+            // `ask` rule does, when no channel is listed. Once: at the
+            // config's own first `ask` rule when it has one, else at the first
+            // asking preset's name. `read-only` never asks.
+            let asks = presets::rules(known)
+                .unwrap_or_default()
+                .iter()
+                .any(|rule| rule.verdict == Verdict::Ask);
+            if asks && self.first_preset_ask.is_none() {
+                self.first_preset_ask = Some(FirstAsk {
+                    order: self.order,
+                    file: self.file.clone(),
+                    position: position(self.source.as_bytes(), item.span().start),
+                    ctx: format!("preset `{known}` in [policy]"),
+                });
             }
         }
-        if named.is_empty() {
-            return;
-        }
-        let diagnostic = Diagnostic {
-            file: self.file.clone(),
-            position: Some(position(self.source.as_bytes(), value.span().start)),
-            message: format!(
-                "{} {} no effect yet: presets arrive with {} (Phase {}), and until then the \
-                 gate loads only the config's own rules",
-                named.join(", "),
-                if named.len() == 1 { "has" } else { "have" },
-                PRESETS_NOT_IN_EFFECT.requirement,
-                PRESETS_NOT_IN_EFFECT.phase
-            ),
-            hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
-        };
-        self.warnings.push((self.order, diagnostic));
     }
 
     /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
@@ -3572,15 +3638,16 @@ impl Checker {
         }
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
+    /// Warns that the condition at `span` calls `seen()` on something that
+    /// holds no taint, so the gate evaluates it fail-closed (#31). Run and
+    /// conversation taint are tracked (GAT-004, GAT-005).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses conversation taint (`conv.seen`), which callgate does not track \
-                 until GAT-005 (Phase 2): the condition is evaluated fail-closed until then"
+                "{ctx} calls `seen()` on something other than `run` or `conv`, which holds no \
+                 taint: the condition is evaluated fail-closed"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -3785,9 +3852,15 @@ impl Checker {
             return;
         }
         let budgets = std::mem::take(&mut self.budgets);
-        match Policy::new(std::mem::take(&mut self.policy_rules))
-            .and_then(|policy| policy.with_budgets(budgets))
-        {
+        // GAT-006: each named preset's rules, beside the config's own.
+        // Their ids contain `/`, which no operator rule id may, so they
+        // never collide with the config's rules.
+        let mut rules = std::mem::take(&mut self.policy_rules);
+        for name in &self.presets {
+            let sources = presets::rules(name).unwrap_or_default();
+            rules.extend(sources.iter().map(presets::RuleSource::rule));
+        }
+        match Policy::new(rules).and_then(|policy| policy.with_budgets(budgets)) {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }
@@ -4777,14 +4850,11 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
-        // Conversation taint, until GAT-005. Run taint is tracked since
-        // GAT-004, so its conditions give no warning (#208 criterion 8).
-        for when in [
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
-            "has(conv.seen)",
-            r#"conv.seen("pii")"#,
-        ] {
+        // What is left fail-closed: `seen()` on anything but `run` and
+        // `conv`. Run taint is tracked since GAT-004 (#208 criterion 8) and
+        // conversation taint since GAT-005 (#209, criterion 13), so their
+        // conditions give no warning.
+        for when in [r#"args.seen("pii")"#, r#"tool.seen("pii")"#] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert_eq!(summary.warnings.len(), 1, "{when}: {:?}", summary.warnings);
@@ -4803,6 +4873,10 @@ mod tests {
             "run.seen.size() > 0",
             "has(run.seen)",
             r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");

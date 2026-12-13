@@ -1875,3 +1875,43 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         reads.load(Ordering::SeqCst)
     );
 }
+
+// --- the architect's review of #286 (F2): criterion 8, doctor's half -------------------
+//
+// Appended to crates/callgate-cli/tests/it/doctor.rs. `doctor` has its own
+// policy check (`policy_check` in crates/callgate/src/doctor.rs), with its
+// own lint and its own skip of preset rules; no test runs it with a preset
+// callgate has.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_doctor_takes_a_preset_without_a_warning() {
+    let setup = Setup::new().await;
+    setup.wired();
+    // Where `callgate init` puts it, callgate's own config directory: one
+    // beside the project shares its directory, which `doctor` warns of
+    // (the ruling on #309), as `healthy_default` does.
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &setup.svc(),
+        "[policy]\npresets = [\"no-trifecta\"]\n\n[approvals]\nchannels = [\"terminal\"]\n",
+    );
+    let (_, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    // `no-trifecta/base` allows every tool by design: not a lint warning.
+    assert_eq!(policy["status"], "ok", "{policy}");
+    assert_eq!(
+        policy["details"]["presets"],
+        json!(["no-trifecta"]),
+        "{policy}"
+    );
+    assert_eq!(policy["details"]["broad_allows"], json!([]), "{policy}");
+    assert_eq!(policy["details"]["rules"], json!(3), "{policy}");
+    assert!(
+        policy["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no-trifecta")),
+        "the preset is not named: {policy}"
+    );
+}
