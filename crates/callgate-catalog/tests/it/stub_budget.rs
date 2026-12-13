@@ -126,6 +126,16 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
     assert!(after.contains("def after(*, name: str)"), "{after}");
     assert!(!after.contains(REASON), "{after}");
 
+    // The walk stops soon after the budget, and is not only replaced once
+    // done: fan 5 walked to its end takes about 1.1 s, under the bound
+    // above, but a fan of 32 would take weeks. Past the budget, each loop
+    // still in progress tries its remaining members once.
+    let visits = stub_visits(&tool("fanned", fan(5)));
+    assert!(
+        visits > MAX_STUB_VISITS && visits < MAX_STUB_VISITS + 1_000,
+        "{visits} visits: the walk did not stop at the budget"
+    );
+
     // One tool alone (`get_tool`'s stub) is the same.
     let alone = tool("fanned", fan(5));
     let (stub, took) = on_worker(Duration::from_secs(30), move || {
