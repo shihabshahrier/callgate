@@ -157,6 +157,11 @@ class Adapter(BaseAdapter):
 
     # ---- configure ------------------------------------------------------------------
 
+    def profile_settings(self, profile: str) -> dict[str, Any]:
+        """The `[expose]` mode `profile` runs in: `code` by default,
+        callgate's default; `hybrid` in its named profile."""
+        return {"mode": "hybrid" if profile == "hybrid" else "code"}
+
     def _lacking(self, setup: Setup) -> list[str]:
         wanted = (
             ("approval", bool(setup.require_approval)),

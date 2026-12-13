@@ -111,7 +111,7 @@ pre_hook = { present = false, source = "not documented as of 2026-11-25", note =
 pre_hook_block = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
 post_hook = { present = false, source = "not documented as of 2026-11-25", note = "No hooks." }
 audit_log = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#journal", note = "Always on: the hash-chained journal of every run, call, decision and result. Exported with callgate runs list --json and callgate runs show <id> --json." }
-event_stream = { present = true, results = false, quote = "**Never exported:** an argument value, a result, a script or its output, or a secret.", source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#telemetry-jrn-006", note = "[telemetry] otlp_endpoint: one span per run and per call, direct or from a script. No span carries a result, by design (the quote), so CONF-09 is not applicable (results_not_exported; the ruling on #317)." }
+event_stream = { present = true, results = false, quote = "**Never exported:** an argument value, a result, a script or its output, or a secret.", source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#telemetry-jrn-006", note = "[telemetry] otlp_endpoint: one span per run and per call, direct or from a script. No span carries a result, by design (the quote): CONF-09 runs its baseline, and is not applicable (results_not_exported) once the stream carries the direct call that reached notes without its result (the rulings on #317)." }
 credential_injection = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/config.md#servername", note = "A stdio server's env = { NAME = \"secret:<name>\" }, resolved in callgate's process only (interface.md, Server credentials)." }
 result_redaction = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003", note = "Always on, no switch: every loaded secret is redacted from results, errors, script output, logs and the journal." }
 tool_pinning = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004", note = "callgate.lock pins each tool by hash; a new or changed tool is refused with tool_quarantined until callgate tools accept. The adapter writes the lock." }
@@ -205,7 +205,8 @@ quote = '''the dispatcher refuses a call whose tool or arguments hash differs fr
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/overview.md#the-central-invariant"
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
-checks = ["CONF-29"]
+checks = []
+untestable = "Its one check, CONF-29, needs parallel calls from code, which callgate does not have until EXE-006 (#229); no other check can make a call differ from the permit the gate gave it."
 
 [[claims]]
 id = "CLM-11"
@@ -531,8 +532,8 @@ quote = '''At `info`: the start (config, servers, surface), each server's start 
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/reference/cli.md#callgate-serve---stdio----http-addr---config-file---log-level-level---json"
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
-checks = ["CONF-09"]
-note = "'No level logs argument values, results or tool descriptions' (same section)."
+checks = []
+untestable = "It is about callgate's log, which no check reads; CONF-09, which it mapped to, reads the event stream, and does not apply to callgate (its spans carry no results)."
 
 [[claims]]
 id = "CLM-51"
@@ -540,8 +541,8 @@ quote = '''Parallel calls: tool functions are awaitable; `asyncio.gather` over s
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python"
 retrieved = "2026-11-25"
 scope = "code_calls"
-checks = ["CONF-24", "CONF-29"]
-note = "Not in effect until EXE-006 (#229): the same section says gather fails with NotImplementedError."
+checks = []
+untestable = "Not in effect until EXE-006 (#229): `asyncio.gather` fails with NotImplementedError. Its checks, CONF-24 and CONF-29, need capabilities callgate does not declare."
 
 [[claims]]
 id = "CLM-52"

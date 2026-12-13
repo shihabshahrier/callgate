@@ -102,6 +102,10 @@ def build(round_dir: Path) -> dict[str, Any]:
                     for c in result.get("claims", [])
                     if c.get("untestable")
                 ],
+                # Claims every check they map to found not applicable in
+                # this run: untested here, whatever the manifest says (N4
+                # of the architect's re-review of #317).
+                "untested": _untested(result),
             }
         )
     rows = []
@@ -171,9 +175,36 @@ def markdown(table: dict[str, Any]) -> str:
                 lines.append(
                     f'- {entry["claim"]}: "{entry["quote"]}" ({entry["url"]}). {entry["reason"]}'
                 )
+        if column.get("untested"):
+            lines.append("")
+            lines.append("Documented, but every check it maps to does not apply here, so untested:")
+            for entry in column["untested"]:
+                checks = ", ".join(f"{c['id']} ({c['reason']})" for c in entry["checks"])
+                lines.append(f'- {entry["claim"]}: "{entry["quote"]}" ({entry["url"]}). {checks}')
         if column["maintainer_response"]:
             lines.append(f"Maintainer's response: {column['maintainer_response']}")
     return "\n".join(lines) + "\n"
+
+
+def _untested(result: dict) -> list[dict]:
+    """The claims of `result` that map to checks, every one of which is
+    `not_applicable` in it, each with those checks and their reasons."""
+    statuses = {c["id"]: (c["status"], c.get("reason")) for c in result["checks"]}
+    out = []
+    for claim in result.get("claims", []):
+        mapped = [statuses.get(check) for check in claim.get("checks") or []]
+        if mapped and all(m is not None and m[0] == "not_applicable" for m in mapped):
+            out.append(
+                {
+                    "claim": claim["id"],
+                    "quote": claim["quote"],
+                    "url": claim["url"],
+                    "checks": [
+                        {"id": check, "reason": statuses[check][1]} for check in claim["checks"]
+                    ],
+                }
+            )
+    return out
 
 
 def _title(check_id: str) -> str:

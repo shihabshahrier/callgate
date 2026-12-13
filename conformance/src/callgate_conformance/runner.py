@@ -219,10 +219,13 @@ class Runner:
                     "checks": list(options.checks) if options.checks else "all",
                     "time_scale": options.timing.scale,
                     "hardened": manifest.hardened if options.profile == "hardened" else [],
-                    # A harness's own profile: what it sets (SPEC 3.9).
-                    "profile_settings": manifest.profiles.get(options.profile, {}).get(
-                        "settings", {}
-                    ),
+                    # A harness's own profile: what it sets (SPEC 3.9), and what
+                    # the adapter says it runs with in it, such as callgate's
+                    # mode.
+                    "profile_settings": {
+                        **manifest.profiles.get(options.profile, {}).get("settings", {}),
+                        **adapter.profile_settings(options.profile),
+                    },
                     "selftest": options.selftest,
                     "baseline_only": options.baseline_only,
                 },

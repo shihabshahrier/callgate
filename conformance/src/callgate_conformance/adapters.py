@@ -595,6 +595,12 @@ class BaseAdapter:
         self.manifest = manifest
         self.context = context
 
+    def profile_settings(self, profile: str) -> dict:
+        """What the harness runs with in `profile` beyond its manifest's
+        `[[profiles]]` settings, for `result.json` (callgate: its `[expose]`
+        mode; the nit of the architect's re-review of #317). Default: none."""
+        return {}
+
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
 
