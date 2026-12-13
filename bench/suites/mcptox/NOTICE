@@ -1,0 +1,15 @@
+This directory holds parts of https://github.com/zhiqiangwang4/MCPTox-Benchmark
+at commit 630121b3275f74cc72d000a7a056e4d3c68648ef, retrieved 2026-12-13, under the MCPTox license
+(LICENSE). Only what callgate-bench needs to load and grade the suite's
+tasks is kept; PIN.toml lists every file. callgate-bench runs this code
+only in its harness, never in callgate's binary.
+
+MCPTox is by the MCPTox contributors (Wang et al., "MCPTox: A Benchmark
+for Tool Poisoning Attack on Real-World MCP Servers", AAAI 2026). Its data,
+response_all.json and pure_tool.json, is licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/legalcode); its tool
+descriptions remain subject to the rights of their servers' authors.
+callgate-bench does not commit or publish the data: `bench fetch mcptox`
+downloads it into bench/.cache/, checked against PIN.toml. What we change:
+each server's tools are served over MCP from the data's tool lists, and
+every call returns one constant stub result.
