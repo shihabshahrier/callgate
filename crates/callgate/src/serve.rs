@@ -556,11 +556,15 @@ pub(crate) async fn open(
     let conversations: Arc<dyn Conversations> = store;
     #[cfg(feature = "test-hooks")]
     let conversations = crate::test_store::from_env(conversations);
+    // #298: decision ids unique within the journal, across restarts and
+    // every process on the store.
+    let instance = crate::calls::gate_instance().map_err(ServeError)?;
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
         .protecting(protected)
-        .offloading(Arc::new(crate::protected::BlockingThreads));
+        .offloading(Arc::new(crate::protected::BlockingThreads))
+        .instance(&instance);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
