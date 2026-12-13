@@ -2722,3 +2722,105 @@ async fn app_004_a_grants_life_counts_from_the_answers_sealed_time() {
     );
     assert_eq!(expires - at, 60 * 60 * 1000, "{}", grants[0]);
 }
+
+// N2 and N3 of the re-check of #289 at `ca1ab657`: a copied row and a row
+// that does not parse grant nothing, are named, and fail no read.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_row_copied_under_another_key_grants_nothing_once_the_real_one_is_revoked() {
+    // A writer copies a real grant's row whole under `grt_copy_1`. It is
+    // listed apart, never as live. The operator revokes the real one: the
+    // copy covers nothing, the call asks, and `grant_invalid` names it.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let real = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    edit_store(
+        &setup,
+        &[
+            "CREATE TEMP TABLE copied AS SELECT * FROM grants",
+            "UPDATE copied SET grant_id = 'grt_copy_1'",
+            "INSERT INTO grants SELECT * FROM copied",
+        ],
+    )
+    .await;
+    let listed = setup.callgate(&["grants", "list", "--json"]);
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+    assert_eq!(listed["invalid"], json!(["grt_copy_1"]), "{listed}");
+    let ids: Vec<&str> = listed["grants"]
+        .as_array()
+        .expect("grants")
+        .iter()
+        .filter_map(|g| g["grant_id"].as_str())
+        .collect();
+    assert_eq!(ids, [real.as_str()], "{listed}");
+    let revoked = setup.callgate(&["grants", "revoke", &real]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(request.is_some(), "the copy allowed: {answer}");
+    let named: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::GrantInvalid)
+        .map(|e| e.data["grant_id"].clone())
+        .collect();
+    assert_eq!(named, [json!("grt_copy_1")]);
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_row_that_does_not_parse_fails_no_read() {
+    // A row of the same tool whose `data` is not a grant, written while
+    // `serve` runs (its start would sweep it): the real grant still covers
+    // the next call, `grant_invalid` names `grt_malformed`, and `grants
+    // list` lists both, the bad one apart.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let (child, client) = setup.serve(&[]).await;
+    edit_store(
+        &setup,
+        &[
+            "INSERT INTO grants (grant_id, tool, run_id, expires_at_ms, revoked_ms, data) \
+           VALUES ('grt_bad_1', 'gh.create_pull_request', 'run_x', NULL, NULL, 'not a grant')",
+        ],
+    )
+    .await;
+    let covered = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "covered"}),
+    );
+    let request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &request {
+        watch.deny(request).await;
+    }
+    let answer = covered.await.expect("task");
+    stop(child, client).await;
+    assert!(request.is_none(), "the bad row failed the read: {answer}");
+    let named: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::GrantInvalid)
+        .map(|e| e.data["grant_id"].clone())
+        .collect();
+    assert_eq!(named, [json!("grt_malformed")]);
+    let listed = setup.callgate(&["grants", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+    assert_eq!(listed["invalid"], json!(["grt_malformed"]), "{listed}");
+    assert_eq!(
+        listed["grants"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    assert_eq!(titles(&setup), [json!("asked"), json!("covered")]);
+}

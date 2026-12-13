@@ -3810,4 +3810,34 @@ mod tests {
         let run = calls.start("direct", &named, None).await;
         assert_eq!(calls.grant_scopes(&run), ["conversation"]);
     }
+
+    /// N4 of the re-check of #289 at `ca1ab657`: a process journals at most
+    /// `MAX_NOTED_INVALID_GRANTS` rows that fail their seal, the last
+    /// marked `capped`, and none twice: past the cap they are logged only.
+    #[tokio::test]
+    async fn app_004_invalid_grant_records_stop_at_the_cap_and_none_repeats() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let run = "run_cap";
+        for n in 0..=MAX_NOTED_INVALID_GRANTS {
+            calls.note_invalid_grant(run, &format!("grt_{n}")).await;
+        }
+        calls.note_invalid_grant(run, "grt_0").await;
+        calls.journal().flush().await.expect("flush");
+        let records: Vec<Value> = calls
+            .journal()
+            .entries(run)
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::GrantInvalid)
+            .map(|entry| entry.data)
+            .collect();
+        assert_eq!(records.len(), MAX_NOTED_INVALID_GRANTS);
+        assert!(
+            records[..records.len() - 1]
+                .iter()
+                .all(|r| r.get("capped").is_none())
+        );
+        assert_eq!(records[records.len() - 1]["capped"], json!(true));
+    }
 }
