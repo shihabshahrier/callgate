@@ -63,7 +63,7 @@ use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    Kept, Open, Snapshot, Suspend, Suspensions, Waits, resuming, state_unreadable,
+    AtStop, Kept, Open, Snapshot, Suspend, Suspensions, Waits, resuming, state_unreadable,
     store_unavailable, unknown_run, waiting_all,
 };
 
@@ -1227,27 +1227,29 @@ impl Scripts {
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
                     // run for its result (A2 of the review of #280).
-                    let peeked = match self.suspensions.as_deref() {
-                        Some(suspensions) => Some((suspensions, suspensions.peek(&run_id).await)),
-                        None => None,
-                    };
-                    if let Some((suspensions, Ok(Some(row)))) = &peeked
-                        && row.taken
-                    {
-                        return claimed(calls, suspensions, row, suspensions.now_ms(), client)
-                            .await;
-                    }
-                    // A run a join ended meanwhile, answering its refusal
-                    // (its row removed, its `run_finished` journaled), is not
-                    // journaled `suspended` after its end (F6 of the review
-                    // of #368).
-                    let ended = matches!(&peeked, Some((_, Ok(None))))
-                        && finished_in_journal(calls, &run_id).await;
-                    if !ended {
-                        calls
-                            .journal()
-                            .run_state(&run_id, RunStateKind::Suspended)
-                            .await;
+                    // The decision is the store's and the journal's
+                    // (`Suspensions::at_stop`, point 2 of the re-check of
+                    // #368): a run a join ended meanwhile is not journaled
+                    // `suspended` after its end.
+                    match self.suspensions.as_deref() {
+                        Some(suspensions) => {
+                            if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
+                                return claimed(
+                                    calls,
+                                    suspensions,
+                                    &row,
+                                    suspensions.now_ms(),
+                                    client,
+                                )
+                                .await;
+                            }
+                        }
+                        None => {
+                            calls
+                                .journal()
+                                .run_state(&run_id, RunStateKind::Suspended)
+                                .await;
+                        }
                     }
                     // Its taint joins its conversation now (GAT-005); the
                     // run's own is in its journal, and a resume rebuilds it
@@ -1488,16 +1490,6 @@ async fn open_tools(
         expires = Some(expires.map_or(request.expires_at_ms, |e| e.min(request.expires_at_ms)));
     }
     (tools.into_iter().take(MAX_LISTED_TOOLS).collect(), expires)
-}
-
-/// Whether run `run_id`'s journal has its `run_finished`; `false` when it
-/// cannot be read.
-async fn finished_in_journal(calls: &Calls, run_id: &str) -> bool {
-    calls.journal().entries(run_id).await.is_ok_and(|entries| {
-        entries
-            .iter()
-            .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
-    })
 }
 
 /// The most tool names one listed run shows (F4 of the review of #368).

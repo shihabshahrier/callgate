@@ -30,8 +30,8 @@ use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, ApprovalRow, Claim, ConversationRun, Journal, ResultKey, StoreError, SuspendedJoin,
-    SuspendedRow, SuspendedScript, SuspendedStore,
+    AlsoWaits, ApprovalRow, Claim, ConversationRun, Journal, ResultKey, RunStateKind, StoreError,
+    SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use crate::clock::Clock;
@@ -207,6 +207,19 @@ pub(crate) struct Kept {
     pub(crate) refused_until_ms: Option<u64>,
 }
 
+/// What a script's run stopped for a person finds of itself (point 2 of the
+/// re-check of #368).
+#[derive(Debug)]
+pub(crate) enum AtStop {
+    /// A resume elsewhere claimed its row: the run goes on there.
+    Claimed(SuspendedRow),
+    /// A join ended it meanwhile: its row is gone and its `run_finished`
+    /// journaled. Nothing more is journaled.
+    Ended,
+    /// It waits, stored; its `suspended` state is journaled.
+    Waiting,
+}
+
 /// Where suspended runs are kept, and what seals them.
 pub(crate) struct Suspensions {
     store: Arc<dyn SuspendedStore>,
@@ -369,6 +382,33 @@ impl Suspensions {
         if let Err(error) = self.store.delete_suspended(run_id).await {
             tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
         }
+    }
+
+    /// Decides the stop of script run `run_id` for a person, from its row
+    /// and its journal, and journals `suspended` when it waits (point 2 of
+    /// the re-check of #368): claimed, when a resume took its row; ended,
+    /// when its row is gone and its `run_finished` is journaled, so no state
+    /// follows its end; else waiting. A row or a journal that cannot be read
+    /// is taken as waiting, as before.
+    pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
+        match self.peek(run_id).await {
+            Ok(Some(row)) if row.taken => return AtStop::Claimed(row),
+            Ok(None) if self.finished(run_id).await => return AtStop::Ended,
+            _ => {}
+        }
+        self.journal
+            .run_state(run_id, RunStateKind::Suspended)
+            .await;
+        AtStop::Waiting
+    }
+
+    /// Whether run `run_id`'s journal has its `run_finished`.
+    async fn finished(&self, run_id: &str) -> bool {
+        self.journal.entries(run_id).await.is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+        })
     }
 
     /// The rows not claimed yet, at most `limit`: runs that wait for a

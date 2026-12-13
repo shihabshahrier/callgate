@@ -1202,6 +1202,7 @@ impl Journal {
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config: config.clone(),
             chains: HashMap::new(),
+            finished: std::collections::HashSet::new(),
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
         };
@@ -1614,6 +1615,10 @@ struct Writer {
     config: JournalConfig,
     /// Per run: the next index and the last hash, once known.
     chains: HashMap<String, (u64, Option<String>)>,
+    /// The runs whose chain has its `run_finished`: a `run_state` queued
+    /// after it is dropped, so no state follows a run's end (point 2 of the
+    /// re-check of #368).
+    finished: std::collections::HashSet<String>,
     /// Per run: call records no decision has used yet, by sequence.
     unmatched_calls: HashMap<String, HashMap<u64, Unmatched>>,
     /// Per run: the calls whose ask waits for its answer, by the ask's
@@ -1733,6 +1738,12 @@ impl Writer {
                             .last()
                             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
                         self.chains.insert(run_id.clone(), state);
+                        if entries
+                            .iter()
+                            .any(|entry| entry.kind == EntryKind::RunFinished)
+                        {
+                            self.finished.insert(run_id.clone());
+                        }
                     }
                     Err(error) => {
                         let message = error.to_string();
@@ -1744,9 +1755,17 @@ impl Writer {
                     }
                 }
             }
+            // A state queued after the run's end (a stop that read the run
+            // as waiting just before a join ended it) is dropped.
+            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
+                continue;
+            }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;
             };
+            if kind == EntryKind::RunFinished {
+                self.finished.insert(run_id.clone());
+            }
             let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
             let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
             self.chains
