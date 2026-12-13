@@ -3489,4 +3489,31 @@ mod tests {
             "{text}"
         );
     }
+
+    /// F12 of the review of #372: arguments invalid past a pointer the
+    /// schema worker cut quote no value; the pointer is given by its
+    /// length, as any pointer too long to quote is.
+    #[test]
+    fn gat_002_an_error_past_a_cut_pointer_quotes_no_value() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let pointer = callgate_proto::schema::cut_schema_text(&format!("/{}", "k".repeat(5000)));
+        let error = calls.schema_error(
+            "svc.get",
+            "svc",
+            ArgumentsError::Invalid {
+                pointer,
+                message: "the value is not of type \"string\"".to_owned(),
+                value: String::new(),
+            },
+        );
+        let text = error.text();
+        assert!(text.contains("a pointer of 4000 characters"), "{text}");
+        assert!(text.contains("is not of type"), "{text}");
+        assert!(!text.contains("the value:"), "{text}");
+    }
 }

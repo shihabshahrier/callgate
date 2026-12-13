@@ -551,4 +551,68 @@ mod tests {
             "{message:?}"
         );
     }
+
+    /// A pointer of 4,000 characters, as a schema worker cuts one.
+    fn cut(pointer: &str) -> String {
+        callgate_proto::schema::cut_schema_text(pointer)
+    }
+
+    /// F12 of the review of #372: arguments with one key so long that the
+    /// worker cuts its pointer are reported as invalid, with no value
+    /// quoted, from the worker's real answer.
+    #[test]
+    fn gat_002_arguments_past_a_cut_pointer_are_invalid_with_no_value() {
+        let Value::Object(strings) = json!({
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+        }) else {
+            unreachable!()
+        };
+        let key = "k".repeat(5000);
+        let checked = now(schemas().check(&strings, &json!({ key.clone(): 5 })));
+        let Err(ArgumentsError::Invalid { pointer, value, .. }) = checked else {
+            panic!("not invalid: {checked:?}");
+        };
+        assert_eq!(pointer, cut(&format!("/{key}")));
+        assert_eq!(value, "");
+        // Below an array's item too.
+        let nested = json!({"tags": [{ key.clone(): 5 }]});
+        let Value::Object(tagged) = json!({
+            "type": "object",
+            "properties": {"tags": {"type": "array", "items": strings}},
+        }) else {
+            unreachable!()
+        };
+        let checked = now(schemas().check(&tagged, &nested));
+        assert!(
+            matches!(&checked, Err(ArgumentsError::Invalid { value, .. }) if value.is_empty()),
+            "{checked:?}"
+        );
+    }
+
+    /// F12: a cut pointer the caller's arguments do not start, or one
+    /// shorter than a cut, still fails closed: nothing of the worker's is
+    /// shown as the caller's.
+    #[test]
+    fn gat_002_a_cut_pointer_not_in_the_arguments_fails_closed() {
+        let key = "k".repeat(5000);
+        let arguments = json!({ key.clone(): 5, "list": [1, 2] });
+        for pointer in [
+            cut(&format!("/{}", "x".repeat(5000))),
+            cut(&format!("/absent/{key}")),
+            cut(&format!("/list/{}", "9".repeat(5000))),
+            format!("/{}…", "k".repeat(100)),
+        ] {
+            let checker = fixed(SchemaOutcome::Invalid(Some(Problem {
+                pointer: pointer.clone(),
+                message: "m".to_owned(),
+            })));
+            let checked = now(InputSchemas::new(checker).check(&find(), &arguments));
+            assert!(
+                matches!(checked, Err(ArgumentsError::CheckFailed { .. })),
+                "{}: {checked:?}",
+                pointer.chars().take(20).collect::<String>()
+            );
+        }
+    }
 }
