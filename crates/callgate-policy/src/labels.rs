@@ -748,8 +748,12 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        // Read-only, open world by default: its results are untrusted.
-        assert_eq!(of(Some(hints(Some(true), None, None))), ["untrusted"]);
+        // Read-only, open world by default: its results are untrusted, and
+        // its arguments go out to the world (the ruling on #345).
+        assert_eq!(
+            of(Some(hints(Some(true), None, None))),
+            ["egress", "untrusted"]
+        );
         assert_eq!(
             of(Some(hints(Some(true), None, Some(false)))),
             Vec::<String>::new()
@@ -882,7 +886,10 @@ mod tests {
         let trusted = labels.resolve("x.y", true, Some(hints(Some(true), None, None)));
         assert_eq!(
             trusted.uses(&json!({}), Caller::Direct),
-            [used("untrusted", Kind::Source, Origin::Annotations, None)]
+            [
+                used("egress", Kind::Sink, Origin::Annotations, None),
+                used("untrusted", Kind::Source, Origin::Annotations, None),
+            ]
         );
         assert_eq!(
             labels
