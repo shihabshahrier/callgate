@@ -10,7 +10,9 @@
   store, sealed under the approval key ring, so a conversation grant holds across replicas
   and restarts and a row edited in the store grants nothing. They are journaled as `grant`
   records. A grant ends when the policy or its tool's pin changes, and a run grant when its
-  run ends.
+  run ends, or at most a run's `wall_ms` plus `[approvals] timeout` after it was given. A
+  grant covers only calls whose labels its approver saw: a `[[label]] when` that adds a
+  label to a later call makes that call ask.
 - `callgate grants list` and `callgate grants revoke <ID>`: a revoked grant matches no later
   call, and the revocation is journaled with its revoker (`grant_revoked`).
 - `callgate policy test` and `explain`: a call's `grants` key, and `grant_id` in the

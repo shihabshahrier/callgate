@@ -178,9 +178,11 @@ pub struct GrantRow {
     /// What it covers: for `run`, the run's id; for `conversation`, the
     /// conversation's keys as the store keys them.
     pub keys: Vec<String>,
-    /// When it expires, in ms since 1970: for a conversation grant, from
-    /// when it was given; `None` for a run grant, which leaves the store
-    /// when its run ends, unless the answer said sooner.
+    /// When it expires, in ms since 1970, counted from when it was given
+    /// (the answer's sealed time): for a conversation grant what the answer
+    /// said, else the smaller of an hour and `conversation_ttl`; for a run
+    /// grant at most a run's wall time and one wait for a person (R6 of the
+    /// re-check of #289), and it leaves the store sooner when its run ends.
     pub expires_at_ms: Option<u64>,
     /// Who gave it.
     pub approver: String,

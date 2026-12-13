@@ -106,7 +106,7 @@ A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-0
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. |
+| `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. It also bounds a run grant (APP-004): one lasts at most `wall_ms` plus `[approvals] timeout` after it was given. |
 | `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. |
 | `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. |
 | `output_kb` | integer | `64` | 1 to 1024 | Output returned to the model, in KB; the rest is kept, with a handle. |
@@ -216,7 +216,7 @@ A server over a listing limit is left out: its tools are not offered, and a call
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask, or, when no rule of yours asks, at the first preset that can (`ask-on-write`, `no-trifecta` or `strict`; ruling on #213). In code mode, a channel alone keeps the store of suspended runs and offers `resume_run`, even when no rule can ask: a run stored before a policy change that stops it asking is resumed, and gets the new verdict (Q4 on #280). `callgate init` writes `["mcp", "terminal"]`. |
-| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer; then the call is denied with `approval_expired`. Its wall time does not count the wait. |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer; then the call is denied with `approval_expired`. Its wall time does not count the wait. With `[execute.limits] wall_ms` it also bounds a run grant (APP-004): one lasts at most the two together after it was given. |
 | `short_wait` | duration | `"30s"` | `0s` to `5m`, no `ms` | How long a run waiting for an answer keeps its worker (APP-006). The run is stored before its request goes out, so it survives a restart either way. An answer within the short wait continues the run live; past it, the worker goes back to the pool and the client gets `approval_pending` (errors.md), and `resume_run` continues the run once the request is answered (gate.md, "Suspension"). |
 | `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 
