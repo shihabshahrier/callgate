@@ -314,8 +314,36 @@ impl Scripts {
             stop: Mutex::new(None),
             results: Results::new(self.limits.run_results_mb),
         };
+        let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
         let outcome = pool.run(request, &host).await;
-        self.conclude(calls, &run_id, host, outcome).await
+        let answer = self.conclude(calls, &run_id, host, outcome).await;
+        self.stopped_running(calls, &run_id, &stored, running).await;
+        answer
+    }
+
+    /// Run `run_id` stopped running here, suspended or ended (N2 of the
+    /// re-check of #291). A stored run's row is marked as run by no process
+    /// and `running` is dropped, so a sweep may end it at once; then the
+    /// sweep is woken, since a request the run waits on may have been
+    /// refused while it still ran, which the sweep left to it.
+    async fn stopped_running(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        stored: &AtomicBool,
+        running: Option<crate::suspend::Running<'_>>,
+    ) {
+        let Some(suspensions) = self.suspensions.as_deref() else {
+            return;
+        };
+        if !stored.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        suspensions.not_running(run_id).await;
+        drop(running);
+        if let Some(approver) = calls.approver() {
+            approver.engine().refused().notify_one();
+        }
     }
 
     /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
@@ -453,17 +481,14 @@ impl Scripts {
     /// `serve` does it as it starts, and a `resume_run` of such a run does
     /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
     /// waits for a person has no deadline of its own, but its request does.
+    ///
+    /// No sweep ends a run that some process still runs (N2 of the
+    /// re-check of #291): one this process runs, between its store and its
+    /// end or suspension, or one whose row says it may run until later
+    /// ([`Suspensions::may_run`]). The sweep at start leaves those too:
+    /// another replica's live run, or one a process that died was running,
+    /// until its wall-time deadline.
     pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
-        self.end_refused_where(calls, false).await;
-    }
-
-    /// [`end_refused_runs`](Self::end_refused_runs), leaving a run alone
-    /// while a live run may still claim it when `leave_live` ([`maybe_live`]):
-    /// the sweep while `serve` runs does (R6 of the re-check of #291). The
-    /// one at start does not: this process has no live run yet, and a run
-    /// refused before it started ends at once (A3 and A8 of the review of
-    /// #280).
-    async fn end_refused_where(&self, calls: &Calls, leave_live: bool) {
         let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
         else {
             return;
@@ -479,15 +504,12 @@ impl Scripts {
         for row in rows {
             // A row that does not open is left to its resume, which ends it
             // with `journal_error` (F4 of the re-check of #285).
+            if suspensions.may_run(&row, now) {
+                continue;
+            }
             let Some(waits) = sealed_waits(suspensions, &row) else {
                 continue;
             };
-            // A run whose live wait may still claim it, here or on another
-            // replica, acts on its answer itself (R6 of the re-check of
-            // #291).
-            if leave_live && maybe_live(approver, &waits, now, suspensions.short_wait()).await {
-                continue;
-            }
             if let Ok(Standing::Refused(approval_id, refusal)) =
                 standing(approver, &waits, now).await
             {
@@ -521,7 +543,7 @@ impl Scripts {
                     () = woken.notified() => {}
                     _ = every.tick() => {}
                 }
-                scripts.end_refused_where(&calls, true).await;
+                scripts.end_refused_runs(&calls).await;
             }
         });
         Some(Sweeper { stop, task })
@@ -835,8 +857,11 @@ impl Scripts {
             // The limit the run started with (M1 of the review of #323).
             results: Results::new(snapshot.run_results_mb),
         };
+        let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
         let outcome = pool.run(request, &host).await;
-        self.conclude(calls, run_id, host, outcome).await
+        let answer = self.conclude(calls, run_id, host, outcome).await;
+        self.stopped_running(calls, run_id, &resumed, running).await;
+        answer
     }
 
     /// What the model gets for a run that ended with `outcome`, journaled:
@@ -1329,42 +1354,6 @@ fn sealed_waits(suspensions: &Suspensions, row: &SuspendedRow) -> Option<Vec<Wai
             None
         }
     }
-}
-
-/// What a sweep allows past a request's short wait before it takes the
-/// stored run: the live run that got its answer in time claims the row
-/// within it.
-const LIVE_GRACE_MS: u64 = 5_000;
-
-/// Whether a live run may still wait on one of `waits` at `now_ms`, and so
-/// claim its stored run once answered (`Suspend::claim`): the run's row is
-/// unclaimed while it waits, so a sweep that took it would end the run
-/// under the live run. A sweep leaves it until every request is past
-/// `short_wait` and [`LIVE_GRACE_MS`] (R6 of the re-check of #291).
-async fn maybe_live(
-    approver: &Approver,
-    waits: &[Waits],
-    now_ms: u64,
-    short_wait: Duration,
-) -> bool {
-    for wait in waits {
-        if let Ok(Some(request)) = approver.engine().row(&wait.approval_id).await
-            && within_short_wait(request.created_ms, now_ms, short_wait)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a request made at `created_ms` is, at `now_ms`, within
-/// `short_wait` and [`LIVE_GRACE_MS`] after it.
-fn within_short_wait(created_ms: u64, now_ms: u64, short_wait: Duration) -> bool {
-    let wait_ms = u64::try_from(short_wait.as_millis()).unwrap_or(u64::MAX);
-    now_ms
-        < created_ms
-            .saturating_add(wait_ms)
-            .saturating_add(LIVE_GRACE_MS)
 }
 
 /// Where the requests `waits` stand at `now_ms` ([`Standing`]); an error
@@ -3851,21 +3840,6 @@ mod tests {
             elsewhere.peek("run_01").await.expect("peek").is_none(),
             "a run past its deadline was not ended"
         );
-    }
-
-    /// R6 of the re-check of #291: a sweep leaves a stored run to its live
-    /// run while a request is within the short wait and its grace.
-    #[test]
-    fn app_008_a_sweep_leaves_a_run_within_its_short_wait_to_the_live_run() {
-        let short = Duration::from_secs(30);
-        assert!(within_short_wait(1_000, 1_000, short));
-        assert!(within_short_wait(1_000, 1_000 + 30_000, short), "the grace");
-        assert!(within_short_wait(1_000, 1_000 + 34_999, short));
-        assert!(!within_short_wait(1_000, 1_000 + 35_000, short));
-        assert!(within_short_wait(1_000, 1_000 + 4_999, Duration::ZERO));
-        assert!(!within_short_wait(1_000, 1_000 + 5_000, Duration::ZERO));
-        // A huge short wait saturates, never wraps to the past.
-        assert!(within_short_wait(1_000, u64::MAX - 1, Duration::MAX));
     }
 
     /// F5 of the re-check of #285: a stored run whose every request, one

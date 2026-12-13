@@ -194,6 +194,25 @@ pub(crate) struct Suspensions {
     clock: Arc<dyn Clock>,
     /// This process, as its claims name it (A2 of the review of #280).
     claimer: String,
+    /// The runs this process runs now, each counted once per run of it:
+    /// no sweep here ends one (N2 of the re-check of #291).
+    running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+/// Run `.1` runs in this process while this lives
+/// ([`Suspensions::running_here`]).
+pub(crate) struct Running<'a>(&'a Suspensions, String);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut running = self.0.running();
+        if let Some(count) = running.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.1);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Suspensions {
@@ -221,6 +240,38 @@ impl Suspensions {
             short_wait,
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
+            running: std::sync::Mutex::default(),
+        }
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks run `run_id` as running in this process until the returned
+    /// value is dropped: from its start, so from before it is stored, to
+    /// its end or suspension.
+    pub(crate) fn running_here(&self, run_id: &str) -> Running<'_> {
+        *self.running().entry(run_id.to_owned()).or_default() += 1;
+        Running(self, run_id.to_owned())
+    }
+
+    /// Whether some process may still run stored run `row` at `now_ms`, so
+    /// no sweep may end it (N2 of the re-check of #291): this one runs it,
+    /// or the row says its run may run until later (another process's, or
+    /// one that died running it, until its wall-time deadline).
+    pub(crate) fn may_run(&self, row: &SuspendedRow, now_ms: u64) -> bool {
+        now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
+    }
+
+    /// Run `run_id` no longer runs: it suspended or ended, so a sweep on any
+    /// process may end its row at once. A failure leaves the row to its
+    /// wall-time deadline.
+    pub(crate) async fn not_running(&self, run_id: &str) {
+        if let Err(error) = self.store.not_running(run_id).await {
+            tracing::warn!(run_id, error = %error, "a stored run could not be marked as no longer running");
         }
     }
 
@@ -363,6 +414,10 @@ impl Suspensions {
             .key
             .seal_state(&snapshot.run_id, &snapshot.user, &bytes)
             .map_err(|error| error.to_string())?;
+        // Its run may run until its wall-time deadline at the latest: what
+        // is left of its wall time, plus the short wait, which does not
+        // count against it (N2 of the re-check of #291).
+        let wait_ms = u64::try_from(self.short_wait.as_millis()).unwrap_or(u64::MAX);
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
             user: snapshot.user.clone(),
@@ -372,6 +427,10 @@ impl Suspensions {
             wall_ms: snapshot.limits.duration_ms,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: self
+                .now_ms()
+                .saturating_add(snapshot.limits.duration_ms)
+                .saturating_add(wait_ms),
             sealed,
             answer: None,
             also: also
@@ -729,6 +788,10 @@ impl SuspendedStore for FailingPut {
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
         self.0.delete_suspended(run_id).await
+    }
+
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        self.0.not_running(run_id).await
     }
 
     async fn take_suspended(

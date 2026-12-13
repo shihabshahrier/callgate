@@ -52,7 +52,7 @@ pub(crate) const SCHEMA: &[&str] = &[
 /// The columns APP-008 added to `conversations`, each with the statement
 /// that adds it to a table made before them: a row from then has no
 /// denials.
-const ADDED: &[(&str, &str)] = &[
+pub(crate) const ADDED: &[(&str, &str)] = &[
     (
         "denials",
         "ALTER TABLE conversations ADD COLUMN denials INTEGER NOT NULL DEFAULT 0",
@@ -63,16 +63,22 @@ const ADDED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Adds [`ADDED`]'s columns to a `conversations` table made before them.
-/// The check is repeated under the write lock, so two processes opening
-/// the store at once add each column once.
-pub(crate) async fn add_columns(pool: &sqlx::SqlitePool) -> Result<(), StoreError> {
+/// Adds `added`'s columns to a `table` made before them, each with its
+/// statement. The check is repeated under the write lock, so two processes
+/// opening the store at once add each column once.
+pub(crate) async fn add_columns(
+    pool: &sqlx::SqlitePool,
+    table: &str,
+    added: &[(&str, &'static str)],
+) -> Result<(), StoreError> {
     async fn missing<'e>(
         executor: impl sqlx::SqliteExecutor<'e>,
+        table: &str,
         column: &str,
     ) -> Result<bool, StoreError> {
         let found: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM pragma_table_info('conversations') WHERE name = ?")
+            sqlx::query_scalar("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+                .bind(table)
                 .bind(column)
                 .fetch_optional(executor)
                 .await
@@ -80,15 +86,15 @@ pub(crate) async fn add_columns(pool: &sqlx::SqlitePool) -> Result<(), StoreErro
         Ok(found.is_none())
     }
     let mut any = false;
-    for (column, _) in ADDED {
-        any |= missing(pool, column).await?;
+    for (column, _) in added {
+        any |= missing(pool, table, column).await?;
     }
     if !any {
         return Ok(());
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
-    for (column, statement) in ADDED {
-        if missing(&mut *tx, column).await? {
+    for (column, statement) in added {
+        if missing(&mut *tx, table, column).await? {
             sqlx::query(*statement)
                 .execute(&mut *tx)
                 .await

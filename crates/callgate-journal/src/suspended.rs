@@ -48,7 +48,8 @@ pub(crate) const SCHEMA: &[&str] = &[
         answer      BLOB,
         wall_ms     INTEGER NOT NULL DEFAULT 0,
         claimer     TEXT,
-        lease_until_ms INTEGER NOT NULL DEFAULT 0
+        lease_until_ms INTEGER NOT NULL DEFAULT 0,
+        live_until_ms  INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE TABLE IF NOT EXISTS suspended_requests (
         run_id      TEXT    NOT NULL,
@@ -57,6 +58,14 @@ pub(crate) const SCHEMA: &[&str] = &[
         PRIMARY KEY (run_id, approval_id)
     )",
 ];
+
+/// The columns added to `suspended` since it was made, each with the
+/// statement that adds it to a table made before them: a row from then is
+/// run by no process (N2 of the re-check of #291).
+pub(crate) const ADDED: &[(&str, &str)] = &[(
+    "live_until_ms",
+    "ALTER TABLE suspended ADD COLUMN live_until_ms INTEGER NOT NULL DEFAULT 0",
+)];
 
 /// What a claim's lease adds to the run's wall-time limit (A2 of the review
 /// of #280): past it, the claimer's replay is over, since the wall-time
@@ -93,6 +102,12 @@ pub struct SuspendedRow {
     /// time, plus `wall_ms`, plus [`LEASE_GRACE_MS`]; 0 unclaimed. A row
     /// claimed with no answer kept and past its lease is claimed again.
     pub lease_until_ms: u64,
+    /// Until when the process that stored it may still be running its run,
+    /// in milliseconds since 1970: the run's wall-time deadline, set when
+    /// it is stored, and 0 once the run suspended or ended. No sweep ends a
+    /// run before it (N2 of the re-check of #291), so a process that died
+    /// running one frees it by then.
+    pub live_until_ms: u64,
     /// Its state, sealed by [`ResultKey::seal_state`].
     pub sealed: Vec<u8>,
     /// The run's final answer, once it ended, sealed by
@@ -149,6 +164,10 @@ pub trait SuspendedStore: Send + Sync {
     /// Removes run `run_id`'s row: a run that ended on its request's
     /// refusal, which the journal records (A8 of the review of #280).
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
+
+    /// Marks run `run_id`'s row as run by no process: its run suspended or
+    /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError>;
 }
 
 impl ResultKey {
@@ -299,6 +318,13 @@ impl SuspendedStore for MemoryStore {
         Ok(())
     }
 
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+            row.live_until_ms = 0;
+        }
+        Ok(())
+    }
+
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
@@ -351,6 +377,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let taken: i64 = row.try_get("taken").map_err(sql)?;
     let wall_ms: i64 = row.try_get("wall_ms").map_err(sql)?;
     let lease: i64 = row.try_get("lease_until_ms").map_err(sql)?;
+    let live: i64 = row.try_get("live_until_ms").map_err(sql)?;
     Ok(SuspendedRow {
         run_id: row.try_get("run_id").map_err(sql)?,
         user: row.try_get("user").map_err(sql)?,
@@ -360,6 +387,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
         wall_ms: u64::try_from(wall_ms).unwrap_or(0),
         claimer: row.try_get("claimer").map_err(sql)?,
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
+        live_until_ms: u64::try_from(live).unwrap_or(0),
         sealed: row.try_get("sealed").map_err(sql)?,
         answer: row.try_get("answer").map_err(sql)?,
         also: Vec::new(),
@@ -407,13 +435,14 @@ impl SuspendedStore for SqliteStore {
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         sqlx::query(
             "INSERT INTO suspended
-                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0)
+                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
+                  live_until_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
              ON CONFLICT (run_id) DO UPDATE SET
                  user = excluded.user, approval_id = excluded.approval_id,
                  sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
                  answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0",
+                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
         )
         .bind(&row.run_id)
         .bind(&row.user)
@@ -421,6 +450,7 @@ impl SuspendedStore for SqliteStore {
         .bind(sequence_of(row.sequence)?)
         .bind(&row.sealed)
         .bind(int(row.wall_ms))
+        .bind(int(row.live_until_ms))
         .execute(&mut *transaction)
         .await
         .map_err(sql)?;
@@ -448,7 +478,7 @@ impl SuspendedStore for SqliteStore {
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         let row = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms
+                    claimer, lease_until_ms, live_until_ms
              FROM suspended WHERE run_id = ?1",
         )
         .bind(run_id)
@@ -464,7 +494,7 @@ impl SuspendedStore for SqliteStore {
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms
+                    claimer, lease_until_ms, live_until_ms
              FROM suspended WHERE taken = 0 ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
@@ -492,7 +522,7 @@ impl SuspendedStore for SqliteStore {
              WHERE run_id = ?1 AND approval_id = ?2
                  AND (taken = 0 OR (answer IS NULL AND lease_until_ms <= ?4))
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                 claimer, lease_until_ms",
+                 claimer, lease_until_ms, live_until_ms",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -524,6 +554,15 @@ impl SuspendedStore for SqliteStore {
         Ok(())
     }
 
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(self.pool())
+            .await
+            .map_err(sql)?;
+        Ok(())
+    }
+
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
         sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
@@ -551,6 +590,7 @@ mod tests {
             wall_ms: 1_000,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: 0,
             sealed: vec![1, 2, 3],
             answer: None,
             also: Vec::new(),
