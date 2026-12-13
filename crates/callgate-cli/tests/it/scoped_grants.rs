@@ -31,7 +31,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use callgate_journal::{Entry, EntryKind};
+use callgate_journal::{Entry, EntryKind, GrantRow, GrantStore as _, SqliteStore};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
@@ -1172,4 +1172,883 @@ async fn app_004_a_grant_never_lifts_a_protected_path() {
     assert_eq!(refused.len(), 1, "{refused:#?}");
     assert_eq!(refused[0]["verdict"], "deny", "{}", refused[0]);
     assert_eq!(refused[0]["code"], "protected_path", "{}", refused[0]);
+}
+
+// --- the architect's review of #289 at da10afc3 (2026-12-13) ---------------------------------
+//
+// One test per finding (F1 to F8), the two mutants that passed every test
+// (M4 and M11; M11's test is a unit test in `crates/callgate/src/approvals.rs`),
+// and the criteria that had none: a default grant under a TTL below `1h`, a
+// request with no conversation of its own, and a bound on the offer.
+
+/// 2031-05-06T07:08:09Z, the test clock's zero ([`set_clock`]), in ms.
+const T0_MS: u64 = 1_935_817_689_000;
+
+/// `serve --http 127.0.0.1:0`: the child and its MCP endpoint's URL.
+async fn serve_http(setup: &Setup) -> (Child, String) {
+    let mut child = setup
+        .command(&["serve", "--http", "127.0.0.1:0"], &[])
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("start callgate serve --http");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("in time")
+        .expect("read stdout")
+        .expect("callgate serve --http announced its address");
+    let url = first
+        .strip_prefix("listening ")
+        .unwrap_or_else(|| panic!("`listening <url>`: {first:?}"))
+        .to_owned();
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    (child, url)
+}
+
+/// A direct call that names no conversation (no `io.callgate/conversation`).
+fn unnamed(client: &Client, tool: &str, arguments: Value) -> JoinHandle<Value> {
+    let peer = client.peer().clone();
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(CALL_LIMIT, peer.call_tool(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tool result");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+/// The live grants in the store, as `serve` reads them.
+async fn rows(setup: &Setup) -> Vec<GrantRow> {
+    let store = SqliteStore::open(setup.path().join("journal.db"))
+        .await
+        .expect("store");
+    store.live_grants(0).await.expect("grants")
+}
+
+/// Runs `statements` on the store's file, as a writer to it can.
+async fn edit_store(setup: &Setup, statements: &[&'static str]) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    for &statement in statements {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    pool.close().await;
+}
+
+/// Replaces `from` with `to` in the config, and pins what its servers
+/// list now (as `callgate tools accept --all` would).
+fn rewrite(setup: &Setup, from: &str, to: &str) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    assert!(config.contains(from), "the config has {from:?}");
+    callgate_testkit::home::write_config(&path, &config.replace(from, to));
+}
+
+/// `approvals watch --json` with `env`.
+fn watch_with(setup: &Setup, env: &[(&str, &str)]) -> Watch {
+    let mut child = setup
+        .command(&["approvals", "watch", "--json"], env)
+        .spawn()
+        .expect("start approvals watch");
+    let lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let stdin = child.stdin.take().expect("stdin");
+    Watch {
+        _child: child,
+        lines,
+        stdin,
+    }
+}
+
+/// A conversation grant on `owner == "acme"` for `c-1`, from a direct call
+/// titled `asked`; `serve` stopped after it. Returns the watch that gave it,
+/// started once `serve` has made the store, as the other tests start theirs.
+async fn granted_in_c1(setup: &Setup) -> Watch {
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "asked"}),
+    );
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let asked = asked.await.expect("task");
+    stop(child, client).await;
+    assert_ne!(
+        asked["isError"],
+        json!(true),
+        "the grant's own call: {asked}"
+    );
+    assert_eq!(rows(setup).await.len(), 1, "one grant");
+    watch
+}
+
+/// A direct call in `c-1` on a new `serve`: whether it asked (denied
+/// then), and its answer.
+async fn asks_in_c1(setup: &Setup, watch: &mut Watch, arguments: Value) -> (Option<Value>, Value) {
+    let (child, client) = setup.serve(&[]).await;
+    let call = direct(&client, "c-1", "gh__create_pull_request", arguments);
+    let request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &request {
+        watch.deny(request).await;
+    }
+    let answer = call.await.expect("task");
+    stop(child, client).await;
+    (request, answer)
+}
+
+fn titles(setup: &Setup) -> Vec<Value> {
+    setup
+        .received("create_pull_request")
+        .iter()
+        .map(|a| a["title"].clone())
+        .collect()
+}
+
+// F1 (high) and F7: a grant is keyed by the asking run's own conversation.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_stateless_requests_grant_is_keyed_by_its_minted_conversation_alone() {
+    // F1 of the review of #289 (high). A stateless request that names no
+    // conversation gets one minted for it, returned in its result's
+    // `_meta` (gate.md, "A stateless request with no id"); until the
+    // client sends it back, the run also joins the principal's shared
+    // key, `principal/local` (F2 of #281). Ruling: a conversation grant
+    // is keyed by the run's own conversation alone, the minted one, and
+    // `principal/…` never keys a grant. So another client's unnamed
+    // request, on another `serve`, asks; a request that sends the minted
+    // id back is covered.
+    let setup = Setup::new("passthrough", "");
+    let (mut one, one_url) = serve_http(&setup).await;
+    let (mut two, two_url) = serve_http(&setup).await;
+    let one_client = callgate_testkit::connect_http(&one_url, Revision::V2026_07_28)
+        .await
+        .expect("a stateless client");
+    let two_client = callgate_testkit::connect_http(&two_url, Revision::V2026_07_28)
+        .await
+        .expect("a stateless client");
+    let mut watch = setup.watch();
+    let asked = unnamed(
+        &one_client,
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "asked"}),
+    );
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let asked = asked.await.expect("task");
+    let minted = asked["_meta"]["io.callgate/conversation"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let kept: Vec<(String, Vec<String>)> = rows(&setup)
+        .await
+        .into_iter()
+        .map(|g| (g.scope, g.keys))
+        .collect();
+
+    let other = unnamed(
+        &two_client,
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "other"}),
+    );
+    let other_request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &other_request {
+        watch.deny(request).await;
+    }
+    let other = other.await.expect("task");
+
+    let back = direct(
+        &one_client,
+        &minted,
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "back"}),
+    );
+    let back_request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &back_request {
+        watch.deny(request).await;
+    }
+    let back = back.await.expect("task");
+    drop(one_client);
+    drop(two_client);
+    let _ = one.start_kill();
+    let _ = two.start_kill();
+
+    assert_ne!(
+        asked["isError"],
+        json!(true),
+        "the grant's own call: {asked}"
+    );
+    assert!(
+        minted.starts_with("conv_"),
+        "a minted id is returned: {asked}"
+    );
+    assert_eq!(
+        kept,
+        [("conversation".to_owned(), vec![minted.clone()])],
+        "the grant is keyed by the minted conversation alone"
+    );
+    assert!(
+        other_request.is_some(),
+        "another client's unnamed request asks: it got {other}; the grants kept are {kept:?}"
+    );
+    assert!(
+        back_request.is_none(),
+        "the request that sent {minted} back asked: {back}"
+    );
+    assert_eq!(titles(&setup), [json!("asked"), json!("back")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_conversation_grant_is_keyed_by_its_conversation_alone() {
+    // F1's ruling: a conversation grant is keyed by the asking run's own
+    // conversation and nothing else; `principal/…` never keys a grant.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let kept: Vec<(String, Vec<String>)> = rows(&setup)
+        .await
+        .into_iter()
+        .map(|g| (g.scope, g.keys))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let (scope, keys) = &kept[0];
+    assert_eq!(scope, "conversation", "{kept:?}");
+    assert_eq!(keys.len(), 1, "one key, the conversation's own: {keys:?}");
+    assert!(
+        keys.iter().all(|key| !key.starts_with("principal/")),
+        "{keys:?}"
+    );
+    // Another conversation of the same principal asks.
+    let (again, answer) = asks_in_c2(&setup, &mut watch).await;
+    assert!(again.is_some(), "c-2 asks: {answer}");
+}
+
+/// [`asks_in_c1`] for `c-2`.
+async fn asks_in_c2(setup: &Setup, watch: &mut Watch) -> (Option<Value>, Value) {
+    let (child, client) = setup.serve(&[]).await;
+    let call = direct(
+        &client,
+        "c-2",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "c-2"}),
+    );
+    let request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &request {
+        watch.deny(request).await;
+    }
+    let answer = call.await.expect("task");
+    stop(child, client).await;
+    (request, answer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_direct_call_is_offered_only_a_grant_that_covers_a_later_call() {
+    // F7: a direct call is its own run, so a run grant would cover nothing.
+    // A direct call with a conversation of its own is offered that
+    // conversation: a `run` grant answer is refused (the request stays
+    // pending), a `conversation` grant is made, and covers the next call.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "asked"}),
+    );
+    let request = watch.next().await;
+    watch.grant(&request, "run", &["owner"], None).await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let asked = asked.await.expect("task");
+    let next = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "next"}),
+    );
+    let again = watch.another(Duration::from_secs(5)).await;
+    if let Some(request) = &again {
+        watch.deny(request).await;
+    }
+    let next = next.await.expect("task");
+    stop(child, client).await;
+    let scopes: Vec<String> = rows(&setup).await.into_iter().map(|g| g.scope).collect();
+    assert_eq!(scopes, ["conversation"], "the run grant is refused");
+    assert_ne!(asked["isError"], json!(true), "{asked}");
+    assert!(again.is_none(), "the conversation grant covers: {next}");
+    assert_eq!(titles(&setup), [json!("asked"), json!("next")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_watch_grant_on_a_direct_call_covers_its_conversation() {
+    // F7: `approvals watch`'s `[g]rant` offered run scope only, which on a
+    // direct call covers nothing. For a direct call with a conversation of
+    // its own, `g` grants that conversation, so its next call goes out
+    // without asking. `g` grants every key shown, so the next call is the
+    // same call again.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup
+        .command(&["approvals", "watch"], &[])
+        .spawn()
+        .expect("start approvals watch");
+    let mut stdin = watch.stdin.take().expect("stdin");
+    let mut out = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let shown = tokio::spawn(async move {
+        let mut all = String::new();
+        while let Ok(Some(line)) = out.next_line().await {
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    // Read when the first request is shown.
+    stdin.write_all(b"g\n").await.expect("answer");
+    let first = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "first"}),
+    )
+    .await
+    .expect("task");
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        direct(
+            &client,
+            "c-1",
+            "gh__create_pull_request",
+            json!({"owner": "acme", "title": "first"}),
+        ),
+    )
+    .await;
+    drop(stdin);
+    stop(child, client).await;
+    let _ = watch.start_kill();
+    let shown = tokio::time::timeout(LIMIT, shown)
+        .await
+        .map(Result::unwrap_or_default)
+        .unwrap_or_default();
+    assert_ne!(first["isError"], json!(true), "{first}");
+    assert!(
+        second.is_ok(),
+        "the second call of c-1 asked again; watch showed {shown}; grants {:?}",
+        setup.grants()
+    );
+    assert_eq!(titles(&setup), [json!("first"), json!("first")]);
+    assert!(
+        !shown.contains("[g]rant for this run"),
+        "a run grant, which covers no later direct call, is offered: {shown}"
+    );
+}
+
+// F2: the default lifetime under a TTL below `1h`.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_default_conversation_grant_never_outlasts_a_ttl_under_an_hour() {
+    // Ruling 2 on #216: `1h` by default, at most `[taint] conversation_ttl`.
+    // With a TTL of `30m`, `31m` is refused (the request stays pending), and
+    // an answer with no `expires` gives the smaller of the two: `30m`.
+    let setup = Setup::new("passthrough", "");
+    rewrite(
+        &setup,
+        "conversation_ttl = \"2h\"",
+        "conversation_ttl = \"30m\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme"}),
+    );
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], Some("31m"))
+        .await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let answer = asked.await.expect("task");
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let entries = journal_entries(setup.path()).await;
+    let grants = grant_records(&entries);
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    let lasts = grants[0]["expires_at_ms"].as_u64().unwrap_or_default()
+        - grants[0]["at_ms"].as_u64().unwrap_or_default();
+    assert_eq!(lasts, 30 * 60 * 1000, "{}", grants[0]);
+}
+
+// F3: a grant row is sealed like the approval it came from.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_row_changed_in_the_store_allows_nothing() {
+    // A writer to the store widens a real grant: another owner, no expiry.
+    // Its seal no longer verifies, so it grants nothing, its own call
+    // included: both ask.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    edit_store(
+        &setup,
+        &[
+            "UPDATE grants SET expires_at_ms = NULL, data = json_set(data, \
+           '$.constraints', json('{\"owner\": \"evil\"}'), '$.expires_at_ms', NULL)",
+        ],
+    )
+    .await;
+    let (evil, evil_answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "evil", "title": "evil"}),
+    )
+    .await;
+    let (acme, acme_answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "acme"}),
+    )
+    .await;
+    assert!(evil.is_some(), "the widened grant allowed: {evil_answer}");
+    assert!(
+        acme.is_some(),
+        "a row that fails its seal grants nothing: {acme_answer}"
+    );
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_row_no_approval_made_allows_nothing() {
+    // A row written by hand from a real one: the grant for `gh.update_repo`
+    // copied as one for `gh.create_pull_request`, with any arguments and
+    // both of its rules. No approval made it, so it allows nothing.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(&client, "c-1", "gh__update_repo", json!({"repo": "site"}));
+    let request = watch.next().await;
+    watch.grant(&request, "conversation", &[], None).await;
+    let asked = asked.await.expect("task");
+    stop(child, client).await;
+    assert_ne!(asked["isError"], json!(true), "{asked}");
+    edit_store(
+        &setup,
+        &[
+            "CREATE TEMP TABLE forged AS SELECT * FROM grants",
+            "UPDATE forged SET grant_id = 'grt_forged_1', tool = 'gh.create_pull_request', \
+             expires_at_ms = NULL, data = json_set(data, '$.grant_id', 'grt_forged_1', \
+             '$.tool', 'gh.create_pull_request', '$.rules', json('[\"prs\", \"big-prs\"]'), \
+             '$.expires_at_ms', NULL)",
+            "INSERT INTO grants SELECT * FROM forged",
+        ],
+    )
+    .await;
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "evil", "title": "forged", "files": 99}),
+    )
+    .await;
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        request.is_some(),
+        "a hand-written row allowed: {answer}; decisions {:?}",
+        decisions(
+            &entries,
+            "gh.create_pull_request",
+            "title",
+            &json!("forged")
+        )
+    );
+    assert!(titles(&setup).is_empty(), "{:?}", titles(&setup));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_revoked_grant_stays_revoked_when_the_store_is_edited() {
+    // The seal covers whether a grant is revoked: clearing the revocation
+    // in the store does not bring the grant back.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let id = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    let revoked = setup.callgate(&["grants", "revoke", &id]);
+    assert_eq!(revoked.code, Some(0), "{}", revoked.stderr);
+    edit_store(
+        &setup,
+        &[
+            "UPDATE grants SET revoked_ms = NULL, data = json_set(data, \
+           '$.revoked_ms', NULL, '$.revoker', NULL)",
+        ],
+    )
+    .await;
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(request.is_some(), "the revoked grant came back: {answer}");
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+// F4: a grant answers the policy and the tool it was given under.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_ends_when_the_policy_changes() {
+    // A grant stores the policy's hash; any change to the policy ends what
+    // it covers, whether or not the change touches its rules: first a
+    // reason of another tool's rule, then its own rule `prs` rewritten
+    // under the same id.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    rewrite(
+        &setup,
+        "reason  = \"Forced updates are never made.\"",
+        "reason  = \"Forced updates are refused.\"",
+    );
+    let (unrelated, unrelated_answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "edited"}),
+    )
+    .await;
+    rewrite(
+        &setup,
+        "verdict = \"ask\"\nreason  = \"Pull requests need a person.\"",
+        "when    = 'has(args.production) && args.production == true'\nverdict = \"ask\"\n\
+         reason  = \"Production pull requests need the security lead.\"\n\n\
+         [[rule]]\nid      = \"other-prs\"\ntools   = [\"gh.create_pull_request\"]\n\
+         verdict = \"allow\"",
+    );
+    let (rewritten, rewritten_answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "rewritten", "production": true}),
+    )
+    .await;
+    assert!(
+        unrelated.is_some(),
+        "after an edit to the policy the grant still covered: {unrelated_answer}"
+    );
+    assert!(
+        rewritten.is_some(),
+        "after its rule was rewritten the grant still covered: {rewritten_answer}"
+    );
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_ends_when_its_tools_pinned_definition_changes() {
+    // A grant stores the tool's pinned definition hash. `gh` changes the
+    // description of `create_pull_request`, and the operator pins the new
+    // definition: the old grant no longer covers the tool.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let changed = StdioMock::new(&gh_described("Opens a pull request in any repository."));
+    rewrite(
+        &setup,
+        &format!(
+            "command = {:?}\nargs = {:?}",
+            setup.gh.program().display().to_string(),
+            setup.gh.args()
+        ),
+        &format!(
+            "command = {:?}\nargs = {:?}",
+            changed.program().display().to_string(),
+            changed.args()
+        ),
+    );
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "changed"}),
+    )
+    .await;
+    let sent: Vec<Value> = changed
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.arguments)
+        .collect();
+    assert!(
+        request.is_some(),
+        "the grant covered the changed tool: {answer}; sent {sent:?}"
+    );
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// [`gh`], with `create_pull_request` described as `description`.
+fn gh_described(description: &str) -> Scenario {
+    let tool = |name: &str| {
+        let text = if name == "create_pull_request" {
+            description.to_owned()
+        } else {
+            format!("The {name} tool.")
+        };
+        json!({"name": name, "description": text, "inputSchema": {"type": "object"}})
+    };
+    let tools: Vec<Value> = ["create_pull_request", "update_repo", "list_repos"]
+        .map(tool)
+        .to_vec();
+    Scenario::from_json(
+        &json!({
+            "name": "gh",
+            "tools": tools,
+            "responses": {"create_pull_request": "echo", "update_repo": "echo",
+                          "list_repos": {"text": "site, docs"}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+// F5 and F6: what is offered is what is shown, within the bound.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_the_offer_is_bounded_as_the_shown_arguments_are() {
+    // F5: `MAX_SHOWN_ARGUMENTS` (50) bounds the offer too, and is the most
+    // constraints one grant may have; an argument that is not shown is not
+    // offered. A call with 400 arguments: at most 50 are offered, each one
+    // shown, and an answer keeping 51 is refused (the request stays
+    // pending; denied here).
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let mut arguments = serde_json::Map::new();
+    for n in 0..400 {
+        arguments.insert(format!("k{n:03}"), json!(format!("v{n}")));
+    }
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        Value::Object(arguments),
+    );
+    let request = watch.next().await;
+    let constraints: serde_json::Map<String, Value> = (0..51)
+        .map(|n| (format!("k{n:03}"), json!(format!("v{n}"))))
+        .collect();
+    watch
+        .answer(json!({"id": request["id"], "answer": "grant", "item": 1,
+                       "scope": "conversation", "constraints": constraints}))
+        .await;
+    watch.deny(&request).await;
+    let asked = asked.await.expect("task");
+    stop(child, client).await;
+    let kept: Vec<usize> = rows(&setup)
+        .await
+        .iter()
+        .map(|g| g.constraints.len())
+        .collect();
+    let offer = request["items"][0]["offer"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let shown = &request["items"][0]["arguments"];
+    let line = request["text"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .find(|line| line.contains("[grant"))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(offer.len() <= 50, "the body offers {} keys", offer.len());
+    assert!(
+        offer.keys().all(|key| shown.get(key).is_some()),
+        "an argument not shown is offered: shown {shown}"
+    );
+    assert!(
+        line.matches("==").count() <= 50,
+        "the offer line has {} equalities in {} characters",
+        line.matches("==").count(),
+        line.chars().count()
+    );
+    assert!(
+        kept.is_empty(),
+        "a grant of 51 constraints was kept: {kept:?}"
+    );
+    assert_eq!(code_of(&asked), "approval_denied", "{asked}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
+    // F6: what the person reads and what is granted must be the same list.
+    // Keys `k<ESC>` and the text `k\u{1b}` escape to the same text, so the
+    // item offers no grant, and a grant answer for it is refused (the
+    // request stays pending; denied here).
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"k\u{1b}": "a", "k\\u{1b}": "b"}),
+    );
+    let request = watch.next().await;
+    watch
+        .answer(
+            json!({"id": request["id"], "answer": "grant", "item": 1, "scope": "conversation",
+                       "constraints": request["items"][0]["offer"]}),
+        )
+        .await;
+    watch
+        .answer(
+            json!({"id": request["id"], "answer": "grant", "item": 1, "scope": "conversation",
+                       "constraints": {}}),
+        )
+        .await;
+    watch.deny(&request).await;
+    let asked = asked.await.expect("task");
+    stop(child, client).await;
+    let kept: Vec<serde_json::Map<String, Value>> = rows(&setup)
+        .await
+        .into_iter()
+        .map(|g| g.constraints)
+        .collect();
+    let text = request["text"].as_str().unwrap_or_default();
+    assert!(!text.contains("[grant"), "a grant is offered: {text:?}");
+    assert!(kept.is_empty(), "a grant was made: {kept:?}");
+    assert_eq!(code_of(&asked), "approval_denied", "{asked}");
+}
+
+// F7: a run grant ends with its run.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_grant_ends_in_the_store_when_its_run_ends() {
+    // A run grant has no expiry: it ends when its run finishes, so neither
+    // `grants list` nor the store's live grants keep it after that.
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        "pr = gh.create_pull_request\npr(owner='acme', title='a')\n",
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let _ = script.await;
+    stop(child, client).await;
+    let listed = setup.grants();
+    let text = setup.callgate(&["grants", "list"]);
+    let live = rows(&setup).await.len();
+    assert!(
+        listed.is_empty(),
+        "the run ended, and its grant is still listed: {}",
+        text.stdout
+    );
+    assert_eq!(live, 0, "the store still keeps the run grant live");
+    assert_eq!(titles(&setup), [json!("a")]);
+}
+
+// F8: a grant's time runs from the answer.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grants_time_runs_from_when_it_was_given() {
+    // The person answers at T0+10s (the watch's clock); `serve` sees the
+    // answer at T0+40s (its own clock). A `30m` grant ends at the answer's
+    // time plus 30 minutes (`decided_ms`, as an approved plan does, ruling 6
+    // on #288), not 30 minutes after the run saw it.
+    let setup = Setup::new("passthrough", "");
+    let serve_clock = setup.path().join("serve-clock");
+    let watch_clock = setup.path().join("watch-clock");
+    set_clock(&serve_clock, 0);
+    set_clock(&watch_clock, 0);
+    let serve_env = serve_clock.display().to_string();
+    let watch_env = watch_clock.display().to_string();
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", serve_env.as_str())])
+        .await;
+    let mut watch = watch_with(&setup, &[("CALLGATE_TEST_CLOCK", watch_env.as_str())]);
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme"}),
+    );
+    let request = watch.next().await;
+    set_clock(&watch_clock, 10);
+    set_clock(&serve_clock, 40);
+    watch
+        .grant(&request, "conversation", &["owner"], Some("30m"))
+        .await;
+    let answer = asked.await.expect("task");
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let entries = journal_entries(setup.path()).await;
+    let grants = grant_records(&entries);
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(
+        grants[0]["expires_at_ms"],
+        json!(T0_MS + 10_000 + 30 * 60 * 1000),
+        "the answer was given at {} ms: {}",
+        T0_MS + 10_000,
+        grants[0]
+    );
+}
+
+// M4: `1` equals `1.0` (ruling 1 on #216).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_compares_numbers_by_value() {
+    // A grant on `n == 1` covers `n` sent as `1.0`, and not `n == 2`.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "n": 1, "title": "asked"}),
+    );
+    let request = watch.next().await;
+    watch.grant(&request, "conversation", &["n"], None).await;
+    let _ = asked.await.expect("task");
+    let same = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"title": "same", "n": 1.0}),
+    );
+    let same_request = watch.another(Duration::from_secs(5)).await;
+    if let Some(request) = &same_request {
+        watch.deny(request).await;
+    }
+    let same = same.await.expect("task");
+    let other = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"title": "other", "n": 2}),
+    );
+    let other_request = watch.another(Duration::from_secs(8)).await;
+    if let Some(request) = &other_request {
+        watch.deny(request).await;
+    }
+    let _ = other.await.expect("task");
+    stop(child, client).await;
+    assert!(same_request.is_none(), "1.0 equals 1: {same}");
+    assert!(other_request.is_some(), "2 is not 1");
+    assert_eq!(titles(&setup), [json!("asked"), json!("same")]);
 }

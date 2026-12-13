@@ -1234,6 +1234,41 @@ mod tests {
         }
     }
 
+    /// APP-004 (mutant on the review of #289): only a request that is
+    /// approved makes grants. A pending request and a denied one, whose
+    /// seals still verify, give the run nothing to make a grant from.
+    #[tokio::test]
+    async fn app_004_only_an_approved_request_makes_grants() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 1_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a pending request makes no grant"
+            );
+            assert_eq!(
+                engine
+                    .answer_with_grants(id, Answer::Deny, &[], "local", "terminal", NOW_MS + 1_000)
+                    .await,
+                Ok(()),
+                "{name}"
+            );
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 2_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a denied request makes no grant"
+            );
+        }
+    }
+
     /// The ruling on #215's scope: a second answer is `approval_decided`.
     #[tokio::test]
     async fn app_003_a_second_answer_is_refused() {
