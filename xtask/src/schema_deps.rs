@@ -102,4 +102,51 @@ mod tests {
         // A crate whose name only starts like it is not it.
         assert_eq!(problem("callgate", "jsonschema-extra v1.0.0\n"), None);
     }
+
+    /// F8 of the review of #372: a host that links `jsonschema` only behind
+    /// one of its features fails the check, which reads every feature.
+    #[test]
+    fn gat_002_schema_deps_reads_every_feature() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"callgate\", \"callgate-cli\", \"jsonschema\"]\n\
+             resolver = \"2\"\n",
+        );
+        write(
+            "callgate/Cargo.toml",
+            "[package]\nname = \"callgate\"\nversion = \"0.0.1\"\nedition = \"2021\"\n\n\
+             [dependencies]\njsonschema = { path = \"../jsonschema\", optional = true }\n\n\
+             [features]\nschemas = [\"dep:jsonschema\"]\n",
+        );
+        write("callgate/src/lib.rs", "");
+        write(
+            "callgate-cli/Cargo.toml",
+            "[package]\nname = \"callgate-cli\"\nversion = \"0.0.1\"\nedition = \"2021\"\n",
+        );
+        write("callgate-cli/src/lib.rs", "");
+        write(
+            "jsonschema/Cargo.toml",
+            "[package]\nname = \"jsonschema\"\nversion = \"0.0.1\"\nedition = \"2021\"\n",
+        );
+        write("jsonschema/src/lib.rs", "");
+        let locked = Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .status()
+            .expect("cargo");
+        assert!(locked.success(), "generate-lockfile");
+        let problems = check(root).expect("cargo tree");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("callgate links jsonschema"),
+            "{problems:?}"
+        );
+    }
 }
