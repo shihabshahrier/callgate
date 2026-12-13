@@ -92,23 +92,40 @@ impl Setup {
 
     /// `callgate.toml` with `servers` and `rest` (rules, presets).
     fn config(&self, servers: &str, rest: &str) {
+        self.config_at(&self.project.path().join("callgate.toml"), servers, rest);
+    }
+
+    /// The same, written at `path`.
+    fn config_at(&self, path: &Path, servers: &str, rest: &str) {
+        // The journal in a directory of its own: one beside the config
+        // shares the project's directory, which `doctor` warns of (ruling
+        // (B) on #297).
+        let state = self.project.path().join("state");
+        std::fs::create_dir_all(&state).expect("the journal's directory");
         let config = format!(
             "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
-            format!(
-                "sqlite:{}",
-                self.project.path().join("journal.db").display()
-            )
+            format!("sqlite:{}", state.join("journal.db").display())
         );
-        callgate_testkit::home::write_config_with(
-            &self.project.path().join("callgate.toml"),
-            &config,
-            &[("web", &self.web)],
-        );
+        callgate_testkit::home::write_config_with(path, &config, &[("web", &self.web)]);
     }
 
     /// A healthy config: both servers, and a rule for each.
     fn healthy(&self) {
         self.config(
+            &format!("{}\n{}", self.svc(), self.web()),
+            "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+        );
+    }
+
+    /// The healthy config where `callgate init` puts it: callgate's own
+    /// config directory, which is protected whole. A config beside the
+    /// project shares its directory, which `doctor` warns of (the ruling
+    /// on #309).
+    fn healthy_default(&self) {
+        let path = self.home.path().join(".config/callgate/callgate.toml");
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        self.config_at(
+            &path,
             &format!("{}\n{}", self.svc(), self.web()),
             "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
         );
@@ -215,7 +232,7 @@ fn sandbox_when_working() -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_a_healthy_setup_passes_every_check() {
     let setup = Setup::new().await;
-    setup.healthy();
+    setup.healthy_default();
     setup.wired();
     let (run, checks) = setup.report(&[]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
@@ -565,6 +582,12 @@ async fn app_003_doctor_checks_the_approval_key_when_approvals_are_in_use() {
     with_key.push((
         "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
         "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+    ));
+    // And the resume key, by the approval key's rule (OQ3 on #218; APP-006,
+    // Q3 on #280).
+    with_key.push((
+        "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+        "cmVzdW1lLWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
     ));
     let (code, secrets) = secrets_check_with(&setup, &with_key);
     assert_eq!(secrets["status"], "ok", "{secrets}");
@@ -1334,20 +1357,32 @@ async fn dx_005_every_server_is_checked_at_once() {
 }
 
 /// A stdio MCP server as a shell script: it refuses `server/discover`,
-/// answers `initialize`, then answers `tools/list` with an error whose
-/// message is `message`: the inside of a JSON string, in which the shell
-/// expands `$VARIABLES`.
+/// answers `initialize`, then answers any other request with an error
+/// whose message is `message`: the inside of a JSON string, in which the
+/// shell expands `$VARIABLES`. Each request is answered with its own id, as
+/// a JSON-RPC server must: callgate may probe more than once before
+/// `initialize` (#295).
 #[cfg(unix)]
 fn error_server(path: &Path, message: &str) {
-    executable(
-        path,
-        &format!(
-            "#!/bin/sh\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}'\n\
-             read -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"echo\",\"version\":\"1\"}}}}}}'\n\
-             read -r line\nread -r line\nprintf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"error\\\":{{\\\"code\\\":-32001,\\\"message\\\":\\\"{message}\\\"}}}}\"\n\
-             cat > /dev/null\n"
-        ),
+    let answer = format!(
+        r#"    *) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32001,\"message\":\"{message}\"}}}}" ;;"#
     );
+    let script = [
+        "#!/bin/sh",
+        "while read -r line; do",
+        r#"  id=$(printf '%s' "$line" | sed -nE 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+).*/\1/p')"#,
+        r#"  method=$(printf '%s' "$line" | sed -nE 's/.*"method":"([^"]*)".*/\1/p')"#,
+        r#"  [ -z "$id" ] && continue"#,
+        r#"  case "$method" in"#,
+        r#"    server/discover) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" ;;"#,
+        r#"    initialize) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"echo\",\"version\":\"1\"}}}" ;;"#,
+        &answer,
+        "  esac",
+        "done",
+        "",
+    ]
+    .join("\n");
+    executable(path, &script);
 }
 
 /// [`error_server`] whose error quotes its credential (`$TOK`) among
@@ -1830,5 +1865,45 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         3,
         "doctor read the keychain {} times for 2 secrets and the journal MAC key",
         reads.load(Ordering::SeqCst)
+    );
+}
+
+// --- the architect's review of #286 (F2): criterion 8, doctor's half -------------------
+//
+// Appended to crates/callgate-cli/tests/it/doctor.rs. `doctor` has its own
+// policy check (`policy_check` in crates/callgate/src/doctor.rs), with its
+// own lint and its own skip of preset rules; no test runs it with a preset
+// callgate has.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_doctor_takes_a_preset_without_a_warning() {
+    let setup = Setup::new().await;
+    setup.wired();
+    // Where `callgate init` puts it, callgate's own config directory: one
+    // beside the project shares its directory, which `doctor` warns of
+    // (the ruling on #309), as `healthy_default` does.
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &setup.svc(),
+        "[policy]\npresets = [\"no-trifecta\"]\n\n[approvals]\nchannels = [\"terminal\"]\n",
+    );
+    let (_, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    // `no-trifecta/base` allows every tool by design: not a lint warning.
+    assert_eq!(policy["status"], "ok", "{policy}");
+    assert_eq!(
+        policy["details"]["presets"],
+        json!(["no-trifecta"]),
+        "{policy}"
+    );
+    assert_eq!(policy["details"]["broad_allows"], json!([]), "{policy}");
+    assert_eq!(policy["details"]["rules"], json!(3), "{policy}");
+    assert!(
+        policy["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no-trifecta")),
+        "the preset is not named: {policy}"
     );
 }

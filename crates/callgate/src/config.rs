@@ -21,6 +21,7 @@ use callgate_mcp::ServerConfig;
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
+use callgate_policy::presets;
 use callgate_policy::{
     LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
 };
@@ -94,7 +95,9 @@ const TELEMETRY_RESERVED_HEADERS: &[&str] =
 const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
-const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb", "pool_size"];
+/// Bounds of `[execute] pool_size`, in workers (APP-006; ruling 7 on #218).
+const POOL_SIZE_RANGE: (i64, i64) = (1, 256);
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
 /// `[execute] tier` when the config sets none.
@@ -108,7 +111,7 @@ const DEFAULT_LANGUAGE: &str = "python";
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
 /// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
 /// hard maximum.
-const EXECUTE_LIMITS: &[(&str, i64)] = &[
+pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("wall_ms", 600_000),
     ("cpu_ms", 600_000),
     ("memory_mb", 4096),
@@ -194,16 +197,11 @@ const fn later(
     }
 }
 
-/// `[policy] presets`, which warn by name.
-const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-006", 2);
-
-/// Every key, or value, that has no effect yet. Presets warn by name
-/// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
+/// Every key, or value, that has no effect yet, each warned for by
+/// [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
-    PRESETS_NOT_IN_EFFECT,
-    later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
@@ -225,6 +223,29 @@ const APPROVAL_TIMEOUT: DurationRule = DurationRule {
     max_ms: 30 * 24 * 60 * 60 * 1000,
     range: "1s to 30d",
     example: "timeout = \"10m\"",
+};
+
+/// `[limits] listing_ttl_max`: 1 minute to 7 days, no `ms` (CON-005; ruling
+/// 1 on #225): the longest a server's listing is kept.
+const LISTING_TTL_MAX: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 60 * 1000,
+    max_ms: 7 * 24 * 60 * 60 * 1000,
+    range: "1m to 7d",
+    example: "listing_ttl_max = \"24h\"",
+};
+
+/// `[limits] listing_ttl_max` when it is not set.
+pub const DEFAULT_LISTING_TTL_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `[approvals] short_wait`: 0 seconds to 5 minutes, no `ms` (APP-006;
+/// ruling 1 on #214).
+const SHORT_WAIT: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 0,
+    max_ms: 5 * 60 * 1000,
+    range: "0s to 5m",
+    example: "short_wait = \"30s\"",
 };
 
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
@@ -264,6 +285,9 @@ const LIMITS_KEYS: &[&str] = &[
     "listing_tools",
     "tool_description_kb",
     "tool_schema_kb",
+    "listing_ttl_max",
+    "result_kb",
+    "run_results_mb",
 ];
 /// The listing limits in `[limits]` (#162) and their largest values; each
 /// is at least 1.
@@ -273,9 +297,12 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
     ("tool_description_kb", 1_024),
     ("tool_schema_kb", 1_024),
 ];
+/// The size limits on tool results in `[limits]` (DAT-002; rulings on
+/// #231) and their largest values; each is at least 1.
+const SIZE_LIMITS: [(&str, i64); 2] = [("result_kb", 16_384), ("run_results_mb", 1_024)];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "short_wait", "callback"];
 /// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
 /// "Approval callback").
 const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
@@ -284,6 +311,14 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
+/// lasts 24 hours with no activity.
+pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
+pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
+
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -305,12 +340,19 @@ const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 pub struct Summary {
     /// Downstream servers in `[server.*]`.
     pub servers: usize,
-    /// `[[rule]]` entries in the main file and every included file.
+    /// `[[rule]]` entries in the main file and every included file: the
+    /// operator's own, never a preset's.
     pub rules: usize,
+    /// The presets `[policy] presets` names, in the order written (GAT-006;
+    /// F3 of the review of #286).
+    pub presets: Vec<String>,
     /// Problems that do not make the config invalid, such as a rule whose
     /// condition reads taint, which evaluates fail-closed until taint
     /// arrives.
     pub warnings: Vec<Diagnostic>,
+    /// The files the main file includes, as their paths were resolved, in
+    /// include order: the policy files a call may not name (#297).
+    pub included: Vec<PathBuf>,
 }
 
 /// A 1-based line and column (in characters) in the config file.
@@ -397,6 +439,12 @@ fn discover_with(
     Err(looked)
 }
 
+/// callgate's own directory in the user's config directory (`callgate/`),
+/// where `init` puts the config and the `file` backend keeps its secrets.
+pub fn own_config_dir() -> Option<PathBuf> {
+    user_config_dir(&|name| std::env::var_os(name)).map(|dir| dir.join("callgate"))
+}
+
 /// The user's config directory, as the platform defines it.
 fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |name: &str| {
@@ -460,9 +508,12 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
 }
 
 /// The built-in presets `[policy] presets` may name (gate.md, "Presets";
-/// GAT-006). None is in effect before Phase 2: the gate loads only the
-/// config's own rules.
-pub const PRESETS: &[&str] = &["read-only", "ask-on-write", "no-trifecta", "strict"];
+/// GAT-006). Their rules load beside the config's own.
+pub const PRESETS: &[&str] = &callgate_policy::presets::NAMES;
+
+/// What separates a preset from its rule in a preset rule id; reserved, so
+/// no `[[rule]]` id may contain it (ruling 3 on #210).
+const PRESET_ID_SEPARATOR: char = callgate_policy::presets::ID_SEPARATOR;
 
 /// The presets `[policy] presets` names, in order; none when the file
 /// does not parse or names none.
@@ -483,6 +534,12 @@ pub fn presets(bytes: &[u8]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The home directory, from this process's environment: `HOME`, or
+/// `USERPROFILE` on Windows.
+pub fn home() -> Option<PathBuf> {
+    home_dir(&|name| std::env::var_os(name))
 }
 
 /// The home directory: `HOME`, or `USERPROFILE` on Windows.
@@ -517,10 +574,14 @@ fn store_path(
     })
 }
 
-/// `callgate/journal.db` in the user data directory: the journal when the
-/// config names none.
+/// `callgate/callgate-journal.db` in the user data directory: the journal
+/// when the config names none (`callgate/journal.db` before ruling (a) on
+/// #309; [`crate::journal_store::migrate`] moves one).
 fn default_journal(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    user_data_dir(env).map(|dir| dir.join("callgate").join("journal.db"))
+    user_data_dir(env).map(|dir| {
+        dir.join("callgate")
+            .join(crate::journal_store::DEFAULT_NAME)
+    })
 }
 
 /// The journal `store` names (`[journal] store`, or `callgate runs --store`):
@@ -531,8 +592,8 @@ pub fn journal_path(store: &str, base: &Path) -> Option<PathBuf> {
     store_path(store, base, &|name| std::env::var_os(name))
 }
 
-/// The journal when no config names one: `callgate/journal.db` in the user
-/// data directory, if that is known.
+/// The journal when no config names one: `callgate/callgate-journal.db` in
+/// the user data directory, if that is known.
 pub fn default_journal_path() -> Option<PathBuf> {
     default_journal(&|name| std::env::var_os(name))
 }
@@ -654,10 +715,17 @@ fn analyze(
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
+    let presets = checker
+        .presets
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
     checker.finish().map(|()| {
         (
             Summary {
                 warnings,
+                presets,
+                included: included.iter().map(|(_, path, _)| path.clone()).collect(),
                 ..summary
             },
             policy,
@@ -711,8 +779,8 @@ pub struct ExecuteLimits {
 pub struct JournalSettings {
     /// The SQLite database: the path of `store = "sqlite:<path>"`, where a
     /// leading `~/` is the home directory and a relative path is relative to
-    /// the main config file's directory; by default `callgate/journal.db` in
-    /// the user data directory. `None` when neither is known.
+    /// the main config file's directory; by default
+    /// `callgate/callgate-journal.db` in the user data directory. `None` when neither is known.
     pub path: Option<PathBuf>,
     /// `redact`: argument paths kept out of the journal.
     pub redact: Vec<String>,
@@ -742,8 +810,11 @@ pub struct TelemetrySettings {
 pub struct Loaded {
     /// The downstream servers, in the order the file lists them.
     pub servers: Vec<ServerConfig>,
-    /// Every `[[rule]]`, of the main file and the included ones, compiled.
+    /// Every `[[rule]]`, of the main file and the included ones, and the
+    /// rules of each preset `[policy] presets` names (GAT-006), compiled.
     pub policy: Policy,
+    /// The presets `[policy] presets` names, in order (GAT-006).
+    pub presets: Vec<String>,
     /// Every `[[label]]`, of the main file and the included ones, compiled
     /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
     /// are resolved with them before the gate decides.
@@ -757,6 +828,9 @@ pub struct Loaded {
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
     pub execute_limits: ExecuteLimits,
+    /// `pool_size` in `[execute]`: the warm workers; one per CPU when unset
+    /// (APP-006).
+    pub pool_size: Option<usize>,
     /// `output_store_mb` in `[execute]`: most MiB of outputs kept for all
     /// sessions together; `None` keeps the default, 256.
     pub output_store_mb: Option<u64>,
@@ -770,6 +844,15 @@ pub struct Loaded {
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
     pub listing: callgate_mcp::ListingLimits,
+    /// `listing_ttl_max` in `[limits]`: the longest a server's listing is
+    /// kept, `ttlMs` or not (CON-005).
+    pub listing_ttl_max: Duration,
+    /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
+    /// result the client gets (DAT-002); `None` keeps the default, 64.
+    pub result_kb: Option<u64>,
+    /// `run_results_mb` in `[limits]`: most MiB all of a script's tool
+    /// results may add up to (DAT-002); `None` keeps the default, 64.
+    pub run_results_mb: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting, or a `[telemetry]` header, refers to a
@@ -783,9 +866,16 @@ pub struct Loaded {
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
     pub approvals: ApprovalSettings,
+    /// `[taint] conversation_ttl` (GAT-005): how long a conversation's taint
+    /// lasts with no activity.
+    pub conversation_ttl: Duration,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
+    /// The files the main file includes, in include order (#297).
+    pub included: Vec<PathBuf>,
+    /// The main config file, as it was given.
+    pub path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -798,12 +888,32 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
+    /// Whether `serve` keeps the store of runs suspended for approval and
+    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
+    /// channels` names a channel, whether or not the policy can ask now. A
+    /// run stored while the policy asked is then resumed after a change
+    /// that stops it asking, and gets the new verdict (Q4 on #280, which
+    /// amends ruling 2 on #215 for this case). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn keeps_suspended_runs(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+    }
+
     /// Whether `serve` needs the approval binding key,
-    /// `callgate.approval-key`: exactly when approvals are in use, so a
-    /// config without them starts with the secrets it has today (#206
-    /// ruling 4). `doctor` checks the key by the same rule.
+    /// `callgate.approval-key`: when approvals are in use, or it keeps
+    /// suspended runs, whose requests it reads; so a config without either
+    /// starts with the secrets it has today (#206 ruling 4). `doctor` checks
+    /// the key by the same rule.
     pub fn needs_approval_key(&self) -> bool {
-        self.approvals_in_use()
+        self.approvals_in_use() || self.keeps_suspended_runs()
+    }
+
+    /// Whether `serve` needs the resume key, `callgate.resume-key`, which
+    /// signs the `requestState` that resumes a suspended run: by the
+    /// approval key's rule (OQ3 on #218). `doctor` checks it by the same
+    /// rule.
+    pub fn needs_resume_key(&self) -> bool {
+        self.needs_approval_key()
     }
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
@@ -816,12 +926,13 @@ impl Loaded {
             && (self.approvals_in_use() || self.journal.record_results)
     }
 
-    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
-    /// when results are recorded, so a config that records none starts with
+    /// Whether `serve` needs the result key, `callgate.result-key`: when
+    /// results are recorded, or it keeps suspended runs, which are sealed
+    /// under it with their results; so a config with neither starts with
     /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
     /// the same rule.
     pub fn needs_result_key(&self) -> bool {
-        self.records_results()
+        self.records_results() || self.keeps_suspended_runs()
     }
 
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
@@ -855,6 +966,9 @@ pub struct ApprovalSettings {
     /// `timeout`: how long a request waits for an answer, 10 minutes by
     /// default.
     pub timeout: Duration,
+    /// `short_wait`: how long a run waiting for an answer keeps its worker
+    /// before it is suspended, 30 seconds by default (APP-006).
+    pub short_wait: Duration,
     /// `[approvals.callback]`, when set.
     pub callback: Option<CallbackSettings>,
 }
@@ -886,15 +1000,18 @@ pub(crate) struct Resolved {
     pub(crate) queue_capacity: usize,
     /// `[journal] write_timeout`.
     pub(crate) write_timeout: Duration,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) sizes: crate::sizes::SizeLimits,
 }
 
 /// `loaded` with every default applied ([`Resolved`]).
 pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
+    let sizes = crate::sizes::SizeLimits::from_config(loaded.result_kb, loaded.run_results_mb);
     Resolved {
-        script: crate::script::ScriptLimits::from_config(
-            &loaded.execute_limits,
-            loaded.calls_per_run,
-        ),
+        script: crate::script::ScriptLimits {
+            run_results_mb: sizes.run_results_mb,
+            ..crate::script::ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
+        },
         output_store_mb: loaded
             .output_store_mb
             .unwrap_or(crate::outputs::DEFAULT_STORE_MB),
@@ -906,6 +1023,7 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
             .journal
             .write_timeout
             .unwrap_or(callgate_journal::DEFAULT_WRITE_TIMEOUT),
+        sizes,
     }
 }
 
@@ -943,6 +1061,7 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         toml_array(&loaded.labels.declared(labels::Kind::Sink)),
     );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("policy.presets".into(), toml_array(&loaded.presets));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
     map.insert(
@@ -963,6 +1082,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "limits.calls_per_run".into(),
         script.calls_per_run.to_string(),
     );
+    map.insert(
+        "limits.result_kb".into(),
+        resolved.sizes.result_kb.to_string(),
+    );
+    map.insert(
+        "limits.run_results_mb".into(),
+        resolved.sizes.run_results_mb.to_string(),
+    );
     let listing = &loaded.listing;
     for (key, value) in [
         ("listing_mb", listing.listing_bytes / 1_048_576),
@@ -972,9 +1099,21 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
     }
+    map.insert(
+        "limits.listing_ttl_max".into(),
+        toml_duration(loaded.listing_ttl_max),
+    );
     let approvals = &loaded.approvals;
     map.insert("approvals.channels".into(), toml_array(&approvals.channels));
     map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    map.insert(
+        "approvals.short_wait".into(),
+        toml_duration(approvals.short_wait),
+    );
+    map.insert(
+        "taint.conversation_ttl".into(),
+        toml_duration(loaded.conversation_ttl),
+    );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
         // `check` refuses one with a user name or password.
@@ -1290,9 +1429,17 @@ pub fn load_with(
     let output_store_mb = table(root, "execute")
         .and_then(|t| number(t, "output_store_mb"))
         .and_then(|n| u64::try_from(n).ok());
+    let pool_size = table(root, "execute")
+        .and_then(|t| number(t, "pool_size"))
+        .and_then(|n| usize::try_from(n).ok());
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let size_limit = |key: &str| {
+        table(root, "limits")
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
     let listing_key = |key: &str, default: usize| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1309,12 +1456,14 @@ pub fn load_with(
     Ok(Loaded {
         servers,
         policy,
+        presets: presets(bytes),
         labels,
         trusted_servers,
         expose,
         journal,
         execute_limits,
         output_store_mb,
+        pool_size,
         language: table(root, "execute")
             .and_then(|t| text(t, "language"))
             .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
@@ -1323,6 +1472,11 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
+        listing_ttl_max: table(root, "limits")
+            .and_then(|t| duration(t, "listing_ttl_max"))
+            .unwrap_or(DEFAULT_LISTING_TTL_MAX),
+        result_kb: size_limit("result_kb"),
+        run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
         uses_secrets: uses_secrets
             || telemetry
@@ -1330,6 +1484,9 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
+        conversation_ttl: table(root, "taint")
+            .and_then(|t| duration(t, "conversation_ttl"))
+            .unwrap_or(DEFAULT_CONVERSATION_TTL),
         approvals: ApprovalSettings {
             channels: table(root, "approvals")
                 .map(|t| strings(t, "channels"))
@@ -1337,6 +1494,10 @@ pub fn load_with(
             timeout: table(root, "approvals")
                 .and_then(|t| duration(t, "timeout"))
                 .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            short_wait: table(root, "approvals")
+                .and_then(|t| text(t, "short_wait"))
+                .and_then(|value| zero_or_duration_ms(&value, &SHORT_WAIT))
+                .map_or(DEFAULT_SHORT_WAIT, Duration::from_millis),
             callback: table(root, "approvals")
                 .and_then(|t| table(t, "callback"))
                 .and_then(|t| {
@@ -1356,6 +1517,8 @@ pub fn load_with(
             .join(callgate_catalog::lock::LOCK_FILE),
         server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
+        included: summary.included,
+        path: main.to_path_buf(),
     })
 }
 
@@ -1484,7 +1647,7 @@ fn decode(bytes: &[u8]) -> Result<&str, Diagnostic> {
 }
 
 /// The position of byte `offset`; `bytes[..offset]` must be valid UTF-8.
-fn position(bytes: &[u8], offset: usize) -> Position {
+pub(crate) fn position(bytes: &[u8], offset: usize) -> Position {
     let before = std::str::from_utf8(&bytes[..offset]).unwrap_or_default();
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     Position {
@@ -1535,6 +1698,8 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// The presets `[policy] presets` names, each once, in order (GAT-006).
+    presets: Vec<&'static str>,
     /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
     budgets: Vec<Budget>,
     /// Every valid `[server.*]` name, for the budget-pattern warning.
@@ -1552,6 +1717,9 @@ struct Checker {
     warnings: Vec<(usize, Diagnostic)>,
     /// The first rule whose verdict is `ask`, in file order.
     first_ask: Option<FirstAsk>,
+    /// The first loaded preset that can ask, for the same warning when no
+    /// rule of the config asks (ruling on #213).
+    first_preset_ask: Option<FirstAsk>,
     /// Whether `[approvals] channels` names a channel.
     channels_listed: bool,
 }
@@ -1578,6 +1746,7 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            presets: Vec::new(),
             budgets: Vec::new(),
             server_names: Vec::new(),
             budget_patterns: Vec::new(),
@@ -1586,6 +1755,7 @@ impl Checker {
             compiled_labels: None,
             warnings: Vec::new(),
             first_ask: None,
+            first_preset_ask: None,
             channels_listed: false,
         }
     }
@@ -1766,7 +1936,9 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            presets: Vec::new(),
             warnings: Vec::new(),
+            included: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
             summary.servers = self.servers(servers);
@@ -1836,10 +2008,13 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [limits]"), min, max);
                 }
             }
-            for (key, max) in LISTING_LIMITS {
-                if let Some(v) = table.get(key) {
-                    self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
+            for (key, max) in LISTING_LIMITS.iter().chain(SIZE_LIMITS.iter()) {
+                if let Some(v) = table.get(*key) {
+                    self.bounded(v, &format!("`{key}` in [limits]"), 1, *max);
                 }
+            }
+            if let Some(v) = table.get("listing_ttl_max") {
+                self.bounded_duration(v, "`listing_ttl_max` in [limits]", &LISTING_TTL_MAX);
             }
         }
         if let Some(value) = root.get("approvals")
@@ -1853,6 +2028,9 @@ impl Checker {
             self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            if let Some(short_wait) = table.get("short_wait") {
+                self.bounded_duration(short_wait, "`short_wait` in [approvals]", &SHORT_WAIT);
             }
             match table.get("callback") {
                 Some(callback) => self.callback(callback),
@@ -1881,7 +2059,7 @@ impl Checker {
                     Some(span),
                     format!("`store` in [journal] must be `sqlite:<path>`, not `{store}`"),
                     Some(
-                        "for example `store = \"sqlite:~/.local/share/callgate/journal.db\"`"
+                        "for example `store = \"sqlite:~/.local/share/callgate/callgate-journal.db\"`"
                             .into(),
                     ),
                 );
@@ -2022,10 +2200,6 @@ impl Checker {
     /// labels and rules, so it is checked for the top-level keys only.
     fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
         for entry in NOT_IN_EFFECT {
-            if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
-            {
-                continue;
-            }
             if included && !entry.table.is_empty() {
                 continue;
             }
@@ -2575,12 +2749,17 @@ impl Checker {
 
     /// The warning when the policy can ask and `[approvals] channels`
     /// names no channel (gate.md, "Channels"): every ask is then
-    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    /// `approval_unavailable` at once. At the first asking rule's verdict,
+    /// else at the first asking preset's name (ruling on #213).
     fn ask_without_channel(&mut self) {
         if self.channels_listed {
             return;
         }
-        let Some(ask) = self.first_ask.take() else {
+        let Some(ask) = self
+            .first_ask
+            .take()
+            .or_else(|| self.first_preset_ask.take())
+        else {
             return;
         };
         let diagnostic = Diagnostic {
@@ -2640,6 +2819,10 @@ impl Checker {
                 1,
                 OUTPUT_STORE_MB_MAX,
             );
+        }
+        if let Some(value) = table.get("pool_size") {
+            let (min, max) = POOL_SIZE_RANGE;
+            self.bounded(value, "`pool_size` in [execute]", min, max);
         }
         if let Some(limits) = table.get("limits")
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
@@ -2978,6 +3161,17 @@ impl Checker {
                     format!("{ctx} has no `id`"),
                     Some("give every rule a unique `id`; decisions record it".into()),
                 ),
+                // Ruling 3 on #210: `/` is reserved for preset rule ids
+                // (`<preset>/<rule>`), whether or not a preset is loaded, so
+                // a preset added later never collides with an operator's rule.
+                Some((id, span)) if id.contains(PRESET_ID_SEPARATOR) => {
+                    let message = format!(
+                        "rule id `{id}` contains `{PRESET_ID_SEPARATOR}`, which is reserved for \
+                         the rule ids of presets (`<preset>{PRESET_ID_SEPARATOR}<rule>`)"
+                    );
+                    let hint = "use another character, such as `-`";
+                    self.error(Some(span), message, Some(hint.into()));
+                }
                 Some((id, span)) => match self.rule_ids.get(&id) {
                     Some(first) => {
                         let first = first.clone();
@@ -3124,48 +3318,64 @@ impl Checker {
         rules.len()
     }
 
-    /// `[policy] presets`: each entry names a preset callgate has (#149).
-    /// None is in effect before Phase 2, so naming one warns, rather than
-    /// letting `check` print "ok, 0 rules" for a file of presets.
+    /// `[policy] presets`: each entry names a preset callgate has (#149),
+    /// once (ruling 4 on #210: the second occurrence is the error, as a
+    /// duplicate rule id would be). [`Checker::policy`] loads their rules
+    /// beside the config's own (GAT-006).
     fn presets(&mut self, value: &Value<'_>) {
         let what = "`presets` in [policy]";
         let Some(items) = self.array_of(value, what, "an array of strings") else {
             return;
         };
-        let mut named = Vec::new();
+        // Where each preset is first named.
+        let mut first: Vec<(&'static str, String)> = Vec::new();
         for item in items {
-            match item.get_ref() {
-                DeValue::String(name) if PRESETS.contains(&name.as_ref()) => {
-                    let name = format!("`{name}`");
-                    if !named.contains(&name) {
-                        named.push(name);
-                    }
-                }
-                DeValue::String(name) => self.error(
+            let DeValue::String(name) = item.get_ref() else {
+                self.wrong_type(item, &format!("each entry of {what}"), "a string");
+                continue;
+            };
+            let Some(&known) = PRESETS.iter().find(|known| **known == name.as_ref()) else {
+                self.error(
                     Some(item.span()),
                     format!("unknown preset `{name}` in [policy]"),
                     Some(format!("callgate's presets are {}", list(PRESETS))),
-                ),
-                _ => self.wrong_type(item, &format!("each entry of {what}"), "a string"),
+                );
+                continue;
+            };
+            if let Some((_, at)) = first.iter().find(|(named, _)| *named == known) {
+                let message = format!(
+                    "preset `{known}` is named twice in [policy]; it is first named at {at}"
+                );
+                self.error(
+                    Some(item.span()),
+                    message,
+                    Some(
+                        "name each preset once: its rules would be loaded twice, and rule ids \
+                         are unique"
+                            .into(),
+                    ),
+                );
+                continue;
+            }
+            first.push((known, self.location(&item.span())));
+            self.presets.push(known);
+            // The ruling on #213: a preset that can ask warns, as an operator's
+            // `ask` rule does, when no channel is listed. Once: at the
+            // config's own first `ask` rule when it has one, else at the first
+            // asking preset's name. `read-only` never asks.
+            let asks = presets::rules(known)
+                .unwrap_or_default()
+                .iter()
+                .any(|rule| rule.verdict == Verdict::Ask);
+            if asks && self.first_preset_ask.is_none() {
+                self.first_preset_ask = Some(FirstAsk {
+                    order: self.order,
+                    file: self.file.clone(),
+                    position: position(self.source.as_bytes(), item.span().start),
+                    ctx: format!("preset `{known}` in [policy]"),
+                });
             }
         }
-        if named.is_empty() {
-            return;
-        }
-        let diagnostic = Diagnostic {
-            file: self.file.clone(),
-            position: Some(position(self.source.as_bytes(), value.span().start)),
-            message: format!(
-                "{} {} no effect yet: presets arrive with {} (Phase {}), and until then the \
-                 gate loads only the config's own rules",
-                named.join(", "),
-                if named.len() == 1 { "has" } else { "have" },
-                PRESETS_NOT_IN_EFFECT.requirement,
-                PRESETS_NOT_IN_EFFECT.phase
-            ),
-            hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
-        };
-        self.warnings.push((self.order, diagnostic));
     }
 
     /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
@@ -3428,16 +3638,16 @@ impl Checker {
         }
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
+    /// Warns that the condition at `span` calls `seen()` on something that
+    /// holds no taint, so the gate evaluates it fail-closed (#31). Run and
+    /// conversation taint are tracked (GAT-004, GAT-005).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses taint (`run.seen`, `conv.seen`), which callgate does not track until \
-                 taint and approvals arrive (Phase 2): the condition is evaluated fail-closed \
-                 until then"
+                "{ctx} calls `seen()` on something other than `run` or `conv`, which holds no \
+                 taint: the condition is evaluated fail-closed"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -3642,9 +3852,15 @@ impl Checker {
             return;
         }
         let budgets = std::mem::take(&mut self.budgets);
-        match Policy::new(std::mem::take(&mut self.policy_rules))
-            .and_then(|policy| policy.with_budgets(budgets))
-        {
+        // GAT-006: each named preset's rules, beside the config's own.
+        // Their ids contain `/`, which no operator rule id may, so they
+        // never collide with the config's rules.
+        let mut rules = std::mem::take(&mut self.policy_rules);
+        for name in &self.presets {
+            let sources = presets::rules(name).unwrap_or_default();
+            rules.extend(sources.iter().map(presets::RuleSource::rule));
+        }
+        match Policy::new(rules).and_then(|policy| policy.with_budgets(budgets)) {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }
@@ -3782,7 +3998,7 @@ impl Checker {
         } else {
             "`s`, `m`, `h` or `d`"
         };
-        match duration_ms(text, rule.millis) {
+        match zero_or_duration_ms(text, rule) {
             None => self.error(
                 Some(value.span()),
                 format!(
@@ -4053,6 +4269,21 @@ fn duration_ms(text: &str, millis: bool) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// [`duration_ms`] for a key whose bounds start at zero (`[approvals]
+/// short_wait`), which also takes zero: `"0"` and a unit. Every other key
+/// refuses zero, as the parser does.
+fn zero_or_duration_ms(text: &str, rule: &DurationRule) -> Option<u64> {
+    let zero = rule.min_ms == 0
+        && text
+            .strip_prefix('0')
+            .is_some_and(|unit| ["s", "m", "h", "d"].contains(&unit));
+    if zero {
+        Some(0)
+    } else {
+        duration_ms(text, rule.millis)
+    }
 }
 
 /// `allow`, `ask` or `deny` ([`VERDICTS`]).
@@ -4327,13 +4558,17 @@ mod tests {
             }
         }
         // Every bound the checker enforces is the one the rows give.
-        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+        for (key, max) in EXECUTE_LIMITS
+            .iter()
+            .chain(LISTING_LIMITS.iter())
+            .chain(SIZE_LIMITS.iter())
+        {
             let row = text
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{key}` |")))
                 .unwrap_or_default();
             let max = max.to_string();
-            let grouped = if max.len() > 4 {
+            let grouped = if max.len() > 3 {
                 format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
             } else {
                 max.clone()
@@ -4615,14 +4850,11 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
-        for when in [
-            r#""pii" in run.seen"#,
-            "run.seen.size() > 0",
-            "has(run.seen)",
-            r#"run.seen("pii")"#,
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
-        ] {
+        // What is left fail-closed: `seen()` on anything but `run` and
+        // `conv`. Run taint is tracked since GAT-004 (#208 criterion 8) and
+        // conversation taint since GAT-005 (#209, criterion 13), so their
+        // conditions give no warning.
+        for when in [r#"args.seen("pii")"#, r#"tool.seen("pii")"#] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert_eq!(summary.warnings.len(), 1, "{when}: {:?}", summary.warnings);
@@ -4637,6 +4869,14 @@ mod tests {
             r#"tool.name == "x""#,
             r#""write" in tool.sinks"#,
             "has(tool.sources)",
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");

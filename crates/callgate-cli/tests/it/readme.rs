@@ -492,7 +492,10 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                     fail(line, &format!("not `{}`", ok.trim_end()), &stdout);
                 }
                 let report = machine.json(line, "callgate check");
-                if keys(&report) != ["errors", "file", "rules", "servers", "valid", "warnings"]
+                if keys(&report)
+                    != [
+                        "errors", "file", "presets", "rules", "servers", "valid", "warnings",
+                    ]
                     || report["valid"] != true
                     || report["servers"] != 1
                 {
@@ -539,10 +542,20 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                 if !done.contains(&"call") {
                     // "Restart the client": one call through the entry.
                     let (tools, answer) = call_through_the_client_entry(&mut machine).await;
-                    if tools != ["call_tool", "execute_code", "get_tool", "search_tools"] {
+                    // `init`'s config sends approval requests in code mode,
+                    // so `resume_run` is offered too (Q4 on #280).
+                    if tools
+                        != [
+                            "call_tool",
+                            "execute_code",
+                            "get_tool",
+                            "resume_run",
+                            "search_tools",
+                        ]
+                    {
                         fail(
                             "4. Use it",
-                            "the client does not see callgate's four tools",
+                            "the client does not see callgate's four tools and `resume_run`",
                             &tools.join(", "),
                         );
                     }
@@ -689,7 +702,9 @@ async fn dx_001_readme_quickstart_runs_as_written() {
             leaks.push(file.display().to_string());
         }
     }
-    let journal = machine.home.join(".local/share/callgate/journal.db");
+    let journal = machine
+        .home
+        .join(".local/share/callgate/callgate-journal.db");
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
 }

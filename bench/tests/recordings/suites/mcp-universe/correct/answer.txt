@@ -1,0 +1,1 @@
+{"total value": 47499.95, "total percentage return": 90.0}

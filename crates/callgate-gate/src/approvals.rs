@@ -649,11 +649,81 @@ pub struct Item {
 pub struct Taint {
     /// The label, such as `untrusted`.
     pub label: String,
-    /// The tool, as `server.tool`.
-    pub tool: String,
+    /// What added it: a call, or a conversation (#332).
+    pub source: Source,
     /// The run whose call added it, when that is another run of the
-    /// conversation; `None` for the run asking (finding 13 on #241).
+    /// conversation; `None` for the run asking (finding 13 on #241). For a
+    /// label a kept output carried, the run that printed it.
     pub run_id: Option<String>,
+}
+
+/// Where a label of a run's taint came from (the architect's ruling on
+/// #332): a call that returned it, or the conversation of a run that printed
+/// a kept output, which had read it before that run began, so no call of
+/// that run did. Never a made-up tool name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A call to this tool, as `server.tool`.
+    Call(String),
+    /// The printing run's conversation: its floor (GAT-005).
+    Conversation,
+}
+
+impl Taint {
+    /// `label`, added by a call to `tool`, of run `run_id` (`None`: the run
+    /// asking).
+    pub fn call(label: impl Into<String>, tool: impl Into<String>, run_id: Option<String>) -> Self {
+        Self {
+            label: label.into(),
+            source: Source::Call(tool.into()),
+            run_id,
+        }
+    }
+
+    /// `label`, from the conversation of run `run_id`, which printed a kept
+    /// output (#332).
+    pub fn conversation(label: impl Into<String>, run_id: Option<String>) -> Self {
+        Self {
+            label: label.into(),
+            source: Source::Conversation,
+            run_id,
+        }
+    }
+
+    /// The tool whose call added it, if a call did.
+    pub fn tool(&self) -> Option<&str> {
+        match &self.source {
+            Source::Call(tool) => Some(tool),
+            Source::Conversation => None,
+        }
+    }
+
+    /// As records and request details keep it: `{"label", "tool",
+    /// "run_id"}` for a call's label, and `{"label", "from":
+    /// "conversation", "run_id"}` for a conversation's, which has no `tool`.
+    pub fn json(&self) -> Value {
+        match &self.source {
+            Source::Call(tool) => {
+                json!({"label": self.label, "tool": tool, "run_id": self.run_id})
+            }
+            Source::Conversation => {
+                json!({"label": self.label, "from": "conversation", "run_id": self.run_id})
+            }
+        }
+    }
+
+    /// One read back from [`Taint::json`]'s form: a record without `from`
+    /// (kept before #332) is a call's. `None` without a `label`, or for a
+    /// call's label without its `tool`.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let label = value["label"].as_str()?.to_owned();
+        let run_id = value["run_id"].as_str().map(str::to_owned);
+        Some(if value["from"] == "conversation" {
+            Self::conversation(label, run_id)
+        } else {
+            Self::call(label, value["tool"].as_str()?, run_id)
+        })
+    }
 }
 
 /// The request as a person sees it, in gate.md's layout, at `now_ms`:
@@ -742,24 +812,49 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 /// (github.get_file)"; a label another run of the conversation added is
 /// "run r_7 in this conversation read private content (github.get_file)"
 /// (finding 13 on #241). This run's labels come first, then each other
-/// run's in the order they appear, joined by "; ".
-fn why_text(why: &[Taint], run_id: &str) -> String {
+/// run's in the order they appear, joined by "; ". The channels that show a
+/// request's items say it the same way (APP-005).
+pub fn why_text(why: &[Taint], run_id: &str) -> String {
     let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
+    // A label a kept output carried from its printing run's conversation
+    // (#332): no tool ran for it in that run, so none is named.
+    let mut floors: Vec<(&str, Vec<String>)> = Vec::new();
     for taint in why {
-        let run = taint.run_id.as_deref().filter(|run| *run != run_id);
-        let part = format!(
-            "{} content ({})",
-            line_text(&taint.label),
-            line_text(&taint.tool)
-        );
-        match runs.iter_mut().find(|(seen, _)| *seen == run) {
-            Some((_, parts)) => parts.push(part),
-            None => runs.push((run, vec![part])),
+        let content = format!("{} content", line_text(&taint.label));
+        match (&taint.source, taint.run_id.as_deref()) {
+            (Source::Conversation, Some(printing)) => {
+                match floors.iter_mut().find(|(seen, _)| *seen == printing) {
+                    Some((_, parts)) => parts.push(content),
+                    None => floors.push((printing, vec![content])),
+                }
+                continue;
+            }
+            (Source::Conversation, None) => {
+                // Not a label any run should hold unread; said plainly.
+                let part = format!("{content} (its conversation)");
+                match runs.iter_mut().find(|(seen, _)| seen.is_none()) {
+                    Some((_, parts)) => parts.push(part),
+                    None => runs.push((None, vec![part])),
+                }
+                continue;
+            }
+            (Source::Call(tool), _) => {
+                let run = taint.run_id.as_deref().filter(|run| *run != run_id);
+                let part = format!("{content} ({})", line_text(tool));
+                match runs.iter_mut().find(|(seen, _)| *seen == run) {
+                    Some((_, parts)) => parts.push(part),
+                    None => runs.push((run, vec![part])),
+                }
+            }
         }
     }
-    if runs.is_empty() {
+    if runs.is_empty() && floors.is_empty() {
         return "the policy asks for this call".to_owned();
     }
+    let listed = |parts: &[String]| match parts {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.concat(),
+    };
     runs.sort_by_key(|(run, _)| run.is_some());
     runs.iter()
         .map(|(run, parts)| {
@@ -767,14 +862,15 @@ fn why_text(why: &[Taint], run_id: &str) -> String {
                 None => "this run".to_owned(),
                 Some(run) => format!("run {} in this conversation", line_text(run)),
             };
-            let read = match parts.as_slice() {
-                [rest @ .., last] if !rest.is_empty() => {
-                    format!("{} and {last}", rest.join(", "))
-                }
-                _ => parts.concat(),
-            };
-            format!("{who} read {read}")
+            format!("{who} read {}", listed(parts))
         })
+        .chain(floors.iter().map(|(printing, parts)| {
+            format!(
+                "this run read output of run `{}`, whose conversation had read {}",
+                line_text(printing),
+                listed(parts)
+            )
+        }))
         .collect::<Vec<_>>()
         .join("; ")
 }

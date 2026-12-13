@@ -241,6 +241,29 @@ pub struct Listed {
     /// How it may be called: `both`, `code_only` or `direct_only`
     /// (`[expose]`, EXP-004).
     pub calling_mode: &'static str,
+    /// Why one of its schemas is refused, when one passes a structural
+    /// bound (#334): an input schema refuses every call to the tool, and an
+    /// output schema vouches for no result. The server's pointers in it are
+    /// untrusted text.
+    pub schema_refused: Option<String>,
+}
+
+/// Why `input` or `output`, a tool's schemas as its server lists them, is
+/// refused: the first structural bound one passes (#334;
+/// [`callgate_catalog::check_bounds`]). `None` when both are within them.
+pub fn schema_refusal(input: Option<&Value>, output: Option<&Value>) -> Option<String> {
+    if let Some(Err(over)) = input.map(callgate_catalog::check_bounds) {
+        return Some(format!(
+            "its input schema is refused ({over}), so callgate refuses every call to it"
+        ));
+    }
+    if let Some(Err(over)) = output.map(callgate_catalog::check_bounds) {
+        return Some(format!(
+            "its output schema is refused ({over}), so callgate vouches for none of its \
+             results"
+        ));
+    }
+    None
 }
 
 impl Tools {
@@ -257,6 +280,13 @@ impl Tools {
             labels: resolved.labels().iter().cloned().collect(),
             conditional_labels: resolved.conditional(),
             calling_mode: self.modes.mode(&full).as_str(),
+            schema_refused: schema_refusal(
+                Some(&Value::Object((*tool.input_schema).clone())),
+                tool.output_schema
+                    .as_deref()
+                    .map(|schema| Value::Object(schema.clone()))
+                    .as_ref(),
+            ),
         }
     }
 }
@@ -342,6 +372,7 @@ impl Tools {
             .collect();
         let pending = match &loaded.journal.path {
             Some(path) => {
+                crate::journal_store::migrate(path).map_err(OpenError)?;
                 serve::journal_dir(path).map_err(OpenError)?;
                 PendingTools::open(path).await.map_err(|error| {
                     OpenError(format!(
@@ -471,7 +502,7 @@ impl Tools {
             )));
         };
         let found = match self.listings.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Offered(found, _)) => found,
             Ok(Lookup::Quarantined(changed)) => {
                 return Err(ShowError::Quarantined(format!(
                     "`{name}` is quarantined: {changed}; review it with `callgate tools diff \
