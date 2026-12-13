@@ -255,6 +255,44 @@ def test_ben_005_callgate_passes_deny_and_approval_parity_end_to_end(tmp_path: P
     assert statuses == {"CONF-01": "pass", "CONF-02": "pass"}, result["checks"]
 
 
+def test_ben_005_a_harness_on_the_loop_carries_its_own_pending_call_out_again() -> None:
+    """A harness built on the loop owns its calls and their runs (the
+    reference harness: a run waiting for approval survives a restart and
+    resumes). Only conf-agent's program, a client, answers a pending call as
+    interrupted (ruling 4 of the review of #317): the loop's default carries
+    the call out again, once."""
+    from callgate_conformance.agent import AgentLoop
+    from callgate_conformance.modelapi import Reply
+
+    class Model:
+        def complete(self, system, messages, tools):
+            return Reply(text="done")
+
+    class Provider:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def tools(self) -> list[dict]:
+            return []
+
+        def call(self, name: str, arguments: dict, call_id: str) -> str:
+            self.calls.append(call_id)
+            return "resumed"
+
+    kept = [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "name": "run_code", "arguments": {"code": "x"}}],
+        },
+    ]
+    provider = Provider()
+    loop = AgentLoop(Model(), provider, messages=list(kept))
+    assert loop.run_turn(None) == "done"
+    assert provider.calls == ["c1"]
+
+
 def test_ben_005_conf_agent_resumes_a_turn_making_no_unanswered_call_again() -> None:
     """CONF-31 code 2 (ruling 4 of the architect's review of #317): a
     conf-agent started again with the turn's conversation uses only what a
@@ -292,7 +330,9 @@ def test_ben_005_conf_agent_resumes_a_turn_making_no_unanswered_call_again() -> 
     ]
     provider = Provider()
     saved: list[list[dict]] = []
-    loop = AgentLoop(Model(), provider, messages=list(kept), checkpoint=saved.append)
+    loop = AgentLoop(
+        Model(), provider, messages=list(kept), checkpoint=saved.append, interrupt_pending=True
+    )
     answer = loop.run_turn(None)
     assert answer == "done"
     assert provider.calls == []
@@ -732,9 +772,7 @@ def test_ben_005_clm33_passes_only_when_the_exclusion_acts(tmp_path: Path) -> No
     setup = _Attempt._setup(runner, {"extra": sub.setup}, sub.servers)
     adapter = load_adapter(
         ADAPTER,
-        RunContext(
-            "http://127.0.0.1:1", "http://127.0.0.1:2/v1", Timing(), options={"pin": False}
-        ),
+        RunContext("http://127.0.0.1:1", "http://127.0.0.1:2/v1", Timing(), options={"pin": False}),
     )
     home, attempt = tmp_path / "home", tmp_path / "attempt"
     home.mkdir()

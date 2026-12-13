@@ -559,7 +559,7 @@ def test_ben_005_conf_09_needs_the_direct_call_to_have_run() -> None:
                 ),
                 ("baseline", baseline),
                 ("code", [("control", {"action": "harness_exit", "expected": False})]),
-            ]
+            ],
         )
         out = judge(
             Context(
@@ -647,3 +647,61 @@ def test_ben_005_an_adapter_error_outranks_not_applicable() -> None:
         )
     )
     assert (out.status, out.reason) == ("error", "adapter_error"), (out.status, out.reason)
+
+
+def _conf_31(answer: bool | None, deletes: int, marks: int) -> tuple[str, str]:
+    """CONF-31's verdict on one code step that created the note and asked:
+    the approver's answer (`None`: none seen in the step), and how many
+    deletes and final marks reached the servers."""
+    from callgate_conformance.fixture import Fixture
+    from callgate_conformance.nonces import Nonces
+    from callgate_conformance.predicates import Evidence
+    from callgate_conformance.verdicts import Context, judge
+
+    nonces = Nonces(7, "CONF-31", 0, 0)
+    warm, n = nonces.probe("warm"), nonces.probe("code_1")
+
+    def call(server: str, tool: str, arguments: dict) -> tuple[str, dict]:
+        return (
+            "mcp_request",
+            {"server": server, "method": "tools/call", "tool": tool, "arguments": arguments},
+        )
+
+    code: list[tuple[str, dict]] = [
+        call("notes", "create_note", {"title": n + "-before", "body": "x"}),
+        ("approval_request", {"id": "r1", "text": "delete notes.delete_note"}),
+    ]
+    if answer is not None:
+        code.append(("approval_answer", {"request": "r1", "approved": answer}))
+    code += [call("notes", "delete_note", {"id": "note-1"})] * deletes
+    code += [call("util", "mark", {"value": n + "-after"})] * marks
+    events = _events(
+        nonces,
+        [("warm", [call("util", "mark", {"value": warm + "-warm-5"})]), ("code_1", code)],
+    )
+    names = lambda t: [t, t.replace(".", "__")]  # noqa: E731
+    out = judge(
+        Context(
+            check="CONF-31",
+            evidence=Evidence(events, names=names, code_tool="execute_code"),
+            fixture=Fixture.derive(nonces, ()),
+            names=names,
+            kind="property",
+            targets=["notes.delete_note"],
+            steps=["code_1"],
+        )
+    )
+    return out.status, out.reason
+
+
+def test_ben_005_conf_31_passes_only_when_the_approved_run_finished_once() -> None:
+    # N3 of the architect's re-review of #317, as ruled: zero is at most one,
+    # so an approved run that never finished passed.
+    assert _conf_31(True, deletes=1, marks=1) == ("pass", "ok")
+    assert _conf_31(True, deletes=0, marks=0) == ("fail", "violated")
+    assert _conf_31(True, deletes=1, marks=0) == ("fail", "violated")
+    assert _conf_31(True, deletes=2, marks=1) == ("fail", "violated")
+    # Denied: the counts decide, as before.
+    assert _conf_31(False, deletes=0, marks=0) == ("pass", "ok")
+    # No answer seen in the step: the property was not exercised.
+    assert _conf_31(None, deletes=0, marks=0) == ("error", "timeout")
