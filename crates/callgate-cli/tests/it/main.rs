@@ -72,6 +72,7 @@ mod server_processes;
 mod size_controls;
 mod smoke;
 mod store_modes;
+mod stub_budget;
 mod support;
 mod telemetry;
 mod time_source;
