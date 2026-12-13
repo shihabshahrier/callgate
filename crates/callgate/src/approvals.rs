@@ -118,6 +118,67 @@ struct PlanItemSite {
     dynamic: Vec<String>,
 }
 
+/// The arguments of each of a plan's `items` as its request shows them,
+/// and their binding (APP-001): a dynamic argument shows its expression's
+/// text, cut only once it is redacted, so the cut leaves no part of a
+/// secret (finding 3 of the review of #288). A request and the retry's
+/// comparison ([`Approvals::plan_matches`]) both read them here, so they
+/// bound the same plan the same way (R1 of the re-check of #288).
+fn shown_plan_arguments(
+    journal: &Journal,
+    items: &[Asked],
+    sites: &[PlanItemSite],
+) -> Result<Vec<(Value, BoundArgs)>, NoMacKey> {
+    let mut bound = items
+        .iter()
+        .map(|asked| journal.bind_arguments(&asked.arguments))
+        .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()?;
+    for ((shown, _), site) in bound.iter_mut().zip(sites) {
+        let Value::Object(fields) = shown else {
+            continue;
+        };
+        for key in &site.dynamic {
+            if let Some(Value::String(text)) = fields.get_mut(key)
+                && let Some(expression) = text
+                    .strip_prefix("dynamic(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+            {
+                let cut = journal.shown_text(expression, MAX_DYNAMIC_CHARS);
+                *text = format!("dynamic({cut})");
+            }
+        }
+    }
+    Ok(bound)
+}
+
+/// What a plan's bounds keep of its sites, in order (ruling 9 of the review
+/// of #288), for each site given as whether the preview binds it and its
+/// arguments as the request shows them: `Some(binds)` for a site that is
+/// kept, `None` for one that is only counted. A site binds only if the
+/// preview binds it, its arguments are shown whole in at most 2,048 bytes
+/// ([`plan_binds_whole`]), and fewer than [`MAX_BOUND_SITES`] sites before
+/// it bind. The first [`MAX_LISTED_SITES`] other sites are listed; the rest
+/// are counted. A request and the retry's comparison both apply them here
+/// (R1 of the re-check of #288).
+fn plan_bounds<'a>(sites: impl IntoIterator<Item = (bool, &'a Value)>) -> Vec<Option<bool>> {
+    let mut binding = 0;
+    let mut listed = 0;
+    sites
+        .into_iter()
+        .map(|(binds, shown)| {
+            if binds && binding < MAX_BOUND_SITES && plan_binds_whole(shown) {
+                binding += 1;
+                Some(true)
+            } else if listed < MAX_LISTED_SITES {
+                listed += 1;
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// One call site of a plan request (APP-001).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlanItem {
@@ -509,62 +570,44 @@ impl Approvals {
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
-        let mut bound = items
-            .iter()
-            .map(|asked| journal.bind_arguments(&asked.arguments))
-            .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()
-            .map_err(RequestError::Unbound)?;
-        // A plan site's dynamic argument shows its expression's text, cut
-        // only now that it is redacted, so the cut leaves no part of a
-        // secret (finding 3 of the review of #288).
-        if let Some(plan) = &plan {
-            for ((shown, _), site) in bound.iter_mut().zip(&plan.sites) {
-                let Value::Object(fields) = shown else {
-                    continue;
-                };
-                for key in &site.dynamic {
-                    if let Some(Value::String(text)) = fields.get_mut(key)
-                        && let Some(expression) = text
-                            .strip_prefix("dynamic(")
-                            .and_then(|rest| rest.strip_suffix(')'))
-                    {
-                        let cut = journal.shown_text(expression, MAX_DYNAMIC_CHARS);
-                        *text = format!("dynamic({cut})");
-                    }
-                }
-            }
+        let bound = match &plan {
+            Some(plan) => shown_plan_arguments(journal, &items, &plan.sites),
+            None => items
+                .iter()
+                .map(|asked| journal.bind_arguments(&asked.arguments))
+                .collect(),
         }
-        // A plan's bounds (ruling 9 of the review of #288), on the
-        // arguments as the request shows them: a site binds only if they
-        // are shown whole in at most 2,048 bytes, and only the first 64
-        // such bind, by line. The first 256 other sites are listed, one
-        // line each; the rest are counted. What is not shown whole is never
-        // bound.
+        .map_err(RequestError::Unbound)?;
+        // A plan's bounds (ruling 9 of the review of #288): what is not
+        // shown whole is never bound, and what passes the bounds is counted.
         let (items, bound) = match &mut plan {
             Some(plan) => {
-                let mut binding = 0;
-                let mut listed = 0;
-                let mut kept =
-                    Vec::with_capacity(items.len().min(MAX_BOUND_SITES + MAX_LISTED_SITES));
-                let mut sites = Vec::with_capacity(kept.capacity());
-                for ((asked, shown), mut site) in
-                    items.into_iter().zip(bound).zip(plan.sites.drain(..))
+                let kept = plan_bounds(
+                    plan.sites
+                        .iter()
+                        .zip(&bound)
+                        .map(|(site, (shown, _))| (site.site.bound, shown)),
+                );
+                let mut asked_kept = Vec::with_capacity(kept.len());
+                let mut bound_kept = Vec::with_capacity(kept.len());
+                let mut sites = Vec::with_capacity(kept.len());
+                for (((asked, shown), mut site), keep) in items
+                    .into_iter()
+                    .zip(bound)
+                    .zip(plan.sites.drain(..))
+                    .zip(&kept)
                 {
-                    site.site.bound =
-                        site.site.bound && binding < MAX_BOUND_SITES && plan_binds_whole(&shown.0);
-                    if site.site.bound {
-                        binding += 1;
-                    } else if listed < MAX_LISTED_SITES {
-                        listed += 1;
-                    } else {
+                    let Some(binds) = *keep else {
                         continue;
-                    }
-                    kept.push((asked, shown));
+                    };
+                    site.site.bound = binds;
+                    asked_kept.push(asked);
+                    bound_kept.push(shown);
                     sites.push(site);
                 }
                 plan.sites = sites;
-                plan.summary.sites_shown = kept.len();
-                kept.into_iter().unzip()
+                plan.summary.sites_shown = asked_kept.len();
+                (asked_kept, bound_kept)
             }
             None => (items, bound),
         };
@@ -891,11 +934,13 @@ impl Approvals {
     }
 
     /// Whether plan request `row` asks about `items` and `summary`, as a
-    /// preview of the same script derives them again (APP-001): the same
-    /// counts, and each site's tool, bound arguments, place, context,
+    /// preview of the same script derives them again (APP-001): within the
+    /// same bounds ([`plan_bounds`], R1 of the re-check of #288), the same
+    /// counts, and each kept site's tool, bound arguments, place, context,
     /// verdict and binding, in order. A retry on another `serve` runs the
     /// script only if they match: a changed catalog or policy that changes
-    /// the plan refuses it.
+    /// the plan refuses it. The plan derived again is bounded as the request
+    /// was, so a plan over its bounds matches the plan it was stored as.
     pub(crate) fn plan_matches(
         &self,
         row: &ApprovalRow,
@@ -908,29 +953,52 @@ impl Approvals {
         let Some(first) = row.items.first() else {
             return false;
         };
+        let asked: Vec<Asked> = items.iter().map(|item| item.asked.clone()).collect();
+        let sites: Vec<PlanItemSite> = items
+            .iter()
+            .map(|item| PlanItemSite {
+                site: item.site.clone(),
+                literal: item.literal,
+                dynamic: item.dynamic.clone(),
+            })
+            .collect();
+        let Ok(shown) = shown_plan_arguments(journal, &asked, &sites) else {
+            return false;
+        };
+        let kept: Vec<(&PlanItem, bool, &BoundArgs)> = items
+            .iter()
+            .zip(&shown)
+            .zip(plan_bounds(
+                items
+                    .iter()
+                    .zip(&shown)
+                    .map(|(item, (shown, _))| (item.site.bound, shown)),
+            ))
+            .filter_map(|((item, (_, args)), keep)| keep.map(|binds| (item, binds, args)))
+            .collect();
         let counts = &first.detail["plan"];
         if row.kind != Kind::Plan.as_str()
-            || row.items.len() != items.len()
+            || row.items.len() != kept.len()
             || counts["sites_total"] != json!(summary.sites_total)
-            || counts["sites_shown"] != json!(summary.sites_shown)
+            || counts["sites_shown"] != json!(kept.len())
             || counts["unresolved"] != json!(summary.unresolved)
         {
             return false;
         }
-        row.items.iter().zip(items).all(|(stored, item)| {
-            let detail = &stored.detail;
-            let site = &item.site;
-            let args = journal
-                .bind_arguments(&item.asked.arguments)
-                .map(|(_, args)| args.to_string());
-            stored.tool == item.asked.tool
-                && args.is_ok_and(|args| args == stored.args)
-                && detail["site"] == json!({"line": site.line, "column": site.column})
-                && detail["context"] == json!(site.context)
-                && detail["verdict"] == json!(site.verdict)
-                && detail["bound"] == json!(site.bound)
-                && detail["literal"] == json!(item.literal)
-        })
+        row.items
+            .iter()
+            .zip(kept)
+            .all(|(stored, (item, binds, args))| {
+                let detail = &stored.detail;
+                let site = &item.site;
+                stored.tool == item.asked.tool
+                    && args.to_string() == stored.args
+                    && detail["site"] == json!({"line": site.line, "column": site.column})
+                    && detail["context"] == json!(site.context)
+                    && detail["verdict"] == json!(site.verdict)
+                    && detail["bound"] == json!(binds)
+                    && detail["literal"] == json!(item.literal)
+            })
     }
 
     async fn permit_item(
