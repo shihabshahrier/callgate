@@ -256,6 +256,9 @@ pub struct CallContext {
     trace: Option<callgate_proto::trace::SpanContext>,
     /// The conversation the request belongs to (GAT-005).
     conversation: Option<Conversation>,
+    /// Cancelled when the call has ended for its client: the client
+    /// cancelled it, its session ended, or callgate is stopping (#350).
+    ended: Option<CancellationToken>,
 }
 
 impl fmt::Debug for CallContext {
@@ -412,6 +415,23 @@ impl CallContext {
     /// How the client can be asked for input, if it can.
     pub fn ask(&self) -> Option<&ClientAsk> {
         self.ask.as_ref()
+    }
+
+    /// A call whose end for its client `ended` says: rmcp cancels it when
+    /// the client cancels the call (`notifications/cancelled`), when the
+    /// session ends, and when the server stops, and also once the call
+    /// has answered. It never ends the call itself (#350).
+    pub fn with_ended(mut self, ended: CancellationToken) -> Self {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// Resolves once the call has ended for its client (see
+    /// [`with_ended`](Self::with_ended)); `None` when nothing says.
+    pub fn ended(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.ended
+            .clone()
+            .map(|ended| Box::pin(ended.cancelled_owned()) as _)
     }
 
     /// A call that retries one that returned `input_required`.
@@ -915,6 +935,7 @@ impl ServerHandler for FrontEnd {
         // (APP-005), by one rule for every transport and revision (#301).
         let peer_info = context.peer.peer_info();
         let client = resolve_client(peer_info.as_deref(), &context.meta);
+        from = from.with_ended(context.ct.clone());
         if let Some(name) = &client.name {
             from = from.with_client(name);
         }

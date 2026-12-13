@@ -699,6 +699,9 @@ pub struct ApprovalRecord {
     pub latency_ms: u64,
     /// A plan request's counts (APP-001); `None` for a call's.
     pub plan: Option<PlanCounts>,
+    /// How many `approval_delivery_failed` records were written for the
+    /// request, by channel (#350); empty when none, and then left out.
+    pub delivery_failures: std::collections::BTreeMap<String, u32>,
 }
 
 /// What a plan request (APP-001) says of the whole script, beside its items
@@ -793,6 +796,9 @@ pub struct DeliveryFailed {
     /// What failed, in callgate's words, such as `status 500`; never the
     /// URL, which a query may give a token.
     pub error: String,
+    /// The last record of the request's channel that its bound lets
+    /// through (#350: 16 for `mcp`); later failures are logged only.
+    pub capped: bool,
 }
 
 /// Longest error a [`DeliveryFailed`] keeps, in characters.
@@ -2086,12 +2092,18 @@ impl Writer {
             ),
             Body::DeliveryFailed(failed) => (
                 EntryKind::ApprovalDeliveryFailed,
-                json!({
-                    "approval_id": failed.approval_id,
-                    "channel": failed.channel,
-                    "error": self.shown(&failed.error, MAX_DELIVERY_ERROR_CHARS),
-                    "at_ms": at_ms,
-                }),
+                {
+                    let mut data = json!({
+                        "approval_id": failed.approval_id,
+                        "channel": failed.channel,
+                        "error": self.shown(&failed.error, MAX_DELIVERY_ERROR_CHARS),
+                        "at_ms": at_ms,
+                    });
+                    if failed.capped {
+                        data["capped"] = json!(true);
+                    }
+                    data
+                },
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.
@@ -2255,6 +2267,11 @@ impl Writer {
             data["sites_total"] = json!(plan.sites_total);
             data["sites_shown"] = json!(plan.sites_shown);
             data["unresolved"] = json!(plan.unresolved);
+        }
+        // So `response: expired` without it means nobody answered, and with
+        // it that a channel failed (#350).
+        if !record.delivery_failures.is_empty() {
+            data["delivery_failures"] = json!(record.delivery_failures);
         }
         data
     }

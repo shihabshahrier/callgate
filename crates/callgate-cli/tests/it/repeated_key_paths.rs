@@ -1147,8 +1147,8 @@ async fn tru_003_a_clients_refused_answer_to_an_approval_request_approves_nothin
 
 /// A raw HTTP/1.1 response to one POST to `/mcp`: its status, its headers
 /// (names lowercased), and its body read as it comes, chunked or not.
-struct RawResponse {
-    status: u16,
+pub(crate) struct RawResponse {
+    pub(crate) status: u16,
     headers: Vec<(String, String)>,
     reader: BufReader<tokio::net::TcpStream>,
     chunked: bool,
@@ -1162,17 +1162,17 @@ struct RawResponse {
 impl RawResponse {
     /// POSTs `body` to `authority`'s `/mcp`, in session `session`, and
     /// reads the response's head.
-    async fn post(authority: &str, session: Option<&str>, body: &[u8]) -> RawResponse {
+    pub(crate) async fn post(authority: &str, session: Option<&str>, body: &[u8]) -> RawResponse {
         Self::request(authority, "POST", session, Some(body)).await
     }
 
     /// Opens the session's own event stream (a GET), on which callgate
     /// sends its own requests, such as an approval prompt.
-    async fn events(authority: &str, session: Option<&str>) -> RawResponse {
+    pub(crate) async fn events(authority: &str, session: Option<&str>) -> RawResponse {
         Self::request(authority, "GET", session, None).await
     }
 
-    async fn request(
+    pub(crate) async fn request(
         authority: &str,
         method: &str,
         session: Option<&str>,
@@ -1235,7 +1235,7 @@ impl RawResponse {
         }
     }
 
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(n, _)| n == name)
@@ -1284,7 +1284,7 @@ impl RawResponse {
 
     /// The next JSON-RPC message of the body: an SSE event's `data`, or the
     /// whole body when it is JSON.
-    async fn message(&mut self) -> Option<Value> {
+    pub(crate) async fn message(&mut self) -> Option<Value> {
         let sse = self
             .header("content-type")
             .is_some_and(|t| t.starts_with("text/event-stream"));

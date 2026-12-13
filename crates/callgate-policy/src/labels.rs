@@ -555,6 +555,24 @@ impl Resolved {
         self.origin
     }
 
+    /// The pattern, as written, of the `when`-less entry that gave
+    /// [`labels`](Self::labels): the most specific one matching the tool.
+    /// `None` when they came from annotations or the default.
+    pub fn entry(&self) -> Option<&str> {
+        self.entry.as_deref()
+    }
+
+    /// The sinks among [`labels`](Self::labels), sorted: built-in ones,
+    /// those `[label_kinds]` declares as sinks, and any undeclared label,
+    /// which counts as a sink (as in [`uses`](Self::uses)).
+    pub fn sinks(&self) -> Vec<&str> {
+        self.labels
+            .iter()
+            .filter(|label| self.used(label, self.origin, None).kind == Kind::Sink)
+            .map(String::as_str)
+            .collect()
+    }
+
     /// The entries with `when` that match the tool, in the order written.
     pub fn conditional(&self) -> Vec<ConditionalLabels> {
         self.conditional
@@ -767,6 +785,59 @@ mod tests {
         assert_eq!(names(of("svc.delete_doc").labels()), ["destructive"]);
         assert_eq!(names(of("other.delete_all").labels()), ["destructive"]);
         assert_eq!(names(of("other.thing").labels()), ["private"]);
+    }
+
+    /// #346: a tool's winning entry, as written, and the sinks among its
+    /// labels, by kind: built-in, declared, and undeclared (a sink).
+    #[test]
+    fn dx_005_a_resolved_tool_names_its_entry_and_its_sinks() {
+        let labels = Labels::new(vec![
+            LabelRule::new(["crm.*"], ["private"]),
+            LabelRule::new(["crm.email_*"], ["untrusted", "egress", "notify", "stray"]),
+        ])
+        .expect("loads")
+        .with_kinds(["crm_data"], ["notify"]);
+        let wide = labels.resolve("crm.delete_customer", false, None);
+        assert_eq!(wide.entry(), Some("crm.*"));
+        assert!(wide.sinks().is_empty());
+        let narrow = labels.resolve("crm.email_customer", false, None);
+        assert_eq!(narrow.entry(), Some("crm.email_*"));
+        assert_eq!(narrow.sinks(), ["egress", "notify", "stray"]);
+        let default = labels.resolve("erp.thing", false, None);
+        assert_eq!(default.entry(), None);
+        assert_eq!(
+            default.sinks(),
+            ["destructive", "egress", "public", "write"]
+        );
+        let trusted = labels.resolve(
+            "erp.thing",
+            true,
+            Some(hints(Some(true), None, Some(false))),
+        );
+        assert_eq!(trusted.entry(), None);
+        assert!(trusted.sinks().is_empty());
+    }
+
+    /// #346's docs: `when = "true"` is how an entry adds a label and keeps
+    /// the rest, on every call. A trusted server's read-only, closed-world
+    /// tool keeps no sink and gains `private`; an untrusted server's tool
+    /// keeps the pessimistic default's sinks.
+    #[test]
+    fn dx_005_an_entry_with_when_true_adds_a_label_and_keeps_the_rest() {
+        let labels =
+            Labels::new(vec![LabelRule::new(["crm.*"], ["private"]).when("true")]).expect("loads");
+        let read = labels.resolve("crm.list", true, Some(hints(Some(true), None, Some(false))));
+        assert_eq!(read.entry(), None);
+        assert_eq!(
+            names(&read.for_call(&json!({}), Caller::Direct)),
+            ["private"]
+        );
+        let write = labels.resolve("crm.delete", false, None);
+        assert_eq!(
+            names(&write.for_call(&json!({}), Caller::Direct)),
+            PESSIMISTIC.to_vec()
+        );
+        assert_eq!(write.sinks(), ["destructive", "egress", "public", "write"]);
     }
 
     /// Two `when`-less entries that are equally specific and can match the
