@@ -836,10 +836,11 @@ impl ToolHost for ReplayHost<'_> {
     /// Each call of a batch, in sequence, as a live run delivers them
     /// (F4 of the design review of #291): every outcome but the end first,
     /// and the end, the call that ended the run, last, since a run ends once
-    /// it is delivered. A call the run ended before answering (`unsent`)
-    /// gets nothing, and counts as made when the record shows it so, if the
-    /// batch holds that end; else it is one the record cannot serve, and the
-    /// replay stops there. A divergence stops the batch.
+    /// it is delivered. A call the run never sent (`unsent`) counts as made
+    /// when the record shows it so and the batch holds that end, and one
+    /// before the end gets the end at its turn, as live (R1 of the re-check
+    /// of #291); else it is one the record cannot serve, and the replay
+    /// stops there. A divergence stops the batch.
     async fn calls(
         &self,
         calls: Vec<BatchCall>,
@@ -884,11 +885,23 @@ impl ToolHost for ReplayHost<'_> {
                     &arguments,
                 )
             });
-            if recorded {
-                self.made
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(call.seq);
+            if !recorded {
+                // The record has no such call: the replay stops at it.
+                let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
+                let _ = done.send((call.seq, outcome));
+                return;
+            }
+            self.made
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(call.seq);
+            // A call before the end (an ask not asked once the batch's
+            // decision ended the run) gets the end at its turn, as live (R1
+            // of the re-check of #291).
+            if let Some((at, outcome)) = &end
+                && call.seq < *at
+            {
+                outcomes.push((call.seq, outcome.clone()));
             }
         }
         for outcome in outcomes.into_iter().chain(end) {

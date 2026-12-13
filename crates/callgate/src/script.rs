@@ -1795,6 +1795,11 @@ impl Denials {
         }
     }
 
+    /// The run's end, once a denial ended it.
+    fn end(&self) -> Option<ModelError> {
+        self.counted().end.as_ref().map(|(_, error)| error.clone())
+    }
+
     /// Whether the run ended at a denial before call `seq`: the call is not
     /// sent, and its answer is not acted on.
     fn ended_before(&self, seq: u64) -> bool {
@@ -2161,6 +2166,7 @@ impl ToolHost for Host<'_> {
         let mut outs = Vec::with_capacity(begun.len());
         let mut allowed = Vec::new();
         let mut asking = Vec::new();
+        let mut unasked = Vec::new();
         for (call, started) in begun {
             // A call after the denial that ended the run is not sent, and an
             // ask after it is never asked (rule 1). A deny's decision still
@@ -2169,13 +2175,22 @@ impl ToolHost for Host<'_> {
             // batch whose decision ended the run is asked, even one before
             // the end.
             let asks = started.begun.ask().is_some();
-            if self.denials.ended_before(call.seq) || (asks && self.denials.ended()) {
+            let after = self.denials.ended_before(call.seq);
+            if after || (asks && self.denials.ended()) {
                 if started.begun.refused().is_some() {
                     let _ = self.calls.resolve(started.begun, None).await;
                     self.denial_cut_off(call.seq).await;
                 } else {
                     drop(started);
                     self.cut_off(call.seq, &call.tool).await;
+                    // An ask before the call that ended the run gets that
+                    // end as its outcome once the end is recorded, since the
+                    // worker gets its results in `seq` order: the run never
+                    // waits for an answer nobody is asked for (R1 of the
+                    // re-check of #291). No request, no denial.
+                    if !after {
+                        unasked.push(call.seq);
+                    }
                 }
                 continue;
             }
@@ -2252,6 +2267,13 @@ impl ToolHost for Host<'_> {
             );
             for (seq, outcome) in held {
                 self.settled_outcome(seq, outcome, &done).await;
+            }
+            // The run's end, recorded at its own call above, for each ask
+            // before it that was not asked (R1).
+            if let Some(error) = self.denials.end() {
+                for &seq in &unasked {
+                    let _ = done.send((seq, ToolOutcome::End(self.redacted(&error))));
+                }
             }
         };
         tokio::join!(join_all(allowed), asked, deliver);
