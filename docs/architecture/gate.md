@@ -50,11 +50,11 @@ For each tool, in this order:
 
    | Hint | Labels |
    |---|---|
-   | `openWorldHint` (true when missing) | `untrusted`, read or write: an open-world tool's results come from the world, and a write that echoes back a posted comment or a created issue's thread carries it to the model too. For a tool that is not read-only, also `egress` |
+   | `openWorldHint` (true when missing) | `untrusted` and `egress`, read or write: an open-world tool's results come from the world, and a write that echoes back a posted comment or a created issue's thread carries it to the model too; and its arguments go out to the world, a fetch's URL or a search's query as much as a post's body. A hint cannot tell "reads from the service" from "sends its arguments anywhere", so the gate takes the worse reading (the ruling on #345) |
    | `readOnlyHint` false (or missing) | `write`, and `destructive` unless `destructiveHint` is false |
-   | `readOnlyHint` true | no sink labels; `destructiveHint` does not count |
+   | `readOnlyHint` true | no `write`, no `destructive`; `destructiveHint` does not count |
 
-   So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`, and a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted`.
+   So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`; a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted` and `egress`; and one with `openWorldHint: false` gets no labels from hints. For a search or a fetch the operator has checked sends nothing that matters, a `when`-less `[[label]]` entry such as `add = ["untrusted"]` is authoritative and takes the `egress` away.
 3. **Pessimistic default.** Otherwise the tool gets all six built-in labels: sources `untrusted` and `private`, and sinks `write`, `egress`, `public` and `destructive` (R2 and R2.1 on #207). That is the worst case, since nothing says what the tool does. A Phase 1 rule that denies on `"private" in tool.sources` or `"public" in tool.sinks`, or allows on their absence, so still treats an unlabeled tool as private and as publishing. A trusted server's tool keeps the hint table above: MCP has no privacy or publishing hint, so mark a trusted server's private reads and public writes with an operator entry.
 
 A custom label is only as good as the operator's entries: no default gives it, so a tool no entry labels never has it. `check` warns when an `allow` rule's condition reads a custom label negated (`!("finance" in tool.sources)`), since that allows every tool the entries miss.
@@ -239,6 +239,8 @@ No call may name a path callgate keeps for itself (#297; invariant I4). A sandbo
 | `strict` | Ask for any sink; deny `destructive`; deny `egress` and `public` after `untrusted` has been seen |
 
 Each preset ships with a fixture suite of at least 30 calls and expected verdicts (GAT-006).
+
+A trusted server's open-world read has `egress` (the hint table above; #345), so `read-only` denies it, `ask-on-write` and `strict` ask for it, and `no-trifecta` asks for it once the run or conversation has seen both `untrusted` and `private`, until an operator entry labels the tool.
 
 ### Preset rules (normative)
 
