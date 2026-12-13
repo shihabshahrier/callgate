@@ -3571,4 +3571,43 @@ mod tests {
         let unmatched = Policy::empty().evaluate(&CallFacts::new("a.b", serde_json::json!({})));
         assert_eq!(unmatched.rule, None);
     }
+
+    /// APP-001, finding 2 of the review of #288: a site with `**mapping` or
+    /// positional arguments has arguments the preview does not know under
+    /// any key. A rule that reads `args.amount` then depends on a runtime
+    /// value; it is never a certain deny because the preview's arguments
+    /// lack the key.
+    #[test]
+    fn app_001_a_spread_or_positional_argument_makes_every_key_unknown() {
+        let policy = Policy::new(vec![
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000"),
+        ])
+        .expect("valid");
+        for (args, unknown) in [
+            (serde_json::json!({"**": "dynamic(params)"}), "**"),
+            (serde_json::json!({"#1": "o-1", "#2": 5}), "#1"),
+            (
+                serde_json::json!({"#1": "dynamic(order)", "#2": "dynamic(amount)"}),
+                "#2",
+            ),
+        ] {
+            let call = CallFacts::new("shop.refund", args.clone())
+                .sources(Vec::<String>::new())
+                .sinks(Vec::<String>::new());
+            let unknowns = Unknowns {
+                arguments: vec![unknown.to_owned()],
+                labels: Vec::new(),
+                run_calls: true,
+            };
+            let preview = policy.preview(&call, &unknowns);
+            assert!(
+                preview.evaluation.verdict != Verdict::Deny || preview.depends,
+                "{args}: a certain deny by {:?}",
+                preview.evaluation.rule
+            );
+        }
+    }
 }

@@ -1184,4 +1184,20 @@ mod tests {
             assert!(extract(&code, &tools).is_ok(), "{}", &code[..40]);
         }
     }
+
+    /// APP-001, finding 5 of the review of #288: Monty runs `eval` and
+    /// `exec`, so a tool call inside their text is one the analysis cannot
+    /// name. Each such call is unresolved, as any call the analysis cannot
+    /// follow, and the plan says so.
+    #[test]
+    fn app_001_eval_and_exec_are_unresolved() {
+        for code in [
+            "eval(\"shop.refund(order='o-1', amount=5)\")\n",
+            "exec(\"shop.refund(order='o-1', amount=5)\")\n",
+            "e = eval\ne(\"shop.refund(order='o-1', amount=5)\")\n",
+        ] {
+            let plan = plan(code);
+            assert!(plan.unresolved >= 1, "{code}: {plan:?}");
+        }
+    }
 }

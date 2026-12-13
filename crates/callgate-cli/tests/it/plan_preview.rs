@@ -285,6 +285,24 @@ async fn next_request(lines: &mut Lines<BufReader<ChildStdout>>) -> Value {
     serde_json::from_str(&line).expect("a JSON request")
 }
 
+/// [`run`] as a task, for a script that may wait for a request.
+fn run_in_task(client: &Client, code: &str) -> tokio::task::JoinHandle<Value> {
+    let peer = client.peer().clone();
+    let Value::Object(arguments) = json!({"code": code}) else {
+        unreachable!()
+    };
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("a tool result");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
 /// `execute_code` with `code`, answered: the whole answer as JSON.
 async fn run(client: &Client, code: &str) -> Value {
     let Value::Object(arguments) = json!({"code": code}) else {
@@ -1004,4 +1022,443 @@ async fn app_001_bikroybuddys_leak_script_raises_one_request() {
     assert_eq!(items(&request).len(), 3, "{request}");
     assert!(before.is_empty(), "{before:?}");
     assert!(later.is_err(), "a second request: {later:?}");
+}
+
+// --- the architect's review of #288 at be940145 (9 Dec) --------------------------------------
+//
+// Red tests for findings 1, 2, 4, 7 and 9 and for the surviving mutants
+// (`bound` without `literal &&`, a certain deny without `!d.depends`,
+// `run_calls: false`), most from the architect's `rv288_*` probes. Findings
+// 3 and 6 are unit tests in `crates/callgate/src/approvals.rs`, finding 5 in
+// `crates/callgate-catalog/src/plan.rs`; the mutants on `plan_matches` and
+// `plan_script_is` are tested in `durable_resume.rs`, beside the retry test.
+
+/// Approves every request until the script ends: the requests, in order,
+/// and the script's answer.
+async fn approve_all(
+    setup: &Setup,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    script: tokio::task::JoinHandle<Answer>,
+) -> (Vec<Value>, Answer) {
+    let mut requests = Vec::new();
+    tokio::pin!(script);
+    loop {
+        tokio::select! {
+            answer = &mut script => return (requests, answer.expect("the script's task")),
+            line = lines.next_line() => {
+                let line = line.expect("read").expect("watch printed a line");
+                let request: Value = serde_json::from_str(&line).expect("a JSON request");
+                setup.answer("approve", request["id"].as_str().expect("id"));
+                requests.push(request);
+            }
+        }
+    }
+}
+
+/// Runs `code` with every request approved: the requests, the answer as
+/// JSON, and the tools `shop` received.
+async fn run_approving(setup: &Setup, code: &str) -> (Vec<Value>, Value, Vec<String>) {
+    let (child, client) = setup.serve(&[]).await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = script_in_background(&client, code);
+    let (requests, answer) = approve_all(setup, &mut lines, script).await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+    let answer = match &answer {
+        Answer::Result(result) => serde_json::to_value(result).expect("json"),
+        other => json!({"not_a_result": other.text()}),
+    };
+    (requests, answer, setup.received())
+}
+
+fn kinds(requests: &[Value]) -> Vec<String> {
+    requests
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap_or("?").to_owned())
+        .collect()
+}
+
+/// The lines of the plan's sites that approving binds.
+fn bound_lines(plan: &Value) -> Vec<u64> {
+    items(plan)
+        .iter()
+        .filter(|item| item["args_hash"].is_string() && item["bound"] != json!(false))
+        .filter_map(|item| item["site"]["line"].as_u64())
+        .collect()
+}
+
+// Finding 1: the ruling of 06:56 UTC on #288, protected paths in the preview.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_site_naming_a_protected_path_is_refused_before_the_run() {
+    // `Gate::preview` asks what the runtime asks, through the same
+    // function and in the same order: a protected path first. A site whose
+    // literal arguments name the config, the store or a file in callgate's
+    // state directory is a certain deny: the script is refused before it
+    // runs, with `protected_path` and the site's line, no request is
+    // raised (the refund on line 1 would ask), and no call is made. The same
+    // holds for a site that is partly dynamic (line 3's `to`): the runtime
+    // refuses it whatever its other arguments are (the review's addition).
+    for (case, name) in [
+        ("config", "callgate.toml"),
+        ("store", "journal.db"),
+        ("state file", ".local/share/callgate/keychain-names"),
+    ] {
+        for partly_dynamic in [false, true] {
+            let setup = Setup::new("");
+            let path = setup.path().join(name).display().to_string();
+            let (child, client) = setup.serve(&[]).await;
+            let (mut watch, mut lines) = setup.watch();
+            let code = if partly_dynamic {
+                format!(
+                    "shop.refund(order='o-1', amount=5)\nwho = 'c-' + '1'\n\
+                     shop.reply(to=who, text={path:?})\n"
+                )
+            } else {
+                format!(
+                    "shop.refund(order='o-1', amount=5)\n\n\
+                     shop.reply(to='c-1', text={path:?})\n"
+                )
+            };
+            let task = run_in_task(&client, &code);
+            let request = tokio::time::timeout(Duration::from_secs(3), lines.next_line()).await;
+            let what = format!("{case}, partly dynamic {partly_dynamic}");
+            if let Ok(request) = request {
+                task.abort();
+                let _ = watch.start_kill();
+                stop(child, client).await;
+                panic!(
+                    "{what}: the script was not refused before it ran; a request was raised: {request:?}"
+                );
+            }
+            let answer = task.await.expect("task");
+            let _ = watch.start_kill();
+            stop(child, client).await;
+            assert_eq!(answer["isError"], json!(true), "{what}: {answer}");
+            let structured = &answer["structuredContent"];
+            assert_eq!(structured["code"], "protected_path", "{what}: {answer}");
+            assert!(
+                structured["details"]["line"] == json!(3) || answer.to_string().contains("line 3"),
+                "{what}: the site's line is not named: {answer}"
+            );
+            assert!(
+                setup.received().is_empty(),
+                "{what}: {:?}",
+                setup.received()
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_protected_path_built_at_runtime_is_refused_when_its_call_runs() {
+    // The control of the test above: the same path, built when the script
+    // runs, is not judged by the preview (nothing in the plan is certain),
+    // so the script runs; its call is refused at runtime with
+    // `protected_path`, and the script can catch that.
+    let setup = Setup::new("");
+    let dir = setup.path().display().to_string();
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        &format!(
+            "p = {dir:?} + '/callgate' + '.toml'\n\
+             try:\n\
+             \x20   shop.reply(to='c-1', text=p)\n\
+             \x20   print('sent')\n\
+             except PermissionError:\n\
+             \x20   print('refused')\n\
+             print(shop.list_orders())\n"
+        ),
+    )
+    .await;
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "the script ran: {answer}");
+    let shown = answer.to_string();
+    assert!(shown.contains("refused"), "{answer}");
+    assert_eq!(setup.received(), ["list_orders"]);
+    let entries = crate::support::journal_entries(setup.path()).await;
+    let refused: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Decision)
+        .map(|e| &e.data)
+        .filter(|d| d["code"] == "protected_path")
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+}
+
+// Finding 2: a site whose arguments are not known under their keys.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_spread_site_is_not_a_certain_deny() {
+    // `shop.refund(**params)`: every argument is unknown, so `big-refunds`
+    // (`args.amount > 1000`) cannot make the site a certain deny. Control:
+    // the same call through a reference the plan cannot follow asks at
+    // runtime and is made.
+    let control = Setup::new("");
+    let (_, answer, received) = run_approving(
+        &control,
+        "params = {'order': 'o-1', 'amount': 5}\nf = shop.refund\nf(**params)\n",
+    )
+    .await;
+    assert_eq!(received, ["refund"], "control: {answer}");
+
+    let setup = Setup::new("");
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "params = {'order': 'o-1', 'amount': 5}\nshop.refund(**params)\n",
+    )
+    .await;
+    assert_ne!(
+        answer["structuredContent"]["code"], "denied",
+        "a refund of 5 was refused as a certain deny: {answer}"
+    );
+    assert_eq!(
+        received,
+        ["refund"],
+        "{answer}; requests {:?}",
+        kinds(&requests)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_positional_site_is_not_a_certain_deny() {
+    // Positional arguments are unknown under every key; the worker raises
+    // `TypeError` for them with no call. The preview must not refuse the
+    // script as `denied` by a rule that could not read its argument.
+    let setup = Setup::new("");
+    let (_, answer, received) = run_approving(&setup, "shop.refund('o-1', 5)\n").await;
+    assert_ne!(
+        answer["structuredContent"]["code"], "denied",
+        "refused as a certain deny by a rule that read no argument: {answer}"
+    );
+    assert!(received.is_empty(), "{received:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_repeated_keyword_site_does_not_bind() {
+    // Finding 10 under finding 2: the parser accepts a repeated keyword and
+    // Monty refuses it. Its arguments are unknown: the site never binds,
+    // and no call is made.
+    let setup = Setup::new("");
+    let (requests, answer, received) =
+        run_approving(&setup, "shop.refund(order='o-1', order='o-2', amount=5)\n").await;
+    let bound: Vec<u64> = requests.iter().flat_map(bound_lines).collect();
+    assert!(bound.is_empty(), "the site was bound: {requests:?}");
+    assert!(received.is_empty(), "{received:?}: {answer}");
+}
+
+// Finding 4: a deny is certain only on what is true at analysis.
+
+/// A reply after untrusted content is denied.
+const DENY_TAINTED: &str = r#"
+[[rule]]
+id      = "no-reply-after-untrusted"
+when    = 'run.seen("untrusted") && "egress" in tool.sinks'
+verdict = "deny"
+reason  = "No reply after untrusted content."
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_deny_only_the_scripts_own_taint_reaches_is_not_certain() {
+    // The analysis does not know the order calls run in. A script that
+    // replies and then reads is allowed call by call at runtime, so its
+    // plan must not refuse it as a certain deny. Control: the same calls,
+    // the reply through a reference the plan cannot follow.
+    let control = Setup::with_rules("", DENY_TAINTED);
+    let (_, answer, received) = run_approving(
+        &control,
+        "r = shop.reply\nr(to='c-1', text='Hello')\nprint(shop.read_message(id='m-1'))\n",
+    )
+    .await;
+    assert_eq!(received, ["reply", "read_message"], "control: {answer}");
+
+    let setup = Setup::with_rules("", DENY_TAINTED);
+    let (_, answer, received) = run_approving(
+        &setup,
+        "shop.reply(to='c-1', text='Hello')\nprint(shop.read_message(id='m-1'))\n",
+    )
+    .await;
+    assert_ne!(
+        answer["structuredContent"]["code"], "denied",
+        "refused for a taint the run does not have when the reply runs: {answer}"
+    );
+    assert_eq!(received, ["reply", "read_message"], "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_when_label_on_a_dynamic_argument_never_makes_a_deny_certain() {
+    // Ruling 4 on #213: `get_order` is untrusted only for `o-evil`, and its
+    // `order` is dynamic. That label can add to the reply's `why`; it never
+    // makes the reply's deny certain. At runtime the order is `o-1`, so
+    // both calls are made.
+    let rules = format!(
+        "[[label]]\ntools = [\"shop.get_order\"]\n\
+         when  = 'has(args.order) && args.order == \"o-evil\"'\nadd   = [\"untrusted\"]\n\n\
+         {DENY_TAINTED}"
+    );
+    let setup = Setup::with_rules("", &rules);
+    let (_, answer, received) = run_approving(
+        &setup,
+        "o = 'o-' + '1'\nprint(shop.get_order(order=o))\nshop.reply(to='c-1', text='Hello')\n",
+    )
+    .await;
+    assert_ne!(
+        answer["structuredContent"]["code"], "denied",
+        "a deny only a `when` label on a dynamic argument reaches was certain: {answer}"
+    );
+    assert_eq!(received, ["get_order", "reply"], "{answer}");
+}
+
+// Finding 7: a plan answers only the question it was asked.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_bound_site_asks_again_when_a_rule_the_plan_did_not_show_asks() {
+    // Replies always ask (`replies-ask`). The plan shows the bound reply
+    // with that rule. The run then reads a message through a reference the
+    // plan cannot see, so at runtime `tainted-replies` asks too: a rule not
+    // among the item's approved `rules`. The reply asks again.
+    let rules = format!(
+        "{TAINT_RULE}\n[[rule]]\nid      = \"replies-ask\"\ntools   = [\"shop.reply\"]\n\
+         verdict = \"ask\"\nreason  = \"Replies need a person.\"\n"
+    );
+    let setup = Setup::with_rules("", &rules);
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "f = shop.read_message\nprint(f(id='m-1'))\nshop.reply(to='c-1', text='Hello')\n",
+    )
+    .await;
+    assert_eq!(received, ["read_message", "reply"], "{answer}");
+    assert_eq!(
+        kinds(&requests),
+        ["plan", "call"],
+        "the reply after the untrusted read did not ask again"
+    );
+    let asked = &requests[1]["items"][0];
+    assert_eq!(asked["tool"], "shop.reply", "{asked}");
+}
+
+// Finding 9: the plan's bounds, and what is past them is not approved.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_only_sites_within_the_plans_bounds_bind() {
+    // A site binds only if its arguments render to at most 2,048 bytes,
+    // and at most 64 sites bind, in source order. Lines 1 to 20 are refunds
+    // with a note of 2,100 characters; lines 21 to 90 are small refunds.
+    // Only lines 21 to 84 bind, and the text stays far under the callback's
+    // 1 MiB.
+    let mut code = String::new();
+    for i in 0..20 {
+        code.push_str(&format!(
+            "shop.refund(order='o-b{i}', amount=5, note='{}')\n",
+            "n".repeat(2100)
+        ));
+    }
+    for i in 0..70 {
+        code.push_str(&format!("shop.refund(order='o-{i}', amount=5)\n"));
+    }
+    let setup = Setup::new("");
+    let (child, client) = setup.serve(&[]).await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = script_in_background(&client, &code);
+    let plan = next_request(&mut lines).await;
+    setup.answer("deny", plan["id"].as_str().expect("id"));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+    assert_eq!(plan["kind"], "plan", "{}", plan["kind"]);
+    let text = plan["text"].as_str().unwrap_or_default();
+    assert!(text.len() <= 1024 * 1024, "{} bytes", text.len());
+    assert_eq!(
+        bound_lines(&plan),
+        (21..=84).collect::<Vec<u64>>(),
+        "the sites approving binds"
+    );
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+}
+
+// The mutants that passed every test.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_dynamic_site_is_not_bound_to_its_shown_text() {
+    // Mutant: `bound` without `literal &&`. A site with a dynamic argument
+    // gets no binding, also when its value at runtime is the very text the
+    // plan shows for it: it asks again when it runs.
+    let setup = Setup::new("");
+    let (requests, answer, received) = run_approving(
+        &setup,
+        "shop.email_customer(to='a@example.com', body='x')\n\
+         order = 'dynamic(' + 'order)'\n\
+         shop.refund(order=order, amount=5)\n",
+    )
+    .await;
+    assert_eq!(kinds(&requests), ["plan", "call"], "{answer}");
+    assert_eq!(
+        requests[1]["items"][0]["arguments"]["order"],
+        "dynamic(order)"
+    );
+    assert_eq!(received, ["email_customer", "refund"], "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_default_deny_that_depends_on_a_runtime_value_is_not_certain() {
+    // Mutant: a certain deny without `!d.depends`. Only `own-customer`
+    // (on a dynamic `id`) decides `delete_customer`, so the preview's
+    // default deny depends on a runtime value and the script runs.
+    let rules = r#"
+[[rule]]
+id      = "own-customer"
+tools   = ["shop.delete_customer"]
+when    = 'has(args.id) && args.id == "c-test"'
+verdict = "allow"
+"#;
+    let setup = Setup::with_rules("", rules);
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let start = text
+        .find("[[rule]]\nid      = \"deletes\"")
+        .expect("deletes");
+    let end = text[start..]
+        .find("[[rule]]\nid      = \"no-broadcast\"")
+        .expect("next")
+        + start;
+    callgate_testkit::home::write_config(&config, &format!("{}{}", &text[..start], &text[end..]));
+    let (_, answer, received) = run_approving(
+        &setup,
+        "who = 'c-' + 'test'\nshop.delete_customer(id=who)\n",
+    )
+    .await;
+    assert_eq!(received, ["delete_customer"], "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_rule_on_the_runs_call_count_is_decided_when_it_runs() {
+    // Mutant: `run_calls: false`. How many calls ran before a site is known
+    // only when the script runs, so a deny on `run.calls == 0` is never a
+    // certain deny in the preview. The refund is the fourth call: at runtime
+    // the rule does not apply, the refund asks and is made.
+    let rules = r#"
+[[rule]]
+id      = "first-call-refunds"
+tools   = ["shop.refund"]
+when    = "run.calls == 0"
+verdict = "deny"
+reason  = "A refund is never a script's first call."
+"#;
+    let setup = Setup::with_rules("", rules);
+    let (_, answer, received) = run_approving(
+        &setup,
+        "shop.list_orders()\nshop.list_orders()\nshop.list_orders()\n\
+         shop.refund(order='o-1', amount=5)\n",
+    )
+    .await;
+    assert_ne!(
+        answer["structuredContent"]["code"], "denied",
+        "refused before it ran: {answer}"
+    );
+    assert_eq!(
+        received,
+        ["list_orders", "list_orders", "list_orders", "refund"],
+        "{answer}"
+    );
 }

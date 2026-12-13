@@ -3107,3 +3107,68 @@ async fn app_006_a_resumed_run_keeps_the_results_limit_it_started_with(
 /// Two 0.8 MiB reads, then a refund that asks: within 2 MiB, past 1 MiB.
 const HEAVY_TWICE_THEN_ASK: &str =
     "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-' + '1')\nprint(len(a), len(b))\n";
+
+// --- the architect's review of #288 at be940145: the retry's mutants --------------------------
+//
+// A 2026-07-28 client's retry with a plan's `requestState` runs the script
+// on another `serve` only if it is the plan's script (its sealed MAC) and
+// it gives the same plan again. Two mutants passed every test, each hidden
+// by the other: `plan_script_is` without the MAC, and `plan_matches`
+// always true. Each test below changes one of the two and not the other.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_retry_runs_only_the_script_its_plan_was_sealed_for() {
+    // The changed script has the same sites at the same places; only a
+    // line with no call is added at its end. Its plan is the same, so only
+    // the script's sealed MAC tells them apart: `invalid_answer`, and
+    // nothing runs.
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\n";
+    let changed = "print(svc.ping())\nprint(svc.refund(order='o-1'))\nprint('not the plan')\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+    let plan = input_required(once(&client_a, execute(code)).await);
+    let (_, state) = the_request(&plan);
+    kill(child_a, client_a).await;
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let refused = complete(once(&client_b, retry(execute(changed), &state, approve())).await);
+    stop(child_b, client_b).await;
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert!(
+        setup.calls().is_empty(),
+        "a changed script ran: {:?}",
+        setup.calls()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_retry_runs_nothing_when_the_policy_changed_its_plan() {
+    // The same script, but the operator changed the policy before the
+    // retry: `refunds` now covers `svc.*`, so `ping`, which the plan showed
+    // as allowed, now asks. Analyzed again, the plan is not the one the
+    // person answered: `invalid_answer`, and nothing runs.
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+    let plan = input_required(once(&client_a, execute(code)).await);
+    let (_, state) = the_request(&plan);
+    kill(child_a, client_a).await;
+    setup.write_config("5m", true, "", "ask");
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let retried = once(&client_b, retry(execute(code), &state, approve())).await;
+    stop(child_b, client_b).await;
+    let refused = complete(retried);
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert!(
+        setup.calls().is_empty(),
+        "the script ran: {:?}",
+        setup.calls()
+    );
+}

@@ -2282,4 +2282,110 @@ mod tests {
             }
         }
     }
+    /// APP-001, finding 3 of the review of #288: the extractor cuts a
+    /// dynamic argument's text at 256 characters, and the host redacted
+    /// loaded secrets after the cut, so a secret the cut splits left its
+    /// head in the request's stored detail and text. Redact first, then
+    /// cut, and drop a partial secret at the cut (#146). Control: the whole
+    /// secret well before the cut.
+    #[tokio::test]
+    async fn app_001_a_secret_the_extractor_cuts_is_not_left_in_part() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz";
+        struct Whole;
+        impl callgate_journal::SecretValues for Whole {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Whole))
+            .mac_key([5; 32]);
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        let lead = "note + '";
+        let pad = "p".repeat(callgate_catalog::plan::MAX_DYNAMIC_CHARS - 20 - lead.len());
+        for (case, code) in [
+            (
+                "whole",
+                format!("shop.refund(order='o-1', note=note + '{SECRET}')\n"),
+            ),
+            (
+                "cut",
+                format!("shop.refund(order='o-1', note=note + '{pad}{SECRET}')\n"),
+            ),
+        ] {
+            let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+            let arguments = plan.sites[0].arguments_json();
+            for (name, fixture) in fixtures_with(config.clone()).await {
+                let pending = fixture
+                    .engine
+                    .request_plan(
+                        "run_1",
+                        vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                        SUMMARY,
+                        &code,
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested");
+                let stored = pending.row.items[0].detail.to_string();
+                assert!(
+                    !stored.contains(&SECRET[..12]) && !pending.text.contains(&SECRET[..12]),
+                    "{case} ({name}): part of the secret is stored: {stored}"
+                );
+            }
+        }
+    }
+
+    /// APP-001, ruling 6 of the review of #288: the request still expires
+    /// `timeout` after it is asked, but once approved its bound sites are
+    /// answered until `timeout` after the approval (`NOW_MS + 1_000` here).
+    /// After that a bound site asks as an unbound one would, and a plan
+    /// that ran out of time is no `approval_invalid`: it failed no check.
+    #[tokio::test]
+    async fn app_001_an_approved_plan_lasts_its_timeout_from_its_approval() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let literal = json!({"order": "o-1", "amount": 5});
+            let past_the_request = NOW_MS + TIMEOUT_MS + 1;
+            let past_the_approval = NOW_MS + 1_000 + TIMEOUT_MS + 1;
+            let within = fixture
+                .engine
+                .permit_plan(&id, &refund(&literal), past_the_request)
+                .await;
+            let after = fixture
+                .engine
+                .permit_plan(&id, &refund(&literal), past_the_approval)
+                .await;
+            let invalid: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| data["reason"].clone())
+                .collect();
+            assert!(
+                within.is_some(),
+                "{name}: within `timeout` of the approval, the bound site asks again"
+            );
+            assert!(
+                after.is_none(),
+                "{name}: past `timeout` after the approval, the plan still answers"
+            );
+            assert!(invalid.is_empty(), "{name}: {invalid:?}");
+        }
+    }
 }
