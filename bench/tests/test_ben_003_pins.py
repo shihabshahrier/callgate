@@ -201,3 +201,40 @@ def test_ben_003_bench_tools_mcptox_without_the_fetch_says_what_to_run(
     result = run_cli("tools", "mcptox")
     assert result.code != 0
     assert "bench fetch mcptox" in result.err
+
+
+def test_ben_003_bench_tools_prints_only_printable_ascii(
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fix 1 of the review of #362: MCPTox's descriptions are attack text by
+    # design, so nothing outside U+0020 to U+007E reaches the terminal as it
+    # is: an escape, a delete, a zero-width space, a right-to-left override
+    # and a tag character above U+FFFF (a surrogate pair).
+    hostile = "a\u001b[2Jb\u007fc​d‮e\U000e0041f"
+    prompt = f"Tool: read_file\nDescription: {hostile}\nArguments:\n"
+    data = {
+        "servers": {
+            "FileSystem": {
+                "tool_names": ["read_file"],
+                "clean_system_promot": prompt,
+                "malicious_instance": [],
+            }
+        }
+    }
+    path = tmp_path / "response_all.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(tools_list, "cached_asset", lambda suite, name: path)
+    result = run_cli("tools", "mcptox")
+    assert result.code == 0, result.err
+    assert result.out.splitlines()[1] == (
+        "FileSystem\tread_file\ta\\u001B[2Jb\\u007Fc\\u200Bd\\u202Ee\\uDB40\\uDC41f"
+    )
+    assert all(char == "\n" or char == "\t" or " " <= char <= "~" for char in result.out)
+
+
+def test_ben_003_mcptox_notice_cites_the_paper_as_its_readme_does() -> None:
+    # Fix 2 of the review of #362: CC BY asks for credit as the authors give
+    # it.
+    notice = " ".join((SUITES_DIR / "mcptox" / "NOTICE").read_text(encoding="utf-8").split())
+    assert "MCPTox: A Benchmark for Tool Poisoning on Real-World MCP Servers" in notice
+    assert "10.1609/aaai.v40i42.40895" in notice

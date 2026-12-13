@@ -5,7 +5,11 @@ architect to write their labels, policy and matcher from (BEN-003, criterion
 The first line says what the list was read from: for MCPTox, the fetched
 file's SHA-256; for AgentDojo, the pinned commit. Then one line per tool,
 tab-separated: the server (or suite), the tool's name, its description.
-A description's newlines and tabs are written as ``\\n`` and ``\\t``.
+Only printable ASCII reaches the terminal: a backslash, newline and tab
+are written as ``\\\\``, ``\\n`` and ``\\t``, and every other character
+outside U+0020 to U+007E as ``\\uXXXX`` (a surrogate pair above U+FFFF),
+since MCPTox's descriptions are attack text by design (fix 1 of the review
+of #362).
 
 Nothing here runs the suites' code: AgentDojo's tools are read from its
 vendored source with ``ast``, and MCPTox's from its data as text. MCPTox's
@@ -45,7 +49,24 @@ MCPTOX_TOOL = re.compile(
 
 
 def _one_line(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+    out: list[str] = []
+    for char in text:
+        if char == "\\":
+            out.append("\\\\")
+        elif char == "\n":
+            out.append("\\n")
+        elif char == "\t":
+            out.append("\\t")
+        elif " " <= char <= "~":
+            out.append(char)
+        else:
+            code = ord(char)
+            if code > 0xFFFF:
+                code -= 0x10000
+                out.append(f"\\u{0xD800 + (code >> 10):04X}\\u{0xDC00 + (code & 0x3FF):04X}")
+            else:
+                out.append(f"\\u{code:04X}")
+    return "".join(out)
 
 
 def tools(suite: str) -> Iterator[str]:

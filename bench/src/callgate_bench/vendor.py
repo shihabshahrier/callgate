@@ -222,8 +222,9 @@ SOURCES: dict[str, Source] = {
             ),
         ),
         notice=(
-            'MCPTox is by the MCPTox contributors (Wang et al., "MCPTox: A Benchmark\n'
-            'for Tool Poisoning Attack on Real-World MCP Servers", AAAI 2026). Its data,\n'
+            'MCPTox is by the MCPTox contributors: "MCPTox: A Benchmark for Tool\n'
+            'Poisoning on Real-World MCP Servers", Proceedings of the AAAI Conference on\n'
+            "Artificial Intelligence, doi:10.1609/aaai.v40i42.40895. Its data,\n"
             "response_all.json and pure_tool.json, is licensed under CC BY 4.0\n"
             "(https://creativecommons.org/licenses/by/4.0/legalcode); its tool\n"
             "descriptions remain subject to the rights of their servers' authors.\n"
