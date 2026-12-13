@@ -2255,3 +2255,122 @@ async fn app_004_a_resumed_run_makes_no_grant_under_a_policy_its_approver_never_
     assert_eq!(grant_records(&entries), Vec::<Value>::new());
     assert!(rows(&setup).await.is_empty(), "{:?}", rows(&setup).await);
 }
+
+// R3 of the re-check of #289: a run grant ends with its run, not when the
+// run is stored.
+
+/// `resume_run` of `run_id` from `conversation` on `client`, again while it
+/// answers `run_resuming`.
+async fn resume_in(client: &Client, conversation: &str, run_id: &str) -> Value {
+    for _ in 0..300 {
+        let resumed = direct(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await
+        .expect("task");
+        if code_of(&resumed) != "run_resuming" {
+            return resumed;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("`resume_run` of {run_id} was still `run_resuming` after 30 s");
+}
+
+/// Waits until no request is pending: the watch's answer is in the store.
+async fn until_answered(setup: &Setup) {
+    for _ in 0..300 {
+        let listed = setup.callgate(&["approvals", "list", "--json"]);
+        assert_eq!(listed.code, Some(0), "approvals list: {}", listed.stderr);
+        let pending: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+        if pending.as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("a request was still pending after 30 s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_grant_covers_its_run_after_a_resume() {
+    // The re-check's sequence. A script's first pull request asks and is
+    // granted for the run, live, within the short wait. Its repository
+    // update asks and is left: past the short wait the run is stored, and
+    // `serve` stops. The run grant is still in the store. The update is
+    // approved, and the run resumed on a new `serve`: its next pull request
+    // is covered by the run grant, and asks nothing.
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"3s\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = direct(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "pr = gh.create_pull_request\n\
+                        pr(owner='acme', title='a')\n\
+                        gh.update_repo(repo='site')\n\
+                        pr(owner='acme', title='c')\n\
+                        print('done')\n"}),
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let update = watch.next().await;
+    assert_eq!(update["items"][0]["tool"], "gh.update_repo", "{update}");
+    let waiting = script.await.expect("task");
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let run_id = update["run_id"]
+        .as_str()
+        .expect("the request names its run")
+        .to_owned();
+    // The run is stored once its `suspended` state is journaled; `serve`
+    // then finishes storing it (a moment: what a run that ended would do to
+    // its grants happens there). Stopped, no live run is left to take the
+    // answer: the resume below is the only way on.
+    for _ in 0..300 {
+        let entries = journal_entries(setup.path()).await;
+        if entries
+            .iter()
+            .any(|e| e.run_id == run_id && e.data["state"] == "suspended")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop(child, client).await;
+    let kept: Vec<(String, String)> = rows(&setup)
+        .await
+        .into_iter()
+        .map(|grant| (grant.scope, grant.run_id))
+        .collect();
+    assert_eq!(
+        kept,
+        [("run".to_owned(), run_id.clone())],
+        "the run grant left the store when the run was stored"
+    );
+    watch
+        .answer(json!({"id": update["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_id).await;
+    let third = watch.another(Duration::from_secs(5)).await;
+    if let Some(third) = &third {
+        watch.deny(third).await;
+    }
+    stop(child, client).await;
+
+    assert!(
+        third.is_none(),
+        "the run grant was gone after the resume: {third:?}"
+    );
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(titles(&setup), [json!("a"), json!("c")]);
+}
