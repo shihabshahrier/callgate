@@ -786,3 +786,97 @@ async fn app_006_a_stored_run_whose_script_mac_was_edited_is_not_joined() {
     assert_eq!(setup.called("ping"), 3, "the third script did not run");
     assert_eq!(setup.runs().await.len(), 3);
 }
+
+// F2 and F3 of the review of #368: a resubmission that cannot match its
+// stored run runs nothing, and a run is not findable before its request.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resubmission_that_cannot_read_its_stored_run_runs_nothing() {
+    // c1's run waits. Its `suspended` row then cannot be read (a column
+    // that does not decode). The same script sent again answers
+    // `journal_error`: no second run, no call made again, no request.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended SET sequence = 'not a number' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(changed, 1);
+
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    assert_eq!(setup.called("ping"), 1, "the script ran again");
+    assert_eq!(setup.runs().await.len(), 1, "a second run started");
+    assert_eq!(
+        setup.pending().await.len(),
+        1,
+        "a second request was raised"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_whose_script_key_cannot_be_stored_is_not_left_stored() {
+    // The store refuses every script key (a trigger). The script's run
+    // stops with `journal_error` and its request is withdrawn, so no
+    // stored run is left that the script sent again could not find. Once
+    // the store takes keys again, the script runs anew.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    edit_store(
+        setup.path(),
+        "CREATE TRIGGER no_script_keys BEFORE INSERT ON suspended_scripts \
+         BEGIN SELECT RAISE(ABORT, 'no script keys'); END",
+        &[],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    assert_eq!(code_of(&refused), "journal_error", "{refused}");
+    assert_eq!(
+        setup.pending().await.len(),
+        0,
+        "its request is still pending"
+    );
+    stop(child, client).await;
+
+    edit_store(setup.path(), "DROP TRIGGER no_script_keys", &[]).await;
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "approval_pending", "{again}");
+    assert_eq!(setup.pending().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_run_whose_request_is_missing_is_not_joined() {
+    // c1's run waits, and its request is not in the store (as between
+    // its storing and its request's). The same script sent again answers
+    // `journal_error`: the run is not taken as answered and replayed, and
+    // nothing runs.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (_, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "DELETE FROM approvals WHERE approval_id = ?1",
+        &[&requests[0]],
+    )
+    .await;
+    assert_eq!(changed, 1);
+
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    assert_eq!(setup.called("ping"), 1, "the script ran again");
+    assert_eq!(setup.called("refund"), 0, "the run was replayed");
+    assert_eq!(setup.runs().await.len(), 1);
+}
