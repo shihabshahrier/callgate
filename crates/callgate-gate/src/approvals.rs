@@ -1390,7 +1390,7 @@ mod tests {
             "Plan approval needed · 8 tool call sites before the script runs · run run_1",
             "line 4 · once · ask\n",
             "  2  line 7 · in loop · ask · depends on runtime value · decided when it runs · \
-             shop.refund  amount=5 order=dynamic(order)\n",
+             shop.refund  amount=5 order=dynamic(\"order\")\n",
             "6 more sites not shown; each is decided when it runs",
             "1 reference to tools could not be followed; each call through it is decided when it runs",
         ] {
