@@ -11,7 +11,11 @@
 //! wait on each other (criterion 7 of #373): `pair` makes the same calls
 //! two at a time, in the bench's one conversation, and `script` makes them
 //! one at a time while another task runs a five-call script through
-//! `execute_code` over and over, so its journal writes meet theirs. The
+//! `execute_code` over and over, so its journal writes meet theirs. In
+//! those modes a call in a conversation active within the touch margin
+//! writes nothing to it, so `new` and `new_pair` make every call write:
+//! `svc.ping` is labelled `untrusted`, and each call is in a conversation of
+//! its own, whose row its answer adds, one at a time or two at once. The
 //! numbers are per direct call. `COUNTED_WARM` calls (default 200) come
 //! first. The
 //! process's user and system CPU time, context switches and minor faults
@@ -57,6 +61,10 @@ mod linux {
 
     use super::support;
 
+    /// `svc.ping`'s label in the `new` modes: a source, so a call's answer
+    /// adds it to the call's conversation.
+    const UNTRUSTED: &str = "\n[[label]]\ntools = [\"svc.ping\"]\nadd   = [\"untrusted\"]\n";
+
     /// The script `COUNTED_MODE=script` runs beside the direct calls.
     const SCRIPT: &str = "for _ in range(5):\n    svc.ping()\n";
 
@@ -97,13 +105,20 @@ mod linux {
         let n = env_usize("COUNTED_N", 4000);
         let warm = env_usize("COUNTED_WARM", 200);
         let through_callgate = match mode.as_str() {
-            "call" | "pair" | "script" => true,
+            "call" | "pair" | "script" | "new" | "new_pair" => true,
             "mock" => false,
-            other => panic!("COUNTED_MODE is call, mock, pair or script, not {other}"),
+            other => {
+                panic!("COUNTED_MODE is call, mock, pair, script, new or new_pair, not {other}")
+            }
         };
+        let fresh = mode.starts_with("new");
 
         let runtime = support::runtime();
-        let fixture = support::fixture(&runtime, "process");
+        let fixture = if fresh {
+            support::fixture_with(&runtime, "process", UNTRUSTED, false)
+        } else {
+            support::fixture(&runtime, "process")
+        };
         let bench = &fixture.bench;
         let tool = runtime
             .block_on(bench.tool("svc", "ping"))
@@ -112,8 +127,15 @@ mod linux {
             .block_on(connect_http(&fixture.url, Revision::V2026_07_28))
             .expect("a client of svc");
         let ping = || CallToolRequestParams::new("ping").with_arguments(serde_json::Map::new());
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let one = || async {
-            if through_callgate {
+            if fresh {
+                let conversation = format!("counted-{}", calls.fetch_add(1, Ordering::Relaxed));
+                bench
+                    .call_in(&conversation, "svc", &tool, json!({}))
+                    .await
+                    .expect("an allowed call");
+            } else if through_callgate {
                 bench
                     .call("svc", &tool, json!({}))
                     .await
@@ -148,7 +170,7 @@ mod linux {
         let scripts = std::sync::atomic::AtomicUsize::new(0);
         runtime.block_on(async {
             match mode.as_str() {
-                "pair" => {
+                "pair" | "new_pair" => {
                     for _ in 0..n / 2 {
                         tokio::join!(one(), one());
                     }

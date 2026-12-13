@@ -95,7 +95,32 @@ impl Bench {
         tool: &Tool,
         arguments: Value,
     ) -> Result<Duration, String> {
-        let from = CallContext::new().with_conversation(bench_conversation());
+        self.call_with(bench_conversation(), server, tool, arguments)
+            .await
+    }
+
+    /// [`call`](Self::call) in conversation `conversation`, a client's id,
+    /// in place of the bench's own (the counted bench's `new` mode, #373).
+    pub async fn call_in(
+        &self,
+        conversation: &str,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let conversation = callgate_mcp::Conversation::named(conversation)
+            .ok_or_else(|| format!("{conversation:?} is not a conversation id"))?;
+        self.call_with(conversation, server, tool, arguments).await
+    }
+
+    async fn call_with(
+        &self,
+        conversation: callgate_mcp::Conversation,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let from = CallContext::new().with_conversation(conversation);
         let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {

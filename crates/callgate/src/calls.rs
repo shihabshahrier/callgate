@@ -265,7 +265,8 @@ impl Calls {
     }
 
     /// Activity in `from`'s conversation (GAT-005; the decision on #134):
-    /// an alive conversation's taint lasts `conversation_ttl` from now. A
+    /// an alive conversation's taint lasts at least `conversation_ttl` from
+    /// now, and at most the touch margin more. A
     /// stateless request that names none is activity in its principal's
     /// conversation; the id minted for it has no taint yet.
     ///
