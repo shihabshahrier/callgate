@@ -427,3 +427,42 @@ async fn gat_002_a_send_to_a_worker_that_reads_nothing_ends_at_its_wall_time() {
     };
     assert!(failure.what.contains("10 s"), "{failure:?}");
 }
+
+/// F7: one server's checks hold at most `workers - 1` of a pool's workers.
+/// With two, server A's two checks that run to their limit take one
+/// worker, one after the other, and server B's check takes the other:
+/// it answers while neither of A's has.
+#[tokio::test]
+async fn gat_002_one_server_cannot_hold_every_worker() {
+    let pool = std::sync::Arc::new(pool(2));
+    let slow = doubling(40).to_string();
+    let run_a = |n: u32| {
+        let pool = pool.clone();
+        let slow = slow.clone();
+        tokio::spawn(async move {
+            pool.check_for("a", &hash(n), &slow, false, "{}", CheckPath::Arguments)
+                .await
+        })
+    };
+    let (a1, a2) = (run_a(80), run_a(81));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let b = pool
+        .check_for(
+            "b",
+            &hash(82),
+            r#"{"type":"object"}"#,
+            false,
+            "{}",
+            CheckPath::Arguments,
+        )
+        .await;
+    let (a1_done, a2_done) = (a1.is_finished(), a2.is_finished());
+    assert_eq!(b, SchemaOutcome::Valid);
+    assert!(!a1_done && !a2_done, "B waited for one of A's checks");
+    for a in [a1, a2] {
+        assert!(matches!(
+            a.await.expect("task"),
+            SchemaOutcome::CheckFailed(_)
+        ));
+    }
+}
