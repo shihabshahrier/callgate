@@ -106,6 +106,11 @@ pub(crate) struct Asked {
     /// The scopes a grant of this item may take: those that can cover a
     /// later call (F1 and F7 of the review of #289). None: no grant.
     pub(crate) scopes: Vec<String>,
+    /// The hash of the policy the call was decided under, and the pinned
+    /// definition hash of its tool: a grant is made only while both are
+    /// still in force (R2 of the re-check of #289).
+    pub(crate) policy_hash: String,
+    pub(crate) tool_hash: String,
     /// The deciding rule.
     pub(crate) rule: Option<String>,
     /// The deciding rule's reason.
@@ -872,6 +877,8 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
         "rules": asked.rules,
         "asking": asked.asking,
         "scopes": asked.scopes,
+        "policy_hash": asked.policy_hash,
+        "tool_hash": asked.tool_hash,
         "rule": asked.rule,
         "reason": asked.reason,
         "why": asked.why.iter().map(Taint::json).collect::<Vec<_>>(),
@@ -1088,6 +1095,8 @@ mod tests {
             rules: vec!["needs-a-person".to_owned()],
             asking: vec!["needs-a-person".to_owned()],
             scopes: vec!["run".to_owned(), "conversation".to_owned()],
+            policy_hash: "policy".to_owned(),
+            tool_hash: "tool".to_owned(),
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
             why: vec![Taint::call(

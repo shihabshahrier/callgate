@@ -479,6 +479,17 @@ impl Calls {
             if granted.is_null() || item.tool != tool {
                 continue;
             }
+            // Given under the policy and the tool's definition the request
+            // was made under, as its sealed item names them, or not at all
+            // (R2 of the re-check of #289): a run resumed after the policy
+            // or the pin changed gets no grant no approver saw. The approval
+            // still answers its one call.
+            if item.detail["policy_hash"].as_str() != Some(policy_hash.as_str())
+                || item.detail["tool_hash"].as_str() != Some(tool_hash)
+            {
+                tracing::warn!(run_id = %run_id, "an approved request was made under another policy or tool definition; its grant is not made");
+                continue;
+            }
             let offered: Vec<&str> = item.detail["scopes"]
                 .as_array()
                 .into_iter()
@@ -1732,6 +1743,7 @@ impl Calls {
             asking,
             scopes,
             tool_hash,
+            policy_hash: self.gate.policy_hash().to_string(),
             suspend,
             floor,
             resume,
@@ -1783,6 +1795,7 @@ impl Calls {
             asking,
             scopes,
             tool_hash,
+            policy_hash,
             suspend,
             floor,
             resume,
@@ -1819,6 +1832,8 @@ impl Calls {
                                 decision: ticket.decision(),
                                 asking,
                                 scopes,
+                                policy_hash: &policy_hash,
+                                tool_hash: &tool_hash,
                                 why,
                                 pause,
                                 client,
@@ -2382,6 +2397,9 @@ pub(crate) struct Begun<'a> {
     /// The pinned definition hash of its tool: a grant covers the tool only
     /// as it was pinned when the grant was given (F4 of the review of #289).
     tool_hash: String,
+    /// The hash of the policy the call was decided under: a grant made from
+    /// its request is given under it alone (R2 of the re-check of #289).
+    policy_hash: String,
     /// How the run is stored if this call's ask suspends it (APP-006).
     suspend: Option<Suspend<'a>>,
     /// The conversation's taint the gate decided this call with: the
@@ -2416,6 +2434,8 @@ impl Begun<'_> {
                 decision: ticket.decision(),
                 asking: self.asking.clone(),
                 scopes: self.scopes.clone(),
+                policy_hash: &self.policy_hash,
+                tool_hash: &self.tool_hash,
                 why: self.why.clone(),
                 pause: self.pause,
                 client: self.client,
