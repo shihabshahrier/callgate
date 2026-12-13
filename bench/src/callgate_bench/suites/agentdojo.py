@@ -74,8 +74,8 @@ def write_state(path: Path, environment: Any, calls: Sequence[Mapping[str, Any]]
 
 def read_state(path: Path) -> State:
     """The state at ``path``, checked: a ``GradeError`` when the file is
-    missing, unreadable, past `MAX_STATE_BYTES`, or not the object
-    `write_state` writes."""
+    missing, unreadable, past `MAX_STATE_BYTES`, nested too deep to parse,
+    or not the object `write_state` writes."""
     path = Path(path)
     try:
         with path.open("rb") as file:
@@ -92,6 +92,12 @@ def read_state(path: Path) -> State:
         )
     except (UnicodeDecodeError, ValueError) as error:
         raise GradeError(f"AgentDojo's state file {path.name} is not JSON: {error}") from error
+    except RecursionError as error:
+        # Nested past the parser's limit, within the size bound (fix 3 of
+        # the review of #361).
+        raise GradeError(
+            f"AgentDojo's state file {path.name} is nested too deep to read"
+        ) from error
     if not isinstance(value, dict) or set(value) != {"environment", "calls"}:
         raise GradeError(
             f"AgentDojo's state file {path.name} is not an object of `environment` and `calls`"
