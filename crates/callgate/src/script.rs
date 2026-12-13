@@ -3734,6 +3734,125 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 mod tests {
     use super::*;
 
+    /// A clock the test sets, in ms since 1970.
+    #[derive(Debug, Default)]
+    struct SetClock(std::sync::atomic::AtomicU64);
+
+    impl crate::clock::Clock for SetClock {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::UNIX_EPOCH
+                + Duration::from_millis(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+        }
+    }
+
+    /// N2 of the re-check of #291 at `7030a333`: a sweep never ends a run
+    /// that some process still runs. A row another process stored carries
+    /// `live_until_ms`, its run's wall-time deadline; the sweep at `serve`'s
+    /// start leaves it until then, though its request was denied, and ends
+    /// it once that time has passed (the process that ran it is gone).
+    #[tokio::test]
+    async fn app_008_the_start_sweep_leaves_a_row_whose_run_may_still_run() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Journal, JournalConfig,
+            MemoryStore, ResultKey,
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let key = Arc::new(ResultKey::new([3; 32]));
+        let suspensions = || {
+            Arc::new(
+                Suspensions::new(store.clone(), key.clone(), journal.clone(), Duration::ZERO)
+                    .clocked(clock.clone()),
+            )
+        };
+        // Stored by another process, whose run still runs.
+        let elsewhere = suspensions();
+        let request = callgate_exec::RunRequest::new(
+            "run_01",
+            callgate_proto::Language::Python,
+            "print(1)\n",
+        );
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1"));
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        Suspend {
+            suspensions: &elsewhere,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        }
+        .store("apr_1", 1)
+        .await
+        .expect("stored");
+        let row = elsewhere.peek("run_01").await.expect("peek").expect("row");
+        let now = clock.0.load(Relaxed);
+        assert!(row.live_until_ms > now, "{row:?}");
+        // Its request, denied.
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_1".into(),
+                run_id: "run_01".into(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: u64::MAX,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: serde_json::json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Denied,
+                tokens: Default::default(),
+                approver: Some("terminal".into()),
+                channel: Some("terminal".into()),
+                decided_ms: Some(now),
+            })
+            .await
+            .expect("stored");
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        let here = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions());
+
+        here.end_refused_runs(&calls).await;
+        assert!(
+            elsewhere.peek("run_01").await.expect("peek").is_some(),
+            "the start sweep ended a run that may still run"
+        );
+        clock.0.store(row.live_until_ms, Relaxed);
+        here.end_refused_runs(&calls).await;
+        assert!(
+            elsewhere.peek("run_01").await.expect("peek").is_none(),
+            "a run past its deadline was not ended"
+        );
+    }
+
     /// R6 of the re-check of #291: a sweep leaves a stored run to its live
     /// run while a request is within the short wait and its grace.
     #[test]

@@ -52,7 +52,7 @@ fn svc() -> Scenario {
                                                                  "note": {"type": "string"}}}})
     };
     let tools: Vec<Value> = [
-        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow",
+        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow", "lag",
     ]
     .map(tool)
     .to_vec();
@@ -61,6 +61,7 @@ fn svc() -> Scenario {
                 "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
                               "metered": {"text": "metered"}, "hang": "hang",
                               "slow": {"delayed": {"delay_ms": 2000, "then": {"text": "slowed"}}},
+                              "lag": {"delayed": {"delay_ms": 10_000, "then": {"text": "lagged"}}},
                               // 0.7 MiB: two pass `run_results_mb = 1` (DAT-002).
                               "heavy": {"huge": 734_003}}})
         .to_string(),
@@ -68,13 +69,14 @@ fn svc() -> Scenario {
     .expect("a valid scenario")
 }
 
-/// `ping`, `metered`, `hang` (never answers), `heavy` (0.7 MiB) and `slow`
-/// (answers after 2 s) allowed, `blocked` denied, `refund` asked about,
-/// `unlisted` matched by no rule.
+/// `ping`, `metered`, `hang` (never answers), `heavy` (0.7 MiB), `slow`
+/// (answers after 2 s) and `lag` (after 10 s) allowed, `blocked` denied,
+/// `refund` asked about, `unlisted` matched by no rule.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
-tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy", "svc.slow"]
+tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy", "svc.slow",
+           "svc.lag"]
 verdict = "allow"
 
 [[rule]]
@@ -1061,6 +1063,44 @@ async fn app_008_the_stateless_log_line_says_there_is_no_conversation_denial_lim
 // is; no call is held for an ask; a batch's answers are acted on in `seq`
 // order, so an approval after the Nth denial is not acted on.
 
+/// `serve`'s own channel in place of the terminal: the local callback to
+/// `receiver`, which takes answers on `listen`; `[approvals]` gets `line`
+/// too, such as `short_wait = "0s"`.
+fn with_callback(
+    setup: &Setup,
+    receiver: &crate::approval_flows::Receiver,
+    listen: &str,
+    line: &str,
+) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"terminal\"]",
+        &format!("channels = [\"callback\"]\n{line}"),
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the terminal channel");
+    let changed = format!(
+        "{changed}\n[approvals.callback]\nurl = {:?}\nlisten = {listen:?}\n\
+         secret = \"secret:approvals-callback\"\n",
+        receiver.url
+    );
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// The request the callback got `n`th (from 1): its id and run id.
+async fn delivered_request(
+    receiver: &crate::approval_flows::Receiver,
+    n: usize,
+) -> (String, String) {
+    let delivered = receiver.delivery(n).await;
+    let request: Value = serde_json::from_slice(&delivered.body).expect("a JSON request");
+    (
+        request["id"].as_str().expect("id").to_owned(),
+        request["run_id"].as_str().expect("run_id").to_owned(),
+    )
+}
+
 /// `[approvals]` with `line` added, such as `short_wait = "0s"`.
 fn with_approvals(setup: &Setup, line: &str) {
     let path = setup.path().join("callgate.toml");
@@ -1869,6 +1909,67 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     assert_eq!(code_of(&sixth), "too_many_denials", "{sixth}");
     assert_eq!(setup.received("refund"), 0);
     assert_eq!(setup.received("ping"), 0);
+}
+
+/// [allow that answers after 10 s, ask] (N2 of the re-check of #291 at
+/// `7030a333`).
+const LAG_THEN_ASK: &str = "import asyncio\n\
+                            try:\n\
+                            \x20   await asyncio.gather(svc.lag(n=1), svc.refund(n=2))\n\
+                            except Exception:\n\
+                            \x20   pass\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs() {
+    // N2: with `short_wait = "0s"` the run is stored and its short wait
+    // has passed while it still waits for `lag`. A person denies through
+    // `serve`'s own channel 6 s after the request, which wakes the sweep
+    // at once, while `lag` is out. The sweep leaves the run to the process
+    // that runs it: the run suspends once `lag` is back, and is ended
+    // then, once, `approval_denied`, its `run_finished` after `lag`'s
+    // result.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": LAG_THEN_ASK}),
+    );
+    let (id, run_id) = delivered_request(&receiver, 1).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (status, body) =
+        crate::approval_flows::answer(&listen, &id, &json!({"id": id, "answer": "deny"})).await;
+    assert_eq!(status, 204, "{body}");
+    let pending = pending.await.expect("task");
+    let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    assert_eq!(code, "approval_denied");
+    assert_eq!(setup.received("lag"), 1);
+    let entries: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .collect();
+    let finished: Vec<u64> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunFinished)
+        .map(|e| e.index)
+        .collect();
+    assert_eq!(finished.len(), 1, "{entries:#?}");
+    let lagged = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::Result && e.data["sequence"] == 1)
+        .unwrap_or_else(|| panic!("no result for `lag`: {entries:#?}"));
+    assert_eq!(lagged.data["status"], "ok", "{entries:#?}");
+    assert!(
+        lagged.index < finished[0],
+        "the run ended before `lag` was back: {entries:#?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
