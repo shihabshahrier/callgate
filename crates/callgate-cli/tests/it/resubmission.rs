@@ -1098,3 +1098,48 @@ async fn app_006_two_resubmissions_race_for_a_kept_refusal_and_one_run_starts() 
     assert_eq!(setup.runs().await.len(), 2, "not exactly one new run");
     assert_eq!(setup.called("ping"), 2);
 }
+
+// N2 of the re-check of #368: a stored run a resubmission can never join
+// ends, named, and the next resubmission runs.
+
+/// c1's run waits, then `edit` breaks it in the store. The same script
+/// sent again answers `journal_error` naming the run and runs nothing;
+/// sent once more, it starts a run.
+async fn unjoinable_then_runs(edit: &'static str, bind_request: bool) {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    let bind = if bind_request { &requests[0] } else { &run };
+    assert_eq!(edit_store(setup.path(), edit, &[bind]).await, 1);
+
+    let (child, client) = setup.serve().await;
+    let ended = submit(&client, Some("c1"), SCRIPT).await;
+    let pings = setup.called("ping");
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "journal_error", "{ended}");
+    assert_eq!(
+        ended["structuredContent"]["details"]["run_id"],
+        json!(run),
+        "{ended}"
+    );
+    assert_eq!(pings, 1, "the first resubmission ran the script");
+    assert_eq!(code_of(&again), "approval_pending", "{again}");
+    assert_ne!(pending_run(&again).0, run);
+    assert_eq!(setup.called("ping"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_row_that_does_not_decode_ends_and_the_next_resubmission_runs() {
+    unjoinable_then_runs(
+        "UPDATE suspended SET sequence = 'not a number' WHERE run_id = ?1",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_run_without_its_request_ends_and_the_next_resubmission_runs() {
+    unjoinable_then_runs("DELETE FROM approvals WHERE approval_id = ?1", true).await;
+}
