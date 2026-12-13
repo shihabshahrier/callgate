@@ -215,6 +215,50 @@ async fn gat_001_decision_ids_are_unique_across_serve_restarts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_001_a_decision_id_has_the_documented_form() {
+    // Criterion 4, as data.md documents it on #302: `dec_<instance>_<n>`,
+    // `<instance>` 16 Crockford base32 digits that each `serve` process
+    // draws when it starts, `<n>` counting that process's decisions from 1.
+    // So two `serve` starts on one store give two instances, each numbering
+    // its own decisions 1, 2, 3.
+    let setup = Setup::new("code", None);
+    for _ in 0..2 {
+        let (child, client) = setup.serve().await;
+        some_decisions(&client).await;
+        stop(child, client).await;
+    }
+    let ids = decision_ids(setup.path()).await;
+    let mut instances: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for id in ids.keys() {
+        let parts: Vec<&str> = id.split('_').collect();
+        let [dec, instance, n] = parts[..] else {
+            panic!("{id:?} is not dec_<instance>_<n>");
+        };
+        assert_eq!(dec, "dec", "{id:?}");
+        assert!(
+            instance.len() == 16
+                && instance
+                    .bytes()
+                    .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)),
+            "{id:?}: the instance is not 16 Crockford base32 digits"
+        );
+        let number: u64 = n
+            .parse()
+            .unwrap_or_else(|_| panic!("{id:?}: <n> is no number"));
+        assert_eq!(number.to_string(), n, "{id:?}: <n> is not written plainly");
+        instances
+            .entry(instance.to_owned())
+            .or_default()
+            .push(number);
+    }
+    assert_eq!(instances.len(), 2, "one instance per serve: {ids:?}");
+    for (instance, mut numbers) in instances {
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2, 3], "{instance}: {ids:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_001_decision_ids_are_unique_across_two_serves_on_one_store() {
     // Criterion 1: two `serve` processes alive at once on one store, their
     // calls interleaved.
