@@ -1479,7 +1479,15 @@ mod tests {
         .fetch_all(&store.pool)
         .await
         .expect("tables");
-        assert_eq!(left, ["suspended", "suspended_requests"]);
+        assert_eq!(
+            left,
+            [
+                "suspended",
+                "suspended_requests",
+                "suspended_scripts",
+                "suspended_joins"
+            ]
+        );
         store.pool.close().await;
         let reader = JournalReader::open(&path).await.expect("open");
         let query = RunQuery {
