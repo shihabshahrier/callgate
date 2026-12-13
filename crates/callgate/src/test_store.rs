@@ -103,4 +103,39 @@ impl Conversations for Failing {
             .add_conversation_taint(key, labels, now_ms, ttl_ms)
             .await
     }
+
+    async fn conversation_denials(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+        self.check("conversation_denials")?;
+        self.inner.conversation_denials(key, now_ms, ttl_ms).await
+    }
+
+    async fn add_conversation_denial(
+        &self,
+        key: &str,
+        tool: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.check("add_conversation_denial")?;
+        self.inner
+            .add_conversation_denial(key, tool, now_ms, ttl_ms)
+            .await
+    }
+
+    async fn reset_conversation_denials(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.check("reset_conversation_denials")?;
+        self.inner
+            .reset_conversation_denials(key, now_ms, ttl_ms)
+            .await
+    }
 }

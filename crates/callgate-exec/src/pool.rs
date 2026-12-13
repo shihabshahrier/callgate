@@ -540,10 +540,9 @@ impl Run<'_> {
                     Broken::Exited(_) => Kill::Crash,
                     // A run the host stopped or ended is stopped mid-script,
                     // as one past a limit is: its worker never serves another.
-                    Broken::Timeout
-                    | Broken::Limit(..)
-                    | Broken::Stopped(_)
-                    | Broken::Ended(_) => Kill::Limit,
+                    Broken::Timeout | Broken::Limit(..) | Broken::Stopped(_) | Broken::Ended(_) => {
+                        Kill::Limit
+                    }
                     Broken::Halted(_) => Kill::Stopped,
                 });
                 if let Broken::Halted(seq) = broken {

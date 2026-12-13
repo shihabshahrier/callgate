@@ -202,7 +202,6 @@ const fn later(
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
-    later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -314,6 +313,9 @@ pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
 /// lasts 24 hours with no activity.
 pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// `[limits] denials_per_conversation` when not set (APP-008).
+pub const DEFAULT_DENIALS_PER_CONVERSATION: u32 = 5;
 
 /// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
 pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
@@ -842,6 +844,11 @@ pub struct Loaded {
     /// `denials_per_run` in `[limits]`: the denied call that ends a run
     /// (APP-008); `None` is no limit.
     pub denials_per_run: Option<u64>,
+    /// `denials_per_conversation` in `[limits]`: the count of a
+    /// conversation's denials past which it refuses every direct call and
+    /// new script (APP-008); [`DEFAULT_DENIALS_PER_CONVERSATION`] when not
+    /// set.
+    pub denials_per_conversation: u32,
     /// What one server's tool listing may hold: `listing_mb`,
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
@@ -1088,6 +1095,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "limits.calls_per_run".into(),
         script.calls_per_run.to_string(),
+    );
+    map.insert(
+        "limits.denials_per_conversation".into(),
+        loaded.denials_per_conversation.to_string(),
     );
     map.insert(
         "limits.result_kb".into(),
@@ -1445,6 +1456,10 @@ pub fn load_with(
     let denials_per_run = table(root, "limits")
         .and_then(|t| number(t, "denials_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let denials_per_conversation = table(root, "limits")
+        .and_then(|t| number(t, "denials_per_conversation"))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(DEFAULT_DENIALS_PER_CONVERSATION);
     let size_limit = |key: &str| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1482,6 +1497,7 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         denials_per_run,
+        denials_per_conversation,
         listing,
         listing_ttl_max: table(root, "limits")
             .and_then(|t| duration(t, "listing_ttl_max"))

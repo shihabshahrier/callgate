@@ -54,6 +54,12 @@ pub(crate) struct Snapshot {
     /// review of #323). A row stored before it was kept has the default.
     #[serde(default = "default_run_results_mb")]
     pub(crate) run_results_mb: u64,
+    /// `[limits] denials_per_run` when the run started (APP-008): kept as
+    /// `run_results_mb` is, so a resumed run ends at the same denial as it
+    /// would have without the wait (A8 on #291). A row stored before it was
+    /// kept has none, as no run had one then.
+    #[serde(default)]
+    pub(crate) denials_per_run: Option<u32>,
     /// The conversation it belongs to, as the journal keeps it.
     pub(crate) conversation: Option<String>,
     /// The run's floor when it was stored (GAT-005): every label its
@@ -83,6 +89,7 @@ impl Snapshot {
             max_calls: request.max_calls,
             cpu_ms: request.cpu_ms,
             run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
+            denials_per_run: None,
             conversation: conversation.map(str::to_owned),
             floor: Vec::new(),
         }
@@ -92,6 +99,13 @@ impl Snapshot {
     /// (`run_results_mb`).
     pub(crate) fn run_results_mb(mut self, mb: u64) -> Self {
         self.run_results_mb = mb;
+        self
+    }
+
+    /// This snapshot, for a run that ends at its `limit`th denial
+    /// (`denials_per_run`).
+    pub(crate) fn denials_per_run(mut self, limit: Option<u32>) -> Self {
+        self.denials_per_run = limit;
         self
     }
 

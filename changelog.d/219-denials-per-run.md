@@ -1,9 +1,21 @@
 ### Added
 
 - `[limits] denials_per_run` is in effect (APP-008, #219): a script's run ends at its Nth
-  denied call, which returns `too_many_denials`. The worker is stopped, so the script cannot
-  catch it, and no further call is made. A denial is a deny by rule or by no matching rule,
-  `budget_exceeded`, `approval_denied` or `approval_expired`; a refusal before the gate and a
-  pending ask do not count. The answer names each refused tool once, never its arguments,
-  and the run ends `denied` (`run_finished` has the code and no `limit`). Without the key,
-  runs have no denial limit, as before.
+  denied call, which returns `too_many_denials` with the partial-failure report. The worker is
+  stopped, so the script cannot catch it, and no further call is made. A denial is a deny by
+  rule or by no matching rule, `budget_exceeded`, `approval_denied`, `approval_expired` or
+  `approval_unavailable`; a refusal before the gate, a server's failure, an unreadable gate
+  input and a pending ask do not count. Denials count in `seq` order: in a gathered batch,
+  the calls before the one that ends the run keep their outcomes, and the calls after it are
+  not sent (an allowed one ends `abandoned`, `run_ended`, reported as not sent). A resumed run
+  counts the denials it is served, with the limit it started with. The answer names each
+  refused tool once, never its arguments, and the run ends `denied` (`run_finished` has the
+  code and no `limit`). Without the key, runs have no denial limit, as before.
+- `[limits] denials_per_conversation` is in effect (APP-008, #219), default 5: every gate
+  denial in a conversation counts, from direct calls and scripts alike, and the denial that
+  reaches the limit keeps its own code. After it, every direct call and every new script in
+  the conversation is refused with `too_many_denials`, whatever the policy says; a script is
+  refused before any worker is used. The count is kept with the conversation's taint, so it
+  survives a restart and expires after `[taint] conversation_ttl`; a person approving any
+  request in the conversation sets it back to 0. `callgate check` no longer warns about the
+  key.

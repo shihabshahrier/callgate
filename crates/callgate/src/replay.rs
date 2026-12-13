@@ -324,6 +324,16 @@ pub async fn replay(
                 limit: limit.map(|limit| limit.as_str().to_owned()),
             },
         ),
+        // The recorded denial that ended the run ended it again (APP-008):
+        // the record's `too_many_denials` is served as the end.
+        Ok(RunOutcome::Ended { partial_output, .. }) => (
+            partial_output,
+            End {
+                state: "denied".to_owned(),
+                failure: None,
+                limit: None,
+            },
+        ),
         // A call the record lacks stopped it (`divergence`).
         Ok(RunOutcome::Stopped { .. }) => (
             String::new(),

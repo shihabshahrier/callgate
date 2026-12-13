@@ -21,8 +21,9 @@ use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
 use callgate_journal::{
-    CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
-    ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
+    CallRecord, CallStatus, ConversationDenials, Conversations, Journal, KEPT_REFUSED, MemoryStore,
+    OutputRead, RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord,
+    RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -99,6 +100,10 @@ pub(crate) struct Calls {
     conversations: Arc<dyn Conversations>,
     /// `[taint] conversation_ttl`, in milliseconds.
     conversation_ttl_ms: i64,
+    /// `[limits] denials_per_conversation` (APP-008): the count of a
+    /// conversation's denials past which it refuses every direct call and
+    /// new script.
+    denials_per_conversation: u32,
     /// The key a client's conversation id that holds a loaded secret is
     /// stored under, as its MAC (ruling 3 on the testability review of
     /// #209): the journal MAC key.
@@ -202,6 +207,7 @@ impl Calls {
             conversations: Arc::new(MemoryStore::new()),
             conversation_ttl_ms: i64::try_from(crate::config::DEFAULT_CONVERSATION_TTL.as_millis())
                 .unwrap_or(i64::MAX),
+            denials_per_conversation: crate::config::DEFAULT_DENIALS_PER_CONVERSATION,
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
@@ -224,6 +230,14 @@ impl Calls {
         if let Some(key) = mac_key {
             self.conversation_mac_key = key;
         }
+        self
+    }
+
+    /// Calls whose conversations refuse every direct call and new script
+    /// once they counted `limit` denials (`[limits]
+    /// denials_per_conversation`, APP-008).
+    pub(crate) fn denials_per_conversation(mut self, limit: u32) -> Self {
+        self.denials_per_conversation = limit.max(1);
         self
     }
 
@@ -449,6 +463,133 @@ impl Calls {
         floor.extend(read);
         conversation.floor = floor.into_iter().collect();
         Ok(conversation.floor.clone())
+    }
+
+    /// The denials of run `run_id`'s conversations now (APP-008): the most
+    /// any of them counted, and the tools they refused, in order, one of
+    /// each, at most [`KEPT_REFUSED`]. `Err` when the store cannot return
+    /// them. A run that joined no conversation has none.
+    async fn conversation_denials(&self, run_id: &str) -> Result<ConversationDenials, ()> {
+        let Some(keys) = self.run_keys(run_id) else {
+            return Ok(ConversationDenials::default());
+        };
+        let now = self.conversation_now();
+        let mut all = ConversationDenials::default();
+        for key in &keys {
+            let read = self
+                .conversations
+                .conversation_denials(key, now, self.conversation_ttl_ms)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        error = %error,
+                        "a conversation's denials could not be read",
+                    );
+                })?;
+            all.count = all.count.max(read.count);
+            for tool in read.refused {
+                if all.refused.len() < KEPT_REFUSED && !all.refused.contains(&tool) {
+                    all.refused.push(tool);
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// Why run `run_id`'s conversation refuses a direct call or a new
+    /// script (APP-008), once its denials reached
+    /// `denials_per_conversation`: the reason the model gets. `Ok(None)`
+    /// while they have not, `Err` when the store cannot say.
+    async fn conversation_spent(&self, run_id: &str) -> Result<Option<String>, ()> {
+        let denials = self.conversation_denials(run_id).await?;
+        Ok((denials.count >= self.denials_per_conversation)
+            .then(|| spent_reason(&denials, self.denials_per_conversation)))
+    }
+
+    /// The keys of the conversations run `run_id` joined, while it runs
+    /// here.
+    fn run_keys(&self, run_id: &str) -> Option<Vec<String>> {
+        lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.keys.clone())
+    }
+
+    /// A call of run `run_id` to `tool` (`server.tool`) ended `end`: a
+    /// denial counts in each of the run's conversations (APP-008; ruling 3
+    /// on #219), whether a script or a direct call made it. A store that
+    /// fails is logged; a later read that fails refuses the conversation's
+    /// direct calls (`taint_unavailable`).
+    async fn count_denial(&self, run_id: &str, tool: &str, end: &CallEnd) {
+        let CallEnd::Denied(error) = end else {
+            return;
+        };
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(keys) = self.run_keys(run_id) else {
+            return;
+        };
+        let now = self.conversation_now();
+        for key in &keys {
+            if let Err(error) = self
+                .conversations
+                .add_conversation_denial(key, tool, now, self.conversation_ttl_ms)
+                .await
+            {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "a conversation's denial could not be counted",
+                );
+            }
+        }
+    }
+
+    /// A person approved a request of run `run_id` (APP-008; ruling 2 on
+    /// #219): each of the run's conversations counts its denials from none
+    /// again.
+    async fn reset_denials(&self, run_id: &str) {
+        let Some(keys) = self.run_keys(run_id) else {
+            return;
+        };
+        let now = self.conversation_now();
+        for key in &keys {
+            if let Err(error) = self
+                .conversations
+                .reset_conversation_denials(key, now, self.conversation_ttl_ms)
+                .await
+            {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "a conversation's denials could not be reset",
+                );
+            }
+        }
+    }
+
+    /// The answer to a new script, run `run_id`, in a conversation whose
+    /// denials reached `denials_per_conversation` (APP-008): refused with
+    /// `too_many_denials` before any worker is used, and the run ends
+    /// `denied`. `None` for a script to run; also when the store cannot say,
+    /// since each of the script's calls then fails closed on its own
+    /// (`taint_unavailable`).
+    pub(crate) async fn refused_script(&self, run_id: &str) -> Option<CallToolResult> {
+        let reason = self.conversation_spent(run_id).await.ok()??;
+        let error = conversation_spent_error(None, reason).details(json!({"run_id": run_id}));
+        let answer = error_result(&error);
+        let ended = self
+            .finish_script(
+                run_id,
+                RunEnd::Denied,
+                &answer,
+                None,
+                None,
+                Some(ErrorCode::TooManyDenials.as_str()),
+            )
+            .await;
+        Some(ended.answer)
     }
 
     /// How run `run_id` ends with `answer` (GAT-005): what the model
@@ -1406,6 +1547,20 @@ impl Calls {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
+        // APP-008: a direct call in a conversation whose denials reached
+        // `denials_per_conversation` is refused, whatever the policy says;
+        // one whose count the store cannot return fails closed, as for its
+        // taint, which the same row holds. A script's calls are not: only
+        // a new script is refused (`refused_script`).
+        let state = if caller == Caller::Direct {
+            match self.conversation_spent(run_id).await {
+                Ok(None) => state,
+                Ok(Some(reason)) => state.conversation_spent(reason),
+                Err(()) => state.conversation_taint_unavailable(),
+            }
+        } else {
+            state
+        };
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
         // the gate decided with (ruling 5 on #215).
@@ -1485,14 +1640,9 @@ impl Calls {
         let permit = match outcome {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
-                return ended(denied_end(
-                    run_id,
-                    &namespaced,
-                    name,
-                    &decision,
-                    begun,
-                    span,
-                ));
+                let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
+                self.count_denial(run_id, &namespaced, &end).await;
+                return ended(end);
             }
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
@@ -1521,6 +1671,12 @@ impl Calls {
                     (None, None) => Waited::Answered(Answered::Unavailable),
                 };
                 let answered = match waited {
+                    // A person's approval resets the denials of the run's
+                    // conversations (APP-008).
+                    Waited::Answered(answered @ Answered::Approved(_)) => {
+                        self.reset_denials(run_id).await;
+                        answered
+                    }
                     Waited::Answered(answered) => answered,
                     // APP-006: the run is stored and stops here; the call
                     // is decided again when it resumes.
@@ -1567,14 +1723,9 @@ impl Calls {
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
-                        return ended(denied_end(
-                            run_id,
-                            &namespaced,
-                            name,
-                            &decision,
-                            begun,
-                            span,
-                        ));
+                        let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
+                        self.count_denial(run_id, &namespaced, &end).await;
+                        return ended(end);
                     }
                     // `answer` decides once: it never asks again.
                     Outcome::NeedsApproval(ticket) => {
@@ -1586,7 +1737,9 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return ended(CallEnd::Denied(error));
+                        let end = CallEnd::Denied(error);
+                        self.count_denial(run_id, &namespaced, &end).await;
+                        return ended(end);
                     }
                 }
             }
@@ -2073,13 +2226,23 @@ impl Begun<'_> {
         &self.floor
     }
 
-    /// The approval request item this call needs, when the gate asked.
     /// Whether it is a resumed run's call that asked before the run was
     /// suspended: it answers from the request it asked (APP-006).
     pub(crate) fn resumes(&self) -> bool {
         self.resume.is_some()
     }
 
+    /// The code the caller gets when the gate denied the call at once;
+    /// `None` for a call it allowed or asked about. A batch counts its
+    /// denials from these before any call goes out (APP-008).
+    pub(crate) fn refused(&self) -> Option<ErrorCode> {
+        match &self.outcome {
+            Outcome::Denied(decision) => Some(denial(self.name, decision).code()),
+            _ => None,
+        }
+    }
+
+    /// The approval request item this call needs, when the gate asked.
     pub(crate) fn ask(&self) -> Option<Ask<'_>> {
         match &self.outcome {
             Outcome::NeedsApproval(ticket) => Some(Ask {
@@ -2340,6 +2503,14 @@ pub(crate) fn not_listed(name: &str, server: &str, tool: &str) -> String {
 fn denial(name: &str, decision: &Decision) -> ModelError {
     let rule = decision.rule.as_deref();
     let error = match decision.code.as_deref() {
+        // APP-008: the host gave the reason, with the conversation's
+        // refused tools.
+        Some("too_many_denials") => {
+            return conversation_spent_error(
+                Some(name),
+                decision.reason.clone().unwrap_or_default(),
+            );
+        }
         Some("taint_unavailable") => {
             return ModelError::new(
                 ErrorCode::TaintUnavailable,
@@ -2455,10 +2626,14 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 }
 
 /// Whether a call the gate did not allow counts as a denial toward
-/// APP-008's limits (ruling 3 on #219): a deny by rule or by no matching
-/// rule, a spent budget, or an approval denied or expired. A call refused
-/// before the gate never reaches here, and neither an ask no channel could
-/// take nor a decision the journal could not record is a denial.
+/// APP-008's limits (ruling 3 on #219; ruling 1 on #291): a deny by rule
+/// or by no matching rule, a spent budget, an approval denied or expired,
+/// or an ask no approval channel could take (`approval_unavailable`).
+/// Nothing else is: a call refused before the gate (an unknown tool,
+/// arguments its schema refuses, a quarantined tool, a protected path), a
+/// failure of the server or its transport, a gate input the host could not
+/// read (`taint_unavailable`, `decision_log_unavailable`), an ask still
+/// pending, or `too_many_denials` itself.
 pub(crate) fn counts_as_denial(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -2466,6 +2641,7 @@ pub(crate) fn counts_as_denial(code: ErrorCode) -> bool {
             | ErrorCode::BudgetExceeded
             | ErrorCode::ApprovalDenied
             | ErrorCode::ApprovalExpired
+            | ErrorCode::ApprovalUnavailable
     )
 }
 
@@ -2504,6 +2680,45 @@ pub(crate) fn too_many_denials(refused: &[String], limit: u32) -> ModelError {
         "Do not retry these calls or work around them; stop and ask the user how to go on.",
     )
     .details(json!({"denials_per_run": limit}))
+}
+
+/// Why a conversation whose `denials` reached `limit` refuses a call
+/// (APP-008), for the gate's decision and the model: the tools refused,
+/// each once, at most [`NAMED_REFUSALS`] named, never their arguments.
+fn spent_reason(denials: &ConversationDenials, limit: u32) -> String {
+    let mut tools: Vec<String> = denials
+        .refused
+        .iter()
+        .take(NAMED_REFUSALS)
+        .map(|tool| format!("`{tool}`"))
+        .collect();
+    if denials.refused.len() > NAMED_REFUSALS {
+        tools.push("other tools".to_owned());
+    }
+    format!(
+        "It refused {count} call{s} in this conversation ({tools}); at {limit} \
+         (`denials_per_conversation` in [limits]), it refuses every later direct call and new \
+         script in it.",
+        count = denials.count,
+        s = if denials.count == 1 { "" } else { "s" },
+        tools = tools.join(", "),
+    )
+}
+
+/// `too_many_denials` for a call (`name`) or a new script (`None`) in a
+/// conversation past `denials_per_conversation` (APP-008), for `reason`
+/// ([`spent_reason`]).
+pub(crate) fn conversation_spent_error(name: Option<&str>, reason: String) -> ModelError {
+    let what = match name {
+        Some(name) => format!("callgate did not make `{name}`"),
+        None => "callgate did not run the script".to_owned(),
+    };
+    ModelError::new(
+        ErrorCode::TooManyDenials,
+        format!("{what}: too many calls in this conversation were refused."),
+        reason,
+        "Do not retry these calls or work around them; stop and ask the user how to go on.",
+    )
 }
 
 /// What the model is told about a call that did not produce a result. The
@@ -2855,6 +3070,33 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             Err(callgate_journal::StoreError::new("the disk is full"))
         }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.0.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
+        }
     }
 
     fn untrusted(tool: &str) -> Taint {
@@ -3000,6 +3242,35 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.inner.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
     }
@@ -3199,12 +3470,17 @@ mod tests {
             ErrorCode::BudgetExceeded,
             ErrorCode::ApprovalDenied,
             ErrorCode::ApprovalExpired,
+            // Ruling 1 on #291.
+            ErrorCode::ApprovalUnavailable,
         ] {
             assert!(counts_as_denial(code), "{code}");
         }
         for code in [
-            ErrorCode::ApprovalUnavailable,
             ErrorCode::DecisionLogUnavailable,
+            ErrorCode::TaintUnavailable,
+            ErrorCode::ProtectedPath,
+            ErrorCode::TooManyDenials,
+            ErrorCode::ServerUnavailable,
             ErrorCode::UnknownTool,
             ErrorCode::InvalidArguments,
             ErrorCode::ToolQuarantined,
@@ -3383,6 +3659,33 @@ mod tests {
             self.0
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
                 .await
+        }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.0.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
     }
 

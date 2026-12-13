@@ -501,6 +501,8 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
+        // A table made before a column was added gets it (APP-008).
+        crate::conversations::add_columns(&pool).await?;
         Ok(SqliteStore { pool })
     }
 

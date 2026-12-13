@@ -59,7 +59,8 @@ pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     match outcome {
         ToolOutcome::Result(value) => Some(json!({"result": value})),
         // A call that ended its run (APP-008) is recorded with the error
-        // that ended it: the run is over, so no resume serves it.
+        // that ended it, `too_many_denials`, which [`outcome_of`] reads
+        // back as the end: a replay (JRN-005) ends at the same call.
         ToolOutcome::Error(error) | ToolOutcome::End(error) => {
             Some(json!({"error": error.structured()}))
         }
@@ -78,6 +79,11 @@ pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     let mut shown = ModelError::new(code, text("message")?, text("reason")?, text("next")?);
     if let Some(details) = error.get("details") {
         shown = shown.details(details.clone());
+    }
+    // Only the host ends a run with `too_many_denials` (APP-008); no call
+    // returns it.
+    if code == ErrorCode::TooManyDenials {
+        return Some(ToolOutcome::End(shown));
     }
     Some(ToolOutcome::Error(shown))
 }

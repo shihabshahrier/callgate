@@ -588,6 +588,7 @@ pub(crate) async fn open(
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .denials_per_conversation(loaded.denials_per_conversation)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());

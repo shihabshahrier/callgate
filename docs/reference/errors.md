@@ -128,10 +128,18 @@ taint_unavailable: callgate could not record what this conversation read, so it 
 
 ### too_many_denials
 
-A script's run reached `[limits] denials_per_run` (APP-008): the gate refused that many of its calls, and the call that reached the limit ended the run. A denial is a deny by rule or by no matching rule, `budget_exceeded`, `approval_denied` or `approval_expired`. A call refused before the gate (`unknown_tool`, `invalid_arguments`, `tool_quarantined`) does not count, and neither does an ask still waiting. The worker is stopped, so the script cannot catch it, and no further call is made. The message names each refused tool once, at most 10, and never their arguments. `details` has `denials_per_run`, `run_id`, `calls` and `truncated`, as `script_error`'s, and the second text block has what the script printed and its calls. The run ends `denied`: its `run_finished` has this code and no `limit`. With no `denials_per_run`, runs have no denial limit. The conversation's limit, `denials_per_conversation`, is not in effect yet (#219).
+callgate refused too many calls, in a script's run or in a conversation (APP-008; gate.md, "Escalation and fatigue"). A denial is every refusal of a call by the gate: a deny by rule or by no matching rule, `budget_exceeded`, `approval_denied`, `approval_expired` and `approval_unavailable`. A call refused before the gate (`unknown_tool`, `invalid_arguments`, `tool_quarantined`, `protected_path`) does not count, and neither does a failure of a server, a gate input the host could not read (`taint_unavailable`), an ask still waiting, or `too_many_denials` itself (ruling 1 on #291). The message names each refused tool once, at most 10, and never their arguments.
+
+**In a run.** The script's run reached `[limits] denials_per_run`: the call that reached it ends the run. The worker is stopped, so the script cannot catch it, and no further call is made. Denials count in `seq` order, so in a batch (`asyncio.gather`, EXE-006) the calls before that call keep their outcomes, and the calls after it are not sent, whatever was decided for them (ruling 3 on #291). A resumed run counts the denials it was served (APP-006, A8). `details` has `denials_per_run`, `run_id`, `truncated` and the partial-failure report's `calls`, `calls_total` and `calls_shown`, as `script_error`'s; the answer's second text block has what the script printed, and the third the report (JRN-003). The run ends `denied`: its `run_finished` has this code and no `limit`. With no `denials_per_run`, runs have no denial limit.
 
 ```text
 too_many_denials: The run was stopped: callgate refused 3 of its calls (`denials_per_run` in [limits]). Refused: `shop.orders_refund`, `shop.customers_delete`. A run ends at that many denials, and catching the error does not save it. Do not retry these calls or work around them; stop and ask the user how to go on.
+```
+
+**In a conversation.** The conversation counted `[limits] denials_per_conversation` denials (5 by default), from its direct calls and its scripts' calls alike. The denial that reached it kept its own code; after it, every direct call and every new `execute_code` run in the conversation is refused with this code, whatever the policy would say. A direct call's decision has this code; a script is refused before any worker is used, and its run ends `denied` with this code. Scripts already running go on. The count lives as long as the conversation's taint, in the same store row, so it survives a restart and expires after `conversation_ttl` with no activity; a person approving any request in the conversation sets it back to 0. A script's `details` has its `run_id`.
+
+```text
+too_many_denials: callgate did not make `shop.orders_list`: too many calls in this conversation were refused. It refused 5 calls in this conversation (`shop.orders_refund`, `shop.customers_delete`); at 5 (`denials_per_conversation` in [limits]), it refuses every later direct call and new script in it. Do not retry these calls or work around them; stop and ask the user how to go on.
 ```
 
 ### decision_log_unavailable
@@ -426,5 +434,4 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | Code | When | Feature |
 |---|---|---|
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
-| `too_many_denials` in a conversation | The conversation's denial limit was reached (a run's limit is in effect: see above) | APP-008 (#219), with GAT-005 |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |

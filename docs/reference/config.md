@@ -189,7 +189,7 @@ per = "20/h"
 |---|---|---|---|---|
 | `calls_per_run` | integer | `100` | 0 or more | Most tool calls one script may make; `0` lets a script call none. |
 | `denials_per_run` | integer | none | 1 to 1000 | The denial that ends a script's run (APP-008): its Nth denied call returns `too_many_denials`, the worker is stopped and the run ends `denied`. Without it, runs have no denial limit. |
-| `denials_per_conversation` | integer | `5` | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The same for direct calls, per conversation. |
+| `denials_per_conversation` | integer | `5` | 1 to 1000 | The denials, from direct calls and scripts alike, after which a conversation refuses every direct call and new script with `too_many_denials` (APP-008). The denial that reaches it keeps its own code. The count lives as the conversation's taint does (`[taint] conversation_ttl`), and a person approving any request in the conversation sets it back to 0. |
 | `listing_mb` | integer | `16` | 1 to 256 | MiB of one server's tool listing, each tool counted as its compact JSON once decoded (#162; data.md, "Listing limits"). |
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
 | `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |

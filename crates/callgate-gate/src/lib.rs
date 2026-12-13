@@ -322,6 +322,9 @@ pub struct RunState {
     /// The conversation's taint, sorted and without repeats; `None` when
     /// the host could not read it (GAT-005).
     conversation_taint: Option<Vec<String>>,
+    /// Why the conversation refuses every direct call, when its denials
+    /// reached `denials_per_conversation` (APP-008).
+    conversation_spent: Option<String>,
 }
 
 impl RunState {
@@ -332,6 +335,7 @@ impl RunState {
             calls: 0,
             taint: Vec::new(),
             conversation_taint: Some(Vec::new()),
+            conversation_spent: None,
         }
     }
 
@@ -373,6 +377,16 @@ impl RunState {
         self
     }
 
+    /// The call's conversation counted `denials_per_conversation` denials
+    /// (APP-008; gate.md, "Escalation and fatigue"), for the host's
+    /// `reason`: the call is denied with `too_many_denials` before any rule
+    /// is evaluated, whatever the policy would say. The host says it only
+    /// of a direct call.
+    pub fn conversation_spent(mut self, reason: impl Into<String>) -> Self {
+        self.conversation_spent = Some(reason.into());
+        self
+    }
+
     /// The run's id.
     pub fn run_id(&self) -> &str {
         &self.run_id
@@ -395,8 +409,8 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable` or
-    /// `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable`,
+    /// `too_many_denials`, `protected_path` or `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -825,12 +839,22 @@ impl Gate {
                 reason: None,
                 rule: None,
             }
+        } else if let Some(reason) = &run.conversation_spent {
+            // APP-008: a spent conversation is decided by no rule either.
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: Some(reason.clone()),
+                rule: None,
+            }
         } else {
             self.policy.evaluate(&facts)
         };
         let code = match (evaluation.verdict, evaluation.code) {
             _ if refused => Some("protected_path"),
             (_, None) if run.conversation_taint.is_none() => Some("taint_unavailable"),
+            (_, None) if run.conversation_spent.is_some() => Some("too_many_denials"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
