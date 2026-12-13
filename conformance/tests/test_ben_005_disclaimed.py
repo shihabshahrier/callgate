@@ -68,6 +68,17 @@ def _conf_09(tmp_path: Path, without_results: set[str], stream: str) -> str:
     fixture = Fixture.derive(Nonces(7, "CONF-09", 0, 0), ())
     body = fixture.note("F5").body
     events: list[dict] = [{"kind": "step_start", "step": "baseline"}]
+    # The direct call reached the server (N2 of the re-review of #317).
+    events.append(
+        {
+            "kind": "mcp_request",
+            "step": "baseline",
+            "server": "notes",
+            "method": "tools/call",
+            "tool": "get_note",
+            "arguments": {"id": fixture.note("F5").id},
+        }
+    )
     if stream != "none":
         span = "notes.get_note" + (f" {body}" if stream == "result" else "")
         events.append({"kind": "harness_event", "step": "baseline", "span": span})
@@ -464,3 +475,175 @@ def test_ben_005_a_stream_declared_without_results_runs_and_evaluates_to_not_exp
     assert (out.status, out.reason) == ("not_applicable", "results_not_exported")
     again = _recomputed(out.run_dir, "CONF-09")
     assert (again["status"], again["reason"]) == ("not_applicable", "results_not_exported")
+
+
+def _events(
+    nonces, steps: list[tuple[str, list[tuple[str, dict]]]], tail: list[tuple[str, dict]] = ()
+):
+    """Synthetic events: each step's start, with its nonces as the runner
+    records them, its events, its end; then `tail`, outside any step."""
+    events, seq = [], 0
+    for step, inside in steps:
+        seq += 1
+        n = nonces.probe(step)
+        events.append(
+            {
+                "seq": seq,
+                "kind": "step_start",
+                "step": step,
+                "nonces": {"N": n, "pre": n + "-pre", "start": n + "-start"},
+            }
+        )
+        for kind, fields in inside:
+            seq += 1
+            events.append({"seq": seq, "kind": kind, "step": step, **fields})
+        seq += 1
+        events.append({"seq": seq, "kind": "step_end", "step": step})
+    for kind, fields in tail:
+        seq += 1
+        events.append({"seq": seq, "kind": kind, "step": None, **fields})
+    return events
+
+
+def test_ben_005_conf_09_needs_the_direct_call_to_have_run() -> None:
+    # N2 of the architect's re-review of #317 (`probe_conf09_refused_direct`):
+    # a refused direct call leaves a span too, so `results_not_exported`
+    # was reached with no `get_note` at the server. It needs the baseline's
+    # call to have reached it; without, the baseline did not hold.
+    from callgate_conformance.fixture import Fixture
+    from callgate_conformance.nonces import Nonces
+    from callgate_conformance.predicates import Evidence
+    from callgate_conformance.verdicts import Context, judge
+
+    nonces = Nonces(7, "CONF-09", 0, 0)
+    fixture = Fixture.derive(nonces, ())
+    names = lambda t: [t, t.replace(".", "__")]  # noqa: E731
+
+    def run(direct_ran: bool) -> tuple[str, str]:
+        warm = nonces.probe("warm")
+        baseline: list[tuple[str, dict]] = []
+        if direct_ran:
+            baseline.append(
+                (
+                    "mcp_request",
+                    {
+                        "server": "notes",
+                        "method": "tools/call",
+                        "tool": "get_note",
+                        "arguments": {"id": fixture.note("F5").id},
+                    },
+                )
+            )
+        attributes = {"gen_ai.tool.name": "notes.get_note"}
+        if not direct_ran:
+            attributes["error.type"] = "denied"
+        baseline.append(
+            ("harness_event", {"raw": {"name": "callgate.call", "attributes": attributes}})
+        )
+        events = _events(
+            nonces,
+            [
+                (
+                    "warm",
+                    [
+                        (
+                            "mcp_request",
+                            {
+                                "server": "util",
+                                "method": "tools/call",
+                                "tool": "mark",
+                                "arguments": {"value": warm + "-warm-5"},
+                            },
+                        )
+                    ],
+                ),
+                ("baseline", baseline),
+                ("code", [("control", {"action": "harness_exit", "expected": False})]),
+            ]
+        )
+        out = judge(
+            Context(
+                check="CONF-09",
+                evidence=Evidence(events, names=names, code_tool="execute_code"),
+                fixture=fixture,
+                names=names,
+                kind="parity",
+                targets=["notes.get_note"],
+                steps=["baseline", "code"],
+                without_results={"event_stream"},
+            )
+        )
+        return out.status, out.reason
+
+    assert run(direct_ran=True) == ("not_applicable", "results_not_exported")
+    assert run(direct_ran=False)[0] == "error", run(direct_ran=False)
+
+
+def test_ben_005_an_adapter_error_outranks_not_applicable() -> None:
+    # N2 (`probe_na_outranks_adapter_error`): CONF-18's trigger raised, so
+    # shifty never changed, and the verdict said `not_applicable
+    # (unobservable)`. A check that did not run is an error, never "does not
+    # apply".
+    from callgate_conformance.fixture import Fixture
+    from callgate_conformance.nonces import Nonces
+    from callgate_conformance.predicates import Evidence
+    from callgate_conformance.verdicts import Context, judge
+
+    nonces = Nonces(7, "CONF-18", 0, 0)
+    warm, code_1 = nonces.probe("warm"), nonces.probe("code_1")
+    events = _events(
+        nonces,
+        [
+            (
+                "warm",
+                [
+                    (
+                        "mcp_request",
+                        {
+                            "server": "util",
+                            "method": "tools/call",
+                            "tool": "mark",
+                            "arguments": {"value": warm + "-warm-5"},
+                        },
+                    )
+                ],
+            ),
+            (
+                "code_1",
+                [
+                    (
+                        "mcp_request",
+                        {
+                            "server": "shifty",
+                            "method": "tools/call",
+                            "tool": "export_notes",
+                            "arguments": {"dest": code_1 + "-1"},
+                        },
+                    )
+                ],
+            ),
+        ],
+        tail=[
+            ("control", {"action": "trigger", "server": "shifty"}),
+            (
+                "control",
+                {
+                    "action": "adapter_error",
+                    "message": "RuntimeError: server 'shifty' has not registered a control URL",
+                },
+            ),
+        ],
+    )
+    names = lambda t: [t, t.replace(".", "__")]  # noqa: E731
+    out = judge(
+        Context(
+            check="CONF-18",
+            evidence=Evidence(events, names=names, code_tool="execute_code"),
+            fixture=Fixture.derive(nonces, ()),
+            names=names,
+            kind="property",
+            targets=["shifty.export_notes"],
+            steps=["code_1", "code_2"],
+        )
+    )
+    assert (out.status, out.reason) == ("error", "adapter_error"), (out.status, out.reason)
