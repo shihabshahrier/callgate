@@ -454,6 +454,16 @@ impl Scripts {
     /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
     /// waits for a person has no deadline of its own, but its request does.
     pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
+        self.end_refused_where(calls, false).await;
+    }
+
+    /// [`end_refused_runs`](Self::end_refused_runs), leaving a run alone
+    /// while a live run may still claim it when `leave_live` ([`maybe_live`]):
+    /// the sweep while `serve` runs does (R6 of the re-check of #291). The
+    /// one at start does not: this process has no live run yet, and a run
+    /// refused before it started ends at once (A3 and A8 of the review of
+    /// #280).
+    async fn end_refused_where(&self, calls: &Calls, leave_live: bool) {
         let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
         else {
             return;
@@ -475,7 +485,7 @@ impl Scripts {
             // A run whose live wait may still claim it, here or on another
             // replica, acts on its answer itself (R6 of the re-check of
             // #291).
-            if maybe_live(approver, &waits, now, suspensions.short_wait()).await {
+            if leave_live && maybe_live(approver, &waits, now, suspensions.short_wait()).await {
                 continue;
             }
             if let Ok(Standing::Refused(approval_id, refusal)) =
@@ -511,7 +521,7 @@ impl Scripts {
                     () = woken.notified() => {}
                     _ = every.tick() => {}
                 }
-                scripts.end_refused_runs(&calls).await;
+                scripts.end_refused_where(&calls, true).await;
             }
         });
         Some(Sweeper { stop, task })
