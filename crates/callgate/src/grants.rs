@@ -47,6 +47,7 @@ pub fn view(grant: &GrantRow) -> Value {
         "scope": grant.scope,
         "constraints": grant.constraints,
         "rules": grant.rules,
+        "labels": grant.labels,
         "expires_at": grant.expires_at_ms.and_then(crate::runs::rfc3339),
         "approver": grant.approver,
         "channel": grant.channel,

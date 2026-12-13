@@ -76,7 +76,7 @@ const CALL_KEYS: &[&str] = &[
 ];
 
 /// The keys of each entry of a call's `grants` (APP-004).
-const GRANT_KEYS: &[&str] = &["tool", "constraints", "rules"];
+const GRANT_KEYS: &[&str] = &["tool", "constraints", "rules", "labels"];
 
 /// The id a fixture's grant `index` carries in its decision record.
 fn fixture_grant_id(index: usize) -> String {
@@ -184,6 +184,10 @@ pub struct FixtureGrant {
     pub constraints: Map<String, Value>,
     /// The ids of the rules whose ask it answers.
     pub rules: Vec<Placed>,
+    /// The labels of the call its approver saw: it covers a call only when
+    /// the call's labels are among them (R4 of the re-check of #289); none
+    /// covers only a call with no labels.
+    pub labels: Vec<Placed>,
 }
 
 /// TRU-003: a call file is the user's, but it may be built from a model's
@@ -579,7 +583,7 @@ impl Reader<'_> {
         let mut grants = Vec::with_capacity(items.len());
         for item in items.iter() {
             let table = self.table(item, "each entry of `grants`")?;
-            let (mut tool, mut constraints, mut rules) = (None, None, None);
+            let (mut tool, mut constraints, mut rules, mut labels) = (None, None, None, None);
             for (key, value) in sorted(table) {
                 let name = key.get_ref().as_ref();
                 let what = format!("`grants.{name}`");
@@ -598,6 +602,7 @@ impl Reader<'_> {
                         }
                     },
                     "rules" => rules = Some(self.labels(value, &what)?),
+                    "labels" => labels = Some(self.labels(value, &what)?),
                     other => return Err(self.at(key.span(), unknown_key(other, GRANT_KEYS))),
                 }
             }
@@ -606,6 +611,7 @@ impl Reader<'_> {
                     .ok_or_else(|| self.at(item.span(), "a grant has no `tool`".to_owned()))?,
                 constraints: constraints.unwrap_or_default(),
                 rules: rules.unwrap_or_default(),
+                labels: labels.unwrap_or_default(),
             });
         }
         Ok(grants)
@@ -887,25 +893,28 @@ fn json_grants(grants: Vec<Value>) -> Result<Vec<FixtureGrant>, String> {
                     );
                 }
             };
-            let rules = match grant.get("rules") {
-                None => Vec::new(),
-                Some(Value::Array(rules)) => {
-                    let rules = rules
-                        .iter()
-                        .map(|rule| {
-                            rule.as_str()
-                                .map(str::to_owned)
-                                .ok_or_else(|| "`grants.rules` is an array of rule ids".to_owned())
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    json_labels(rules, "grants.rules")?
+            let names = |key: &str, what: &str| -> Result<Vec<Placed>, String> {
+                match grant.get(key) {
+                    None => Ok(Vec::new()),
+                    Some(Value::Array(items)) => {
+                        let items = items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| format!("`grants.{key}` is an array of {what}"))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        json_labels(items, &format!("grants.{key}"))
+                    }
+                    Some(_) => Err(format!("`grants.{key}` is an array of {what}")),
                 }
-                Some(_) => return Err("`grants.rules` is an array of rule ids".into()),
             };
             Ok(FixtureGrant {
                 tool,
                 constraints,
-                rules,
+                rules: names("rules", "rule ids")?,
+                labels: names("labels", "labels")?,
             })
         })
         .collect()
@@ -1231,6 +1240,11 @@ impl Decider {
                     constraints: grant.constraints.clone(),
                     rules: grant
                         .rules
+                        .iter()
+                        .map(|placed| placed.name.clone())
+                        .collect(),
+                    labels: grant
+                        .labels
                         .iter()
                         .map(|placed| placed.name.clone())
                         .collect(),

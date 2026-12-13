@@ -432,6 +432,7 @@ impl Calls {
                 tool: grant.tool,
                 constraints: grant.constraints,
                 rules: grant.rules,
+                labels: grant.labels,
             })
             .collect()
     }
@@ -516,6 +517,17 @@ impl Calls {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
+            // The labels the approver saw (R4 of the re-check of #289), as
+            // the request sealed them, sorted.
+            let mut labels: Vec<String> = item.detail["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            labels.sort();
+            labels.dedup();
             // The answer was held to each scope's cap.
             let lasts = granted["expires_ms"].as_u64();
             let (grant_keys, expires_at_ms) = match (scope, &own) {
@@ -543,6 +555,7 @@ impl Calls {
                 tool: item.tool.clone(),
                 constraints: constraints.clone(),
                 rules,
+                labels,
                 scope: scope.to_owned(),
                 keys: grant_keys,
                 expires_at_ms,

@@ -136,6 +136,10 @@ pub struct GrantRow {
     pub constraints: Map<String, Value>,
     /// The ids of the rules whose ask it answered.
     pub rules: Vec<String>,
+    /// The labels of the call its approver saw, sorted: it covers a call
+    /// only when the call's labels are among them (R4 of the re-check of
+    /// #289).
+    pub labels: Vec<String>,
     /// `run` or `conversation`.
     pub scope: String,
     /// What it covers: for `run`, the run's id; for `conversation`, the
@@ -187,6 +191,7 @@ impl GrantRow {
             "tool": self.tool,
             "constraints": self.constraints,
             "rules": self.rules,
+            "labels": self.labels,
             "scope": self.scope,
             "keys": self.keys,
             "expires_at_ms": self.expires_at_ms,
@@ -205,6 +210,7 @@ impl GrantRow {
             "tool": self.tool,
             "constraints": self.constraints,
             "rules": self.rules,
+            "labels": self.labels,
             "scope": self.scope,
             "keys": self.keys,
             "expires_at_ms": self.expires_at_ms,
@@ -243,6 +249,9 @@ impl GrantRow {
             tool: text_of("tool")?,
             constraints: value["constraints"].as_object().cloned().ok_or_else(bad)?,
             rules: strings("rules")?,
+            // A row without them covers only calls with no labels, and its
+            // seal, made without them, verifies under no key.
+            labels: strings("labels").unwrap_or_default(),
             scope: text_of("scope")?,
             keys: strings("keys")?,
             expires_at_ms: value["expires_at_ms"].as_u64(),
@@ -510,6 +519,7 @@ mod tests {
             tool: tool.to_owned(),
             constraints: [("owner".to_owned(), json!("acme"))].into_iter().collect(),
             rules: vec!["prs".to_owned()],
+            labels: vec!["write".to_owned()],
             scope: "conversation".to_owned(),
             keys: vec!["conv_1".to_owned()],
             expires_at_ms,

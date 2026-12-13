@@ -363,14 +363,23 @@ pub struct LiveGrant {
     pub constraints: serde_json::Map<String, Value>,
     /// The ids of the rules whose ask it answered.
     pub rules: Vec<String>,
+    /// The labels of the call its approver saw, sorted (R4 of the re-check
+    /// of #289).
+    pub labels: Vec<String>,
 }
 
 impl LiveGrant {
     /// Whether this grant covers a call to `tool` with `args` that asks
-    /// under `asking`: its tool, every constraint equal to the call's
-    /// argument, and every asking rule among its rules (ruling 4 on #216).
-    fn covers(&self, tool: &str, args: &Value, asking: &[&str]) -> bool {
+    /// under `asking` with `labels`: its tool, every constraint equal to
+    /// the call's argument, every asking rule among its rules (ruling 4 on
+    /// #216), and every label of the call among the labels its approver
+    /// saw (R4 of the re-check of #289), so a `when` label the asked call
+    /// did not carry asks again.
+    fn covers(&self, tool: &str, args: &Value, asking: &[&str], labels: &[&str]) -> bool {
         self.tool == tool
+            && labels
+                .iter()
+                .all(|label| self.labels.iter().any(|seen| seen == label))
             && self.constraints.iter().all(|(key, value)| {
                 args.get(key)
                     .is_some_and(|given| canonical_json(given) == canonical_json(value))
@@ -964,10 +973,15 @@ impl Gate {
                 .map(String::as_str)
                 .filter(|rule| self.policy.verdict_of(rule) == Some(Verdict::Ask))
                 .collect();
+            let labels: Vec<&str> = decision
+                .labels
+                .iter()
+                .map(|used| used.label.as_str())
+                .collect();
             if let Some(grant) = run
                 .grants
                 .iter()
-                .find(|grant| grant.covers(&call.tool, &call.args, &asking))
+                .find(|grant| grant.covers(&call.tool, &call.args, &asking, &labels))
             {
                 decision.verdict = Verdict::Allow;
                 decision.code = None;
