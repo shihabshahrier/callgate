@@ -50,7 +50,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
 | `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
-| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). An open-world tool (`openWorldHint` true or missing) gets `untrusted` and `egress`, read-only or not, so the presets treat a trusted server's fetch or search as a sink. |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. A stdio server's start first waits up to half of it for the server to answer its first `server/discover`, less where rmcp's 10 s probe and 2 s for `initialize` would not fit after it, and not at all for 12 s or less. A server that ignores `server/discover` therefore starts after that wait plus 10 s: up to 40 s at the default (data.md, "Downstream connections", #295). |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
@@ -114,7 +114,7 @@ A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-0
 
 ## `[[label]]`
 
-Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, the most specific entry without `when` wins; two equally specific ones are refused.
+Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, the most specific entry without `when` wins; two equally specific ones are refused. An entry without `when` is authoritative over a trusted server's hints: for a read-only search or fetch you have checked sends nothing that matters, `add = ["untrusted"]` takes away the `egress` its `openWorldHint` gives it.
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
