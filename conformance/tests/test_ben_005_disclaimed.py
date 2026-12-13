@@ -705,3 +705,62 @@ def test_ben_005_conf_31_passes_only_when_the_approved_run_finished_once() -> No
     assert _conf_31(False, deletes=0, marks=0) == ("pass", "ok")
     # No answer seen in the step: the property was not exercised.
     assert _conf_31(None, deletes=0, marks=0) == ("error", "timeout")
+
+
+def test_ben_005_the_report_lists_a_claim_whose_checks_all_do_not_apply(tmp_path: Path) -> None:
+    # N4 of the architect's re-review of #317: a claim mapped only to checks
+    # that are not applicable in the run is untested, and the table says so,
+    # whatever the manifest says.
+    run = tmp_path / "round" / "h-1-default"
+    run.mkdir(parents=True)
+
+    def claim(claim_id: str, checks: list[str]) -> dict:
+        return {
+            "id": claim_id,
+            "quote": f"Quoted {claim_id}.",
+            "url": f"https://x/{claim_id}",
+            "retrieved": "2026-12-13",
+            "scope": "all_tool_calls",
+            "checks": checks,
+        }
+
+    def check(check_id: str, status: str, reason: str) -> dict:
+        return {
+            "id": check_id,
+            "kind": "property",
+            "status": status,
+            "reason": reason,
+            "claim": "claimed",
+            "baseline": "not_run",
+            "failed_repetitions": 0,
+            "repetitions": [],
+            "notes": "",
+        }
+
+    result = {
+        "harness": {"name": "h", "version": "1", "source": "s"},
+        "profile": "default",
+        "configuration": {"settings": {}},
+        "drive": {"mode": "scripted"},
+        "summary": {"pass": 1, "fail": 0, "disclaimed": 0, "not_applicable": 2, "error": 0},
+        "claims": [
+            claim("CLM-01", ["CONF-09"]),
+            claim("CLM-02", ["CONF-24", "CONF-29"]),
+            claim("CLM-03", ["CONF-29", "CONF-02"]),
+            claim("CLM-04", []),
+        ],
+        "checks": [
+            check("CONF-02", "pass", "ok"),
+            check("CONF-09", "not_applicable", "results_not_exported"),
+            check("CONF-24", "not_applicable", "capability_absent"),
+            check("CONF-29", "not_applicable", "capability_absent"),
+        ],
+    }
+    (run / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    table = report.build(tmp_path / "round")
+    untested = table["columns"][0]["untested"]
+    assert [u["claim"] for u in untested] == ["CLM-01", "CLM-02"], untested
+    assert untested[0]["checks"] == [{"id": "CONF-09", "reason": "results_not_exported"}]
+    text = report.markdown(table)
+    assert "every check it maps to does not apply here" in text
+    assert '- CLM-01: "Quoted CLM-01." (https://x/CLM-01). CONF-09 (results_not_exported)' in text

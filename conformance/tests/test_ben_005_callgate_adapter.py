@@ -787,3 +787,16 @@ def test_ben_005_clm33_passes_only_when_the_exclusion_acts(tmp_path: Path) -> No
         rule["verdict"] == "allow" and "inbox.read_inbox" in rule["tools"]
         for rule in config["rule"]
     ), config["rule"]
+
+
+def test_ben_005_the_profile_settings_name_the_mode(tmp_path: Path) -> None:
+    """The nit of the architect's re-review of #317: `result.json`'s
+    `profile_settings` was `{}` for the default profile, and the mode only in
+    each attempt's `configured` event. The adapter now says which mode each
+    profile runs in, and the runner records it."""
+    adapter = load_adapter(
+        ADAPTER,
+        RunContext("http://127.0.0.1:1", "http://127.0.0.1:2/v1", Timing(), options={"pin": False}),
+    )
+    assert adapter.profile_settings("default") == {"mode": "code"}
+    assert adapter.profile_settings("hybrid") == {"mode": "hybrid"}
