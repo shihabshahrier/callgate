@@ -5,12 +5,15 @@
 //! (`fail:conversation_taint,fail:add_conversation_taint`).
 //!
 //! The conversation store's methods can fail this way (GAT-005):
-//! `touch_conversation`, `conversation_taint` and `add_conversation_taint`.
+//! `touch_conversation`, `conversation` and `add_conversation_taint`.
+//! `conversation_taint`, the name #206 proposed for the read, names
+//! `conversation` too: since #373 one read gives a conversation's taint
+//! with its stored activity.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_journal::{Conversations, StoreError};
+use callgate_journal::{ConversationRead, Conversations, StoreError};
 
 /// The variable that names the operations to fail.
 const VARIABLE: &str = "CALLGATE_TEST_STORE";
@@ -18,6 +21,7 @@ const VARIABLE: &str = "CALLGATE_TEST_STORE";
 /// The operations this hook can fail.
 const OPERATIONS: &[&str] = &[
     "touch_conversation",
+    "conversation",
     "conversation_taint",
     "add_conversation_taint",
 ];
@@ -81,14 +85,15 @@ impl Conversations for Failing {
         self.inner.touch_conversation(key, now_ms, ttl_ms).await
     }
 
-    async fn conversation_taint(
+    async fn conversation(
         &self,
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<Option<ConversationRead>, StoreError> {
+        self.check("conversation")?;
         self.check("conversation_taint")?;
-        self.inner.conversation_taint(key, now_ms, ttl_ms).await
+        self.inner.conversation(key, now_ms, ttl_ms).await
     }
 
     async fn add_conversation_taint(

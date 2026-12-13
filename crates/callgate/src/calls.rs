@@ -105,11 +105,21 @@ pub(crate) struct Calls {
     conversation_mac_key: [u8; 32],
     /// Each running run's conversation, from its start until it ends.
     run_conversations: Mutex<HashMap<String, RunConversation>>,
+    /// The latest stored activity this process read or wrote for each
+    /// conversation, by key (#373): one whose activity is known to be
+    /// within the touch margin is not touched again. A value is never later
+    /// than what is stored, since activity only moves forward and a row
+    /// added again starts from now.
+    stored_activity: Mutex<HashMap<String, i64>>,
     /// Whether `serve` has said once that a stateless client sends no
     /// conversation id, so it shares its principal's conversation (F2 of
     /// the review of #281).
     principal_logged: std::sync::atomic::AtomicBool,
 }
+
+/// How many conversations' stored activity a process keeps before it drops
+/// those past the touch margin (#373).
+const ACTIVITY_KEPT: usize = 4_096;
 
 /// The conversation a run belongs to (GAT-005).
 #[derive(Debug, Clone, Default)]
@@ -127,6 +137,10 @@ struct RunConversation {
     /// the conversation's taint never shrinks within a run, even when
     /// `conversation_ttl` passes while it runs (F1 of the review of #281).
     floor: Vec<String>,
+    /// Whether the read at the run's start went through and no call has
+    /// been decided with it yet: a direct run's one call is decided with
+    /// that read, and the gate does not read again for it (#373).
+    joined_read: bool,
 }
 
 #[async_trait::async_trait]
@@ -204,6 +218,7 @@ impl Calls {
                 .unwrap_or(i64::MAX),
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
+            stored_activity: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -253,49 +268,103 @@ impl Calls {
     /// an alive conversation's taint lasts `conversation_ttl` from now. A
     /// stateless request that names none is activity in its principal's
     /// conversation; the id minted for it has no taint yet.
+    ///
+    /// Activity is stored only when the stored one is more than the touch
+    /// margin old (#373): nothing is written, or read, for a conversation
+    /// whose activity this process stored or read within the margin. One
+    /// whose stored activity is unknown here is read, and touched if stale;
+    /// one with no row has no taint to keep.
     pub(crate) async fn conversation_activity(&self, from: &CallContext) {
         let Some(conversation) = from.conversation() else {
             return;
         };
-        let keys = match conversation.source() {
-            ConversationSource::Request => vec![principal_conversation(LOCAL_USER)],
-            _ => vec![self.conversation_key(conversation)],
+        let key = match conversation.source() {
+            ConversationSource::Request => principal_conversation(LOCAL_USER),
+            _ => self.conversation_key(conversation),
         };
-        self.touch(&keys).await;
+        let now = self.conversation_now();
+        if self.recently_active(&key, now) {
+            return;
+        }
+        match self
+            .conversations
+            .conversation(&key, now, self.conversation_ttl_ms)
+            .await
+        {
+            Ok(Some(read)) => self.touch_if_stale(&key, read.active_ms, now).await,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "a conversation's activity could not be read");
+            }
+        }
     }
 
-    /// Activity in each of `keys` now. A failure is logged: the taint then
-    /// expires a TTL after the last activity stored, as for a conversation
+    /// Whether this process knows conversation `key`'s stored activity to
+    /// be within the touch margin of `now`.
+    fn recently_active(&self, key: &str, now: i64) -> bool {
+        let margin = callgate_journal::touch_margin_ms(self.conversation_ttl_ms);
+        lock(&self.stored_activity)
+            .get(key)
+            .is_some_and(|active| now.saturating_sub(*active) <= margin)
+    }
+
+    /// Notes that conversation `key`'s stored activity is `active_ms` or
+    /// later. Entries past the margin are dropped from time to time, so the
+    /// map holds about the conversations active within it.
+    fn note_activity(&self, key: &str, active_ms: i64) {
+        let mut known = lock(&self.stored_activity);
+        let entry = known.entry(key.to_owned()).or_insert(active_ms);
+        *entry = (*entry).max(active_ms);
+        if known.len() > ACTIVITY_KEPT {
+            let now = self.conversation_now();
+            let margin = callgate_journal::touch_margin_ms(self.conversation_ttl_ms);
+            known.retain(|_, active| now.saturating_sub(*active) <= margin);
+            if known.len() > ACTIVITY_KEPT {
+                known.clear();
+            }
+        }
+    }
+
+    /// Activity in conversation `key` now, whose row was read with
+    /// `active_ms`: stored only when that is more than the touch margin
+    /// old (#373). A failure is logged: the taint then expires a TTL and
+    /// the margin after the last activity stored, as for a conversation
     /// idle that long, and a read fails closed when the store fails.
-    async fn touch(&self, keys: &[String]) {
-        let now = self.conversation_now();
-        for key in keys {
-            if let Err(error) = self
-                .conversations
-                .touch_conversation(key, now, self.conversation_ttl_ms)
-                .await
-            {
+    async fn touch_if_stale(&self, key: &str, active_ms: i64, now: i64) {
+        self.note_activity(key, active_ms);
+        if self.recently_active(key, now) {
+            return;
+        }
+        match self
+            .conversations
+            .touch_conversation(key, now, self.conversation_ttl_ms)
+            .await
+        {
+            Ok(()) => self.note_activity(key, now),
+            Err(error) => {
                 tracing::warn!(error = %error, "a conversation's activity could not be stored");
             }
         }
     }
 
-    /// The taint of `keys` now, each touched first, since a read is a call
-    /// in the conversation (F1 of the review of #281), sorted and one of
-    /// each.
+    /// The taint of `keys` now, one read each, sorted and one of each. A
+    /// read is a call in the conversation (F1 of the review of #281), so a
+    /// conversation whose stored activity is stale is touched.
     async fn read_taint(
         &self,
         keys: &[String],
     ) -> Result<Vec<String>, callgate_journal::StoreError> {
-        self.touch(keys).await;
         let now = self.conversation_now();
         let mut labels = std::collections::BTreeSet::new();
         for key in keys {
-            labels.extend(
-                self.conversations
-                    .conversation_taint(key, now, self.conversation_ttl_ms)
-                    .await?,
-            );
+            if let Some(read) = self
+                .conversations
+                .conversation(key, now, self.conversation_ttl_ms)
+                .await?
+            {
+                self.touch_if_stale(key, read.active_ms, now).await;
+                labels.extend(read.taint);
+            }
         }
         Ok(labels.into_iter().collect())
     }
@@ -309,14 +378,13 @@ impl Calls {
         conversation: &Conversation,
         labels: &[String],
     ) -> Result<(), callgate_journal::StoreError> {
+        let key = self.conversation_key(conversation);
+        let now = self.conversation_now();
         self.conversations
-            .add_conversation_taint(
-                &self.conversation_key(conversation),
-                labels,
-                self.conversation_now(),
-                self.conversation_ttl_ms,
-            )
-            .await
+            .add_conversation_taint(&key, labels, now, self.conversation_ttl_ms)
+            .await?;
+        self.note_activity(&key, now);
+        Ok(())
     }
 
     /// Now on `serve`'s clock, for the conversation store.
@@ -359,11 +427,11 @@ impl Calls {
         }
         // The floor: a store that cannot be read now leaves it as `floor`,
         // and every call reads again, failing closed while it cannot.
-        let read = match self.read_taint(&keys).await {
-            Ok(labels) => labels,
+        let (read, joined_read) = match self.read_taint(&keys).await {
+            Ok(labels) => (labels, true),
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a conversation's taint could not be read at the run's start");
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let floor = union(floor, &read);
@@ -374,6 +442,7 @@ impl Calls {
                 keys,
                 returned,
                 floor,
+                joined_read,
             },
         );
         key
@@ -427,6 +496,28 @@ impl Calls {
     /// run (F1 of the review of #281). `Err` when the store cannot return
     /// it, which fails the call closed (`taint_unavailable`). A run that
     /// joined no conversation (one this process did not start) has none.
+    /// The conversation taint call `caller`'s call of run `run_id` is
+    /// decided with (GAT-005; #373). A direct run has one call: the read at
+    /// its start is the read for that call's decision, and the gate does
+    /// not read again for it. A script's calls read again at each call
+    /// (F1 of the review of #281), and so does any later decision of the
+    /// run, or one whose start could not read the store.
+    pub(crate) async fn decision_taint(
+        &self,
+        run_id: &str,
+        caller: Caller,
+    ) -> Result<Vec<String>, ()> {
+        if caller != Caller::Code {
+            let mut runs = lock(&self.run_conversations);
+            if let Some(conversation) = runs.get_mut(run_id)
+                && std::mem::take(&mut conversation.joined_read)
+            {
+                return Ok(conversation.floor.clone());
+            }
+        }
+        self.conversation_taint(run_id).await
+    }
+
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
         let Some(keys) = lock(&self.run_conversations)
             .get(run_id)
@@ -544,22 +635,14 @@ impl Calls {
             return Ok(());
         }
         for key in &keys {
-            self.conversations
-                .add_conversation_taint(
-                    key,
-                    &taint,
-                    self.conversation_now(),
-                    self.conversation_ttl_ms,
-                )
-                .await
-                .map_err(|error| {
-                    tracing::error!(
-                        run_id = %run_id,
-                        error = %error,
-                        "an ended run's taint could not be added to a retry's conversation; \
-                         its result is withheld",
-                    );
-                })?;
+            self.join_taint(key, &taint).await.map_err(|error| {
+                tracing::error!(
+                    run_id = %run_id,
+                    error = %error,
+                    "an ended run's taint could not be added to a retry's conversation; \
+                     its result is withheld",
+                );
+            })?;
         }
         Ok(())
     }
@@ -625,16 +708,7 @@ impl Calls {
         let mut answer = answer.clone();
         if !taint.is_empty() {
             for key in keys {
-                if let Err(error) = self
-                    .conversations
-                    .add_conversation_taint(
-                        key,
-                        taint,
-                        self.conversation_now(),
-                        self.conversation_ttl_ms,
-                    )
-                    .await
-                {
+                if let Err(error) = self.join_taint(key, taint).await {
                     tracing::error!(
                         run_id = %run_id,
                         error = %error,
@@ -660,6 +734,34 @@ impl Calls {
                 .insert(CONVERSATION_META_KEY.to_owned(), Value::String(id));
         }
         answer
+    }
+
+    /// `taint` joins conversation `key` now (#373): its row is read, and
+    /// written only when it is missing (expired, or removed while the run
+    /// ran), lacks one of the labels, or its stored activity is past the
+    /// touch margin, so the conversation lives `conversation_ttl` after the
+    /// answer that carries the taint. A run whose taint is all there, in a
+    /// conversation active within the margin, writes nothing.
+    async fn join_taint(
+        &self,
+        key: &str,
+        taint: &[String],
+    ) -> Result<(), callgate_journal::StoreError> {
+        let now = self.conversation_now();
+        let ttl = self.conversation_ttl_ms;
+        let margin = callgate_journal::touch_margin_ms(ttl);
+        if let Some(read) = self.conversations.conversation(key, now, ttl).await? {
+            self.note_activity(key, read.active_ms);
+            let fresh = now.saturating_sub(read.active_ms) <= margin;
+            if fresh && taint.iter().all(|label| read.taint.contains(label)) {
+                return Ok(());
+            }
+        }
+        self.conversations
+            .add_conversation_taint(key, taint, now, ttl)
+            .await?;
+        self.note_activity(key, now);
+        Ok(())
     }
 
     /// Calls whose successful results of tools without an `outputSchema`
@@ -1402,7 +1504,7 @@ impl Calls {
         // each call with what other runs of the conversation added since it
         // began; one the store cannot return fails the call closed. It is
         // the run's floor, which a run stored at this call keeps (J2).
-        let (state, floor) = match self.conversation_taint(run_id).await {
+        let (state, floor) = match self.decision_taint(run_id, caller).await {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
