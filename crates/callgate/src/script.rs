@@ -4129,4 +4129,40 @@ mod tests {
         let answer = failed("run_2", &calls, &limits, partial, &[]);
         assert!(texts(&answer)[0].contains("more than 100 tool calls"));
     }
+
+    /// F1 of the review of #368: `resume_run` with no `run_id` says, whole,
+    /// what it found, for none, one and several stored runs: one space
+    /// between words, never a run of them.
+    #[test]
+    fn app_006_the_listing_text_is_whole_for_none_one_and_several_runs() {
+        let text = |count: usize| {
+            let runs = (0..count)
+                .map(|n| json!({"run_id": format!("run_{n}")}))
+                .collect();
+            listed(runs).content[0]
+                .as_text()
+                .expect("text")
+                .text
+                .clone()
+        };
+        assert_eq!(
+            text(0),
+            "No run of this conversation waits for approval or has a kept answer. Call \
+             `resume_run` with a `run_id` from an `approval_pending` answer or an approval \
+             request."
+        );
+        assert_eq!(
+            text(1),
+            "1 run of this conversation is stored. Call `resume_run` with its `run_id` to \
+             continue it or get its answer."
+        );
+        assert_eq!(
+            text(3),
+            "3 runs of this conversation are stored. Call `resume_run` with a `run_id` to \
+             continue one or get its answer."
+        );
+        for count in [0, 1, 3] {
+            assert!(!text(count).contains("  "), "{}", text(count));
+        }
+    }
 }
