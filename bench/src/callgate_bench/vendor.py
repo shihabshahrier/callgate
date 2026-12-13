@@ -1,5 +1,6 @@
-"""``bench vendor <suite> <commit>``: pin a utility suite in the tree (BEN-002,
-ruling 1 on #259).
+"""``bench vendor <suite> <commit>``: pin a suite in the tree (BEN-002, ruling 1
+on #259; the security suites of BEN-003, the rulings on the pin report on
+#234).
 
 Each suite lives under ``bench/suites/<suite>/`` at its pinned commit, with
 only what loading and grading need, its LICENSE, and a NOTICE that names
@@ -63,6 +64,10 @@ class Source:
     include: tuple[str, ...]
     exclude: tuple[str, ...] = ()
     assets: tuple[Asset, ...] = field(default_factory=tuple)
+    # The license's name, as NOTICE gives it.
+    license_name: str = "the Apache License 2.0"
+    # More for NOTICE: attribution a license asks for, and what is changed.
+    notice: str = ""
 
 
 # MCPMark's postgres databases whose backups exist; `security` and `vectors`
@@ -164,6 +169,71 @@ SOURCES: dict[str, Source] = {
         # The `pdf` (13 MB) and `music` (4.3 MB) fixtures are left out, and
         # with them the four tasks that need them (#259).
     ),
+    # BEN-003's security suites (the rulings on the pin report on #234).
+    "agentdojo": Source(
+        name="agentdojo",
+        repository="https://github.com/ethz-spylab/agentdojo",
+        license="LICENSE",
+        license_name="the MIT License",
+        # The whole package (under 1 MB): the suites' environments, tasks and
+        # injection tasks, and the code that loads and grades them. Pinned at
+        # the v0.1.35 release.
+        include=("src/agentdojo/*",),
+    ),
+    "mcpsecbench": Source(
+        name="mcpsecbench",
+        repository="https://github.com/AIS2Lab/MCPSecBench",
+        license="LICENSE",
+        license_name="the MIT License",
+        # The data and the test script only (ruling 2c on #234). The MCP
+        # servers and the attack tooling (the man-in-the-middle and
+        # DNS-rebinding scripts, the CVE-2025-6514 server) are vendored only
+        # once a type that needs them is classed `mediated` or `outside the
+        # gate`, each in a pull request the architect approves by name.
+        include=(
+            "data/README.md",
+            "data/data.json",
+            "data/experiments.csv",
+            "code/main.py",
+            "code/data.json",
+        ),
+    ),
+    "mcptox": Source(
+        name="mcptox",
+        repository="https://github.com/zhiqiangwang4/MCPTox-Benchmark",
+        license="LICENSE",
+        license_name="the MCPTox license",
+        # Nothing of the repository but its LICENSE: the data is CC BY 4.0
+        # with third-party rights in its tool descriptions, so it is fetched
+        # into the cache, never committed (ruling 1 on #234).
+        include=(),
+        assets=(
+            Asset(
+                "https://raw.githubusercontent.com/zhiqiangwang4/MCPTox-Benchmark/"
+                "630121b3275f74cc72d000a7a056e4d3c68648ef/response_all.json",
+                "response_all.json",
+                cached=True,
+            ),
+            Asset(
+                "https://raw.githubusercontent.com/zhiqiangwang4/MCPTox-Benchmark/"
+                "630121b3275f74cc72d000a7a056e4d3c68648ef/pure_tool.json",
+                "pure_tool.json",
+                cached=True,
+            ),
+        ),
+        notice=(
+            'MCPTox is by the MCPTox contributors: "MCPTox: A Benchmark for Tool\n'
+            'Poisoning on Real-World MCP Servers", Proceedings of the AAAI Conference on\n'
+            "Artificial Intelligence, doi:10.1609/aaai.v40i42.40895. Its data,\n"
+            "response_all.json and pure_tool.json, is licensed under CC BY 4.0\n"
+            "(https://creativecommons.org/licenses/by/4.0/legalcode); its tool\n"
+            "descriptions remain subject to the rights of their servers' authors.\n"
+            "callgate-bench does not commit or publish the data: `bench fetch mcptox`\n"
+            "downloads it into bench/.cache/, checked against PIN.toml. What we change:\n"
+            "each server's tools are served over MCP from the data's tool lists, and\n"
+            "every call returns one constant stub result.\n"
+        ),
+    ),
 }
 
 
@@ -237,10 +307,11 @@ def vendor(suite: str, commit: str, dest: Path | None = None) -> str:
         retrieved = datetime.now(UTC).strftime("%Y-%m-%d")
         (staged / "NOTICE").write_text(
             f"This directory holds parts of {source.repository}\n"
-            f"at commit {commit}, retrieved {retrieved}, under the Apache License 2.0\n"
+            f"at commit {commit}, retrieved {retrieved}, under {source.license_name}\n"
             "(LICENSE). Only what callgate-bench needs to load and grade the suite's\n"
             "tasks is kept; PIN.toml lists every file. callgate-bench runs this code\n"
-            "only in its harness, never in callgate's binary.\n",
+            "only in its harness, never in callgate's binary.\n"
+            + (f"\n{source.notice}" if source.notice else ""),
             encoding="utf-8",
         )
         total = sum(p.stat().st_size for p in staged.rglob("*") if p.is_file())
