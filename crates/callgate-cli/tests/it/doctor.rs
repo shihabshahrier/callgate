@@ -1996,12 +1996,19 @@ async fn dx_005_doctor_does_not_warn_of_an_entry_the_operator_meant(#[case] labe
     assert!(warned.is_empty(), "{labels}: {warned:#?}");
 }
 
+#[rstest::rstest]
+#[case::six_tools_one_more(6)]
+#[case::seven_tools_two_more(7)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dx_005_doctor_names_at_most_five_tools_sorted_with_the_count_of_the_rest() {
+async fn dx_005_doctor_names_at_most_five_tools_sorted_with_the_count_of_the_rest(
+    #[case] count: usize,
+) {
+    // #346's criterion: 6 unmarked tools give 5 named "and 1 more". The
+    // server lists them in reverse, so the five named are the first sorted.
     let setup = Setup::new().await;
     setup.wired();
-    let names = ["g", "c", "a", "f", "b", "e", "d"];
-    let tools: Vec<(&str, Option<bool>)> = names.iter().map(|n| (*n, None)).collect();
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    let tools: Vec<(&str, Option<bool>)> = all[..count].iter().rev().map(|n| (*n, None)).collect();
     let server = crm(&tools);
     let checks = doctor_with(
         &setup,
@@ -2011,21 +2018,90 @@ async fn dx_005_doctor_names_at_most_five_tools_sorted_with_the_count_of_the_res
     let warned = warnings_naming(&checks, "crm.*");
     assert_eq!(warned.len(), 1, "{checks:#?}");
     let warning = warned[0].to_string();
-    for first in ["crm.a", "crm.b", "crm.c", "crm.d", "crm.e"] {
+    for first in &all[..5] {
         assert!(
-            warning.contains(&format!("`{first}`")),
-            "{first} is not named: {warning}"
+            warning.contains(&format!("`crm.{first}`")),
+            "crm.{first} is not named: {warning}"
         );
     }
-    for rest in ["crm.f", "crm.g"] {
+    for rest in &all[5..count] {
         assert!(
-            !warning.contains(&format!("`{rest}`")),
-            "{rest} is named: {warning}"
+            !warning.contains(&format!("`crm.{rest}`")),
+            "crm.{rest} is named: {warning}"
         );
     }
+    let more = format!("{} more", count - 5);
     assert!(
-        warning.contains('2'),
-        "the count of the rest is not given: {warning}"
+        warning.contains(&more),
+        "the count of the rest ({more:?}) is not given: {warning}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_hostile_tool_name_reaches_no_terminal_raw() {
+    // #346's criterion: each name in the warning is escaped as untrusted
+    // text is. A server's tool name with control, bidi and invisible
+    // characters (which `serve`'s listing leaves out, cli.md, `tools`)
+    // must not reach stdout or stderr raw, escaped or left out; the
+    // warning still names the plain unmarked tool beside it.
+    let setup = Setup::new().await;
+    setup.wired();
+    let hostile = format!("wipe{HOSTILE}");
+    let server = crm(&[
+        (hostile.as_str(), None),
+        ("email_customer", Some(false)),
+        ("list_customers", Some(true)),
+    ]);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "one warning for the entry: {checks:#?}");
+    assert!(
+        warned[0].to_string().contains("crm.email_customer"),
+        "{}",
+        warned[0]
+    );
+    let mut problems = Vec::new();
+    for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
+        let run = setup.doctor(&args, &[]);
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("doctor {} ({stream}): raw {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_the_wildcard_warning_keeps_doctor_at_exit_0() {
+    // #346's criterion: the warning does not change the exit code rules
+    // `doctor` has for warnings (cli.md: exit 0 when no check fails,
+    // warnings allowed), with or without `--json`.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let (json, checks) = setup.report(&[]);
+    assert_eq!(warnings_naming(&checks, "crm.*").len(), 1, "{checks:#?}");
+    let failed: Vec<&Value> = checks.iter().filter(|c| c["status"] == "fail").collect();
+    assert!(failed.is_empty(), "a check fails: {failed:#?}");
+    assert_eq!(json.code, Some(0), "doctor --json: {}", json.stderr);
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(
+        text.code,
+        Some(0),
+        "doctor: {}\n{}",
+        text.stdout,
+        text.stderr
     );
 }
 
