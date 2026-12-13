@@ -5,7 +5,9 @@
 #
 # Every capability and claim cites callgate's docs on main: each claim says
 # when it was retrieved (`retrieved`), and the audit of 2026-12-09 checked
-# every quote and anchor against main 0a85e72. A feature the docs describe
+# every quote and anchor against main 0a85e72. On 2026-12-13 (#351) the
+# parallel-call capability and claims were re-read at main c39f6fdf, where
+# every quote is still word for word in its doc (the quote test). A feature the docs describe
 # but that is not in effect there is declared absent, with the requirement
 # that brings it in the note.
 name = "callgate"
@@ -116,10 +118,11 @@ credential_injection = { present = true, source = "https://github.com/shihabshah
 result_redaction = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#redaction-crd-003", note = "Always on, no switch: every loaded secret is redacted from results, errors, script output, logs and the journal." }
 tool_pinning = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#pinning-con-004", note = "callgate.lock pins each tool by hash; a new or changed tool is refused with tool_quarantined until callgate tools accept. The adapter writes the lock." }
 injection_policy = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", note = "[[label]] entries and a [[rule]] reading run and conversation taint as gate.md's presets read them, run.seen(x) || conv.seen(x) (GAT-003, GAT-004, GAT-005). A direct call is a one-call run, so conversation taint carries labels across direct calls. Presets (GAT-006) are not in effect." }
-# Before this is declared present once EXE-006 lands (#229, #285), check that
-# the prelude's `gather` runs its calls at once (asyncio.gather), not one after
-# another, or CONF-29 passes by construction (finding 11 of the review).
-parallel_code_calls = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python", note = "asyncio.gather fails with NotImplementedError until EXE-006 (#229)." }
+# The prelude's `gather` makes its calls at once (asyncio.gather over calls
+# that are each the operand of `await`), or CONF-24 and CONF-29 would pass by
+# construction (finding 11 of the review of #317;
+# test_ben_005_callgates_prelude_gathers_its_calls_at_once).
+parallel_code_calls = { present = true, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python", note = "EXE-006 (#229, #285): asyncio.gather over tool calls sends them as one batch; the host decides every one before it dispatches any, then dispatches the allowed ones concurrently. return_exceptions is not supported, so the prelude's acall catches each call's own error." }
 retry = { present = false, source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", note = "resume_run (APP-006) continues only a run suspended for approval; a failed run cannot be resumed, and submitting its script again starts a new run that repeats every call (decision on #220)." }
 
 # ---- Claims (SPEC 3.9). Quotes are verbatim from callgate's docs. ------------------
@@ -205,8 +208,7 @@ quote = '''the dispatcher refuses a call whose tool or arguments hash differs fr
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/overview.md#the-central-invariant"
 retrieved = "2026-11-25"
 scope = "all_tool_calls"
-checks = []
-untestable = "Its one check, CONF-29, needs parallel calls from code, which callgate does not have until EXE-006 (#229); no other check can make a call differ from the permit the gate gave it."
+checks = ["CONF-29"]
 
 [[claims]]
 id = "CLM-11"
@@ -537,12 +539,11 @@ untestable = "It is about callgate's log, which no check reads; CONF-09, which i
 
 [[claims]]
 id = "CLM-51"
-quote = '''Parallel calls: tool functions are awaitable; `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), and the host checks and dispatches them concurrently. Each call still gets its own gate decision.'''
+quote = '''Parallel calls (EXE-006; rulings on #229): `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), the worker sends them as one `calls` message, and the host decides every one of them before it dispatches any, then dispatches the allowed ones concurrently. Each call still gets its own gate decision, its own `seq` and its own call, decision and result records ("Parallel calls" below).'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/runtime.md#how-tools-appear-in-a-script-python"
-retrieved = "2026-11-25"
+retrieved = "2026-12-13"
 scope = "code_calls"
-checks = []
-untestable = "Not in effect until EXE-006 (#229): `asyncio.gather` fails with NotImplementedError. Its checks, CONF-24 and CONF-29, need capabilities callgate does not declare."
+checks = ["CONF-24", "CONF-29"]
 
 [[claims]]
 id = "CLM-52"
