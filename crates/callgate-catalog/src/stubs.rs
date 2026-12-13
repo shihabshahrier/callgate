@@ -25,6 +25,19 @@ use serde_json::{Map, Value};
 /// Deepest schema nesting turned into types; anything deeper is `Any`.
 pub const MAX_DEPTH: usize = 16;
 
+/// Most nodes the generator enters for one tool's stub, its input and
+/// output schemas together, whatever led to each (TYP-001, #349). The
+/// generator follows every `allOf` member and `$ref` again at each level,
+/// so a small schema can ask for `fan^depth` visits; past the budget it
+/// stops, and the tool's stub is the one a refused schema gets: no
+/// parameters, `Any`, and [`TOO_LARGE`] in its docstring.
+pub const MAX_STUB_VISITS: usize = 65_536;
+
+/// What the docstring of a tool over [`MAX_STUB_VISITS`] says: callgate's
+/// own words, no server text.
+const TOO_LARGE: &str =
+    "Its schema is too large to describe; see `get_tool` for the schema itself.";
+
 /// Longest description kept in a function's or class's docstring, in
 /// characters.
 const MAX_DOC_CHARS: usize = 500;
@@ -430,6 +443,8 @@ struct Module {
     classes: Vec<Class>,
     /// Module-level names in use: imports, functions and classes.
     taken: HashSet<String>,
+    /// Nodes entered for the tool being written (#349).
+    visits: usize,
 }
 
 /// Where a schema's local `$ref`s point: its root's `$defs` (or
@@ -463,8 +478,36 @@ impl<'a> Root<'a> {
 }
 
 impl Module {
-    /// The stub of one tool, named `name`, with `note` in its docstring.
+    /// Counts a node the generator enters: whether the tool's walk is still
+    /// within [`MAX_STUB_VISITS`].
+    fn enter(&mut self) -> bool {
+        self.visits = self.visits.saturating_add(1);
+        self.visits <= MAX_STUB_VISITS
+    }
+
+    /// The stub of one tool, named `name`, with `note` in its docstring:
+    /// written within [`MAX_STUB_VISITS`], or, past it, the stub a refused
+    /// schema gets, with nothing the stopped walk made kept (#349).
     fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
+        let classes = self.classes.len();
+        let taken = self.taken.clone();
+        self.visits = 0;
+        let function = self.walked(server, tool, name, note);
+        if self.visits <= MAX_STUB_VISITS {
+            return function;
+        }
+        self.classes.truncate(classes);
+        self.taken = taken;
+        Function {
+            name: name.to_owned(),
+            params: Vec::new(),
+            returns: Ty::Any.render(),
+            doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
+        }
+    }
+
+    /// The stub of one tool, its schemas walked ([`function`](Self::function)).
+    fn walked(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
         // A schema over the bound is refused (R5 of the review of #338): no
         // parameter is read from it, and the docstring says why.
@@ -568,24 +611,7 @@ impl Module {
             }
         }
 
-        let mut doc = tool
-            .description
-            .as_deref()
-            .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "No description.".to_owned());
-        doc.push_str(&format!(
-            "\n\nCalls `{}.{}`.",
-            clean(server),
-            clean(&tool.name)
-        ));
-        if name != tool.name.as_ref() {
-            doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
-        }
-        if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
-            doc.push_str("\n\n");
-            doc.push_str(&clean(&note.sentence));
-        }
+        let mut doc = tool_doc(server, tool, name, note, None);
         if let Some(sentence) = observed_sentence {
             doc.push_str("\n\n");
             doc.push_str(&sentence);
@@ -620,7 +646,7 @@ impl Module {
     /// The type of `schema`, at `depth`. `hint` names a class made for it
     /// when the schema has no `title`.
     fn ty(&mut self, schema: &Value, root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return Ty::Any;
         }
         let Some(object) = schema.as_object() else {
@@ -659,17 +685,36 @@ impl Module {
             return self.ty(&Value::Object(base), root, hint, depth);
         }
         if let Some(Value::Array(types)) = object.get("type") {
-            let parts: Vec<Ty> = types
-                .iter()
-                .map(|kind| {
-                    let mut single = object.clone();
-                    single.insert("type".into(), kind.clone());
-                    self.ty(&Value::Object(single), root, hint, depth)
-                })
-                .collect();
+            // Each listed kind is a node of its own, read from this schema
+            // as it is: never a copy of the schema per kind, which made a
+            // long list cost its length squared (#349). Past the budget the
+            // walk stops.
+            let mut parts = Vec::with_capacity(types.len());
+            for kind in types {
+                if !self.enter() {
+                    parts.push(Ty::Any);
+                    break;
+                }
+                parts.push(self.kinded(schema, object, Some(kind.as_str()), root, hint, depth));
+            }
             return Ty::union(parts);
         }
         let kind = object.get("type").map(|kind| kind.as_str());
+        self.kinded(schema, object, kind, root, hint, depth)
+    }
+
+    /// The type of `schema` (`object`) read as having `kind` (`None`: no
+    /// `type`; `Some(None)`: a `type` that is not a string), its `$ref`,
+    /// `const`, `enum` and `type` list already read ([`ty`](Self::ty)).
+    fn kinded(
+        &mut self,
+        schema: &Value,
+        object: &Map<String, Value>,
+        kind: Option<Option<&str>>,
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Ty {
         let has_properties = object
             .get("properties")
             .and_then(Value::as_object)
@@ -788,7 +833,7 @@ impl Module {
         required: &mut Vec<String>,
         depth: usize,
     ) {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return;
         }
         let Some(object) = schema.as_object() else {
@@ -960,6 +1005,56 @@ impl Module {
         }
         unreachable!("some suffix is free")
     }
+}
+
+/// The start of a tool's docstring: its description, what it calls, its
+/// name here when it differs, its note's sentence, and `extra`, a sentence
+/// of callgate's own.
+fn tool_doc(
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+    extra: Option<&str>,
+) -> String {
+    let mut doc = tool
+        .description
+        .as_deref()
+        .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "No description.".to_owned());
+    doc.push_str(&format!(
+        "\n\nCalls `{}.{}`.",
+        clean(server),
+        clean(&tool.name)
+    ));
+    if name != tool.name.as_ref() {
+        doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
+    }
+    if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
+        doc.push_str("\n\n");
+        doc.push_str(&clean(&note.sentence));
+    }
+    if let Some(extra) = extra {
+        doc.push_str("\n\n");
+        doc.push_str(extra);
+    }
+    doc
+}
+
+/// How many nodes the stub generator enters for `tool`'s stub, its input
+/// and output schemas together ([`MAX_STUB_VISITS`]; #349). A count past
+/// the budget means the stub is the one a refused schema gets. For tests
+/// and diagnostics: the walk stops soon after the budget, so this costs at
+/// most about the budget.
+pub fn stub_visits(tool: &Tool) -> usize {
+    let mut module = Module::default();
+    for name in IMPORTS {
+        module.taken.insert((*name).to_owned());
+    }
+    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
+    module.function("svc", tool, &name, None);
+    module.visits
 }
 
 /// The class docstring of an object schema: its description, else nothing.

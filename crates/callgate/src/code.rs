@@ -164,12 +164,26 @@ impl CodeMode {
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
                 match self.calls.secrets().tools(vec![found]).pop() {
-                    Some(shown) => Ok(text_result(python_tool_stub_with(
-                        server,
-                        &shown,
-                        note.as_ref(),
-                        self.calls.lock_hash().as_deref(),
-                    ))),
+                    Some(shown) => {
+                        let stub = python_tool_stub_with(
+                            server,
+                            &shown,
+                            note.as_ref(),
+                            self.calls.lock_hash().as_deref(),
+                        );
+                        // A tool whose schema is too large to describe
+                        // (TYP-001, #349): its stub is `Any` and says to see
+                        // `get_tool`, so `get_tool` shows the schemas
+                        // themselves too, as listed and redacted.
+                        if callgate_catalog::stub_visits(&shown) > callgate_catalog::MAX_STUB_VISITS
+                        {
+                            return Ok(CallToolResult::success(vec![
+                                ContentBlock::text(stub),
+                                ContentBlock::text(schemas_shown(&shown)),
+                            ]));
+                        }
+                        Ok(text_result(stub))
+                    }
                     None => Err(unknown_tool(
                         name,
                         &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -376,6 +390,24 @@ fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<N
 }
 
 /// A result with one text block.
+/// The schemas of `tool` as callgate shows it (redacted), as JSON: what `get_tool` adds for a tool whose stub could not
+/// describe them (#349).
+fn schemas_shown(tool: &rmcp::model::Tool) -> String {
+    // JSON escapes what is in the schemas; the tool's name, the server's
+    // text, is not repeated here.
+    let mut text = format!(
+        "Its schemas, as its server lists them:\n\ninputSchema:\n{}",
+        serde_json::to_string_pretty(&*tool.input_schema).unwrap_or_default()
+    );
+    if let Some(output) = &tool.output_schema {
+        text.push_str(&format!(
+            "\n\noutputSchema:\n{}",
+            serde_json::to_string_pretty(&**output).unwrap_or_default()
+        ));
+    }
+    text
+}
+
 fn text_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
