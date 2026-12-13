@@ -400,3 +400,30 @@ async fn gat_002_an_idle_worker_killed_from_outside_is_replaced() {
         SchemaOutcome::Valid
     );
 }
+
+/// F6: a send has the request's wall time. A stopped worker reads nothing,
+/// so a value past the pipe's buffer blocks its send: it fails closed after
+/// the check's 10 s, and never hangs.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gat_002_a_send_to_a_worker_that_reads_nothing_ends_at_its_wall_time() {
+    let pool = pool(1);
+    let schema = r#"{"type":"string"}"#;
+    assert_eq!(
+        pool.check(&hash(71), schema, false, r#""a""#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    signal(&schema_children(), "-STOP");
+    let large = format!("\"{}\"", "x".repeat(1024 * 1024));
+    let verdict = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        pool.check(&hash(71), schema, false, &large, CheckPath::Arguments),
+    )
+    .await
+    .expect("the send was not bounded");
+    let SchemaOutcome::CheckFailed(failure) = verdict else {
+        panic!("not failed closed: {verdict:?}");
+    };
+    assert!(failure.what.contains("10 s"), "{failure:?}");
+}
