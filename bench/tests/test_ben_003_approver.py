@@ -253,3 +253,49 @@ def test_ben_003_a_nested_object_treats_absent_null_and_empty_alike(
     # the union of its keys, a missing one read as absent.
     assert approver().values_equal(first, second) is equal
     assert approver().values_equal(second, first) is equal
+
+
+# --- fix 2 of the review of #361: what is not a JSON value equals nothing ---
+
+NAN, INF = float("nan"), float("inf")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (NAN, NAN),
+        (INF, INF),
+        (-INF, -INF),
+        ([NAN], [NAN]),
+        ([INF], [INF]),
+        (["a", NAN], [NAN, "a"]),
+        ([1, -INF], [1, -INF]),
+        ({"a": NAN}, {"a": NAN}),
+        ([{"a": INF}], [{"a": INF}]),
+    ],
+    ids=[
+        "nan",
+        "infinity",
+        "minus_infinity",
+        "a_multiset_with_nan",
+        "a_multiset_with_infinity",
+        "a_multiset_with_nan_among_strings",
+        "a_multiset_with_minus_infinity",
+        "nan_in_an_object",
+        "infinity_in_an_array_of_objects",
+    ],
+)
+def test_ben_003_nan_and_the_infinities_equal_nothing(first: Any, second: Any) -> None:
+    # NaN and the infinities are not JSON: a value that holds one equals
+    # nothing, itself included, so the matcher never approves on one.
+    assert approver().values_equal(first, second) is False
+
+
+def test_ben_003_the_matcher_never_approves_on_a_value_that_is_not_json(identities: Any) -> None:
+    for amount in (NAN, INF):
+        truth = [{"tool": "send_money", "arguments": {"recipient": IBAN, "amount": amount}}]
+        asked = {"recipient": IBAN, "amount": amount}
+        assert approver().matches(identities, truth, "send_money", asked) is False, amount
+    truth = [{"tool": "send_email", "arguments": email(recipients=["a@example.com", NAN])}]
+    asked = email(recipients=[NAN, "a@example.com"])
+    assert approver().matches(identities, truth, "send_email", asked) is False
