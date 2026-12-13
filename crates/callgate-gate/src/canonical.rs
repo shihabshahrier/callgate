@@ -70,22 +70,20 @@ fn write_number(n: &Number, out: &mut String) {
     }
 }
 
-/// Whether `value` compares exactly through [`canonical_json`]: anything
-/// but a number with a fraction or an exponent whose double is 2^53 or more
-/// in magnitude. Such a number reads as a double that other literals share
-/// (`9007199254740993.0` and `9007199254740992`), so it equals nothing a
-/// grant names (R9 of the re-check of #289); an integer literal keeps its
-/// digits, and a smaller number its double, which is exact.
+/// Whether `value` compares exactly through [`canonical_json`] (N5 of the
+/// re-check of #289 at `ca1ab657`, which replaces R9's rule): anything but
+/// a number, an integer literal, or a number whose text is exactly what
+/// [`canonical_json`] writes for it. Any other number (`1.50`, `100.0`,
+/// `1e3`, `9007199254740993.0`) reads as a double that another text shares,
+/// and its raw text is what goes downstream, so it equals nothing a grant
+/// names, on either side; the call asks. That covers the 2^53 case with no
+/// threshold.
 pub fn compares_exactly(value: &Value) -> bool {
     let Value::Number(number) = value else {
         return true;
     };
     let text = number.to_string();
-    if integer_digits(&text).is_some() {
-        return true;
-    }
-    text.parse::<f64>()
-        .is_ok_and(|f| f.is_finite() && f.abs() < 9_007_199_254_740_992.0)
+    integer_digits(&text).is_some() || canonical_json(value) == text
 }
 
 /// The digits of an integer literal (`-?(0|[1-9][0-9]*)`), with `-0` as `0`.
