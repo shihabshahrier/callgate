@@ -681,8 +681,10 @@ pub struct PlanSite {
     /// listed on one line.
     pub bound: bool,
     /// Its arguments known only when it runs, each shown as
-    /// `dynamic(<expression text>)`, bare: every literal string is quoted,
-    /// so none reads as one (finding 10 of the review of #288).
+    /// `dynamic("<expression text>")`, the expression quoted and escaped as
+    /// a string is: every literal string is quoted too, so none reads as
+    /// one (finding 10 of the review of #288), and no expression reads as
+    /// more arguments (R4 of the re-check).
     pub dynamic: Vec<String>,
 }
 
@@ -1079,9 +1081,9 @@ fn arguments_text(arguments: &Value) -> String {
 
 /// A plan site's arguments on one line, as [`arguments_text`] shows a
 /// call's, except that each literal string is quoted, and each argument
-/// in `dynamic` shows its `dynamic(<expression text>)` bare: no literal
-/// reads as a value known only when the site runs (finding 10 of the
-/// review of #288).
+/// in `dynamic` shows as `dynamic("<expression text>")`: no literal reads
+/// as a value known only when the site runs (finding 10 of the review of
+/// #288), and no expression reads as more arguments (R4 of the re-check).
 fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
     let Value::Object(map) = arguments else {
         return plan_value_text(arguments, false);
@@ -1110,12 +1112,20 @@ fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
     parts.join(" ")
 }
 
-/// One argument of a plan site: a string quoted, unless `dynamic` and in
-/// the `dynamic(…)` form, which is bare; anything else as [`value_text`]
-/// shows it.
+/// One argument of a plan site: a string quoted; when `dynamic` and in the
+/// `dynamic(<expression text>)` form, `dynamic(…)` around the expression
+/// quoted, with the escaping every string has, so where the expression ends
+/// is never its text's choice (R4 of the re-check of #288); anything else as
+/// [`value_text`] shows it.
 fn plan_value_text(value: &Value, dynamic: bool) -> String {
     match value {
-        Value::String(text) if dynamic && text.starts_with("dynamic(") => cut(text, false),
+        Value::String(text) if dynamic => match text
+            .strip_prefix("dynamic(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(expression) => format!("dynamic({})", cut(expression, true)),
+            None => cut(text, true),
+        },
         Value::String(text) => cut(text, true),
         other => value_text(other),
     }
