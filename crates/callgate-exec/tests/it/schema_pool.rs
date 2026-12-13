@@ -466,3 +466,58 @@ async fn gat_002_one_server_cannot_hold_every_worker() {
         ));
     }
 }
+
+/// Point 13 of #347 (from #340, the architect's note of 9 December): a slow
+/// compile delays only the calls that need its schema. Two workers both
+/// hold a compiled schema; a compile that runs to its limit (nested
+/// relative `$id`s, as in F3's test) takes one of them, and a check of the
+/// compiled schema answers from the other within 200 ms, compiling
+/// nothing.
+#[tokio::test]
+async fn gat_002_a_slow_compile_delays_only_the_calls_that_need_its_schema() {
+    use std::time::{Duration, Instant};
+
+    let pool = std::sync::Arc::new(pool(2));
+    let fast = r#"{"type":"object"}"#;
+    let held = hash(90);
+    let (b, c) = tokio::join!(
+        pool.check_for("b", &held, fast, false, "{}", CheckPath::Arguments),
+        pool.check_for("c", &held, fast, false, "{}", CheckPath::Arguments),
+    );
+    assert_eq!((b, c), (SchemaOutcome::Valid, SchemaOutcome::Valid));
+    assert_eq!(pool.compiles(), 2, "not both workers hold it");
+    let id = format!(r#"{{"$id":"{}/","properties":{{"a":"#, "a".repeat(1000));
+    let slow = format!(
+        r#"{{"$id":"http://example.test/","properties":{{"a":{}{{"type":"string"}}{}}}}}"#,
+        id.repeat(2000),
+        "}}".repeat(2000)
+    );
+    let before = pool.compiles();
+    let compiling = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            pool.check_for("a", &hash(91), &slow, false, "{}", CheckPath::Arguments)
+                .await
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pool.compiles() == before {
+        assert!(Instant::now() < deadline, "the slow compile was not sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let started = Instant::now();
+    let answered = pool
+        .check_for("b", &held, fast, false, "{}", CheckPath::Arguments)
+        .await;
+    let took = started.elapsed();
+    let slow_done = compiling.is_finished();
+    compiling.abort();
+    assert_eq!(answered, SchemaOutcome::Valid);
+    assert!(!slow_done, "the slow compile ended first");
+    assert!(took < Duration::from_millis(200), "waited {took:?}");
+    assert_eq!(
+        pool.compiles(),
+        before + 1,
+        "the compiled schema compiled again"
+    );
+}
