@@ -1553,6 +1553,101 @@ async fn app_008_a_stored_refusal_is_an_answer_in_seq_order_live_and_resumed() {
     assert_eq!(ends[0], ends[1]);
 }
 
+/// Makes `refund` denied by its rule from the next start of `serve` on.
+fn stop_refunds(setup: &Setup) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "tools   = [\"svc.refund\"]\nverdict = \"ask\"",
+        "tools   = [\"svc.refund\"]\nverdict = \"deny\"\nreason  = \"Refunds are stopped.\"",
+        1,
+    );
+    assert_ne!(changed, config, "the config asks about refunds");
+    std::fs::write(&path, changed).expect("config");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_refusal_after_a_certain_deny_ended_the_resumed_run_does_not_count() {
+    // N5 of the re-check of #291 at `7030a333`: [ask 1, ask 2], 1 approved
+    // and 2 denied after the short wait. Before the resume the policy
+    // denies `refund`, so the resumed batch's call 1 is a certain deny,
+    // its first of `denials_per_run = 1`: the run ends at decision. Call
+    // 2's stored refusal comes after that end, and the live run acts on no
+    // answer after its end, so it does not count. The deny counts, once:
+    // with `denials_per_conversation = 2` the conversation is not spent.
+    let setup = Setup::new(
+        "denials_per_run = 1\ndenials_per_conversation = 2",
+        "60s",
+        UNLISTED_ASKS,
+    );
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", TWO_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    watch.answer(&refund, "approve").await;
+    watch.answer(&unlisted, "deny").await;
+    stop(child, client).await;
+    stop_refunds(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let ended = resumed_once_answered(&client, "c-1", &run_id).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "too_many_denials", "{ended}");
+    assert!(!spent_after, "the refusal after the run's end counted");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("unlisted"), 0);
+}
+
+/// [ask 1, ask 2, ask 3]: `refund`, `unlisted`, `refund`.
+const THREE_ASKS: &str = "import asyncio\n\
+                          try:\n\
+                          \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2), \
+                          svc.refund(n=3))\n\
+                          except Exception:\n\
+                          \x20   pass\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not_count() {
+    // N5: [ask 1, ask 2, ask 3], 1 and 2 denied and 3 approved after the
+    // short wait, `denials_per_run = 1`. The resumed run acts on the
+    // answers in `seq` order: call 1's refusal is its first denial and ends
+    // it; call 2's refusal comes after the end and does not count, as the
+    // live run would not act on it. With `denials_per_conversation = 2`
+    // the conversation is not spent.
+    let setup = Setup::new(
+        "denials_per_run = 1\ndenials_per_conversation = 2",
+        "60s",
+        UNLISTED_ASKS,
+    );
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", THREE_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let third = callgate_gate::args_hash(&json!({"n": 3})).to_string();
+    for _ in 0..3 {
+        let request = watch.next().await;
+        let item = &request["items"][0];
+        let answer = if item["tool"] == "svc.refund" && item["args_hash"] == third.as_str() {
+            "approve"
+        } else {
+            "deny"
+        };
+        watch.answer(&request, answer).await;
+    }
+    let ended = resumed_once_answered(&client, "c-1", &run_id).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "too_many_denials", "{ended}");
+    assert!(!spent_after, "the refusal after the run's end counted");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("unlisted"), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_resumed_run_journals_each_answered_request_once() {
     // R4 of the re-check of #291: [deny, ask 2, ask 3], `denials_per_run =
