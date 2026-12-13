@@ -378,6 +378,12 @@ fn challenge(
     }
 }
 
+/// What stands for a failure's body that is not UTF-8: callgate's own
+/// text, since the body is not read at all (finding 2 of the re-review of
+/// #339). JSON is UTF-8; a lossy copy would read otherwise than the bytes
+/// the key scan read.
+const NOT_UTF8_BODY: &str = "a body that is not UTF-8, which callgate did not read";
+
 /// The status and a bounded `Retry-After` of a 429 or a 5xx.
 fn status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
     if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
@@ -535,7 +541,14 @@ impl StreamableHttpClient for BoundedHttp {
                     if let Some(refused) = self.refused_body(&message, &body, None) {
                         return Ok(refused);
                     }
-                    String::from_utf8_lossy(&body).into_owned()
+                    // JSON is UTF-8, and a body that is not is not read at
+                    // all: one reading of one text, never a lossy copy that
+                    // reads otherwise than what was scanned (finding 2 of
+                    // the re-review of #339).
+                    match std::str::from_utf8(&body) {
+                        Ok(text) => text.to_owned(),
+                        Err(_) => NOT_UTF8_BODY.to_owned(),
+                    }
                 }
                 Ok(BoundedBody::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
                 Err(_) => "<failed to read response body>".to_owned(),
@@ -546,7 +559,7 @@ impl StreamableHttpClient for BoundedHttp {
             }
             // A 401 or 403 without a challenge keeps its status.
             let auth_failure = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
-            if !auth_failure && is_json {
+            if !auth_failure && is_json && body != NOT_UTF8_BODY {
                 match serde_json::from_str::<ServerJsonRpcMessage>(&body) {
                     Ok(error @ JsonRpcMessage::Error(_)) => {
                         return Ok(StreamableHttpPostResponse::Json(error, new_session));
