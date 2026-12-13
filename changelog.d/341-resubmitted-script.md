@@ -3,7 +3,7 @@
 - A client whose `approval_pending` answer was lost, for example in a restart inside the
   short wait, finds its stored run again (APP-006, #341). The same script sent again with
   `execute_code` in the same conversation while the run waits joins it: it answers as
-  `resume_run` of that run does, starts no run and makes no call. `resume_run` with no
+  `resume_run` of that run does, starts no run, and never makes a call again or asks again. `resume_run` with no
   `run_id` lists the conversation's waiting runs and those whose answer is kept, at most
   16. Both reach only the caller's own conversation. The store's new `suspended_scripts`
   table finds a stored run by a keyed MAC of its script, never the script; joins are in
