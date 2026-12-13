@@ -1435,6 +1435,7 @@ mod tests {
             "DROP TABLE budget_counters",
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
+            "DROP TABLE approval_failures",
             "DROP TABLE results",
             "DROP TABLE conversations",
             "DROP TABLE observed_types",
