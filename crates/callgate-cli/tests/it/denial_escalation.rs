@@ -1550,7 +1550,9 @@ async fn app_008_a_spent_conversation_refuses_a_script_before_the_pool_starts() 
     let entries = journal_entries(setup.path()).await;
     let started: Vec<_> = entries
         .iter()
-        .filter(|e| e.kind == EntryKind::RunStarted)
+        // The direct call has a run record of its own; the script's is
+        // the one with mode `code`.
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["mode"] == "code")
         .collect();
     assert_eq!(started.len(), 1, "one run record");
     assert!(
