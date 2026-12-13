@@ -1335,12 +1335,6 @@ enum Standing {
     Answered,
 }
 
-/// The requests stored run `row` waits on, by sequence, as its sealed
-/// state lists them: its own, then its batch's others (K4 of the review of
-/// #285). `None` when it does not open, or its rows are not the sealed
-/// ones: no request row is read before the sealed state is checked (F4 of
-/// the re-check of #285). Such a run goes on to its claim, whose replay
-/// ends it with `journal_error`, nothing sent.
 /// The most runs `resume_run` with no run id lists (#341, criterion 6).
 const MAX_LISTED: u32 = 16;
 
@@ -1485,6 +1479,12 @@ fn listing_unavailable() -> ModelError {
     )
 }
 
+/// The requests stored run `row` waits on, by sequence, as its sealed
+/// state lists them: its own, then its batch's others (K4 of the review of
+/// #285). `None` when it does not open, or its rows are not the sealed
+/// ones: no request row is read before the sealed state is checked (F4 of
+/// the re-check of #285). Such a run goes on to its claim, whose replay
+/// ends it with `journal_error`, nothing sent.
 fn sealed_waits(suspensions: &Suspensions, row: &SuspendedRow) -> Option<Vec<Waits>> {
     match suspensions.open(row) {
         Ok(stored) => Some(stored.waits()),

@@ -424,6 +424,7 @@ Retention and export (JRN-007): configurable retention by age, export to JSON Li
 | Sealing interpreter snapshots (a later phase: Phase 2 resumes by replay only, #218) | ChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
 | Sealing recorded results and a suspended run's state (`callgate.result-key`, needed only when results are recorded; see [Recorded results](#recorded-results-jrn-004)) | XChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
 | Approval binding tokens (`callgate.approval-key`, needed only when approvals are in use) | HMAC-SHA256, a ring of 1 to 8 keys | `hmac`, `sha2` |
+| The script key: the index a resubmission finds a stored run by (`script_mac`, #341). Derived from `callgate.result-key` as HMAC-SHA256 of `callgate.script-key.v1`, so every config that stores runs has it; never stored, never logged | HMAC-SHA256 | `hmac`, `sha2` |
 | Receipts | Ed25519 | `ed25519-dalek` 3.0 |
 | Hash chain, arguments hash | SHA-256 over canonical JSON (RFC 8785) | `sha2` |
 

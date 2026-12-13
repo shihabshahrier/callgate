@@ -71,7 +71,8 @@ pub(crate) struct Snapshot {
     /// had seen (J2 of the delta re-review of #281).
     #[serde(default)]
     pub(crate) floor: Vec<String>,
-    /// The script's MAC under the journal MAC key (#341), which a
+    /// The script's MAC under the script key, derived from the result key
+    /// (#341), which a
     /// resubmission of the same script in the same conversation is matched
     /// by: sealed, so a row's script key that differs from it is not
     /// joined. `None` for a run stored before it was kept, or with no key.

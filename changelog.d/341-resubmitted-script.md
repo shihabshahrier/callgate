@@ -5,10 +5,11 @@
   `execute_code` in the same conversation while the run waits joins it: it answers as
   `resume_run` of that run does, starts no run and makes no call. `resume_run` with no
   `run_id` lists the conversation's waiting runs and those whose answer is kept, at most
-  16. Both reach only the caller's own conversation. A stored run keeps only a keyed MAC
-  of its script, in the store's new `suspended_scripts` table; joins are in
+  16. Both reach only the caller's own conversation. The store's new `suspended_scripts`
+  table finds a stored run by a keyed MAC of its script, never the script; joins are in
   `suspended_joins`, and `runs show` shows them as `joined`.
-- A stored run's approval request ends with `then tell the assistant: resume_run <run_id>`,
+- A stored run's approval request has `then tell the assistant: resume_run <run_id>` on the
+  line before its `[approve] [deny]` line,
   and `serve` logs once that a client must name its conversation for its runs to be found
   again after a restart.
 
