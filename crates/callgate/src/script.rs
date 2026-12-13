@@ -1626,6 +1626,15 @@ impl OnRecord for Host<'_> {
     }
 }
 
+/// Whether a call refused at decision with `code` was refused by a person's
+/// answer found in the store, as a resumed call is (`approval_denied`,
+/// `approval_expired`): an answer, acted on in `seq` order with the batch's
+/// other answers, never a certain denial (R2 of the re-check of #291). A
+/// live ask's refusal comes when it is answered, never at decision.
+fn answered_before(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::ApprovalDenied | ErrorCode::ApprovalExpired)
+}
+
 /// The script's side of the host: its tool calls, as calls of its run, and
 /// its reads of the session's stored outputs.
 struct Host<'a> {
@@ -2139,9 +2148,14 @@ impl ToolHost for Host<'_> {
                 Prepared::Begun(started) => {
                     // A certain denial counts now, in `seq` order, before any
                     // call goes out; an ask counts nothing yet (rule 1 of the
-                    // design review of #291).
+                    // design review of #291). A person's refusal found in the
+                    // store is an answer: it counts in `seq` order with the
+                    // batch's other answers (rule 4; R2 of its re-check).
                     if started.begun.ask().is_none()
-                        && started.begun.refused().is_some_and(counts_as_denial)
+                        && started
+                            .begun
+                            .refused()
+                            .is_some_and(|code| counts_as_denial(code) && !answered_before(code))
                     {
                         self.denials.count(call.seq, &call.tool);
                     }
@@ -2196,7 +2210,9 @@ impl ToolHost for Host<'_> {
             }
             let (out, is_out) = tokio::sync::oneshot::channel();
             outs.push(is_out);
-            if started.begun.ask().is_some() {
+            // A refusal found in the store is acted on with the answers (R2).
+            if started.begun.ask().is_some() || started.begun.refused().is_some_and(answered_before)
+            {
                 asking.push((call, started, out));
             } else {
                 allowed.push((call, started, out));
