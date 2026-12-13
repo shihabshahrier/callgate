@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use callgate_gate::approvals::KeyRing;
 use callgate_journal::{ApprovalRow, ApprovalState};
 use callgate_mcp::{CallContext, ClientAsk, Retry, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -161,14 +162,100 @@ impl McpChannel {
     }
 }
 
-/// What a `requestState` holds, signed.
+/// The longest `requestState` callgate reads (TRU-003, #272): what it
+/// writes is about 250 characters, and a longer one is refused before
+/// anything in it is decoded.
+pub const MAX_REQUEST_STATE_CHARS: usize = 2048;
+
+/// What a `requestState` holds, signed (APP-005; Q3 on #280): the request
+/// it answers, the request's expiry, and, for a stored run's state, the
+/// run. A client echoes the text back, so it is parsed strictly and within
+/// a bound ([`RequestState::verify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct State {
-    approval_id: String,
-    expires_at_ms: u64,
+pub struct RequestState {
+    /// The request.
+    pub approval_id: String,
+    /// When the request expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
     /// The run that asked, for a stored run's state, signed under the
     /// resume key ring: a retry resumes it (Q3 on #280).
-    run_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+// Clients echo it back: fuzzed by `request_state`.
+impl callgate_proto::UntrustedParser for RequestState {}
+
+impl RequestState {
+    /// This state's text for `user`: its claims, base64url, a dot, and their
+    /// token under `keys`. A stored run's claims name the run and `user`, for
+    /// [`RESUME_PURPOSE`], and `keys` is then the resume key ring (Q3 on
+    /// #280); any other's are for [`PURPOSE`] under the approval key ring.
+    pub fn sign(&self, keys: &KeyRing, user: &str) -> String {
+        let (claims, purpose) = match &self.run_id {
+            Some(run_id) => (
+                resume_claims(&self.approval_id, self.expires_at_ms, run_id, user),
+                RESUME_PURPOSE,
+            ),
+            None => (claims(&self.approval_id, self.expires_at_ms), PURPOSE),
+        };
+        let token = callgate_gate::approvals::sign_for(keys, purpose, &claims);
+        format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    /// The state `text` holds, if [`sign`](Self::sign) made it for `user`,
+    /// expired or not: the caller decides what an expired one gets (ruling
+    /// (a)). A stored run's state verifies only under `resume_keys`; any
+    /// other only under `keys`, and only in the exact form `sign` writes.
+    /// A text longer than [`MAX_REQUEST_STATE_CHARS`] is refused first.
+    pub fn verify(
+        text: &str,
+        keys: &KeyRing,
+        resume_keys: Option<&KeyRing>,
+        user: &str,
+        now_ms: u64,
+    ) -> Option<RequestState> {
+        if text.len() > MAX_REQUEST_STATE_CHARS {
+            return None;
+        }
+        let (claims, token) = text.split_once('.')?;
+        let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+        let parsed: Value = serde_json::from_str(&claims).ok()?;
+        let approval_id = parsed["approval_id"].as_str()?.to_owned();
+        let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
+        if parsed.get("run_id").is_some() {
+            let run_id = parsed["run_id"].as_str()?.to_owned();
+            let claimed = parsed["user"].as_str()?;
+            // Only what `sign` writes, for the caller.
+            if claimed != user
+                || claims != resume_claims(&approval_id, expires_at_ms, &run_id, claimed)
+            {
+                return None;
+            }
+            callgate_gate::approvals::check_for(
+                resume_keys?,
+                RESUME_PURPOSE,
+                token,
+                &claims,
+                now_ms,
+            )
+            .ok()?;
+            return Some(RequestState {
+                approval_id,
+                expires_at_ms,
+                run_id: Some(run_id),
+            });
+        }
+        // Only what `sign` writes: the same claims, in the same form.
+        if claims != self::claims(&approval_id, expires_at_ms) {
+            return None;
+        }
+        callgate_gate::approvals::check_for(keys, PURPOSE, token, &claims, now_ms).ok()?;
+        Some(RequestState {
+            approval_id,
+            expires_at_ms,
+            run_id: None,
+        })
+    }
 }
 
 /// What a retry replays: a run stored while it asked, claimed for it.
@@ -341,7 +428,7 @@ impl Approver {
         retry: &Retry,
         from: &CallContext,
         resume: &dyn Resume,
-        state: &State,
+        state: &RequestState,
         run_id: &str,
         waiting: Option<Waiting>,
     ) -> Result<CallToolResponse, ErrorData> {
@@ -642,71 +729,32 @@ impl Approver {
     /// the resume key ring for [`RESUME_PURPOSE`] (Q3 on #280); any other's
     /// are signed under the approval key ring for [`PURPOSE`].
     fn state(&self, row: &ApprovalRow, resumable: bool) -> String {
-        let (claims, token) = match self.resume_keys() {
-            Some(keys) if resumable => {
-                let claims = resume_claims(
-                    &row.approval_id,
-                    row.expires_at_ms,
-                    &row.run_id,
-                    crate::calls::LOCAL_USER,
-                );
-                let token = callgate_gate::approvals::sign_for(keys, RESUME_PURPOSE, &claims);
-                (claims, token)
-            }
-            _ => {
-                let claims = claims(&row.approval_id, row.expires_at_ms);
-                let token = self.engine().sign_for(PURPOSE, &claims);
-                (claims, token)
-            }
+        let state = |run_id| RequestState {
+            approval_id: row.approval_id.clone(),
+            expires_at_ms: row.expires_at_ms,
+            run_id,
         };
-        format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+        match self.resume_keys() {
+            Some(keys) if resumable => {
+                state(Some(row.run_id.clone())).sign(keys, crate::calls::LOCAL_USER)
+            }
+            _ => state(None).sign(self.engine().keys(), crate::calls::LOCAL_USER),
+        }
     }
 
     /// The claims of `state`, if it is one [`state`](Self::state) made,
     /// expired or not: the caller decides what an expired one gets
     /// (ruling (a)). A stored run's state verifies only under the resume
-    /// key ring, and only for the caller's own run.
-    fn verified(&self, state: &str) -> Option<State> {
-        let (claims, token) = state.split_once('.')?;
-        let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-        let parsed: Value = serde_json::from_str(&claims).ok()?;
-        let approval_id = parsed["approval_id"].as_str()?.to_owned();
-        let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
-        let now = self.engine().now_ms();
-        if parsed.get("run_id").is_some() {
-            let run_id = parsed["run_id"].as_str()?.to_owned();
-            let user = parsed["user"].as_str()?;
-            // Only what this code writes, for the caller: the one principal
-            // until team mode.
-            if user != crate::calls::LOCAL_USER
-                || claims != resume_claims(&approval_id, expires_at_ms, &run_id, user)
-            {
-                return None;
-            }
-            callgate_gate::approvals::check_for(
-                self.resume_keys()?,
-                RESUME_PURPOSE,
-                token,
-                &claims,
-                now,
-            )
-            .ok()?;
-            return Some(State {
-                approval_id,
-                expires_at_ms,
-                run_id: Some(run_id),
-            });
-        }
-        // Only what this code writes: the same claims, in the same form.
-        if claims != self::claims(&approval_id, expires_at_ms) {
-            return None;
-        }
-        self.engine().check_for(PURPOSE, token, &claims, now).ok()?;
-        Some(State {
-            approval_id,
-            expires_at_ms,
-            run_id: None,
-        })
+    /// key ring, and only for the caller's own run: the one principal
+    /// until team mode.
+    fn verified(&self, state: &str) -> Option<RequestState> {
+        RequestState::verify(
+            state,
+            self.engine().keys(),
+            self.resume_keys(),
+            crate::calls::LOCAL_USER,
+            self.engine().now_ms(),
+        )
     }
 }
 
