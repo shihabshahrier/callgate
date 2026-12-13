@@ -1246,6 +1246,86 @@ async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_no
     );
 }
 
+/// [ask, deny] in one batch, `denials_per_run = 1` (R1 of the re-check of
+/// #291).
+const ASK_BEFORE_THE_END: &str = "import asyncio\n\
+                                  await asyncio.gather(svc.refund(n=1), svc.blocked(n=2))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_ask_before_the_nth_denial_is_not_asked_and_the_run_ends_at_once() {
+    // R1 of the re-check of #291: the deny is certain at decision and is
+    // the run's first denial of one, so the ask before it is never asked.
+    // The run ends at once, `denied` with `too_many_denials`, not at its
+    // wall time: no request, no approval record, nothing sent. The ask is
+    // recorded `not_sent` (R5) and is no denial, so the answer does not
+    // name its tool.
+    let setup = Setup::new(
+        "denials_per_run = 1",
+        "60s",
+        "[execute.limits]\nwall_ms = 30000",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let begun = std::time::Instant::now();
+    let answer = script(&client, "c-1", ASK_BEFORE_THE_END).await;
+    let took = begun.elapsed();
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert!(
+        took < Duration::from_secs(5),
+        "the run took {took:?}: {answer}"
+    );
+    assert!(answer.to_string().contains("`svc.blocked`"), "{answer}");
+    assert!(!answer.to_string().contains("`svc.refund`"), "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("blocked"), 0);
+    let run_id = run_id_of(&answer);
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.run_id == run_id && e.kind == EntryKind::Approval),
+        "the ask was asked"
+    );
+    let ends = results_of(&setup, &run_id, 1).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "not_sent", "{ends:#?}");
+    let finished = entries
+        .iter()
+        .find(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .expect("run_finished");
+    assert_eq!(
+        finished.data["code"], "too_many_denials",
+        "{}",
+        finished.data
+    );
+    assert!(
+        finished.data.get("limit").is_none_or(Value::is_null),
+        "{}",
+        finished.data
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_ask_before_the_nth_denial_replays_to_the_same_end() {
+    // R1: `callgate replay` of that run reaches the same end, `denied`,
+    // with the ask served as never answered.
+    let setup = Setup::new(
+        "denials_per_run = 1",
+        "60s",
+        "[execute.limits]\nwall_ms = 30000",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", ASK_BEFORE_THE_END).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let (exit, document) = replayed(&setup, &run_id_of(&answer));
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
     // [deny, ask 2, ask 3], `denials_per_run = 2`, ask 3 approved first and
