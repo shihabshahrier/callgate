@@ -3,7 +3,10 @@
 //! listed, and revoked through the store so a revoked grant matches no
 //! later call on any replica. A revocation is journaled with its revoker
 //! (`grant_revoked`), in a chain of its own keyed by the grant's id: this
-//! process never writes a run's chain, which `serve` writes.
+//! process never writes a run's chain, which `serve` writes. A revoked
+//! grant is sealed again under the approval key ring, so its seal covers
+//! that it is revoked (F3 of the review of #289): clearing the revocation
+//! in the store leaves a row that grants nothing.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,7 +15,7 @@ pub use callgate_journal::GrantRow;
 use callgate_journal::{GrantRevoked, GrantStore as _, Journal, JournalConfig, SqliteStore};
 use serde_json::{Value, json};
 
-use crate::calls::LOCAL_USER;
+use crate::calls::{GRANT_PURPOSE, LOCAL_USER};
 use crate::config::Loaded;
 
 /// Why a `grants` command failed: a CLI code (cli.md, "callgate grants")
@@ -90,12 +93,19 @@ pub async fn list(loaded: &Loaded) -> Result<Vec<GrantRow>, GrantsError> {
 }
 
 /// Revokes live grant `grant_id` in `loaded`'s store, by the local user,
-/// and journals it: the grant as revoked.
+/// sealed again under the approval key ring, and journals it: the grant as
+/// revoked.
 pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<GrantRow, GrantsError> {
     let store = store(loaded).await?;
+    let ring = crate::serve::read_approval_key_ring(loaded)
+        .await
+        .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+    let reseal = |grant: &GrantRow| {
+        callgate_gate::approvals::sign_for(&ring, GRANT_PURPOSE, &grant.sealed_bytes())
+    };
     let now = now_ms();
     let revoked = store
-        .revoke_grant(grant_id, LOCAL_USER, now)
+        .revoke_grant(grant_id, LOCAL_USER, now, &reseal)
         .await
         .map_err(|error| GrantsError::new("io_error", error.to_string()))?
         .ok_or_else(|| {

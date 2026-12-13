@@ -240,7 +240,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `decision` is the call's last decision. When the call asked first, it also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own decision record (#238 item 2).
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`. The text view shows such a result as `unknown (unknown_outcome)`, and adds `served <n> times from the record` to a result that was served.
-- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
+- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). A revoked grant has `revoked`: `{"revoker", "at"}`, from its `grant_revoked` record, and the text view prints it under the grant. `runs show <grant id>` shows a revocation alone: `grant` and `revoked` lines, or with `--json` `{"grant_id", "revoked"}`. `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
 - `runs list` gains no field.
 
 ### Failures
@@ -305,7 +305,7 @@ Denies the pending request `ID`, and prints the id. The call is never made, and 
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 
-Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), with the grant each item offers (gate.md, "Grants"), and asks: approve, deny, grant for this run with the offered constraints, or skip. It reads its answers from stdin and stops when stdin ends.
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), with the grant each item offers (gate.md, "Grants"), and asks: approve, deny, grant with the first item's offered constraints, or skip. The grant is for its run, or, where the item does not offer one, as for a direct call, which is a run of its own, for its conversation; an item that offers no grant has no grant choice (F7 of the review of #289). It reads its answers from stdin and stops when stdin ends.
 
 With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
 
@@ -327,11 +327,11 @@ Lists and revokes the scoped grants approvers gave (APP-004; gate.md, "Grants").
 
 ### `callgate grants list [--config <FILE>] [--json]`
 
-Lists the grants live now, neither revoked nor expired, by id: each one's id, tool, constraints, scope, expiry and the rules it answers. Constraint values are untrusted text, escaped. With `--json`, `{"grants": [{"grant_id", "tool", "scope", "constraints", "rules", "expires_at", "approver", "channel", "run_id", "approval_id"}]}`, `expires_at` in RFC 3339 UTC, `null` for a run grant that ends with its run.
+Lists the grants live now, neither revoked nor expired, by id: each one's id, tool, constraints, scope, expiry and the rules it answers. Constraint values are untrusted text, escaped. With `--json`, `{"grants": [{"grant_id", "tool", "scope", "constraints", "rules", "expires_at", "approver", "channel", "run_id", "approval_id"}]}`, `expires_at` in RFC 3339 UTC, `null` for a run grant, which ends with its run and is then no longer listed.
 
 ### `callgate grants revoke <ID> [--config <FILE>] [--json]`
 
-Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It matches no later call, on any `serve` on the store. The revocation is journaled as a `grant_revoked` record with its revoker, in a chain of its own keyed by the grant's id. With `--json`, `{"revoked": <the grant, as listed>}`.
+Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It matches no later call, on any `serve` on the store. The row is sealed again under the approval key ring (`callgate.approval-key`), so a revocation cleared in the store does not bring the grant back. The revocation is journaled as a `grant_revoked` record with its revoker, in a chain of its own keyed by the grant's id. With `--json`, `{"revoked": <the grant, as listed>}`.
 
 ### Failures
 

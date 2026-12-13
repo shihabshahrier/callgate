@@ -667,6 +667,58 @@ pub struct Offer {
     pub constraints: Map<String, Value>,
     /// The rules whose ask a grant would answer.
     pub rules: Vec<String>,
+    /// The scopes it may take, of `run` and `conversation`: only those
+    /// that can cover a later call (F1 and F7 of the review of #289).
+    pub scopes: Vec<String>,
+}
+
+/// The equalities a request item with `arguments` offers a grant on
+/// (APP-004), or `None` when it offers no grant at all. `redacted` holds
+/// the top-level keys the host's redaction touched.
+///
+/// - Only arguments the request shows are offered (F5 of the review of
+///   #289): the first [`MAX_SHOWN_ARGUMENTS`] in sorted key order, as the
+///   text shows them, and of those only a string, number or boolean that
+///   redaction left alone. So no grant has more than
+///   [`MAX_SHOWN_ARGUMENTS`] constraints. A value the text cuts is offered
+///   as it is shown, and the grant keeps the call's whole value (finding 6
+///   of the review of #273).
+/// - When two of the shown keys read the same, in the text (escaped, and
+///   cut) or in the request's body (`k<ESC>` and the text `k\u{1b}`), the
+///   item offers no grant (F6): what a person reads and what is granted
+///   are one list.
+pub fn offer_constraints(
+    arguments: &Value,
+    redacted: &HashSet<&str>,
+) -> Option<Map<String, Value>> {
+    let Value::Object(map) = arguments else {
+        return Some(Map::new());
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    let mut texts = HashSet::new();
+    let mut bodies = HashSet::new();
+    for key in &keys {
+        if !texts.insert(key_shown(key)) || !bodies.insert(shown_text(key)) {
+            return None;
+        }
+    }
+    Some(
+        keys.into_iter()
+            .filter(|key| !redacted.contains(key.as_str()))
+            .filter_map(|key| {
+                let value = &map[key.as_str()];
+                matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                    .then(|| (key.clone(), value.clone()))
+            })
+            .collect(),
+    )
+}
+
+/// A key as the request's text shows it.
+fn key_shown(key: &str) -> String {
+    cut(key, !is_word(key), "")
 }
 
 /// Where a label of a run's taint came from (the architect's ruling on
@@ -763,9 +815,10 @@ pub fn render(request: &Request, now_ms: u64) -> String {
 /// one entry per item, in order, `None` for an item that offers none. Each
 /// offer is one more choice on the last line, as gate.md shows it:
 /// `[grant: allow <tool> where <key>==<value> … for this run or
-/// conversation, answering <rules>]`, `with any arguments` when it offers
-/// no equality, and numbered (`grant 2:`) when the request has several
-/// items. Every text in it is escaped as the rest is.
+/// conversation, answering <rules>]`, naming only the scopes it offers,
+/// `with any arguments` when it offers no equality, and numbered (`grant
+/// 2:`) when the request has several items. An offer with no scope is not
+/// shown. Every text in it is escaped as the rest is.
 pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u64) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -815,6 +868,15 @@ pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u
         let Some(offer) = offer else {
             continue;
         };
+        let scopes = match (
+            offer.scopes.iter().any(|scope| scope == "run"),
+            offer.scopes.iter().any(|scope| scope == "conversation"),
+        ) {
+            (true, true) => "this run or conversation",
+            (true, false) => "this run",
+            (false, true) => "this conversation",
+            (false, false) => continue,
+        };
         let mut keys: Vec<&String> = offer.constraints.keys().collect();
         keys.sort_unstable();
         let constraints = if keys.is_empty() {
@@ -844,7 +906,7 @@ pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u
         };
         let _ = write!(
             out,
-            " [{label}: allow {} {constraints} for this run or conversation, answering {rules}]",
+            " [{label}: allow {} {constraints} for {scopes}, answering {rules}]",
             line_text(&item.tool)
         );
     }

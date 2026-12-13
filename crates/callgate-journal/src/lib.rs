@@ -57,7 +57,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use conversations::Conversations;
-pub use grants::{GrantRow, GrantStore};
+pub use grants::{GrantRow, GrantStore, Reseal};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{

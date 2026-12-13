@@ -550,11 +550,33 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
-    Ok(Some(detail(
-        Summary::new(row),
-        &found.entries,
-        found.unknown,
-    )))
+    let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A grant's revocation is in a chain of its own, the grant's: shown
+    // with the grant (F9 of the review of #289).
+    for grant in &mut detail.grants {
+        let Some(grant_id) = grant["grant_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(revoked) = revocation(reader, &grant_id).await? {
+            grant["revoked"] = revoked;
+        }
+    }
+    Ok(Some(detail))
+}
+
+/// Grant `grant_id`'s revocation (`grant_revoked`, APP-004), as `runs show`
+/// shows it: who revoked it and when (`at`); `None` while it is not
+/// revoked.
+pub async fn revocation(
+    reader: &JournalReader,
+    grant_id: &str,
+) -> Result<Option<Value>, RunsError> {
+    let found = reader.entries(grant_id).await?;
+    Ok(found
+        .entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::GrantRevoked)
+        .map(|entry| with_times(&entry.data)))
 }
 
 fn strings(value: &Value) -> Vec<String> {

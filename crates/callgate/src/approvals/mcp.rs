@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 
 #[cfg(test)]
 use super::answer::CONVERSATION_TTL;
-use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Verdict, offer};
+use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, offer, scopes};
 use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 
@@ -746,12 +746,22 @@ fn elicitation(row: &ApprovalRow) -> Value {
 
 /// The answer form, flat, as MCP allows an elicitation schema (ruling 2
 /// on #217, the tester's proposal of 2026-11-10): `answer`, required, one
-/// of `approve`, `deny` and `grant`; for a grant, `scope` (`run` or
-/// `conversation`) and `expires`; and a boolean per offered constraint,
-/// true by default, to keep it. `grants`, several in one answer, is the
-/// terminal's and the callback's.
+/// of `approve`, `deny` and `grant`; for a grant, `scope` (of `run` and
+/// `conversation`, those the first item offers) and `expires`; and a
+/// boolean per offered constraint, true by default, to keep it. When the
+/// first item offers no grant (F5 to F7 of the review of #289), the form
+/// has no `grant`, `scope` or `expires`. `grants`, several in one answer,
+/// is the terminal's and the callback's.
 pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
     let mut properties = Map::new();
+    let scopes = form_scopes(row);
+    if scopes.is_empty() {
+        properties.insert(
+            "answer".into(),
+            json!({"type": "string", "title": "Answer", "enum": ["approve", "deny"]}),
+        );
+        return json!({"type": "object", "properties": properties, "required": ["answer"]});
+    }
     properties.insert(
         "answer".into(),
         json!({"type": "string", "title": "Answer", "enum": ["approve", "deny", "grant"]}),
@@ -759,7 +769,7 @@ pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
     properties.insert(
         "scope".into(),
         json!({"type": "string", "title": "For a grant: how long it lasts",
-               "enum": ["run", "conversation"]}),
+               "enum": scopes}),
     );
     properties.insert(
         "expires".into(),
@@ -776,6 +786,24 @@ pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
     json!({"type": "object", "properties": properties, "required": ["answer"]})
 }
 
+/// The scopes the flat form offers a grant of: those of the first item,
+/// when it offers a grant at all.
+fn form_scopes(row: &ApprovalRow) -> Vec<&'static str> {
+    let Some(item) = row.items.first() else {
+        return Vec::new();
+    };
+    if offer(&item.detail).is_none() {
+        return Vec::new();
+    }
+    scopes(&item.detail)
+        .into_iter()
+        .map(|scope| match scope {
+            Scope::Run => "run",
+            Scope::Conversation => "conversation",
+        })
+        .collect()
+}
+
 /// The constraints the flat form offers: those of the first item whose key
 /// is a plain word.
 fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
@@ -784,6 +812,7 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
     };
     offer(&item.detail)
         .into_iter()
+        .flatten()
         .filter(|(key, _)| {
             !key.is_empty()
                 && key.chars().count() <= MAX_FORM_KEY_CHARS
@@ -804,7 +833,7 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
     let mut constraints = row
         .items
         .first()
-        .map(|item| offer(&item.detail))
+        .and_then(|item| offer(&item.detail))
         .unwrap_or_default();
     for (key, value) in content {
         match key.as_str() {
@@ -827,7 +856,10 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
         Some("approve") => json!({"id": row.approval_id, "answer": "approve"}),
         Some("deny") => json!({"id": row.approval_id, "answer": "deny"}),
         Some("grant") => json!({"id": row.approval_id, "answer": "grant", "item": 1,
-                                "scope": content.get("scope").cloned().unwrap_or(json!("run")),
+                                // The first scope offered, when the answer
+                                // names none.
+                                "scope": content.get("scope").cloned().unwrap_or_else(
+                                    || json!(form_scopes(row).first().copied().unwrap_or("run"))),
                                 "constraints": constraints}),
         _ => return Err("`answer` is not one of approve, deny and grant".to_owned()),
     };

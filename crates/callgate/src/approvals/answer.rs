@@ -5,9 +5,9 @@
 //! strictly ([`AnswerForm::parse`]): at most [`MAX_ANSWER_BYTES`], JSON
 //! objects with no key repeated at any depth and only the keys the form
 //! has, each of its type. Then the answer is held to the request it answers
-//! ([`AnswerForm::check`]): a grant names an item that asked, at most once,
-//! constrains only keys the request offered, and expires within its scope's
-//! cap. Anything else refuses the whole answer with `invalid_answer`, and
+//! ([`AnswerForm::check`]): a grant names an item that asked and offers a
+//! grant, at most once, takes a scope the item offers, constrains only
+//! keys the request offered, and expires within its scope's cap. Anything else refuses the whole answer with `invalid_answer`, and
 //! the request stays pending.
 //!
 //! A grant constrains by key (finding 6 of the architect's review of
@@ -283,7 +283,21 @@ impl AnswerForm {
                     grant.item
                 )));
             }
-            let offered = offer(&item.detail);
+            // An item offers a grant only for scopes that can cover a later
+            // call, and none when what it shows and what it would grant
+            // differ (F5 to F7 of the review of #289).
+            let Some(offered) = offer(&item.detail) else {
+                return Err(AnswerRefused::new(format!(
+                    "item {} offers no grant",
+                    grant.item
+                )));
+            };
+            if !scopes(&item.detail).contains(&grant.scope) {
+                return Err(AnswerRefused::new(format!(
+                    "item {} offers no grant of that scope",
+                    grant.item
+                )));
+            }
             // By key: the value is the call's own (finding 6).
             if grant
                 .constraints
@@ -311,27 +325,43 @@ impl AnswerForm {
     }
 }
 
-/// The constraints a request item offers (APP-004), from the item's
-/// `detail`: an equality on each top-level argument whose value is a
-/// string, a number or a boolean, with the call's value. An argument the
-/// host's redaction touched (`detail.redacted`) is offered to no one,
-/// whatever its shown value looks like: nobody can see it (finding 6 of
-/// the review of #273).
-pub fn offer(detail: &Value) -> Map<String, Value> {
-    let Some(arguments) = detail["arguments"].as_object() else {
-        return Map::new();
-    };
-    let redacted: BTreeSet<&str> = detail["redacted"]
+/// The constraints a request item offers a grant on (APP-004), from the
+/// item's `detail`, or `None` when it offers no grant: no scope can cover a
+/// later call (`detail.scopes`, F1 and F7 of the review of #289), or two of
+/// its keys read the same (F6). Else an equality on each shown top-level
+/// argument whose value is a string, a number or a boolean shown whole,
+/// with the call's value, at most [`MAX_SHOWN_ARGUMENTS`] (F5;
+/// [`offer_constraints`]). An argument the host's redaction touched
+/// (`detail.redacted`) is offered to no one, whatever its shown value looks
+/// like: nobody can see it (finding 6 of the review of #273).
+///
+/// [`MAX_SHOWN_ARGUMENTS`]: callgate_gate::approvals::MAX_SHOWN_ARGUMENTS
+/// [`offer_constraints`]: callgate_gate::approvals::offer_constraints
+pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
+    if scopes(detail).is_empty() {
+        return None;
+    }
+    let redacted: HashSet<&str> = detail["redacted"]
         .as_array()
         .map(|keys| keys.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    arguments
-        .iter()
-        .filter(|(key, value)| {
-            !redacted.contains(key.as_str())
-                && matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+    callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)
+}
+
+/// The scopes a request item's grant may take (`detail.scopes`, F1 and F7
+/// of the review of #289): `run` for a script's call, `conversation` for a
+/// call whose run has a conversation of its own. An item kept with none
+/// offers no grant.
+pub fn scopes(detail: &Value) -> Vec<Scope> {
+    detail["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|scope| match scope.as_str() {
+            Some("run") => Some(Scope::Run),
+            Some("conversation") => Some(Scope::Conversation),
+            _ => None,
         })
-        .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
 

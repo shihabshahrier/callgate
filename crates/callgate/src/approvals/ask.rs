@@ -100,6 +100,9 @@ pub(crate) struct Ask<'a> {
     /// The ids of the matching rules that ask, which a grant answers
     /// (APP-004, ruling 4 on #216).
     pub(crate) asking: Vec<String>,
+    /// The scopes a grant of it may take: those that can cover a later call
+    /// of its run (F1 and F7 of the review of #289).
+    pub(crate) scopes: Vec<String>,
     /// For each label of the run's taint, the call that first added it
     /// (GAT-004; ruling 5 on #215).
     pub(crate) why: Vec<Taint>,
@@ -795,6 +798,7 @@ fn asked(ask: &Ask<'_>) -> Asked {
         verdict: "ask".to_owned(),
         rules: ask.decision.rules.clone(),
         asking: ask.asking.clone(),
+        scopes: ask.scopes.clone(),
         rule: ask.decision.rule.clone(),
         reason: ask.decision.reason.clone(),
         why: ask.why.clone(),

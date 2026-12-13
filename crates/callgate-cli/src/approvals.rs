@@ -361,21 +361,45 @@ async fn watch(terminal: &Terminal) -> Result<(), Refusal> {
             if !shown.text.ends_with('\n') {
                 outln!();
             }
-            out!(
-                "{}: [a]pprove, [d]eny, [g]rant for this run, [s]kip? ",
-                escape::line(&shown.id)
-            );
+            // `g` grants the first item's offer for its run, or, where a run
+            // grant would cover no later call (a direct call), for its
+            // conversation; an item that offers no grant has no `g` (F7 of
+            // the review of #289).
+            let first = &shown.body["items"][0];
+            let offered = |scope: &str| {
+                first["scopes"]
+                    .as_array()
+                    .is_some_and(|scopes| scopes.iter().any(|offered| offered == scope))
+            };
+            let grant_scope = if first.get("offer").is_none() {
+                None
+            } else if offered("run") {
+                Some("run")
+            } else if offered("conversation") {
+                Some("conversation")
+            } else {
+                None
+            };
+            match grant_scope {
+                Some(scope) => out!(
+                    "{}: [a]pprove, [d]eny, [g]rant for this {scope}, [s]kip? ",
+                    escape::line(&shown.id)
+                ),
+                None => out!("{}: [a]pprove, [d]eny, [s]kip? ", escape::line(&shown.id)),
+            }
             let reply = match lines.next_line().await {
                 Ok(Some(reply)) => reply,
                 // No more input: nothing more can be answered here.
                 Ok(None) | Err(_) => return Ok(()),
             };
-            let answer = match reply.trim() {
-                "a" | "approve" => json!({"id": shown.id, "answer": "approve"}),
-                "d" | "deny" => json!({"id": shown.id, "answer": "deny"}),
-                "g" | "grant" => json!({"id": shown.id, "answer": "grant", "item": 1,
-                                       "scope": "run",
-                                       "constraints": shown.body["items"][0]["offer"]}),
+            let answer = match (reply.trim(), grant_scope) {
+                ("a" | "approve", _) => json!({"id": shown.id, "answer": "approve"}),
+                ("d" | "deny", _) => json!({"id": shown.id, "answer": "deny"}),
+                ("g" | "grant", Some(scope)) => {
+                    json!({"id": shown.id, "answer": "grant", "item": 1,
+                                       "scope": scope,
+                                       "constraints": first["offer"]})
+                }
                 _ => {
                     outln!("skipped {}", escape::line(&shown.id));
                     continue;

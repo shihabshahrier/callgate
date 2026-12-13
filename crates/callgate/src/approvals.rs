@@ -103,6 +103,9 @@ pub(crate) struct Asked {
     /// The matching rules that ask, which a grant of this item answers
     /// (APP-004, ruling 4 on #216).
     pub(crate) asking: Vec<String>,
+    /// The scopes a grant of this item may take: those that can cover a
+    /// later call (F1 and F7 of the review of #289). None: no grant.
+    pub(crate) scopes: Vec<String>,
     /// The deciding rule.
     pub(crate) rule: Option<String>,
     /// The deciding rule's reason.
@@ -442,9 +445,15 @@ impl Approvals {
             .iter()
             .zip(&request.items)
             .map(|(asked, shown)| {
-                (asked.verdict == "ask").then(|| callgate_gate::approvals::Offer {
-                    constraints: answer::offer(&detail(asked, &shown.arguments)),
-                    rules: asked.asking.clone(),
+                if asked.verdict != "ask" {
+                    return None;
+                }
+                answer::offer(&detail(asked, &shown.arguments)).map(|constraints| {
+                    callgate_gate::approvals::Offer {
+                        constraints,
+                        rules: asked.asking.clone(),
+                        scopes: asked.scopes.clone(),
+                    }
                 })
             })
             .collect();
@@ -566,7 +575,11 @@ impl Approvals {
                 };
                 // By key: the value is the call's own (finding 6 of the
                 // review of #273).
-                let offered = answer::offer(&item.detail);
+                // The answer was checked against the request first: an item
+                // that offers no grant took none.
+                let Some(offered) = answer::offer(&item.detail) else {
+                    continue;
+                };
                 let constraints: serde_json::Map<String, Value> = grant
                     .constraints
                     .keys()
@@ -858,6 +871,7 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
         "verdict": asked.verdict,
         "rules": asked.rules,
         "asking": asked.asking,
+        "scopes": asked.scopes,
         "rule": asked.rule,
         "reason": asked.reason,
         "why": asked.why.iter().map(Taint::json).collect::<Vec<_>>(),
