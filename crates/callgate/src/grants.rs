@@ -99,32 +99,41 @@ pub async fn list(loaded: &Loaded) -> Result<Vec<GrantRow>, GrantsError> {
 /// and journals it: the grant as revoked, and whether its row was sealed
 /// again under the approval key ring. A row that fails its seal first (R1
 /// of the re-check of #289) is revoked in its column alone and never
-/// sealed again.
+/// sealed again. Without the key ring it is revoked in its column alone,
+/// which already ends it, and a second revoke with the ring seals it (R5).
 pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsError> {
     let store = store(loaded).await?;
-    let ring = crate::serve::read_approval_key_ring(loaded)
-        .await
-        .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+    let ring = match crate::serve::read_approval_key_ring(loaded).await {
+        Ok(ring) => Some(ring),
+        Err(error) => {
+            tracing::warn!(error = %error, "the approval key ring cannot be read; the grant is revoked unsealed");
+            None
+        }
+    };
     let now = now_ms();
     let reseal = |grant: &GrantRow| {
-        callgate_gate::approvals::sign_for(&ring, GRANT_PURPOSE, &grant.sealed_bytes())
+        ring.as_ref().map_or_else(String::new, |ring| {
+            callgate_gate::approvals::sign_for(ring, GRANT_PURPOSE, &grant.sealed_bytes())
+        })
     };
     let verify = |grant: &GrantRow| {
-        callgate_gate::approvals::check_for(
-            &ring,
-            GRANT_PURPOSE,
-            &grant.mac,
-            &grant.sealed_bytes(),
-            now,
-        )
-        .is_ok()
+        ring.as_ref().is_some_and(|ring| {
+            callgate_gate::approvals::check_for(
+                ring,
+                GRANT_PURPOSE,
+                &grant.mac,
+                &grant.sealed_bytes(),
+                now,
+            )
+            .is_ok()
+        })
     };
-    let sealing = Sealing {
+    let sealing = ring.as_ref().map(|_| Sealing {
         verify: &verify,
         reseal: &reseal,
-    };
+    });
     let revoked = store
-        .revoke_grant(grant_id, LOCAL_USER, now, Some(sealing))
+        .revoke_grant(grant_id, LOCAL_USER, now, sealing)
         .await
         .map_err(|error| GrantsError::new("io_error", error.to_string()))?
         .ok_or_else(|| {
@@ -133,6 +142,11 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsEr
                 "no live grant has that id: `callgate grants list` shows them",
             )
         })?;
+    // A row revoked before, without the ring, and sealed now: its
+    // revocation is journaled already.
+    if !revoked.newly {
+        return Ok(revoked);
+    }
     let journal = Journal::new(
         store,
         JournalConfig::default().clock(crate::clock::from_env()),

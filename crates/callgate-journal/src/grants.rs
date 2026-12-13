@@ -73,6 +73,10 @@ pub struct Revoked {
     pub grant: GrantRow,
     /// Whether its row was sealed again.
     pub seal: RevokeSeal,
+    /// Whether this revoked it: `false` for a row revoked before in its
+    /// column alone (R5 of the re-check of #289), which this sealed or
+    /// left as it was.
+    pub newly: bool,
 }
 
 /// A revocation of `grant` (its row as `data` holds it, live there) at
@@ -93,15 +97,18 @@ fn revoke_row(
             Revoked {
                 grant: revoked,
                 seal: RevokeSeal::Sealed,
+                newly: true,
             }
         }
         Some(_) => Revoked {
             grant: grant.clone(),
             seal: RevokeSeal::Forged,
+            newly: true,
         },
         None => Revoked {
             grant: grant.clone(),
             seal: RevokeSeal::Unsealed,
+            newly: true,
         },
     }
 }
@@ -458,12 +465,12 @@ impl GrantStore for SqliteStore {
         if !grant.live(now_ms) {
             return Ok(None);
         }
-        let revoked = revoke_row(&grant, revoker, now_ms, sealing);
+        let mut revoked = revoke_row(&grant, revoker, now_ms, sealing);
         // The column always; the row only as sealed again. A column already
-        // set keeps its time.
-        let column = row
-            .get::<Option<i64>, _>("revoked_ms")
-            .map_or_else(|| millis(now_ms), Ok)?;
+        // set (a revocation without the key ring, R5) keeps its time.
+        let before = row.get::<Option<i64>, _>("revoked_ms");
+        revoked.newly = before.is_none();
+        let column = before.map_or_else(|| millis(now_ms), Ok)?;
         sqlx::query("UPDATE grants SET revoked_ms = ?2, data = ?3 WHERE grant_id = ?1")
             .bind(grant_id)
             .bind(column)
