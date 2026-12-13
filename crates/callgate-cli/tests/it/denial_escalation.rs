@@ -799,6 +799,248 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
     );
 }
 
+// --- the stateless client, option 2 (the architect's ruling of 13 Dec on #291) --------------
+//
+// A denial counts in the run's own conversation only: the one the request
+// named, or for a stateless request that named none, the id minted for it.
+// The principal's conversation never holds a denial count, the limit is
+// read in that one conversation, and an approval resets its own only.
+
+/// The key a request names its conversation with, and a result returns a
+/// minted id under (GAT-005).
+const META_KEY: &str = "io.callgate/conversation";
+
+/// `serve --http` on a free port: the child, its URL, and the lines it
+/// writes to stderr, collected as they come.
+async fn serve_http(
+    setup: &Setup,
+) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut child = setup
+        .command(&["serve", "--http", "127.0.0.1:0"], &[])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start callgate serve --http");
+    let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut errors = BufReader::new(child.stderr.take().expect("stderr")).lines();
+    let into = logged.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = errors.next_line().await {
+            into.lock().expect("lines").push(line);
+        }
+    });
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("callgate serve announces its address in time")
+        .expect("read stdout")
+        .expect("callgate serve --http announced its address");
+    let url = first
+        .strip_prefix("listening ")
+        .unwrap_or_else(|| panic!("the first stdout line is `listening <url>`: {first:?}"))
+        .to_owned();
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    (child, url, logged)
+}
+
+/// A 2026-07-28 HTTP client: no session, so a request that names no
+/// conversation is stateless.
+async fn stateless(url: &str) -> Client {
+    callgate_testkit::connect_http(url, Revision::V2026_07_28)
+        .await
+        .expect("a stateless client")
+}
+
+/// `tool` (a meta-tool) with `arguments`, in `conversation` or in none, on
+/// a task of its own.
+fn send_in(
+    client: &Client,
+    conversation: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> JoinHandle<Value> {
+    let peer = client.peer().clone();
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    if let Some(conversation) = conversation {
+        let mut meta = serde_json::Map::new();
+        meta.insert(META_KEY.into(), json!(conversation));
+        params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    }
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tool result");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+/// A direct call of `svc.<tool>`, in `conversation` or in none.
+async fn direct_in(
+    client: &Client,
+    conversation: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    send_in(
+        client,
+        conversation,
+        "call_tool",
+        json!({"tool": format!("svc.{tool}"), "arguments": arguments}),
+    )
+    .await
+    .expect("task")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stateless_client_that_names_no_conversation_meets_no_conversation_limit() {
+    // Ruling on the stateless client, a: each request that names no
+    // conversation is in a new minted one, so `denials_per_conversation +
+    // 2` denials over separate requests each keep their own code, none is
+    // `too_many_denials`, and an allowed direct call after them is sent.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    let (mut child, url, _) = serve_http(&setup).await;
+    let client = stateless(&url).await;
+    let mut codes = Vec::new();
+    for n in 0..4 {
+        codes.push(code_of(&direct_in(&client, None, "blocked", json!({"n": n})).await).clone());
+    }
+    let ping = direct_in(&client, None, "ping", json!({})).await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    assert_eq!(codes, vec![json!("denied"); 4]);
+    assert_ne!(ping["isError"], json!(true), "{ping}");
+    assert_eq!(setup.received("ping"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_minted_id_sent_back_is_counted_and_refused_in_its_conversation() {
+    // b: the client sends one minted id back and reaches the limit in it.
+    // The next direct call and the next script in that conversation are
+    // refused with `too_many_denials`; a request of the same principal that
+    // names no conversation is not.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    let (mut child, url, _) = serve_http(&setup).await;
+    let client = stateless(&url).await;
+    let first = direct_in(&client, None, "ping", json!({})).await;
+    let minted = first["_meta"][META_KEY]
+        .as_str()
+        .unwrap_or_else(|| panic!("no minted id in the result's _meta: {first}"))
+        .to_owned();
+    let mut codes = Vec::new();
+    for n in 0..2 {
+        codes.push(
+            code_of(&direct_in(&client, Some(&minted), "blocked", json!({"n": n})).await).clone(),
+        );
+    }
+    let refused = direct_in(&client, Some(&minted), "ping", json!({})).await;
+    let scripted = send_in(
+        &client,
+        Some(&minted),
+        "execute_code",
+        json!({"code": "print(svc.ping())\n"}),
+    )
+    .await
+    .expect("task");
+    let elsewhere = direct_in(&client, None, "ping", json!({})).await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    assert_eq!(codes, vec![json!("denied"); 2]);
+    assert_eq!(code_of(&refused), "too_many_denials", "{refused}");
+    assert_eq!(code_of(&scripted), "too_many_denials", "{scripted}");
+    assert_ne!(elsewhere["isError"], json!(true), "{elsewhere}");
+    assert_eq!(
+        setup.received("ping"),
+        2,
+        "the first ping and the one that named no conversation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approval_in_a_stateless_request_resets_no_named_conversation() {
+    // c: a named conversation of the principal is at its limit. An approval
+    // in a stateless request that names no conversation resets its own
+    // count only, never that one's: the named conversation's next call is
+    // still refused.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    let (mut child, url, _) = serve_http(&setup).await;
+    let client = stateless(&url).await;
+    for n in 0..2 {
+        let _ = direct_in(&client, Some("c-named"), "blocked", json!({"n": n})).await;
+    }
+    let before = direct_in(&client, Some("c-named"), "ping", json!({})).await;
+    let mut watch = setup.watch();
+    let asked = send_in(
+        &client,
+        None,
+        "call_tool",
+        json!({"tool": "svc.refund", "arguments": {"n": 1}}),
+    );
+    let request = watch.next().await;
+    watch.answer(&request, "approve").await;
+    let approved = asked.await.expect("task");
+    let after = direct_in(&client, Some("c-named"), "ping", json!({})).await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    assert_eq!(
+        code_of(&before),
+        "too_many_denials",
+        "at its limit: {before}"
+    );
+    assert_ne!(approved["isError"], json!(true), "{approved}");
+    assert_eq!(setup.received("refund"), 1);
+    assert_eq!(code_of(&after), "too_many_denials", "reset: {after}");
+    assert_eq!(setup.received("ping"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_the_stateless_log_line_says_there_is_no_conversation_denial_limit() {
+    // d: `serve` logs once, at the first stateless request that names no
+    // conversation (F2 of the review of #281), and the line now also says
+    // that this client has no conversation denial limit until it sends a
+    // conversation id.
+    let setup = Setup::new("", "60s", "");
+    let (mut child, url, logged) = serve_http(&setup).await;
+    let client = stateless(&url).await;
+    let stateless_lines = |logged: &std::sync::Mutex<Vec<String>>| -> Vec<String> {
+        logged
+            .lock()
+            .expect("lines")
+            .iter()
+            .filter(|line| line.to_lowercase().contains("stateless"))
+            .cloned()
+            .collect()
+    };
+    let _ = direct_in(&client, None, "ping", json!({})).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while stateless_lines(&logged).is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let at_first = stateless_lines(&logged);
+    for n in 0..3 {
+        let _ = direct_in(&client, None, "blocked", json!({"n": n})).await;
+    }
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let all = stateless_lines(&logged);
+    assert_eq!(at_first.len(), 1, "at the first request: {at_first:#?}");
+    assert_eq!(all, at_first, "logged once");
+    let line = all[0].to_lowercase();
+    assert!(
+        line.contains("denial") && line.contains("limit"),
+        "it does not say there is no conversation denial limit: {}",
+        all[0]
+    );
+}
+
 // --- criteria 5 and 6: check, errors.md and the golden file -----------------------------------
 
 #[test]
