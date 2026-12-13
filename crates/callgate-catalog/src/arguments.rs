@@ -8,8 +8,10 @@
 //! - A schema that does not compile fails every call to its tool: the check
 //!   fails closed and is never skipped.
 //! - Compiled schemas are cached by the SHA-256 of their JSON, so a tool's
-//!   schema compiles once per listing that changes it. A compile that fails
-//!   inside callgate (a panic) is not cached.
+//!   schema compiles once per listing that changes it, in a cache bounded by
+//!   entries and by the objects and arrays of the schemas it keeps compiled
+//!   (`SchemaCache`). A compile that fails inside callgate (a panic) is not
+//!   cached.
 //! - Compiling and checking run on the schema threads (`compile.rs`), and
 //!   arguments nested so deep that checking them could pass the threads'
 //!   stack ([`MAX_VALIDATION_COST`](crate::MAX_VALIDATION_COST)) are refused before they are checked.
@@ -17,7 +19,6 @@
 //!   expected, with the value itself masked, and quotes at most
 //!   [`MAX_VALUE_CHARS`] characters of it, escaped.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -25,7 +26,7 @@ use serde_json::{Map, Value};
 use callgate_proto::text::{Redact, redact_and_cut_chars};
 
 use crate::compile::{
-    CompileError, Formats, MAX_CACHED, compile, key_of, on_schema_thread, within_cost,
+    CompileError, Formats, SchemaCache, compile, key_of, on_schema_thread, within_cost,
 };
 
 /// Most characters of a value an error quotes.
@@ -67,7 +68,7 @@ pub enum ArgumentsError {
 /// Compiled input schemas, by the hash of their JSON.
 #[derive(Default)]
 pub struct InputSchemas {
-    compiled: Mutex<HashMap<[u8; 32], Arc<Compiled>>>,
+    compiled: Mutex<SchemaCache<Arc<Compiled>>>,
 }
 
 impl std::fmt::Debug for InputSchemas {
@@ -153,7 +154,7 @@ impl InputSchemas {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(compiled) = cache.get(&key) {
-            return compiled.clone();
+            return compiled;
         }
         // Bounded first, then compiled on a schema thread (#334). A failure
         // inside callgate is answered, and not kept (finding 8 of the review
@@ -163,10 +164,11 @@ impl InputSchemas {
             Err(CompileError::Schema(reason)) => Compiled::Invalid(reason),
             Err(CompileError::Callgate(reason)) => return Arc::new(Compiled::Invalid(reason)),
         });
-        if cache.len() >= MAX_CACHED {
-            cache.clear();
-        }
-        cache.insert(key, compiled.clone());
+        let containers = match compiled.as_ref() {
+            Compiled::Valid(valid) => valid.containers,
+            Compiled::Invalid(_) => 0,
+        };
+        cache.insert(key, compiled.clone(), containers);
         compiled
     }
 }

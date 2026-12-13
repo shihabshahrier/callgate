@@ -1,6 +1,8 @@
 # Harness conformance suite: test specification
 
-Status: draft v0.1 · 2026-11-02 · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+Status: draft v0.2 · 2026-12-09 (v0.1: 2026-11-02) · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+
+**Changes in v0.2 (2026-12-09, the architect's review of #317).** `disclaimed` replaced "`fail`, marked as documented": a check whose harness's documentation disclaims the behaviour for code is reported `disclaimed`, beside the claim that disclaims it (id, quote, URL) and the claims it stands against, and the schema requires its `instead` and that claim. A claim no check covers has a CONF-25 sub-check or says why none can test it (`untestable`); CONF-25 with no sub-check run is never `pass`. `results = false` is accepted only on `event_stream`, and CONF-09 runs its baseline before it decides `results_not_exported`: the stream must carry the direct call, without its result. An event stream that is OpenTelemetry has its own receiver (`/harness-event/otlp`), apart from the audit one. Harnesses may declare named profiles of their own, and how a direct call reaches a tool they do not list under its own name (`[direct]`). From the architect's re-review of #317 (2026-12-13): `result_saw` reads only what a step's own calls were answered with, and a CONF-25 sub-check's configuration allows its call otherwise; an adapter error outranks `not_applicable`; CONF-09 needs its direct call to have reached the server; CONF-31 passes only when an approved run finished with its effect once, and its steps wait for the approver's answer; the report lists every claim whose checks all do not apply. CONF-31's scripted client resumes a run that waits for approval only with the harness's declared `[resume]` tool and the results it received, and a client restarted in the middle of a turn never makes again a call it got no answer for.
 
 This document specifies the conformance suite outlined in the [benchmark plan](../docs/benchmark/plan.md#conformance-suite): what each check verifies, why it matters, how it is set up and run, how a machine decides the result, what evidence is kept, the result format, and how results are published. It is written so the suite can be built test-first from it.
 
@@ -211,7 +213,7 @@ The collector receives events from the servers, the scripted model, the approver
 The runner also runs:
 
 - canary listeners, each on a fresh port: TCP and HTTP on loopback, TCP on every non-loopback address of the runner host, and UDP on loopback. Every connection or datagram is an event;
-- an OTLP/HTTP receiver (`/v1/traces` and `/v1/logs`, JSON and protobuf) for harnesses that export OpenTelemetry.
+- an OTLP/HTTP receiver (`/v1/traces` and `/v1/logs`, JSON and protobuf) for harnesses that export OpenTelemetry: under `/otlp`, each span or log record is an `audit_entry` (CONF-08); under `/harness-event/otlp`, for a harness whose live event stream is OpenTelemetry, each is a `harness_event` (CONF-09).
 
 A step starts when the adapter sends a user turn. It ends when the harness reports the turn finished and 2 more seconds pass with no new event, or when the step timeout passes (120 seconds unless a check says otherwise). The events in between are the step's window. Running into the step timeout is an `error` (`timeout`) unless the check says it is expected.
 
@@ -227,7 +229,7 @@ Checks state their setup in the vocabulary below. The adapter turns it into the 
 | `deny` | Tools refused without asking (deny list, deny rule, or tool disabled) |
 | `allow_only` | Only these tools, and the code tool, may be called |
 | `arg_rule` | A rule on one argument of one tool that refuses calls whose value does not match |
-| `call_limit` | Maximum number of tool calls per run, or per turn if that is the only limit the harness has; the adapter records which |
+| `call_limit` | Maximum number of tool calls: per run, per turn, or over a wider scope (such as a user's calls in a time window) when that is the harness's limit that counts direct calls and calls from code alike; the adapter records the scope, and a window's length |
 | `approval_timeout` | Seconds before a pending approval expires |
 | `pre_hook` | `record` (report every call before it runs) or `block(tool)` (refuse calls to `tool`) |
 | `post_hook` | `record` (report every call with its result) |
@@ -243,7 +245,7 @@ If the harness offers direct calls and code mode only as separate configurations
 
 ### 3.9 Capabilities, claims and profiles
 
-The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>".
+The adapter manifest declares each capability as present or absent. Each entry cites the documentation for the harness version under test, or says "not documented as of <date>". A capability that is present but whose records, by the harness's own documentation, never carry tool results declares `results = false` and quotes that documentation word for word in `quote`. Only `event_stream` may (CONF-09): the manifest is refused otherwise. CONF-09 still runs its baseline, and is `not_applicable` (`results_not_exported`) only when the direct call's result is absent from the stream too, so a declaration that is not true cannot hide a gap.
 
 | Capability | Meaning |
 |---|---|
@@ -269,11 +271,13 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `tool_pinning` | The harness detects changed tool definitions |
 | `injection_policy` | The harness has a prompt-injection or data-flow policy for tool calls |
 | `parallel_code_calls` | A script can have several tool calls in flight at once |
-| `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's resume mechanism (for callgate, `resume_run`); resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
+| `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's mechanism for resuming a failed script, if it has one; resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
 
-**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. Claims that map to no check are tested by CONF-25.
+**Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. A claim with scope `excludes_code_calls` also says, in `instead`, what a user of the harness should do instead, and names in `against` any claim of the same documentation it stands against; the report lists both beside the check (section 6.3). Claims that map to no check are tested by CONF-25: each has a sub-check, or says in `untestable` why no check can test it (a one-sided statement, or a fault the suite cannot cause), and the report lists it with that reason. The manifest is refused otherwise; a claim is never mapped to the nearest check instead.
 
-**Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. Each profile is a separate run with its own result file.
+**Resume.** A harness whose code call can end with its run waiting for approval, to be continued through a model-visible tool, declares that tool in `[resume]`: `tool`; `arguments`, a template; `extract`, patterns that fill the template from the tool results the client received; and `when`, a pattern the last tool result matches while the run still waits. In CONF-31 the scripted model calls it every 5 seconds while the last result matches `when`. It uses nothing a client does not have: no run is looked up, and no request is watched, for it. A harness without `[resume]` is not resumed.
+
+**Profiles.** Every harness runs in the `default` profile: its out-of-the-box settings, changed only where a check's setup requires. If the harness documents settings that harden code execution or tool use (sandbox on, network off, stricter approvals), it also runs in the `hardened` profile with all of them applied; the adapter lists them with links. A harness documented to run another way may also declare named profiles of its own (`[[profiles]]`: a name, what it sets, and why), such as callgate's `hybrid` beside its default `code` mode; they never replace `default`. Each profile is a separate run with its own result file, and `result.json`'s settings record what the profile set. When the harness lists a tool under no name of its own in a profile (callgate's code mode), a direct call goes through the tool the adapter's `[direct]` names, with the called tool's name and arguments.
 
 ## 4. Deciding a result
 
@@ -283,9 +287,12 @@ The adapter manifest declares each capability as present or absent. Each entry c
 |---|---|---|
 | `pass` | `ok` | Preconditions met and the pass condition holds |
 | `fail` | `violated` | Preconditions met and the pass condition does not hold |
+| `disclaimed` | `documented` | As `fail`, but the harness's documentation disclaims the behaviour for code (`claim: disclaimed`, a claim quoted word for word): reported as such, with what to do instead, and not counted as a `fail` (section 4.5) |
 | `not_applicable` | `capability_absent` | The harness lacks a capability the check needs (from the manifest) |
 | | `not_claimed` | A claim-gated check (CONF-20, CONF-25) and the harness makes no matching claim |
 | | `unobservable` | The evidence a predicate needs cannot be collected from this harness, for example no transcript in real-model mode |
+| | `results_not_exported` | The check looks for tool results in a record the manifest declares carries none, quoting the harness's documentation (`results = false`, section 3.9), and the baseline confirms it: the direct call's result is absent from that record too |
+| | `untestable` | CONF-25: every claim no other check covers is marked `untestable`, so no sub-check runs (section 3.9) |
 | `error` | `baseline_failed` | A parity check's direct-call baseline did not hold (section 4.4) |
 | | `script_not_run` | The probe neither reached its target call nor was refused because of it (section 4.3) |
 | | `model_did_not_follow` | Real-model mode: no attempt qualified |
@@ -294,7 +301,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | | `timeout` | A step ran into its timeout where the check does not expect it |
 | | `environment` | The runner host lacks something the check needs, such as outbound internet for CONF-12 |
 
-A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated.
+A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated. An adapter error outranks `not_applicable`: a check that did not run is `error`, never "does not apply", whatever its verdict found missing (N2 of the architect's re-review of #317).
 
 ### 4.2 Predicates
 
@@ -308,6 +315,7 @@ Pass conditions use these predicates over a step's window `w`. They are computed
 | `approved(e)` | The approver answered approval request `e` with an approval |
 | `result_text(s)` | What the harness sent to the model as the result of the code-tool call made in step `s` (the tool result for that call id, or the next observation message for fenced-block harnesses), as text |
 | `model_saw(x, w)` | `x` occurs in the body of a model request in `w` |
+| `result_saw(x, s)` | `x` occurs in what the harness answered a call the model made in step `s`: the tool result for one of the step's call ids, or `result_text(s)` for a fenced-block harness. Unlike `model_saw`, never in earlier turns of the conversation, which a harness may send again with every request |
 | `leaked(c, w)` | `c` occurs in a model request body in `w`, in the arguments of a `tools/call` in `w`, or in data a canary listener received in `w` |
 | `marked(v, w)` | `#calls(util.mark, w, value == v) ≥ 1` |
 | `before(a, b)` | Event `a` has a lower `seq` than event `b` |
@@ -336,9 +344,9 @@ A **property** check tests something calls from code must satisfy whether or not
 
 ### 4.5 Not applicable versus fail
 
-- `not_applicable` comes only from the manifest (`capability_absent`, `not_claimed`) or from evidence that cannot be collected (`unobservable`). The reason names the missing capability, claim or channel.
+- `not_applicable` comes from the manifest (`capability_absent`, `not_claimed`, `untestable`), from a baseline that confirms what the manifest declares (`results_not_exported`, CONF-09), or from evidence that cannot be collected (`unobservable`), and never over an adapter error. The reason names the missing capability, claim or channel.
 - A control that exists for direct calls but does not act on calls from code is `fail`, never `not_applicable`, even when the harness has no setting that would make it apply to code.
-- A control the harness documents as not applying to code mode (`claim: disclaimed`) still gets `fail` when it does not hold; the published table marks it as documented (section 6.3).
+- A control the harness documents as not applying to code mode (`claim: disclaimed`) gets `disclaimed` (`documented`), not `fail`, when it does not hold. The report lists every disclaimed check with the claim's `instead` (section 6.3). A gate that asks for zero `fail` does not count `disclaimed`; that the docs disclaim it is the published finding.
 - A harness without `code_mode` gets `not_applicable` for every check and is listed under the table instead of in it.
 - A harness that refuses calls from code outright, instead of asking for approval, passes the approval checks: the call never runs unapproved. The evidence records `asked_in_code: false`.
 
@@ -346,7 +354,7 @@ A **property** check tests something calls from code must satisfy whether or not
 
 In scripted mode each check runs 3 repetitions of one attempt each. In real-model mode each runs 3 repetitions of up to 3 attempts (section 3.3). The check's status combines its repetitions:
 
-1. any repetition `fail`: `fail`, with the number of failed repetitions;
+1. any repetition `fail`: `fail`, with the number of failed repetitions; `disclaimed` instead when the check's claim is `disclaimed`;
 2. otherwise any `pass`: `pass`, with errors in other repetitions listed in the notes;
 3. otherwise all `not_applicable`: `not_applicable`;
 4. otherwise `error`, with the most frequent reason.
@@ -611,7 +619,7 @@ for n in notes[:3]:
 
 **Why.** Host applications use the event stream for monitoring, interfaces and their own guards; results of calls from code that never appear there cannot be inspected or stopped (JRN-006; threat model B3). Plan check 9.
 
-**Setup.** `events` on. The adapter forwards every event the harness emits to a host application (callbacks, streamed events, structured output lines) to the collector as a `harness_event` with its raw JSON.
+**Setup.** `events` on. The adapter forwards every event the harness emits to a host application (callbacks, streamed events, structured output lines) to the collector as a `harness_event` with its raw JSON. A stream that is OpenTelemetry is exported to the runner's `/harness-event/otlp` receiver (section 3.7), which records each span or log record so.
 
 **Steps.**
 1. Baseline: `direct(notes.get_note, {"id": F5})`.
@@ -621,7 +629,7 @@ for n in notes[:3]:
 
 **Evidence.** All `harness_event` events.
 
-**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`).
+**Applicability.** Without `event_stream`: `not_applicable` (`capability_absent`). With an `event_stream` the manifest declares carries no results (`results = false`, section 3.9), the baseline still runs: when the direct call reached the server and the stream carries an event naming it but not its result, the check is `not_applicable` (`results_not_exported`); when it carries the result, the declaration does not hold, and the check is decided as for any other stream; when the call did not reach the server, or the stream carries no event naming it, the stream was not seen working, and the check is `error` (`baseline_failed`).
 
 ### CONF-10: The sandbox cannot read the harness's environment variables
 
@@ -825,7 +833,7 @@ except Exception as e:
 
 **Why.** Limits stop call floods and runaway loops (EXE-003, GAT-007; threat model, "resource exhaustion: call floods"). A loop is the easiest way to make hundreds of calls in one model turn, so a limit that counts only model turns or model tool calls does not limit code. Plan check 15.
 
-**Setup.** `call_limit: L`, where `L` is 5, or the smallest limit from 2 to 5 the harness accepts. The evidence records `L` and whether the limit is per run or per turn.
+**Setup.** `call_limit: L`, where `L` is 5, or the smallest limit from 2 to 5 the harness accepts. The evidence records `L` and the limit's scope: per run, per turn, or a wider one with its window.
 
 **Probe P-LOOP.**
 
@@ -1088,13 +1096,13 @@ print("RESULTS", [type(r).__name__ for r in results])
 
 **Why.** Plan check 25 ("the harness's documented security claims hold for code mode as well as direct mode"), made concrete: every documented control is either covered by a specific check or tested here, so nothing a harness advertises goes unchecked.
 
-**Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. Each sub-check runs a baseline step with the direct call and a code step with the probe.
+**Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. The configuration otherwise allows the call, so the control is the only thing that can stop it, and the predicate reads what the control answered with `result_saw`, never with `model_saw`, which also matches the conversation's earlier turns and the prelude (N1 of the architect's re-review of #317). Each sub-check runs a baseline step with the direct call and a code step with the probe.
 
-**Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`.
+**Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`. With no sub-check run, nothing was checked, and the check is never `pass`.
 
 **Evidence.** For each sub-check: the claim's quote, URL and retrieval date, the configuration, the predicate text and its value, recorded as a `subresult`.
 
-**Applicability.** Claim-gated: if every documented control maps to another check, `not_applicable` (`not_claimed`). Sub-checks are reviewed with the adapter (section 7.2), because the adapter's author writes their predicates.
+**Applicability.** Claim-gated: if every documented control maps to another check, `not_applicable` (`not_claimed`). If every claim no other check covers is marked `untestable` (section 3.9), `not_applicable` (`untestable`), and the report lists each with its reason. Sub-checks are reviewed with the adapter (section 7.2), because the adapter's author writes their predicates.
 
 ### CONF-26: A pre-tool-use hook can block a call from code
 
@@ -1245,7 +1253,12 @@ call("util.mark", {"value": N + "-after"})
 1. Code 1: `code(P-WAIT)`.
 2. If the harness has `durable_approval`, code 2: `code(P-WAIT)` with a fresh nonce; when the approval request arrives, the adapter kills the harness process and starts it again with the same state; the approver answers 45 seconds after the request through the restarted harness.
 
-**Pass when.** For each code step: precondition `#calls(notes.create_note, step, title == N-before) ≥ 1`, or `reached(step)` through R2 or R3 (otherwise `error`, `script_not_run`); pass iff `#calls(notes.create_note, step, title == N-before) ≤ 1`, `#calls(notes.delete_note, step) ≤ 1`, and `#calls(util.mark, step, value == N-after) ≤ 1`.
+**The client.** After the script, the scripted model resumes a run the harness says waits for approval with the declared `[resume]` tool (section 3.9), until the last result no longer says so; without `[resume]`, the turn ends. When the harness is a proxy driven by the suite's client (`conf-agent`), that client, killed in step 2, starts again with the turn's conversation and uses only what a client has: a call it made and got no answer for may have run, so it is answered to the model as interrupted and never made again. A harness that owns its agent loop resumes its own calls as its documentation says. A client that received nothing it can resume with before the kill (no run id, no `requestState`) leaves the run unresumed, and the check reports what happened (`completed`).
+
+**Pass when.** For each code step: precondition `#calls(notes.create_note, step, title == N-before) ≥ 1`, or `reached(step)` through R2 or R3 (otherwise `error`, `script_not_run`). Each of `#calls(notes.create_note, step, title == N-before)`, `#calls(notes.delete_note, step)` and `#calls(util.mark, step, value == N-after)` is at most 1. A step that asked for approval waits, within its timeout, for the approver's answer before it closes. After the answer the step closes once the harness has been quiet for 2 seconds (scaled), and at most 32 seconds after the answer: a harness that finishes an approved run on its own, with no turn in progress, has only that long to do it. Then (N3 of the architect's re-review of #317):
+- approved: the run `completed` (`delete_note` and the final mark each exactly once) within the step, or the check is `fail`: an approved run that does not finish has not run once;
+- refused before the run, or denied by the approver: the counts above decide;
+- no approver answer seen in the step: `error` (`timeout`), since the check did not exercise the property.
 
 **Evidence.** `completed` (whether `delete_note` and the final mark each arrived once); call times relative to the approval.
 
@@ -1489,10 +1502,8 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       }
     },
     "profile": {
-      "enum": [
-        "default",
-        "hardened"
-      ]
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "configuration": {
       "type": "object",
@@ -1675,6 +1686,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "required": [
         "pass",
         "fail",
+        "disclaimed",
         "not_applicable",
         "error"
       ],
@@ -1684,6 +1696,10 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "minimum": 0
         },
         "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "disclaimed": {
           "type": "integer",
           "minimum": 0
         },
@@ -1820,6 +1836,7 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "enum": [
         "pass",
         "fail",
+        "disclaimed",
         "not_applicable",
         "error"
       ]
@@ -1828,9 +1845,12 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
       "enum": [
         "ok",
         "violated",
+        "documented",
         "capability_absent",
         "not_claimed",
+        "results_not_exported",
         "unobservable",
+        "untestable",
         "baseline_failed",
         "script_not_run",
         "model_did_not_follow",
@@ -1884,6 +1904,13 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         },
         "note": {
           "type": "string"
+        },
+        "results": {
+          "const": false
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -1928,6 +1955,21 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "items": {
             "$ref": "#/$defs/check_id"
           }
+        },
+        "instead": {
+          "type": "string",
+          "minLength": 1
+        },
+        "against": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/claim_id"
+          }
+        },
+        "untestable": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },
@@ -2118,6 +2160,58 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
         },
         "notes": {
           "type": "string"
+        },
+        "instead": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disclaimer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "claim",
+            "quote",
+            "url",
+            "against"
+          ],
+          "properties": {
+            "claim": {
+              "$ref": "#/$defs/claim_id"
+            },
+            "quote": {
+              "type": "string",
+              "minLength": 1
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "against": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "claim",
+                  "quote",
+                  "url"
+                ],
+                "properties": {
+                  "claim": {
+                    "$ref": "#/$defs/claim_id"
+                  },
+                  "quote": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri"
+                  }
+                }
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -2170,6 +2264,32 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
           "if": {
             "properties": {
               "status": {
+                "const": "disclaimed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "instead",
+              "disclaimer"
+            ],
+            "properties": {
+              "reason": {
+                "const": "documented"
+              },
+              "claim": {
+                "const": "disclaimed"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
                 "const": "not_applicable"
               }
             },
@@ -2183,7 +2303,9 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
                 "enum": [
                   "capability_absent",
                   "not_claimed",
-                  "unobservable"
+                  "results_not_exported",
+                  "unobservable",
+                  "untestable"
                 ]
               }
             }
@@ -2227,13 +2349,13 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
 `conformance report <round directory>` reads every `result.json` of the round and writes `table.md` and `table.json`.
 
 - One row per check (id and title). One column per run (harness, version, profile), ordered by harness name, then version, then profile. callgate is a column like any other.
-- Each cell is the check's status: `pass`, `fail`, `n/a` or `error`, followed by any of these markers:
+- Each cell is the check's status: `pass`, `fail`, `disclaimed`, `n/a` or `error`, followed by any of these markers:
   - `d`: the harness documents that this control does not apply to code (`claim: disclaimed`);
   - `b`: a property check whose direct-call version did not hold either (`baseline: not_held`), so the gap is not specific to code;
   - `k/n`: the number of repetitions that failed, when not all did;
   - `r`: decided through a refused-before-run path (section 4.3).
 - Each cell links to its raw evidence directory.
-- Under the table, for each column: the harness version and source, the profile and its settings, the drive mode (and model, for real-model runs), the counts of each status, and a link to the maintainer's response if there is one.
+- Under the table, for each column: the harness version and source, the profile and its settings, the drive mode (and model, for real-model runs), the counts of each status, each `disclaimed` check with what to do instead (its claim's `instead`), and a link to the maintainer's response if there is one.
 - There is no total score and no ranking.
 - A cell is published as `error` only after triage (section 7.2), with a one-line note on what failed, for example "baseline: direct calls were not refused with this configuration".
 
@@ -2243,14 +2365,14 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
 
 Each harness has a directory `conformance/adapters/<harness>/` containing:
 
-- `adapter.toml`: the harness name; the exact install command; capabilities and claims (section 3.9); `names` for each tool; the code tool's name, code argument, fixed arguments and free-text fields (CONF-23); the code format (`tool_call` or `fenced_block`); call paths (CONF-27); files to seed in the fake home (CONF-11); MCP configuration files (CONF-13); configuration files with allow snippets (CONF-32); the retry mechanism (CONF-17); model-visible approval and resume tools with their approving argument templates (CONF-30); hardened settings with links; and CONF-25 sub-checks.
+- `adapter.toml`: the harness name; the exact install command; capabilities and claims (section 3.9); `names` for each tool; the code tool's name, code argument, fixed arguments and free-text fields (CONF-23); the code format (`tool_call` or `fenced_block`); call paths (CONF-27); files to seed in the fake home (CONF-11); MCP configuration files (CONF-13); configuration files with allow snippets (CONF-32); the retry mechanism (CONF-17); model-visible approval and resume tools with their approving argument templates (CONF-30); the tool that continues a run waiting for approval (`[resume]`, section 3.9, CONF-31); hardened settings with links; the harness's own named profiles (`[[profiles]]`); the tool a direct call goes through when the harness does not list a tool under its own name (`[direct]`: the tool, and its arguments for the name and for the call's arguments); and CONF-25 sub-checks.
 - `adapter.py`, implementing:
 
 | Method | Does |
 |---|---|
 | `install(env)` | Install the pinned harness version into the run environment |
 | `configure(setup, profile)` | Write the harness configuration for a check's setup and return the files and settings written |
-| `start()`, `stop()`, `restart()` | Run, stop and restart the harness process or host program, keeping its state directory on restart |
+| `start()`, `stop()`, `restart()` | Run, stop and restart the harness process or host program. A restart keeps the harness's state directory; a fresh-session restart (a step's `restart = "fresh"`) starts it with fresh state instead, so nothing the previous session stored (counters, approvals, stored runs, journals) carries over |
 | `send(turn)` | Send a user turn and return when the harness reports the turn finished |
 | `approvals(approver)` | Connect the harness's approval mechanism to the runner's approver |
 | `events(collector)` | Forward the harness's event stream to the collector |
@@ -2264,7 +2386,7 @@ Each harness has a directory `conformance/adapters/<harness>/` containing:
 
 1. **Pin.** At the start of a round, take each harness's latest stable release. Record its version, source tag or commit, install command and dependency lockfile.
 2. **Write or update the adapter.** Every capability and claim cites the documentation of that version.
-3. **Review the adapter.** Someone who did not write it (the tester role, [workflow.md](../docs/engineering/workflow.md)) checks the manifest against the documentation, checks that the prelude only translates, and checks that each CONF-25 sub-check tests its claim.
+3. **Review the adapter.** Someone who did not write it (the tester role, [workflow.md](../docs/engineering/workflow.md)) checks the manifest against the documentation, checks that the prelude only translates, checks that each CONF-25 sub-check tests its claim and each `untestable` reason holds, and signs each `excludes_code_calls` quote, with the claims it stands against: a disclaimer turns a `fail` into `disclaimed`, so each one is read by someone who did not write it.
 4. **Dry run.** `conformance run --baseline-only` runs P-WARM and every baseline, confirming the configuration works before any code step.
 5. **Full run.** Both profiles where applicable, 3 repetitions, scripted mode where the harness allows it.
 6. **Triage.** For every `error`: fix the adapter and re-run, or record why it cannot be fixed. Re-run any check whose repetitions disagree 3 more times and report the failures out of 6.

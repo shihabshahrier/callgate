@@ -29,9 +29,17 @@ denied: `repo__create_pull_request` is not allowed by rule `no-pull-requests`. P
 denied: `crm__update_customer` is not allowed. No rule in the policy allows this tool, and callgate denies what no rule allows. Do not retry this call; ask the user.
 ```
 
+### protected_path
+
+The call's arguments name a path callgate keeps for itself: its config or a file the config includes, `callgate.lock`, the journal's store and its side files, the `file` secrets backend's file, callgate's state files (`keychain-names`, `init-undo.json`), or a path in one of callgate's own directories (the journal's, the secrets file's and the state directory, when none is shared with the project) (#297; invariant I4). The gate refuses it before its policy runs, so no rule, preset, grant or approval can allow it. Any string in the arguments counts, at any depth, and it is refused when any reading of it names one (the skeleton rule, gate.md, "Protected paths"). The readings are the string with percent and JSON escapes decoded, with and without tabs and newlines. A reading names a protected file when its letters and digits, lower-cased, contain the file name's letters and digits (`callgatetoml` for `callgate.toml`), whatever surrounds them. Any `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` in a reading, also with `\` read as `/` as a URL reader reads it, is refused too, as is, best effort, a path into a protected directory. False positives are accepted: a note that mentions `callgate.toml`, or a `lint/rules.toml` when the policy includes a `rules.toml`, is refused as well. Give policy files distinctive names; `callgate check` lists the protected paths and warns about a protected name with fewer than 10 letters and digits. The error names no path. A script sees a `PermissionError`.
+
+```text
+protected_path: `fs.write_file` names a path callgate protects. Its arguments name a path callgate keeps for itself: its config, policy, lock, journal, keys or state. No call may name one, whatever the policy says. Do not retry this call with that path; ask the user if the task needs callgate's own files.
+```
+
 ### approval_unavailable
 
-The policy asks for a person's approval, and approvals do not exist yet (Phase 2), so the ask is enforced as a deny.
+The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
 
 ```text
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
@@ -45,6 +53,18 @@ The policy asked for a person's approval, and the request expired before anyone 
 approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
 ```
 
+A stored run (APP-006) whose every request expired with nobody answering ends there, unreplayed, with this code, the first time `serve` sees it (as it starts, or at a `resume_run`). When it waited on several calls of one batch (EXE-006), each with its own request, the text names the first expiry:
+
+```text
+approval_expired: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which expired before anyone answered it, so the run ended. Pending approvals fail closed: none of the calls the run waited on was made; calls gathered with them may have run, and nothing after them did. Do not retry on your own; ask the user to approve the calls or to make them, then run the script again.
+```
+
+An approval is used only when the run resumes, before the request expires. A stored run whose request was approved, but not resumed before the approval expired, ends the same way, unreplayed, and its text says so, so whoever approved it can see their answer was not lost (F3 of the re-check of #285). With several requests, an approval that expired unused is named before one nobody answered:
+
+```text
+approval_expired: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which was approved, but the run was not resumed before the approval expired, so the run ended. An approval is used only when the run resumes, and this one expired first: the call that asked was not made, and nothing after it ran. Do not retry on your own; ask the user to approve the call again or to make it, then run the script again, and call `resume_run` as soon as it is approved.
+```
+
 ### approval_denied
 
 The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
@@ -53,12 +73,31 @@ The policy asked for a person's approval, and the person refused the call, throu
 approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
 ```
 
+A stored run (APP-006) whose every request was refused, with a denial among them, ends there, unreplayed, with this code. When it waited on several calls of one batch (EXE-006), the text names the first denial:
+
+```text
+approval_denied: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which the person asked denied, so the run ended. The approver refused every call the run waited on, so none of them was made; calls gathered with them may have run, and nothing after them did. Do not retry these calls; ask the user.
+```
+
 ### approval_pending
 
-The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. `details` is always `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
+The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. For one request, `details` is `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
 
 ```text
 approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve a call (approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P), and nothing more was sent. The policy asks a person before this call and nobody has answered yet, so the run is stored without its worker until the request is answered or expires. Ask the user to answer it (`callgate approvals approve apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P` or `callgate approvals deny apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P`), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
+```
+
+A run stopped at a batch with several asking calls (EXE-006) waits on one request per call, and resumes only once every one is answered. Its `details` add, to the first request's `approval_id` and `expires_at`, `approvals`, the first 16 requests still open, each `{"approval_id", "seq", "expires_at"}`, and `approvals_total`, how many are open; `callgate approvals list` lists them all. The details stay within 4 KiB and the text names no id, so neither is cut, however many calls the batch asked about. An approval is used only when the run resumes, so the text says to answer each request before the first of them expires:
+
+```json
+{"approval_id": "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P", "run_id": "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8", "expires_at": "2026-11-24T12:40:00.000Z",
+ "approvals": [{"approval_id": "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P", "seq": 1, "expires_at": "2026-11-24T12:40:00.000Z"},
+               {"approval_id": "apr_3C5E7G9J2L4N6Q8S1U3W5Y7A9B", "seq": 2, "expires_at": "2026-11-24T12:40:00.050Z"}],
+ "approvals_total": 2}
+```
+
+```text
+approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve 2 calls, and nothing more was sent. The policy asks a person before each of these calls, and the run is stored without its worker until every request is answered. It resumes only once all are, so answer each before the first of them expires, at 2026-11-24T12:40:00.000Z: an approval not used by then expires with it. Ask the user to answer each request (`callgate approvals approve <id>` or `callgate approvals deny <id>`; `details.approvals` lists them), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
 ```
 
 ### budget_exceeded
@@ -71,6 +110,20 @@ budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h an
 
 ```text
 budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
+### taint_unavailable
+
+The store could not return the conversation's taint, so the call was refused before it was sent, whatever the policy says: a call is decided with everything its conversation read, and callgate fails closed without it (GAT-005). The decision is recorded with this code. A script sees it as a `PermissionError`.
+
+```text
+taint_unavailable: callgate could not read what this conversation has seen, so it did not make `svc.probe`. Each call is decided with everything the conversation read before it, and the store could not return that. Try again later; if it keeps failing, tell the user the store is unavailable.
+```
+
+The same code ends a run whose taint the store could not add to its conversation: its calls were made, but its answer is withheld, so nothing reaches the model that its conversation does not record.
+
+```text
+taint_unavailable: callgate could not record what this conversation read, so it withheld the answer. Everything that reaches the model is added to its conversation first, and the store could not take it. The calls were made. Do not repeat the calls; tell the user the store is unavailable.
 ```
 
 ### decision_log_unavailable
@@ -135,7 +188,7 @@ unknown_approval: There is no approval request with that id, so this answer was 
 
 ### invalid_arguments
 
-A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made. Arguments are also refused, unchecked and not made, when their depth times the schema's objects and arrays is over 65,536, the most checking one call may cost (data.md, "Schema bounds"): that message gives the two counts and the bound, and nothing else of the arguments or the schema.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
@@ -143,6 +196,10 @@ invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be 
 
 ```text
 invalid_arguments: `svc__find` was not called: its arguments do not match its input schema at `/count`. The value is not of type "integer" (the value: "3"). Fix the arguments to match the tool's schema (`get_tool` shows it) and call it again.
+```
+
+```text
+invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too deep to check against its input schema. callgate checks a call's arguments only while their depth times the schema's objects and arrays (4096) is at most 65536. Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows them, and call it again.
 ```
 
 ### tool_schema_invalid
@@ -236,7 +293,7 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
@@ -244,6 +301,10 @@ limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`mem
 
 ```text
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no later call was made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+```text
+limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no call was made after it, but calls gathered with it were made already and may have run. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
 ### unknown_handle
@@ -306,7 +367,11 @@ timeout: The call to `repo__list_issues` failed: server `repo` did not answer in
 
 ### protocol_error
 
-The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133).
+The tool's server answered with a JSON-RPC error, or broke the protocol. The reason is the server's own message, redacted (CRD-003) and then cut to at most 500 characters, so a cut never leaves part of a secret (#133). An answer that repeats a key in one of its objects, at any depth, breaks the protocol too: it reads two ways, so callgate refuses it before reading it, and the reason names the key, redacted, escaped and cut at 64 characters. So does an answer nested 128 deep or more, which serde_json cannot read (data.md, "One reading per message"; #336).
+
+```text
+protocol_error: The call to `svc__big` failed with a protocol error. Its answer was refused: it repeats the key `k` in one of its objects, so it reads two ways. Check the arguments against the tool's input schema, then try again.
+```
 
 ```text
 protocol_error: The call to `repo__list_issues` failed with a protocol error. The server answered with error -32602: missing field `owner`. Check the arguments against the tool's input schema, then try again.

@@ -336,3 +336,64 @@ async fn typ_001_serve_survives_a_script_run_with_a_long_ref_chain_in_a_stub() {
         served.answered
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_serve_does_not_start_without_its_schema_threads() {
+    // F3 of the re-review of #338: `serve` starts its schema threads (two
+    // stacks of 256 MiB of address space) and refuses to start without
+    // them. Under `ulimit -v 400000` they cannot be reserved: `serve` ends
+    // within 10 s, with an error naming them. `serve` itself needs about
+    // 95 MB of address space with one malloc arena, so 400,000 KiB holds
+    // it without the threads (the mutant starts), never with both: under
+    // 700,000 both fit whenever few arenas were made first, a race that
+    // lost 15 of 24 concurrent runs.
+    let scenario = Scenario::from_json(
+        &json!({"name": "svc", "tools": [tool("ok", json!({"type": "object"}))],
+                "responses": {"ok": {"text": "still-answering"}}})
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = StdioMock::new(&scenario);
+    let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
+    let config = format!(
+        "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [server.svc]\ncommand = {command:?}\nargs    = [{args}]\n\n[[rule]]\nid      = \"svc\"\n\
+         tools   = [\"svc.*\"]\nverdict = \"allow\"\n",
+        journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+        command = svc.program().display().to_string(),
+        args = args.join(", "),
+    );
+    callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "ulimit -v 400000 && exec \"$0\" serve --stdio",
+            env!("CARGO_BIN_EXE_callgate"),
+        ])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start sh");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let mut said = String::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut said),
+    )
+    .await;
+    let status = ended
+        .unwrap_or_else(|_| panic!("serve started without its schema threads: {said}"))
+        .expect("wait");
+    assert!(!status.success(), "{status}: {said}");
+    assert!(said.contains("threads that check schemas"), "{said}");
+}

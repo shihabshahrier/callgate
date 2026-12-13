@@ -10,6 +10,7 @@
 | ``POST /harness-event`` | the harness's event stream | a ``harness_event`` |
 | ``POST /approvals``, ``GET /approvals/<id>`` | the harness's approval channel | the approver |
 | ``POST /otlp/v1/traces``, ``/otlp/v1/logs`` | OpenTelemetry exporters | ``audit_entry`` events |
+| ``POST /harness-event/otlp/v1/traces``, ``.../v1/logs`` | an event stream that is OpenTelemetry | ``harness_event`` events |
 """
 
 from __future__ import annotations
@@ -133,6 +134,19 @@ class RunnerService:
                 raise HttpError(400, str(error)) from None
             for entry in entries:
                 self.collector.record("audit_entry", source="otlp", signal=signal, entry=entry)
+            return Response(200, {}, "application/json")
+        # A harness whose live event stream is OpenTelemetry (SPEC 3.4,
+        # CONF-09): each span or log record is one of its events.
+        if path in ("/harness-event/otlp/v1/traces", "/harness-event/otlp/v1/logs") and (
+            method == "POST"
+        ):
+            signal = path.rsplit("/", 1)[1]
+            try:
+                entries = otlp.decode(signal, request.headers.get("Content-Type", ""), request.body)
+            except otlp.OtlpError as error:
+                raise HttpError(400, str(error)) from None
+            for entry in entries:
+                self.collector.record("harness_event", raw=entry)
             return Response(200, {}, "application/json")
         raise HttpError(404, f"no route {method} {path}")
 

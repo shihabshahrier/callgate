@@ -2,7 +2,7 @@
 
 Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
 
-Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
 
 ## Values
 
@@ -50,7 +50,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
 | `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
-| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). An open-world tool (`openWorldHint` true or missing) gets `untrusted` and `egress`, read-only or not, so the presets treat a trusted server's fetch or search as a sink. |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. A stdio server's start first waits up to half of it for the server to answer its first `server/discover`, less where rmcp's 10 s probe and 2 s for `initialize` would not fit after it, and not at all for 12 s or less. A server that ignores `server/discover` therefore starts after that wait plus 10 s: up to 40 s at the default (data.md, "Downstream connections", #295). |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
@@ -114,7 +114,7 @@ A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-0
 
 ## `[[label]]`
 
-Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, the most specific entry without `when` wins; two equally specific ones are refused.
+Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, the most specific entry without `when` wins; two equally specific ones are refused. An entry without `when` is authoritative over a trusted server's hints: for a read-only search or fetch you have checked sends nothing that matters, `add = ["untrusted"]` takes away the `egress` its `openWorldHint` gives it.
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
@@ -133,7 +133,7 @@ Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, th
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict` | **Not in effect yet**: GAT-006 (Phase 2). `check` warns for each preset named. The gate loads only the config's own rules. |
+| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict`, each at most once | Built-in rule sets (GAT-006), loaded beside the config's own rules under most-restrictive-wins. Their rules are [gate.md's](../architecture/gate.md#preset-rules-normative), with ids `<preset>/<rule>`, which decisions, denials and `policy explain` name. |
 
 ## `[[rule]]`
 
@@ -141,10 +141,10 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
+| `id` | string | required | non-empty, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
-| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004). A condition that reads conversation taint (`conv`) is evaluated fail-closed until GAT-005 (Phase 2), and `check` warns for it. |
-| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
+| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
+| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
 ## `[[budget]]`
@@ -181,7 +181,7 @@ per = "20/h"
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | **Not in effect yet**: GAT-005 (Phase 2). How long a conversation's taint lasts. |
+| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | How long a conversation's taint lasts with no activity (GAT-005). Any MCP request or notification in the conversation is activity. |
 
 ## `[limits]`
 
@@ -196,7 +196,7 @@ per = "20/h"
 | `tool_schema_kb` | integer | `64` | 1 to 1024 | KiB of one tool's `inputSchema` and `outputSchema` together, as compact JSON. |
 | `listing_ttl_max` | duration | `"24h"` | `1m` to `7d`, no `ms` | The longest a server's listing is kept (CON-005). A server's `ttlMs` is cut to it, and a listing without `ttlMs` is listed again when it passes, or sooner on the server's `notifications/tools/list_changed` or a request for a tool the listing lacks. |
 | `result_kb` | integer | `64` | 1 to 16,384 | KiB of one direct or passthrough result the client gets (DAT-002). A `call_tool` answer past it is cut at a character boundary, with EXE-004's notice line and `_meta["io.callgate/truncated"]`, and the whole kept behind a handle for `callgate.read_output`. A passthrough result is cut block by block and nothing is kept; in `hybrid`, the whole result is kept, as JSON (interface.md, "Result size"). A script's results are not cut. |
-| `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it (DAT-002). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
+| `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it, in canonical form, the `size` its result record holds (DAT-002). A resumed run's replayed results count again (#311). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
 
 A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
 
@@ -204,7 +204,7 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask. In code mode, a channel alone keeps the store of suspended runs and offers `resume_run`, even when no rule can ask: a run stored before a policy change that stops it asking is resumed, and gets the new verdict (Q4 on #280). `callgate init` writes `["mcp", "terminal"]`. |
+| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask, or, when no rule of yours asks, at the first preset that can (`ask-on-write`, `no-trifecta` or `strict`; ruling on #213). In code mode, a channel alone keeps the store of suspended runs and offers `resume_run`, even when no rule can ask: a run stored before a policy change that stops it asking is resumed, and gets the new verdict (Q4 on #280). `callgate init` writes `["mcp", "terminal"]`. |
 | `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer; then the call is denied with `approval_expired`. Its wall time does not count the wait. |
 | `short_wait` | duration | `"30s"` | `0s` to `5m`, no `ms` | How long a run waiting for an answer keeps its worker (APP-006). The run is stored before its request goes out, so it survives a restart either way. An answer within the short wait continues the run live; past it, the worker goes back to the pool and the client gets `approval_pending` (errors.md), and `resume_run` continues the run once the request is answered (gate.md, "Suspension"). |
 | `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
@@ -225,7 +225,7 @@ The record of every run and call (data.md, "Journal").
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `store` | string | `callgate/journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |
+| `store` | string | `callgate/callgate-journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. A default journal from before the rename, `callgate/journal.db`, is moved to the new name by the first command that writes it, such as `serve`; commands that only read it read it where it is (data.md, "Storage"). On Unix the store's files are made at mode 600, and every command that opens the store refuses a store file wider than 600, and callgate's own journal directory when group or world can reach it (data.md, "Storage"; #299). |
 | `redact` | array of strings | `[]` | argument paths | Arguments kept out of the journal: the journal keeps their MAC, not their value (data.md, "Redaction"). |
 | `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |

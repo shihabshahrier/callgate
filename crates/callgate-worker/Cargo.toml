@@ -22,6 +22,12 @@ monty-types.workspace = true
 monty-alloc = { workspace = true, features = ["exit-code"] }
 # Integers of any size between JSON and the interpreter.
 num-bigint.workspace = true
+# Which calls of a script are futures, read from its syntax (EXE-006, ruling
+# 2 on #229): the parser Monty itself links, at its version, so the worker's
+# dependency closure does not change.
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
+ruff_text_size.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]

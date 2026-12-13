@@ -114,6 +114,8 @@ impl PendingTools {
     /// The pending tools in the store at `path`, which is created if it does
     /// not exist (its directory must).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        crate::store::private_store(path.as_ref())?;
+        crate::store::create_private(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)

@@ -43,14 +43,18 @@ impl From<StoreError> for RunsError {
 }
 
 /// Opens the journal at `path` read-only. A journal that does not exist is
-/// an error, and is not created.
-pub async fn open(path: &Path) -> Result<JournalReader, RunsError> {
+/// an error, and is not created. `config` is the main config file the path
+/// came from, if any: a store callgate would refuse is refused here too
+/// (#299).
+pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, RunsError> {
     if !path.exists() {
         return Err(RunsError(format!(
             "there is no journal at {}",
             path.display()
         )));
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
     JournalReader::open(path).await.map_err(|error| {
         RunsError(format!(
             "cannot read the journal {}: {error}",
@@ -387,6 +391,8 @@ pub struct DecisionView {
     pub labels: Vec<LabelView>,
     /// The run taint it decided with, sorted (GAT-004).
     pub run_taint: Vec<String>,
+    /// The conversation taint it decided with, sorted (GAT-005).
+    pub conversation_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
     /// Every budget that applied, as the decision recorded it (GAT-007):
@@ -497,6 +503,7 @@ impl CallView {
                         label
                     }).collect::<Vec<_>>(),
                     "run_taint": d.run_taint,
+                    "conversation_taint": d.conversation_taint,
                     "policy_hash": d.policy_hash,
                 });
                 // No field when no budget applied (data.md, "Phase 2 records").
@@ -606,6 +613,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     rules: strings(&data["rules"]),
                     labels: label_views(&data["labels"]),
                     run_taint: strings(&data["run_taint"]),
+                    conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
                 };

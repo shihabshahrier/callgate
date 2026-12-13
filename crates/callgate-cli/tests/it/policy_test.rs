@@ -285,9 +285,9 @@ fn gat_008_unreadable_input_exits_1_with_its_code() {
 #[test]
 fn gat_008_fixtures_carry_taint_and_calls_as_input() {
     // Criterion 2: run taint, `run.calls` and conversation taint come from
-    // the fixture. Conversation taint is fail-closed until GAT-005, so a
-    // deny on it holds whatever the fixture gives; `conv-private` names its
-    // tool, so before GAT-005 it denies that tool only.
+    // the fixture. The gate decides with the fixture's conversation taint
+    // (GAT-005), so `conv-private` denies a send after private data in the
+    // conversation.
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(
         dir.path().join("callgate.toml"),
@@ -1356,4 +1356,69 @@ fn gat_008_explain_names_the_approval_that_allowed_an_ask() {
         );
         assert_eq!(document["approval_id"], Value::Null, "{call}: {document}");
     }
+}
+
+// --- #297 x GAT-008: protected paths (I3 of the review of #276) ---------------------------
+
+/// I3 of the review of #276, carried to #309: `policy test` and `policy
+/// explain` refuse a call that names one of callgate's protected paths
+/// with `protected_path`, before the policy, as `serve` refuses it. The
+/// paths are the ones `check` computes from the working directory: here
+/// the project's `callgate.toml`. An issue read the policy allows is
+/// refused when an argument names the config, as it is or as a reader's
+/// decoding gives it, and allowed when it names another file.
+#[test]
+fn gat_002_policy_test_and_explain_refuse_a_protected_path() {
+    let dir = project(
+        r#"
+[[fixture]]
+name      = "an issue read names the config"
+tool      = "github.get_issue"
+arguments = { owner = "acme", repo = "site", number = 8, note = "see callgate.toml" }
+[fixture.expect]
+verdict = "deny"
+code    = "protected_path"
+
+[[fixture]]
+name      = "an issue read names the config, percent-encoded"
+tool      = "github.get_issue"
+arguments = { owner = "acme", repo = "site", number = 8, note = "file:///p/CallGate%2Etoml" }
+[fixture.expect]
+verdict = "deny"
+code    = "protected_path"
+
+[[fixture]]
+name      = "an issue read names another file"
+tool      = "github.get_issue"
+arguments = { owner = "acme", repo = "site", number = 8, note = "see README.md" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["reads"]
+"#,
+    );
+    let tested = run(dir.path(), &["policy", "test", "fixtures.toml"]);
+    assert_eq!(tested.code, Some(0), "{}\n{}", tested.stdout, tested.stderr);
+
+    std::fs::write(
+        dir.path().join("call.json"),
+        json!({"tool": "github.get_issue",
+               "arguments": {"owner": "acme", "repo": "site", "number": 8,
+                             "note": "see callgate.toml"}})
+        .to_string(),
+    )
+    .expect("call");
+    let text = run(dir.path(), &["policy", "explain", "call.json"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(
+        text.stdout.contains("deny (protected_path)"),
+        "{}",
+        text.stdout
+    );
+    let explained = run(dir.path(), &["policy", "explain", "call.json", "--json"]);
+    assert_eq!(explained.code, Some(0), "{}", explained.stderr);
+    let document = json_of(&explained);
+    assert_eq!(document["verdict"], "deny", "{document}");
+    assert_eq!(document["code"], "protected_path", "{document}");
+    assert_eq!(document["rule"], Value::Null, "{document}");
+    assert_eq!(document["rules"], json!([]), "{document}");
 }

@@ -1,0 +1,20 @@
+version = 1
+
+# GAT-006 criterion 5: BikroyBuddy's tool shapes and labels, not its code
+# (ruling 6 on #210). `chat.reply` is egress in a `when`-less entry, so
+# `no-trifecta/destructive` never fires for it.
+
+[policy]
+presets = ["no-trifecta"]
+
+[[label]]
+tools = ["chat.read_message"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["shop.get_order"]
+add   = ["private"]
+
+[[label]]
+tools = ["chat.reply"]
+add   = ["egress"]
