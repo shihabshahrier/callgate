@@ -72,6 +72,11 @@ use crate::suspend::{
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
 
+/// What a script run is given of the tools: their stubs, their names
+/// with the names the stubs call them by, and the listing they came from
+/// ([`Calls::script_tools`]).
+type ScriptTools = (String, Vec<(String, String)>, RunListing);
+
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
 pub(crate) fn stubs_hash(stubs: &str) -> [u8; 32] {
@@ -295,10 +300,7 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        ((stubs, names, listing), facts): (
-            (String, Vec<(String, String)>, RunListing),
-            ReplayFacts,
-        ),
+        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
