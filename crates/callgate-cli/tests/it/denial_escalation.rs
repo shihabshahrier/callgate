@@ -51,24 +51,28 @@ fn svc() -> Scenario {
                "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"},
                                                                  "note": {"type": "string"}}}})
     };
-    let tools: Vec<Value> = ["ping", "blocked", "unlisted", "refund", "metered", "fresh"]
-        .map(tool)
-        .to_vec();
+    let tools: Vec<Value> = [
+        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy",
+    ]
+    .map(tool)
+    .to_vec();
     Scenario::from_json(
         &json!({"name": "svc", "tools": tools,
                 "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
-                              "metered": {"text": "metered"}}})
+                              "metered": {"text": "metered"}, "hang": "hang",
+                              // 0.7 MiB: two pass `run_results_mb = 1` (DAT-002).
+                              "heavy": {"huge": 734_003}}})
         .to_string(),
     )
     .expect("a valid scenario")
 }
 
-/// `ping` and `metered` allowed, `blocked` denied, `refund` asked about,
-/// `unlisted` matched by no rule.
+/// `ping`, `metered`, `hang` (never answers) and `heavy` (0.7 MiB) allowed,
+/// `blocked` denied, `refund` asked about, `unlisted` matched by no rule.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
-tools   = ["svc.ping", "svc.metered", "svc.fresh"]
+tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy"]
 verdict = "allow"
 
 [[rule]]
@@ -781,11 +785,12 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
         );
     }
     // The architect's review of #291, rule 1: the allowed call after the
-    // Nth denial is not sent, and ends `abandoned` with `run_ended`.
+    // Nth denial is not sent, and ends `abandoned` with `not_sent` (R5 of
+    // the re-check: `run_ended` is for a call out when its run ended).
     let fifth = of(EntryKind::Result, 5);
     assert_eq!(fifth.len(), 1, "{shape:#?}");
     assert_eq!(fifth[0].data["status"], "abandoned", "{shape:#?}");
-    assert_eq!(fifth[0].data["reason"], "run_ended", "{shape:#?}");
+    assert_eq!(fifth[0].data["reason"], "not_sent", "{shape:#?}");
     for seq in [2, 4] {
         // A rule's deny: the gate's code for it is `denied_by_rule`.
         assert_eq!(
@@ -1373,6 +1378,67 @@ async fn app_008_a_stored_run_ended_by_its_refusal_replays_to_its_end() {
     assert_eq!(document["matched"], json!(true), "{document}");
     assert_eq!(document["end"], document["recorded_end"], "{document}");
     assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+/// Call `seq`'s result records in run `run_id`.
+async fn results_of(setup: &Setup, run_id: &str, seq: u64) -> Vec<Value> {
+    journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == EntryKind::Result
+                && e.data["sequence"].as_u64() == Some(seq)
+        })
+        .map(|e| e.data)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_ended_by_wall_time_with_a_call_in_flight_is_refused_results_missing() {
+    // R5 of the re-check of #291: a call sent and never answered, its run
+    // ended by wall time, has no outcome a replay could serve, so the
+    // replay is refused with `results_missing`, as before F4.
+    let setup = Setup::new("", "60s", "[execute.limits]\nwall_ms = 5000");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", "print(svc.hang(n=1))\n").await;
+    stop(child, client).await;
+    let run_id = run_id_of(&answer);
+    let ends = results_of(&setup, &run_id, 1).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "run_wall_time", "{ends:#?}");
+    let (exit, document) = replayed(&setup, &run_id);
+    assert_ne!(exit, Some(0), "{document}");
+    assert_eq!(document["error"]["code"], "results_missing", "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_call_out_when_its_run_ended_another_way_is_run_ended_never_not_sent() {
+    // R5: a call sent and still out when its run ended for another reason
+    // (here DAT-002's `run_results_mb`, passed by the second `heavy`) is
+    // `abandoned` with `run_ended`: a sent call is never recorded as not
+    // sent. (Its replay is refused at call 2, the call that stopped the run
+    // and has no outcome, so the replay rule for `run_ended` is pinned in
+    // replay.rs's unit tests.)
+    let setup = Setup::new("run_results_mb = 1", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.hang(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "limit_exceeded", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "run_ended", "{ends:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

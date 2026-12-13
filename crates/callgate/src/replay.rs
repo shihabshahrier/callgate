@@ -945,6 +945,29 @@ mod tests {
         }
     }
 
+    /// R5 of the re-check of #291: only a call recorded `not_sent` (decided
+    /// and never sent) is one the run ended before answering. A call out
+    /// when its run ended (`run_ended`, `run_wall_time`) may have reached
+    /// its server, so its missing result refuses the replay
+    /// (`results_missing`), as before F4.
+    #[test]
+    fn app_008_only_a_not_sent_call_is_one_the_run_never_answered() {
+        let result = |seq: u64, reason: &str| Entry {
+            run_id: "run_1".to_owned(),
+            index: seq + 10,
+            kind: EntryKind::Result,
+            data: json!({"sequence": seq, "status": "abandoned", "reason": reason}),
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let entries = [
+            result(1, "not_sent"),
+            result(2, "run_ended"),
+            result(3, "run_wall_time"),
+        ];
+        assert_eq!(ended_unanswered(&entries), BTreeSet::from([1]));
+    }
+
     /// L1 of the review of #277: a call recorded with redacted arguments
     /// stops the replay as one it cannot match, not as one the record
     /// lacks; any other unmatched call is one the record lacks.
