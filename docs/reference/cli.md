@@ -331,7 +331,7 @@ Lists the grants live now, neither revoked nor expired, by id: each one's id, to
 
 ### `callgate grants revoke <ID> [--config <FILE>] [--json]`
 
-Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It matches no later call, on any `serve` on the store. The row is sealed again under the approval key ring (`callgate.approval-key`), so a revocation cleared in the store does not bring the grant back. The revocation is journaled as a `grant_revoked` record with its revoker, in a chain of its own keyed by the grant's id. With `--json`, `{"revoked": <the grant, as listed>}`.
+Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It matches no later call, on any `serve` on the store. The row is checked, then sealed again under the approval key ring (`callgate.approval-key`), so a revocation cleared in the store does not bring the grant back. A row that fails its seal (a writer to the store made or changed it) is revoked in the store's index and not sealed again, and the command says so on stderr: such a row grants nothing anyway. The revocation is journaled as a `grant_revoked` record with its revoker, in a chain of its own keyed by the grant's id. With `--json`, `{"revoked": <the grant, as listed>, "seal": "sealed"}`, or `"forged"` for a row that failed its seal.
 
 ### Failures
 

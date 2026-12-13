@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use callgate::config;
-use callgate::grants::{self, GrantRow, GrantsError};
+use callgate::grants::{self, GrantRow, GrantsError, RevokeSeal};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
@@ -113,13 +113,39 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             _ => {
                 let id = sub.get_one::<String>("id").expect("clap requires ID");
                 let revoked = grants::revoke(&loaded, id).await?;
+                let (seal, note) = match revoked.seal {
+                    RevokeSeal::Sealed => ("sealed", None),
+                    RevokeSeal::Forged => (
+                        "forged",
+                        Some(
+                            "its row fails its seal (a writer to the store made or changed it), \
+                             so it was revoked in the store's index and not sealed again; it \
+                             grants nothing",
+                        ),
+                    ),
+                    RevokeSeal::Unsealed => (
+                        "unsealed",
+                        Some(
+                            "revoked; not sealed, so a writer to the store could undo it: run \
+                             it again with the key ring",
+                        ),
+                    ),
+                };
                 if output.json {
                     outln!(
                         "{}",
-                        escape::json(&json!({"revoked": grants::view(&revoked)}).to_string())
+                        escape::json(
+                            &json!({"revoked": grants::view(&revoked.grant), "seal": seal})
+                                .to_string()
+                        )
                     );
                 } else if !output.quiet {
-                    outln!("revoked {}", escape::line(&revoked.grant_id));
+                    outln!("revoked {}", escape::line(&revoked.grant.grant_id));
+                }
+                if let Some(note) = note
+                    && !output.quiet
+                {
+                    eprintln!("callgate grants revoke: {note}");
                 }
                 Ok(())
             }

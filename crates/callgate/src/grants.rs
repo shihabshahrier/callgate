@@ -11,8 +11,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-pub use callgate_journal::GrantRow;
-use callgate_journal::{GrantRevoked, GrantStore as _, Journal, JournalConfig, SqliteStore};
+use callgate_journal::{
+    GrantRevoked, GrantStore as _, Journal, JournalConfig, Sealing, SqliteStore,
+};
+pub use callgate_journal::{GrantRow, RevokeSeal, Revoked};
 use serde_json::{Value, json};
 
 use crate::calls::{GRANT_PURPOSE, LOCAL_USER};
@@ -93,19 +95,35 @@ pub async fn list(loaded: &Loaded) -> Result<Vec<GrantRow>, GrantsError> {
 }
 
 /// Revokes live grant `grant_id` in `loaded`'s store, by the local user,
-/// sealed again under the approval key ring, and journals it: the grant as
-/// revoked.
-pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<GrantRow, GrantsError> {
+/// and journals it: the grant as revoked, and whether its row was sealed
+/// again under the approval key ring. A row that fails its seal first (R1
+/// of the re-check of #289) is revoked in its column alone and never
+/// sealed again.
+pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<Revoked, GrantsError> {
     let store = store(loaded).await?;
     let ring = crate::serve::read_approval_key_ring(loaded)
         .await
         .map_err(|error| GrantsError::new("io_error", error.to_string()))?;
+    let now = now_ms();
     let reseal = |grant: &GrantRow| {
         callgate_gate::approvals::sign_for(&ring, GRANT_PURPOSE, &grant.sealed_bytes())
     };
-    let now = now_ms();
+    let verify = |grant: &GrantRow| {
+        callgate_gate::approvals::check_for(
+            &ring,
+            GRANT_PURPOSE,
+            &grant.mac,
+            &grant.sealed_bytes(),
+            now,
+        )
+        .is_ok()
+    };
+    let sealing = Sealing {
+        verify: &verify,
+        reseal: &reseal,
+    };
     let revoked = store
-        .revoke_grant(grant_id, LOCAL_USER, now, &reseal)
+        .revoke_grant(grant_id, LOCAL_USER, now, Some(sealing))
         .await
         .map_err(|error| GrantsError::new("io_error", error.to_string()))?
         .ok_or_else(|| {
@@ -120,7 +138,7 @@ pub async fn revoke(loaded: &Loaded, grant_id: &str) -> Result<GrantRow, GrantsE
     );
     journal
         .grant_revoked(GrantRevoked {
-            grant_id: revoked.grant_id.clone(),
+            grant_id: revoked.grant.grant_id.clone(),
             revoker: LOCAL_USER.to_owned(),
             at_ms: now,
         })

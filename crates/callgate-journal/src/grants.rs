@@ -16,6 +16,13 @@
 //! makes it, and whoever revokes one seals it again, so a cleared
 //! revocation does not verify either. A run grant leaves the store when
 //! its run ends (F7); the run's `grant` record keeps what it was.
+//!
+//! The columns `expires_at_ms` and `revoked_ms` are an index, outside the
+//! seal (R1 of the re-check of #289): a grant is live only when they and
+//! its parsed, sealed row (`data`) both say so, so clearing a column
+//! brings nothing back. Revoking checks the seal first: a row that fails it
+//! is revoked in its column alone and is never sealed again, so a forged
+//! row cannot get a valid seal through an operator's `grants revoke`.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +35,76 @@ use crate::{MemoryStore, SqliteStore, StoreError};
 /// How a grant is sealed again after a change the store makes (a
 /// revocation): its MAC over the changed row.
 pub type Reseal<'a> = &'a (dyn Fn(&GrantRow) -> String + Send + Sync);
+
+/// What a revocation checks a row's seal with, and seals it again with:
+/// the approval key ring.
+#[derive(Clone, Copy)]
+pub struct Sealing<'a> {
+    /// Whether a row is sealed as `serve` made it.
+    pub verify: &'a (dyn Fn(&GrantRow) -> bool + Send + Sync),
+    /// Its seal once it is revoked.
+    pub reseal: Reseal<'a>,
+}
+
+impl std::fmt::Debug for Sealing<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sealing").finish_non_exhaustive()
+    }
+}
+
+/// Whether a revoked grant's row was sealed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeSeal {
+    /// Its row says it is revoked, under a new seal.
+    Sealed,
+    /// Its row failed its seal (a writer to the store made or changed it):
+    /// it is revoked in its column alone and never sealed again, and it
+    /// grants nothing anyway.
+    Forged,
+    /// No key ring to seal with: revoked in its column alone, which a
+    /// writer to the store could clear.
+    Unsealed,
+}
+
+/// A grant as revoked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Revoked {
+    /// The grant, as its row says now.
+    pub grant: GrantRow,
+    /// Whether its row was sealed again.
+    pub seal: RevokeSeal,
+}
+
+/// A revocation of `grant` (its row as `data` holds it, live there) at
+/// `now_ms` by `revoker`: the row to keep and whether it was sealed. A row
+/// is sealed again only when it verifies first.
+fn revoke_row(
+    grant: &GrantRow,
+    revoker: &str,
+    now_ms: u64,
+    sealing: Option<Sealing<'_>>,
+) -> Revoked {
+    match sealing {
+        Some(sealing) if (sealing.verify)(grant) => {
+            let mut revoked = grant.clone();
+            revoked.revoked_ms = Some(now_ms);
+            revoked.revoker = Some(revoker.to_owned());
+            revoked.mac = (sealing.reseal)(&revoked);
+            Revoked {
+                grant: revoked,
+                seal: RevokeSeal::Sealed,
+            }
+        }
+        Some(_) => Revoked {
+            grant: grant.clone(),
+            seal: RevokeSeal::Forged,
+        },
+        None => Revoked {
+            grant: grant.clone(),
+            seal: RevokeSeal::Unsealed,
+        },
+    }
+}
 
 /// The `grants` table.
 pub(crate) const SCHEMA: &[&str] = &[
@@ -188,20 +265,23 @@ pub trait GrantStore: Send + Sync {
     /// Keeps `grant`, unless a grant with its id is kept already: `true`
     /// when this kept it.
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError>;
-    /// The grants of `tool` live at `now_ms`.
+    /// The grants of `tool` live at `now_ms`, by their columns and by
+    /// their rows.
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<Vec<GrantRow>, StoreError>;
-    /// Every grant live at `now_ms`, by id.
+    /// Every grant live at `now_ms`, by id, by their columns and by their
+    /// rows.
     async fn live_grants(&self, now_ms: u64) -> Result<Vec<GrantRow>, StoreError>;
-    /// Revokes grant `grant_id`, by `revoker` at `now_ms`, if it is live,
-    /// sealed again by `reseal`: the grant as revoked, or `None` when no
-    /// live grant has the id.
+    /// Revokes grant `grant_id`, by `revoker` at `now_ms`, if its row says
+    /// it is live: its column always, and its row too, sealed again, when
+    /// `sealing` is given and the row verifies first. `None` when no row
+    /// says a grant of that id is live.
     async fn revoke_grant(
         &self,
         grant_id: &str,
         revoker: &str,
         now_ms: u64,
-        reseal: Reseal<'_>,
-    ) -> Result<Option<GrantRow>, StoreError>;
+        sealing: Option<Sealing<'_>>,
+    ) -> Result<Option<Revoked>, StoreError>;
     /// Removes each run grant of run `run_id` when the run ends (F7 of the
     /// review of #289): it covers that run alone, so it covers nothing
     /// after. The ids of the grants it removed.
@@ -253,16 +333,19 @@ impl GrantStore for MemoryStore {
         grant_id: &str,
         revoker: &str,
         now_ms: u64,
-        reseal: Reseal<'_>,
-    ) -> Result<Option<GrantRow>, StoreError> {
+        sealing: Option<Sealing<'_>>,
+    ) -> Result<Option<Revoked>, StoreError> {
         let mut grants = self.grants();
         let Some(grant) = grants.0.get_mut(grant_id).filter(|g| g.live(now_ms)) else {
             return Ok(None);
         };
+        let revoked = revoke_row(grant, revoker, now_ms, sealing);
+        // The memory store has no columns: a row not sealed again is
+        // revoked in itself, as its column would be.
+        *grant = revoked.grant.clone();
         grant.revoked_ms = Some(now_ms);
-        grant.revoker = Some(revoker.to_owned());
-        grant.mac = reseal(grant);
-        Ok(Some(grant.clone()))
+        grant.revoker.get_or_insert_with(|| revoker.to_owned());
+        Ok(Some(revoked))
     }
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
@@ -278,6 +361,19 @@ impl GrantStore for MemoryStore {
         }
         Ok(ended)
     }
+}
+
+/// The rows of `rows` (each with its `data`) that are live at `now_ms` by
+/// what their rows say, whatever the columns that picked them said.
+fn live_rows(rows: &[sqlx::sqlite::SqliteRow], now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
+    let mut live = Vec::new();
+    for row in rows {
+        let grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
+        if grant.live(now_ms) {
+            live.push(grant);
+        }
+    }
+    Ok(live)
 }
 
 fn millis(ms: u64) -> Result<i64, StoreError> {
@@ -312,9 +408,7 @@ impl GrantStore for SqliteStore {
         .fetch_all(self.pool())
         .await
         .map_err(crate::store::sql)?;
-        rows.iter()
-            .map(|row| GrantRow::from_json(&row.get::<String, _>("data")))
-            .collect()
+        live_rows(&rows, now_ms)
     }
 
     async fn live_grants(&self, now_ms: u64) -> Result<Vec<GrantRow>, StoreError> {
@@ -326,9 +420,7 @@ impl GrantStore for SqliteStore {
         .fetch_all(self.pool())
         .await
         .map_err(crate::store::sql)?;
-        rows.iter()
-            .map(|row| GrantRow::from_json(&row.get::<String, _>("data")))
-            .collect()
+        live_rows(&rows, now_ms)
     }
 
     async fn revoke_grant(
@@ -336,10 +428,16 @@ impl GrantStore for SqliteStore {
         grant_id: &str,
         revoker: &str,
         now_ms: u64,
-        reseal: Reseal<'_>,
-    ) -> Result<Option<GrantRow>, StoreError> {
-        let mut tx = self.pool().begin().await.map_err(crate::store::sql)?;
-        let row = sqlx::query("SELECT data FROM grants WHERE grant_id = ?1")
+        sealing: Option<Sealing<'_>>,
+    ) -> Result<Option<Revoked>, StoreError> {
+        // `BEGIN IMMEDIATE` takes the write lock before the read, as every
+        // read-then-write transaction of this store does.
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(crate::store::sql)?;
+        let row = sqlx::query("SELECT revoked_ms, data FROM grants WHERE grant_id = ?1")
             .bind(grant_id)
             .fetch_optional(&mut *tx)
             .await
@@ -347,25 +445,25 @@ impl GrantStore for SqliteStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let mut grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
+        let grant = GrantRow::from_json(&row.get::<String, _>("data"))?;
         if !grant.live(now_ms) {
             return Ok(None);
         }
-        grant.revoked_ms = Some(now_ms);
-        grant.revoker = Some(revoker.to_owned());
-        grant.mac = reseal(&grant);
-        let done = sqlx::query(
-            "UPDATE grants SET revoked_ms = ?2, data = ?3
-             WHERE grant_id = ?1 AND revoked_ms IS NULL",
-        )
-        .bind(grant_id)
-        .bind(millis(now_ms)?)
-        .bind(grant.to_json())
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::store::sql)?;
+        let revoked = revoke_row(&grant, revoker, now_ms, sealing);
+        // The column always; the row only as sealed again. A column already
+        // set keeps its time.
+        let column = row
+            .get::<Option<i64>, _>("revoked_ms")
+            .map_or_else(|| millis(now_ms), Ok)?;
+        sqlx::query("UPDATE grants SET revoked_ms = ?2, data = ?3 WHERE grant_id = ?1")
+            .bind(grant_id)
+            .bind(column)
+            .bind(revoked.grant.to_json())
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::store::sql)?;
         tx.commit().await.map_err(crate::store::sql)?;
-        Ok((done.rows_affected() == 1).then_some(grant))
+        Ok(Some(revoked))
     }
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
@@ -430,6 +528,17 @@ mod tests {
         format!("sealed {}", grant.sealed_bytes())
     }
 
+    fn verify(_: &GrantRow) -> bool {
+        true
+    }
+
+    fn sealing() -> Option<Sealing<'static>> {
+        Some(Sealing {
+            verify: &verify,
+            reseal: &reseal,
+        })
+    }
+
     /// APP-004: a grant is kept once by id, found by tool while live, and
     /// matches nothing once revoked or expired, in both stores.
     #[tokio::test]
@@ -472,10 +581,12 @@ mod tests {
                 "{name}: the run-long grant is live"
             );
             let revoked = store
-                .revoke_grant("grt_1_1", "local", 3_000, &reseal)
+                .revoke_grant("grt_1_1", "local", 3_000, sealing())
                 .await
                 .expect("revoke")
                 .expect("live");
+            assert_eq!(revoked.seal, RevokeSeal::Sealed, "{name}");
+            let revoked = revoked.grant;
             assert_eq!(revoked.revoked_ms, Some(3_000), "{name}");
             assert_eq!(revoked.revoker.as_deref(), Some("local"), "{name}");
             assert_eq!(revoked.mac, reseal(&revoked), "{name}: sealed again");
@@ -489,13 +600,15 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                store.revoke_grant("grt_1_1", "local", 4_000, &reseal).await,
+                store
+                    .revoke_grant("grt_1_1", "local", 4_000, sealing())
+                    .await,
                 Ok(None),
                 "{name}: revoked once"
             );
             assert_eq!(
                 store
-                    .revoke_grant("grt_none", "local", 4_000, &reseal)
+                    .revoke_grant("grt_none", "local", 4_000, sealing())
                     .await,
                 Ok(None),
                 "{name}"

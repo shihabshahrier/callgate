@@ -391,8 +391,9 @@ impl Calls {
 
     /// The grants live for a call of run `run_id` to `tool`, whose pinned
     /// definition hashes to `tool_hash`, now (APP-004): of that tool,
-    /// neither revoked nor expired, sealed as `serve` made them (F3 of the
-    /// review of #289), given under the policy in force and the tool's
+    /// neither revoked nor expired by their sealed rows as well as by the
+    /// store's columns (R1 of the re-check of #289), sealed as `serve` made
+    /// them (F3 of the review of #289), given under the policy in force and the tool's
     /// definition as it is pinned now (F4), and for the run, or for the
     /// run's own conversation alone (F1). A store that cannot be read gives
     /// none, so the call asks as it would without them.
@@ -420,6 +421,7 @@ impl Calls {
                     _ => false,
                 };
                 covers
+                    && grant.live(now)
                     && grant.tool == tool
                     && grant.policy_hash == policy_hash
                     && grant.tool_hash == tool_hash
