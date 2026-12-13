@@ -1,0 +1,246 @@
+//! The schema worker's loop (ADR-019; runtime.md, "The schema worker").
+//!
+//! 1. **Its stack.** The library compiles and checks by recursion, so the
+//!    work runs on a deep stack: the main thread's, which grows as it is
+//!    used up to `RLIMIT_STACK`. The worker raises that limit to
+//!    [`STACK_BYTES`] (or the hard limit, if lower) and execs itself again,
+//!    once, before anything else: a thread's stack would be reserved whole
+//!    against the address space, and a thread made before confinement would
+//!    not be confined on Linux. A stack overflow ends the worker, which
+//!    the host reads as a failure and replaces.
+//! 2. **Confinement** ([`callgate_confine`]), before it reads any input,
+//!    with [`LIMITS`]: 512 MiB of address space.
+//! 3. **`ready`**, then one answer per request, in order, until stdin
+//!    closes. A request it cannot read ends it: the host fails that
+//!    request closed and starts another worker.
+
+use std::io::{Read, Write};
+use std::process::ExitCode;
+
+use callgate_proto::schema::{SCHEMA_PROTOCOL_VERSION, SchemaAnswer, decode_schema_request};
+
+use crate::Schemas;
+
+/// The worker's limits (ADR-019, point 1): 512 MiB of address space; the
+/// CPU seconds over its life are a backstop, since the host bounds each
+/// request by the worker's CPU time.
+pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
+    address_space_bytes: 512 * 1024 * 1024,
+    cpu_seconds: 3600,
+};
+
+/// The main thread's stack, raised before the worker re-execs itself: room
+/// for the deepest work measured within the host's bounds (about 82 MiB
+/// in a debug build, R2 of the review of #338), with room.
+pub const STACK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Exit statuses.
+const EXIT_STACK: u8 = 3;
+const EXIT_CONFINE: u8 = 4;
+const EXIT_PROTOCOL: u8 = 5;
+const EXIT_IO: u8 = 6;
+
+/// Runs the worker until the host closes stdin.
+pub fn main() -> ExitCode {
+    if let Err(error) = deep_stack() {
+        eprintln!("callgate-schema-worker: {error}");
+        return ExitCode::from(EXIT_STACK);
+    }
+    if let Err(error) = callgate_confine::confine(LIMITS) {
+        eprintln!("callgate-schema-worker: {error}");
+        return ExitCode::from(EXIT_CONFINE);
+    }
+    match serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fatal::Protocol(error)) => {
+            eprintln!("callgate-schema-worker: {error}");
+            ExitCode::from(EXIT_PROTOCOL)
+        }
+        Err(Fatal::Io(error)) => {
+            eprintln!("callgate-schema-worker: {error}");
+            ExitCode::from(EXIT_IO)
+        }
+    }
+}
+
+/// Why the loop stopped before stdin closed.
+#[derive(Debug)]
+pub enum Fatal {
+    /// A request it cannot read, or an answer it cannot write.
+    Protocol(callgate_proto::ProtocolError),
+    /// Reading stdin or writing stdout failed.
+    Io(std::io::Error),
+}
+
+/// Sends `ready`, then answers each request read from `input` on `output`,
+/// until `input` ends between frames.
+pub fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), Fatal> {
+    send(
+        output,
+        &SchemaAnswer::Ready {
+            protocol: SCHEMA_PROTOCOL_VERSION,
+        },
+    )?;
+    let mut schemas = Schemas::new();
+    loop {
+        let mut header = [0u8; 4];
+        match input.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(Fatal::Io(error)),
+        }
+        let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
+        if length > callgate_proto::MAX_MESSAGE_BYTES {
+            return Err(Fatal::Protocol(callgate_proto::ProtocolError::TooLarge {
+                length,
+                max: callgate_proto::MAX_MESSAGE_BYTES,
+            }));
+        }
+        let mut frame = Vec::with_capacity(4 + length);
+        frame.extend_from_slice(&header);
+        frame.resize(4 + length, 0);
+        input.read_exact(&mut frame[4..]).map_err(Fatal::Io)?;
+        let request = match decode_schema_request(&frame) {
+            Ok(Some((request, _))) => request,
+            Ok(None) => unreachable!("the whole frame was read"),
+            Err(error) => return Err(Fatal::Protocol(error)),
+        };
+        let answer = schemas.answer(request);
+        send(output, &answer)?;
+    }
+}
+
+fn send(output: &mut impl Write, answer: &SchemaAnswer) -> Result<(), Fatal> {
+    let frame = answer.encode().map_err(Fatal::Protocol)?;
+    output.write_all(&frame).map_err(Fatal::Io)?;
+    output.flush().map_err(Fatal::Io)
+}
+
+/// Raises `RLIMIT_STACK` to [`STACK_BYTES`] (or the hard limit, if lower)
+/// and execs this binary again with the same arguments and environment,
+/// unless it is already that high: after the exec it is, so this happens
+/// once.
+#[cfg(unix)]
+fn deep_stack() -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+
+    let (soft, hard) = getrlimit(Resource::RLIMIT_STACK)
+        .map_err(|error| format!("cannot read RLIMIT_STACK: {error}"))?;
+    let wanted = STACK_BYTES.min(hard);
+    if soft >= wanted {
+        return Ok(());
+    }
+    setrlimit(Resource::RLIMIT_STACK, wanted, hard)
+        .map_err(|error| format!("cannot raise RLIMIT_STACK: {error}"))?;
+    let exe =
+        std::env::current_exe().map_err(|error| format!("cannot find its own binary: {error}"))?;
+    let error = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    Err(format!("cannot exec itself with a deeper stack: {error}"))
+}
+
+#[cfg(not(unix))]
+fn deep_stack() -> Result<(), String> {
+    Err("this platform has no schema worker yet (Windows is Phase 5)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_proto::schema::{CheckPath, SchemaRequest, decode_schema_answer};
+
+    use super::*;
+
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn answers(mut output: &[u8]) -> Vec<SchemaAnswer> {
+        let mut answers = Vec::new();
+        while let Some((answer, used)) = decode_schema_answer(output).expect("an answer") {
+            answers.push(answer);
+            output = &output[used..];
+        }
+        answers
+    }
+
+    #[test]
+    fn gat_002_the_worker_says_ready_then_answers_each_request_in_order() {
+        let mut input = Vec::new();
+        for request in [
+            SchemaRequest::Check {
+                id: 1,
+                hash: HASH.into(),
+                value: "{}".into(),
+                path: CheckPath::Arguments,
+            },
+            SchemaRequest::Compile {
+                id: 2,
+                hash: HASH.into(),
+                schema: r#"{"type":"object","required":["a"]}"#.into(),
+                formats: false,
+            },
+            SchemaRequest::Check {
+                id: 3,
+                hash: HASH.into(),
+                value: "{}".into(),
+                path: CheckPath::Arguments,
+            },
+        ] {
+            input.extend(request.encode().expect("encodes"));
+        }
+        let mut output = Vec::new();
+        serve(&mut input.as_slice(), &mut output).expect("served");
+        let answers = answers(&output);
+        assert_eq!(answers.len(), 4, "{answers:?}");
+        assert_eq!(
+            answers[0],
+            SchemaAnswer::Ready {
+                protocol: SCHEMA_PROTOCOL_VERSION
+            }
+        );
+        assert_eq!(
+            answers[1],
+            SchemaAnswer::Unknown {
+                id: 1,
+                hash: HASH.into()
+            }
+        );
+        assert_eq!(answers[2], SchemaAnswer::Compiled { id: 2 });
+        assert!(
+            matches!(
+                &answers[3],
+                SchemaAnswer::Invalid {
+                    id: 3,
+                    problem: Some(_)
+                }
+            ),
+            "{:?}",
+            answers[3]
+        );
+    }
+
+    #[test]
+    fn gat_002_a_request_the_worker_cannot_read_ends_it() {
+        let mut input = vec![0, 0, 0, 3];
+        input.extend_from_slice(b"{x}");
+        let mut output = Vec::new();
+        assert!(matches!(
+            serve(&mut input.as_slice(), &mut output),
+            Err(Fatal::Protocol(_))
+        ));
+        let mut cut = SchemaRequest::Check {
+            id: 1,
+            hash: HASH.into(),
+            value: "{}".into(),
+            path: CheckPath::Result,
+        }
+        .encode()
+        .expect("encodes");
+        cut.truncate(cut.len() - 2);
+        assert!(matches!(
+            serve(&mut cut.as_slice(), &mut Vec::new()),
+            Err(Fatal::Io(_))
+        ));
+    }
+}

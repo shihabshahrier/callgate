@@ -836,6 +836,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "callgate-schema"
+version = "0.0.1"
+dependencies = [
+ "callgate-confine",
+ "callgate-proto",
+ "jsonschema",
+ "nix",
+ "serde_json",
+]
+
+[[package]]
 name = "callgate-secrets"
 version = "0.0.1"
 dependencies = [
