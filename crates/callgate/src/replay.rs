@@ -832,6 +832,24 @@ impl ReplayHost<'_> {
     }
 }
 
+/// Delivers what a batch gathered before it stopped, then `halt`, the
+/// outcome of call `seq` that stopped it (N4 of the re-check of #291): the
+/// pool hands outcomes over in `seq` order, so one held back would leave
+/// the worker waiting for it until its wall time, and the divergence
+/// unreported until then.
+fn halt_after(
+    done: &tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    gathered: Vec<(u64, ToolOutcome)>,
+    end: Option<(u64, ToolOutcome)>,
+    seq: u64,
+    halt: ToolOutcome,
+) {
+    for outcome in gathered.into_iter().chain(end) {
+        let _ = done.send(outcome);
+    }
+    let _ = done.send((seq, halt));
+}
+
 impl ToolHost for ReplayHost<'_> {
     /// Each call of a batch, in sequence, as a live run delivers them
     /// (F4 of the design review of #291): every outcome but the end first,
@@ -859,7 +877,7 @@ impl ToolHost for ReplayHost<'_> {
                 .await;
             match outcome {
                 ToolOutcome::Halt => {
-                    let _ = done.send((call.seq, outcome));
+                    halt_after(&done, outcomes, end, call.seq, outcome);
                     return;
                 }
                 ToolOutcome::End(_) if end.is_none() => end = Some((call.seq, outcome)),
@@ -872,7 +890,7 @@ impl ToolHost for ReplayHost<'_> {
                 // Nothing in the batch ended the run: the record has no
                 // answer for this call, and the replay stops at it.
                 let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
-                let _ = done.send((call.seq, outcome));
+                halt_after(&done, outcomes, end, call.seq, outcome);
                 return;
             }
             let recorded = self.served.get(&call.seq).is_some_and(|entry| {
@@ -888,7 +906,7 @@ impl ToolHost for ReplayHost<'_> {
             if !recorded {
                 // The record has no such call: the replay stops at it.
                 let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
-                let _ = done.send((call.seq, outcome));
+                halt_after(&done, outcomes, end, call.seq, outcome);
                 return;
             }
             self.made
