@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use callgate_catalog::{
-    ArgumentsError, Catalog, InputSchemas, Note, ObservedType, OutputSchemas, SchemaCheck,
+    ArgumentsError, Catalog, InputSchemas, Note, ObservedType, OutputSchemas, SchemaCheck, Vouch,
 };
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
@@ -1676,18 +1676,31 @@ impl Calls {
     /// the result then stands, as the normalizer reads it.
     async fn vetted(
         &self,
-        server: &str,
+        tool: &str,
         mut result: CallToolResult,
         output_schema: Option<&Map<String, Value>>,
     ) -> CallToolResult {
-        if let (Some(schema), Some(structured)) = (output_schema, &result.structured_content)
-            && result.is_error != Some(true)
-            && !self
-                .outputs
-                .vouches_for(server, &Value::Object(schema.clone()), structured)
-                .await
+        let (Some(schema), Some(structured)) = (output_schema, &result.structured_content) else {
+            return result;
+        };
+        if result.is_error == Some(true) {
+            return result;
+        }
+        let server = tool.split_once('.').map_or("", |(server, _)| server);
+        match self
+            .outputs
+            .vouch_for(server, &Value::Object(schema.clone()), structured)
+            .await
         {
-            result.structured_content = None;
+            Vouch::Yes => {}
+            // As any invalid structured result: dropped, its text stands.
+            Vouch::No => result.structured_content = None,
+            // Dropped too, and the reason logged: a limit the schema worker
+            // passed, or how it failed (F9 of the review of #372).
+            Vouch::Unchecked(reason) => {
+                tracing::warn!(tool, reason = %reason, "a result's structuredContent is not vouched for: its text stands");
+                result.structured_content = None;
+            }
         }
         result
     }
@@ -1753,8 +1766,9 @@ impl Calls {
                 // it vetted against the tool's output schema (TYP-003), in a
                 // schema worker (#347).
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                let server = namespaced.split_once('.').map_or("", |(server, _)| server);
-                let result = self.vetted(server, result, output_schema.as_deref()).await;
+                let result = self
+                    .vetted(&namespaced, result, output_schema.as_deref())
+                    .await;
                 let shaped = shape(result);
                 (
                     status,

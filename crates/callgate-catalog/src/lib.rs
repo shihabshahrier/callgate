@@ -26,7 +26,8 @@ pub use checks::{
     schema_hash,
 };
 pub use normalize::{
-    MAX_ERROR_CHARS, Normalized, OutputSchemas, normalize, normalize_redacted, parse_structure,
+    MAX_ERROR_CHARS, Normalized, OutputSchemas, Vouch, normalize, normalize_redacted,
+    parse_structure,
 };
 pub use observed::Observed;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
