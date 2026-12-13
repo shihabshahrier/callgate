@@ -78,8 +78,9 @@ commands:
                                          allowlist in xtask/data/worker-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
-  install-check                          cargo install callgate-cli into a temporary root,
-                                         check both binaries are there and execute_code runs";
+  install-check                          cargo install callgate-cli and callgate-schema into a
+                                         temporary root, check the three binaries are there
+                                         and execute_code runs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

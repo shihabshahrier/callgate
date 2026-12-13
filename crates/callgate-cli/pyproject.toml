@@ -28,3 +28,8 @@ Repository = "https://github.com/shihabshahrier/callgate"
 [tool.maturin]
 bindings = "bin"
 strip = true
+# `callgate-schema-worker` (#347, ADR-019) is `callgate-schema`'s binary, which a
+# `bin` wheel of this crate cannot build: `.github/scripts/stage-schema-worker.sh`
+# (or `cargo xtask package --check`) builds it into `wheel-data/scripts/` first,
+# and maturin installs it from there beside `callgate` and `callgate-worker`.
+data = "wheel-data"
