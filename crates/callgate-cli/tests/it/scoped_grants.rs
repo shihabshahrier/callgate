@@ -2427,3 +2427,63 @@ async fn app_004_a_grant_never_covers_a_label_its_approver_did_not_see() {
     assert_eq!(again["items"][0]["labels"], json!(["egress"]), "{again}");
     assert_eq!(titles(&setup), [json!("asked"), json!("covered")]);
 }
+
+// R5 of the re-check of #289: `grants revoke` works without the key ring.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_is_revoked_without_the_key_ring_and_sealed_by_a_second_revoke() {
+    // Without the approval key the revocation sets the store's column
+    // alone, says so, and ends the grant: the call asks. Run again with
+    // the key, it seals the row, and journals no second revocation.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let id = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    let without: Vec<(&str, &str)> = Keys::env()
+        .into_iter()
+        .filter(|(key, _)| *key != "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY")
+        .collect();
+    let unsealed = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &without,
+        &["grants", "revoke", &id, "--json"],
+    );
+    assert_eq!(unsealed.code, Some(0), "{}", unsealed.stderr);
+    assert!(
+        unsealed.stderr.contains("not sealed"),
+        "{}",
+        unsealed.stderr
+    );
+    let said: Value = serde_json::from_str(&unsealed.stdout).expect("JSON");
+    assert_eq!(said["seal"], "unsealed", "{said}");
+    assert_eq!(row_data(&setup, &id).await["revoked_ms"], Value::Null);
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(
+        request.is_some(),
+        "the unsealed revocation left it live: {answer}"
+    );
+
+    let sealed = setup.callgate(&["grants", "revoke", &id, "--json"]);
+    assert_eq!(sealed.code, Some(0), "{}", sealed.stderr);
+    let said: Value = serde_json::from_str(&sealed.stdout).expect("JSON");
+    assert_eq!(said["seal"], "sealed", "{said}");
+    assert!(
+        row_data(&setup, &id).await["revoked_ms"].is_u64(),
+        "the second revoke sealed the revocation"
+    );
+    let revocations = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.data["grant_id"] == id.as_str() && e.data.get("revoker").is_some())
+        .count();
+    assert_eq!(revocations, 1);
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
