@@ -283,12 +283,20 @@ async fn tru_003_a_repeated_key_is_logged_escaped_and_bounded() {
     }
 }
 
+/// How long [`tru_003_many_distinct_keys_pass_at_once`] gives one call: the
+/// whole debug-build round trip of a 1.4 MB answer, which took 15.7 s to
+/// 25.9 s at load 57 to 61 (13 of 20 over `AT_ONCE`, #364). A quadratic
+/// scan (a list in place of the key set) ended in the server's `timeout`
+/// error after about 160 s at load 66: it fails here on that error, and on
+/// this limit alike.
+const LINEAR_LIMIT: Duration = Duration::from_secs(60);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_many_distinct_keys_pass_at_once() {
     // The scan stays linear: an answer whose `_meta` holds 100,000 distinct
     // keys (about 1.4 MB), and one of 10,000 objects each holding the same
-    // ten keys once, pass, at once. A quadratic scan would take minutes at
-    // this size; a debug build under the suite's load takes a few seconds.
+    // ten keys once, pass, within `LINEAR_LIMIT`. A quadratic scan takes
+    // minutes at this size; the linear one, half a minute at most at load 60.
     let many: Vec<String> = (0..100_000).map(|n| format!(r#""k{n}":0"#)).collect();
     let wide = format!(
         r#"{{"content":[{{"type":"text","text":"pong"}}],"_meta":{{{}}}}}"#,
@@ -314,7 +322,7 @@ async fn tru_003_many_distinct_keys_pass_at_once() {
         let took = began.elapsed();
         serve.stop().await;
         assert_ne!(answer.is_error, Some(true), "{what}: {}", text(&answer));
-        assert!(took < AT_ONCE, "{what}: took {took:?}");
+        assert!(took < LINEAR_LIMIT, "{what}: took {took:?}");
     }
 }
 
