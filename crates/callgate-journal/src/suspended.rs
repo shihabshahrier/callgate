@@ -253,6 +253,26 @@ pub trait SuspendedStore: Send + Sync {
         script_mac: &str,
     ) -> Result<Vec<String>, StoreError>;
 
+    /// The runs of `user` whose script key is `conversation` and
+    /// `script_mac`, stored with a kept answer, by run id, at most
+    /// [`MAX_JOIN_CANDIDATES`]: a refusal a sweep kept for the first
+    /// resubmission is among them (point 3 of the re-check of #368).
+    async fn answered_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Removes run `run_id`'s row and its script key, if the row still
+    /// keeps `answer`, by compare-and-set: `true` for the one caller that
+    /// removed it (point 3 of the re-check of #368).
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError>;
+
+    /// The rows with a kept answer, at most `limit`, by run id: for a sweep
+    /// of the kept refusals past their end.
+    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+
     /// The stored runs of `user` in `conversation`, at most `limit`: those
     /// that wait, oldest run id first, then those whose final answer is
     /// kept, newest run id first (#341, criterion 6).
@@ -493,6 +513,52 @@ impl SuspendedStore for MemoryStore {
         Ok(runs)
     }
 
+    async fn answered_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.suspended_rows();
+        let mut runs: Vec<String> = self
+            .suspended_scripts()
+            .values()
+            .filter(|s| s.user == user && s.conversation == conversation)
+            .filter(|s| s.script_mac == script_mac)
+            .filter(|s| {
+                rows.get(&s.run_id)
+                    .is_some_and(|row| row.user == user && row.answer.is_some())
+            })
+            .map(|s| s.run_id.clone())
+            .collect();
+        runs.sort();
+        runs.truncate(usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX));
+        Ok(runs)
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        let mut scripts = self.suspended_scripts();
+        if rows.get(run_id).and_then(|row| row.answer.as_deref()) != Some(answer) {
+            return Ok(false);
+        }
+        rows.remove(run_id);
+        scripts.remove(run_id);
+        Ok(true)
+    }
+
+    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        let mut rows: Vec<SuspendedRow> = self
+            .suspended_rows()
+            .values()
+            .filter(|row| row.answer.is_some())
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+
     async fn conversation_runs(
         &self,
         user: &str,
@@ -612,6 +678,14 @@ fn sequence_of(sequence: u64) -> Result<i64, StoreError> {
     i64::try_from(sequence).map_err(|_| StoreError::new("a sequence past what SQLite holds"))
 }
 
+/// Warns, once per process, of a stored row that does not decode.
+fn undecodable_once(error: &StoreError) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(error = %error, "a stored run's row does not decode; sweeps leave it out");
+    }
+}
+
 fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let sequence: i64 = row.try_get("sequence").map_err(sql)?;
     let taken: i64 = row.try_get("taken").map_err(sql)?;
@@ -704,7 +778,12 @@ impl SuspendedStore for SqliteStore {
         .map_err(sql)?;
         let mut unclaimed = Vec::with_capacity(rows.len());
         for row in &rows {
-            unclaimed.push(self.with_also(row_of(row)?).await?);
+            // A row that does not decode fails no sweep (N2 of the re-check
+            // of #368): it is skipped, and said once.
+            match row_of(row) {
+                Ok(decoded) => unclaimed.push(self.with_also(decoded).await?),
+                Err(error) => undecodable_once(&error),
+            }
         }
         Ok(unclaimed)
     }
@@ -813,6 +892,79 @@ impl SuspendedStore for SqliteStore {
         .fetch_all(self.pool())
         .await
         .map_err(sql)
+    }
+
+    async fn answered_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND c.script_mac = ?3
+               AND s.user = ?1 AND s.answer IS NOT NULL
+             ORDER BY c.run_id LIMIT ?4",
+        )
+        .bind(user)
+        .bind(conversation)
+        .bind(script_mac)
+        .bind(i64::from(MAX_JOIN_CANDIDATES))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let taken = sqlx::query("DELETE FROM suspended WHERE run_id = ?1 AND answer = ?2")
+            .bind(run_id)
+            .bind(answer)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        if taken {
+            for statement in [
+                "DELETE FROM suspended_requests WHERE run_id = ?1",
+                "DELETE FROM suspended_scripts WHERE run_id = ?1",
+            ] {
+                sqlx::query(statement)
+                    .bind(run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(sql)?;
+            }
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(taken)
+    }
+
+    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
+                    claimer, lease_until_ms
+             FROM suspended WHERE answer IS NOT NULL ORDER BY run_id LIMIT ?1",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        let mut answered = Vec::with_capacity(rows.len());
+        for row in &rows {
+            // A row that does not decode is skipped (N2 of the re-check of
+            // #368): it fails no sweep.
+            if let Ok(row) = row_of(row) {
+                answered.push(self.with_also(row).await?);
+            }
+        }
+        Ok(answered)
     }
 
     async fn conversation_runs(

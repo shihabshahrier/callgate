@@ -200,6 +200,11 @@ pub(crate) struct Open {
 pub(crate) struct Kept {
     pub(crate) answer: CallToolResult,
     pub(crate) taint: Vec<String>,
+    /// For a refusal a sweep kept, when no caller was answered: until when
+    /// the first resubmission of its script gets it (point 3 of the
+    /// re-check of #368), under the seal. `None` for a run's own answer.
+    #[serde(default)]
+    pub(crate) refused_until_ms: Option<u64>,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -283,6 +288,30 @@ impl Suspensions {
         self.store
             .waiting_scripts(user, conversation, script_mac)
             .await
+    }
+
+    /// The runs of `user` with that script key that keep an answer (point
+    /// 3 of the re-check of #368).
+    pub(crate) async fn answered_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.store
+            .answered_scripts(user, conversation, script_mac)
+            .await
+    }
+
+    /// Removes run `run_id`'s row and script key if it still keeps
+    /// `answer`: `true` for the one caller that did.
+    pub(crate) async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        self.store.take_kept(run_id, answer).await
+    }
+
+    /// The rows that keep an answer, at most `limit`.
+    pub(crate) async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.store.answered_rows(limit).await
     }
 
     /// The stored runs of `user` in `conversation`, at most `limit`:
@@ -923,6 +952,25 @@ impl SuspendedStore for FailingPut {
         self.0.waiting_scripts(user, conversation, script_mac).await
     }
 
+    async fn answered_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.0
+            .answered_scripts(user, conversation, script_mac)
+            .await
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        self.0.take_kept(run_id, answer).await
+    }
+
+    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.0.answered_rows(limit).await
+    }
+
     async fn conversation_runs(
         &self,
         user: &str,
@@ -1196,6 +1244,7 @@ mod tests {
         let answer = Kept {
             answer: CallToolResult::success(vec![ContentBlock::text("done")]),
             taint: vec!["untrusted".to_owned()],
+            refused_until_ms: None,
         };
         suspend.answered(&answer).await;
         let row = suspensions

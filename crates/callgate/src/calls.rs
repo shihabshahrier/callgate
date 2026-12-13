@@ -319,6 +319,13 @@ impl Calls {
             .await
     }
 
+    /// `[taint] conversation_ttl`, in milliseconds: how long a refusal a
+    /// sweep kept is given to the first resubmission (point 3 of the
+    /// re-check of #368).
+    pub(crate) fn conversation_ttl_ms(&self) -> u64 {
+        u64::try_from(self.conversation_ttl_ms).unwrap_or(0)
+    }
+
     /// Now on `serve`'s clock, for the conversation store.
     fn conversation_now(&self) -> i64 {
         i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
@@ -500,6 +507,7 @@ impl Calls {
             kept: Kept {
                 answer: answer.clone(),
                 taint,
+                refused_until_ms: None,
             },
         }
     }

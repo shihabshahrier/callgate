@@ -362,7 +362,11 @@ impl Scripts {
                 }
             }
         }
-        let run_id = earliest(calls, joinable).await?;
+        let Some(run_id) = earliest(calls, joinable).await else {
+            return self
+                .refusal_kept(calls, suspensions, &conversation, &script_mac, code, from)
+                .await;
+        };
         // Its requests must be in the store (F3 of the review of #368): a
         // run found between its storing and its request's is not treated
         // as answered, and nothing runs.
@@ -389,6 +393,56 @@ impl Scripts {
             suspensions.joined(&run_id, &conversation).await;
         }
         Some(answer)
+    }
+
+    /// The refusal a sweep kept for this script in this conversation, when
+    /// one is kept and not past its end (point 3 of the re-check of #368):
+    /// its row is held to its sealed state as a waiting run's is, then
+    /// taken by compare-and-set with its script key, so one caller gets it
+    /// once and the next resubmission starts a run. `None` when there is
+    /// none, or another caller took it first.
+    async fn refusal_kept(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        conversation: &str,
+        script_mac: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let found = suspensions
+            .answered_scripts(LOCAL_USER, conversation, script_mac)
+            .await
+            .ok()?;
+        let now = suspensions.now_ms();
+        for run_id in found {
+            let Ok(Some(row)) = suspensions.peek(&run_id).await else {
+                continue;
+            };
+            let (Some(answer), Ok(stored)) = (row.answer.clone(), suspensions.open(&row)) else {
+                continue;
+            };
+            let matches = row.user == LOCAL_USER
+                && stored.snapshot.conversation.as_deref() == Some(conversation)
+                && stored.snapshot.script_mac.as_deref() == Some(script_mac)
+                && stored.snapshot.code == code;
+            let Some(kept) = suspensions.answer_of(&row) else {
+                continue;
+            };
+            if !matches || !kept.refused_until_ms.is_some_and(|until| now < until) {
+                continue;
+            }
+            if !matches!(suspensions.take_kept(&run_id, &answer).await, Ok(true)) {
+                continue;
+            }
+            suspensions.joined(&run_id, conversation).await;
+            tracing::info!(
+                run_id,
+                "a script sent again in its conversation got its ended run's refusal"
+            );
+            return Some(calls.deliver_kept(&run_id, from, &kept).await);
+        }
+        None
     }
 
     /// `resume_run` with no run id (#341, criterion 6): the stored runs of
@@ -535,7 +589,7 @@ impl Scripts {
             Ok(Standing::Refused(approval_id, refusal)) => {
                 let waits = waits.as_deref().unwrap_or_default();
                 if let Some(answer) =
-                    end_refused(calls, suspensions, &row, waits, &approval_id, refusal).await
+                    end_refused(calls, suspensions, &row, waits, &approval_id, refusal, true).await
                 {
                     return answer;
                 }
@@ -608,7 +662,30 @@ impl Scripts {
             if let Ok(Standing::Refused(approval_id, refusal)) =
                 standing(approver, &waits, now).await
             {
-                end_refused(calls, suspensions, &row, &waits, &approval_id, refusal).await;
+                end_refused(
+                    calls,
+                    suspensions,
+                    &row,
+                    &waits,
+                    &approval_id,
+                    refusal,
+                    false,
+                )
+                .await;
+            }
+        }
+        // The refusals kept for a resubmission that never came, past their
+        // end (point 3 of the re-check of #368). A run's own kept answer
+        // stays.
+        if let Ok(rows) = suspensions.answered_rows(EXPIRY_SWEEP).await {
+            for row in rows {
+                if suspensions
+                    .answer_of(&row)
+                    .and_then(|kept| kept.refused_until_ms)
+                    .is_some_and(|until| until <= now)
+                {
+                    suspensions.remove(&row.run_id).await;
+                }
             }
         }
     }
@@ -721,9 +798,17 @@ impl Scripts {
                 // Every request refused its call: the run ends, unreplayed
                 // (A3 and A8).
                 Ok(Standing::Refused(refused_id, refusal)) => {
-                    return end_refused(calls, suspensions, &row, waits, &refused_id, refusal)
-                        .await
-                        .map(Err);
+                    return end_refused(
+                        calls,
+                        suspensions,
+                        &row,
+                        waits,
+                        &refused_id,
+                        refusal,
+                        true,
+                    )
+                    .await
+                    .map(Err);
                 }
                 Ok(Standing::Answered) => {}
                 // A request that cannot be read is no go-ahead (F7 of the
@@ -843,6 +928,7 @@ impl Scripts {
                 let kept = Kept {
                     answer: error_result(&error),
                     taint: Vec::new(),
+                    refused_until_ms: None,
                 };
                 suspensions.keep_answer(run_id, &row.user, &kept).await;
                 return kept.answer;
@@ -1571,6 +1657,7 @@ async fn end_refused(
     waits: &[Waits],
     approval_id: &str,
     refusal: Refusal,
+    answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
     match suspensions.take(run_id, &row.approval_id).await {
@@ -1614,7 +1701,24 @@ async fn end_refused(
         tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
         return Some(answer);
     }
-    suspensions.remove(run_id).await;
+    if answering {
+        suspensions.remove(run_id).await;
+    } else {
+        // Nobody was answered (a sweep): the refusal is kept, sealed, for
+        // the first resubmission of its script, for `[taint]
+        // conversation_ttl`, so the model learns that a person said no
+        // (point 3 of the re-check of #368). The script key stays.
+        let kept = Kept {
+            answer: answer.clone(),
+            taint: Vec::new(),
+            refused_until_ms: Some(
+                suspensions
+                    .now_ms()
+                    .saturating_add(calls.conversation_ttl_ms()),
+            ),
+        };
+        suspensions.keep_answer(run_id, &row.user, &kept).await;
+    }
     Some(answer)
 }
 
