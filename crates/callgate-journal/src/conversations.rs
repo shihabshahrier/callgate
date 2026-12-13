@@ -5,10 +5,14 @@
 //! - **Kept in the store,** so it survives a restart and every replica on
 //!   the same store sees it (criteria 3 and 4).
 //! - **It expires** after `ttl_ms` with no activity (`[taint]
-//!   conversation_ttl`, criterion 6): a conversation is alive while
-//!   `now < active + ttl`, and an expired one has no taint. Every MCP request
-//!   in the conversation is activity ([`Conversations::touch_conversation`];
-//!   the decision on #134), and so is taint joining it.
+//!   conversation_ttl`, criterion 6), and the touch margin
+//!   ([`touch_margin_ms`]): a conversation is alive while
+//!   `now < active + ttl + margin`, and an expired one has no taint. Every
+//!   MCP request in the conversation is activity (the decision on #134), and
+//!   so is taint joining it. The host stores activity
+//!   ([`Conversations::touch_conversation`]) only once the stored one is
+//!   more than a margin old (#373), so a conversation lives at least
+//!   `ttl` after its last activity, and at most the margin more.
 //! - **The caller's clock:** each method takes `now_ms` from the host's
 //!   clock; nothing here reads one, and the gate reads neither the store nor
 //!   a clock (criterion 11). A clock that went back never shortens a
@@ -42,6 +46,23 @@ pub(crate) const SCHEMA: &[&str] = &[
 /// call stays bounded however many conversations expired.
 const SWEEP: i64 = 32;
 
+/// How old a conversation's stored activity may be before activity in it is
+/// written again: `min(60 s, ttl / 10)` (#373). A conversation lives this
+/// much past `ttl` after its stored activity, so one whose last activity
+/// was not written still lives `ttl` after it.
+pub fn touch_margin_ms(ttl_ms: i64) -> i64 {
+    (ttl_ms / 10).clamp(0, 60_000)
+}
+
+/// A conversation's row as read: its taint and its stored activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRead {
+    /// Its labels, sorted, one of each.
+    pub taint: Vec<String>,
+    /// Its last stored activity, in ms on the host's clock.
+    pub active_ms: i64,
+}
+
 /// Conversation taint, kept per conversation key (GAT-005).
 #[async_trait]
 pub trait Conversations: Send + Sync {
@@ -55,14 +76,30 @@ pub trait Conversations: Send + Sync {
         ttl_ms: i64,
     ) -> Result<(), StoreError>;
 
+    /// Conversation `key` at `now_ms`, its taint and stored activity, in one
+    /// read: `None` when it expired or has no taint. Reading is not
+    /// activity.
+    async fn conversation(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Option<ConversationRead>, StoreError>;
+
     /// The taint of conversation `key` at `now_ms`, sorted: none when it
-    /// expired or has none. Reading is not activity.
+    /// expired or has none ([`conversation`](Self::conversation)).
     async fn conversation_taint(
         &self,
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<Vec<String>, StoreError>;
+    ) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .conversation(key, now_ms, ttl_ms)
+            .await?
+            .map(|read| read.taint)
+            .unwrap_or_default())
+    }
 
     /// Adds `labels` to conversation `key`'s taint at `now_ms` (an expired
     /// conversation starts again from none), and records the activity. All
@@ -77,9 +114,13 @@ pub trait Conversations: Send + Sync {
     ) -> Result<(), StoreError>;
 }
 
-/// The earliest activity at which a conversation is still alive at `now_ms`.
+/// The latest stored activity at which a conversation is expired at
+/// `now_ms`: it is alive while its activity is after this, so for `ttl_ms`
+/// and the touch margin past it.
 fn alive_after(now_ms: i64, ttl_ms: i64) -> i64 {
-    now_ms.saturating_sub(ttl_ms)
+    now_ms
+        .saturating_sub(ttl_ms)
+        .saturating_sub(touch_margin_ms(ttl_ms))
 }
 
 /// `labels` joined to `had`, sorted, one of each.
@@ -112,18 +153,20 @@ impl Conversations for MemoryStore {
         Ok(())
     }
 
-    async fn conversation_taint(
+    async fn conversation(
         &self,
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<Vec<String>, StoreError> {
+    ) -> Result<Option<ConversationRead>, StoreError> {
         Ok(self
             .conversations()
             .get(key)
             .filter(|(_, active)| *active > alive_after(now_ms, ttl_ms))
-            .map(|(taint, _)| taint.clone())
-            .unwrap_or_default())
+            .map(|(taint, active)| ConversationRead {
+                taint: taint.clone(),
+                active_ms: *active,
+            }))
     }
 
     async fn add_conversation_taint(
@@ -155,6 +198,7 @@ impl Conversations for SqliteStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await;
         // One statement, so no transaction: only an alive row moves.
         sqlx::query(
             "UPDATE conversations SET active_ms = MAX(active_ms, ?)
@@ -169,21 +213,26 @@ impl Conversations for SqliteStore {
         Ok(())
     }
 
-    async fn conversation_taint(
+    async fn conversation(
         &self,
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<Vec<String>, StoreError> {
-        let row = sqlx::query("SELECT taint FROM conversations WHERE key = ? AND active_ms > ?")
-            .bind(key)
-            .bind(alive_after(now_ms, ttl_ms))
-            .fetch_optional(self.pool())
-            .await
-            .map_err(sql)?;
+    ) -> Result<Option<ConversationRead>, StoreError> {
+        let row = sqlx::query(
+            "SELECT taint, active_ms FROM conversations WHERE key = ? AND active_ms > ?",
+        )
+        .bind(key)
+        .bind(alive_after(now_ms, ttl_ms))
+        .fetch_optional(self.pool())
+        .await
+        .map_err(sql)?;
         match row {
-            None => Ok(Vec::new()),
-            Some(row) => labels_of(&row.try_get::<String, _>("taint").map_err(sql)?),
+            None => Ok(None),
+            Some(row) => Ok(Some(ConversationRead {
+                taint: labels_of(&row.try_get::<String, _>("taint").map_err(sql)?)?,
+                active_ms: row.try_get("active_ms").map_err(sql)?,
+            })),
         }
     }
 
@@ -194,6 +243,7 @@ impl Conversations for SqliteStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await;
         let after = alive_after(now_ms, ttl_ms);
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // writers (two replicas included) never both read the old taint

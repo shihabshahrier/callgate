@@ -371,6 +371,8 @@ impl Store for MemoryStore {
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// This process's write turn: one write transaction at a time (#373).
+    writes: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 const SCHEMA: &[&str] = &[
@@ -501,11 +503,26 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
-        Ok(SqliteStore { pool })
+        Ok(SqliteStore {
+            pool,
+            writes: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// This process's turn to write, held for one write transaction (#373).
+    /// SQLite lets one connection write at a time, and a second one waits
+    /// in its busy handler, which sleeps a millisecond or more each try; so
+    /// the store's own connections take turns here, and a second writer
+    /// waits for a wake-up instead. Every method that writes takes it (the
+    /// journal's appends, the conversations, approvals, stored runs,
+    /// counters and observed types). Another process on the file still
+    /// meets the busy handler.
+    pub(crate) async fn write_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.writes.lock().await
     }
 }
 
@@ -1148,7 +1165,8 @@ impl Counters for SqliteStore {
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // callers (two processes on one file included) never both read a
         // count and both take the last slot; SQLite's busy timeout makes
-        // the second wait.
+        // the second wait. This process's callers take turns first (#373).
+        let _turn = self.write_turn().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
         let mut rows = Vec::with_capacity(charges.len());
         for charge in charges {
@@ -1199,6 +1217,7 @@ impl Store for SqliteStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
         for row in results {
             let sequence = i64::try_from(row.sequence)
