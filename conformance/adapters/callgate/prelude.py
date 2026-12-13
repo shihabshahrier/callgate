@@ -3,8 +3,10 @@
 # through `import tools` (docs/architecture/runtime.md, "How tools appear in
 # a script (Python)"), and a tool's result already comes back parsed:
 # structured content, else text that is JSON, else the text. A refused call
-# or a tool error raises. Tool calls are not awaitable until EXE-006, so an
-# awaited call runs when it is awaited, in order.
+# or a tool error raises. Parallel calls (EXE-006; runtime.md, "Parallel
+# calls"): a tool call is a future only as the operand of `await` or written
+# into `asyncio.gather`, so `acall` awaits the call itself, and `gather` is
+# `asyncio.gather` over such calls, which the worker sends as one batch.
 import asyncio
 
 import tools as _tools
@@ -28,17 +30,17 @@ def call(tool, args):
 
 
 async def acall(tool, args):
-    return call(tool, args)
+    # The call is the operand of `await`: a future, made at once with the
+    # other calls a `gather` holds. Its error is its result, since Monty's
+    # `gather` takes no `return_exceptions`.
+    try:
+        return await tool_handle(tool)(**args)
+    except Exception as error:
+        return error
 
 
 async def gather(*aws):
-    results = []
-    for aw in aws:
-        try:
-            results.append(await aw)
-        except Exception as error:
-            results.append(error)
-    return results
+    return await asyncio.gather(*aws)
 
 
 async def sleep(seconds):
