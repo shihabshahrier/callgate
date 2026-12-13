@@ -18,7 +18,9 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use callgate_catalog::{MAX_STUB_VISITS, python_stub, python_tool_stub, stub_visits};
+use callgate_catalog::{
+    MAX_STUB_VISITS, python_stub, python_tool_stub, python_tool_stub_checked, stub_visits,
+};
 use rmcp::model::Tool;
 use serde_json::{Map, Value, json};
 
@@ -381,4 +383,49 @@ fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
         );
     }
     assert!(!stub.contains(REASON), "a small tool went over the budget");
+}
+
+/// F3 of the design review of #353: the stub `get_tool` writes says itself
+/// whether its tool went over the budget, by the one walk that wrote it,
+/// and agrees with the count at the budget, one past it, for a fan and for
+/// a plain tool. Its text is the tool's stub as ever.
+#[test]
+fn typ_001_the_stub_says_whether_its_tool_went_over_the_budget() {
+    let cases = vec![
+        (
+            "at the budget",
+            tool("chain", counted(MAX_STUB_VISITS - 2)),
+            false,
+        ),
+        (
+            "one past it",
+            tool("chain", counted(MAX_STUB_VISITS - 1)),
+            true,
+        ),
+        ("a fan of 5", tool("fanned", fan(5)), true),
+        ("a plain tool", plain(), false),
+    ];
+    let checked = on_worker(Duration::from_secs(30), move || {
+        cases
+            .into_iter()
+            .map(|(what, tool, over)| {
+                let stub = python_tool_stub_checked("svc", &tool, None, None);
+                let counted = stub_visits(&tool) > MAX_STUB_VISITS;
+                (
+                    what,
+                    over,
+                    stub.over_budget,
+                    counted,
+                    stub.text == python_tool_stub("svc", &tool),
+                )
+            })
+            .collect::<Vec<_>>()
+    })
+    .expect("within 30 s")
+    .0;
+    for (what, over, said, counted, same) in checked {
+        assert_eq!(said, over, "{what}: the stub's own answer");
+        assert_eq!(said, counted, "{what}: the stub and the count disagree");
+        assert!(same, "{what}: the text is not the tool's stub");
+    }
 }

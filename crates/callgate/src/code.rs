@@ -880,6 +880,35 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
 mod tests {
     use super::*;
 
+    /// F2 of the design review of #353: `get_tool`'s schema block is
+    /// compact JSON in ASCII. Every character outside U+0020 to U+007E is
+    /// `\uXXXX`, a surrogate pair above U+FFFF, and the text parses back to
+    /// the value it shows, on one line.
+    #[test]
+    fn typ_001_ascii_json_escapes_everything_outside_printable_ascii() {
+        let text = "a\u{7f}b\u{85}c\u{200b}d\u{202e}e\u{e0041}f\"g\\h\ni\u{e9}";
+        let value = json!({"description": text, text: {"enum": [text]}});
+        let shown = ascii_json(&value);
+        assert!(
+            shown.chars().all(|c| (' '..='~').contains(&c)),
+            "a raw character: {shown:?}"
+        );
+        for escaped in [
+            "\\u007f",
+            "\\u0085",
+            "\\u200b",
+            "\\u202e",
+            "\\udb40\\udc41",
+            "\\u00e9",
+            "\\n",
+        ] {
+            assert!(shown.contains(escaped), "{escaped} is not in {shown}");
+        }
+        let back: Value = serde_json::from_str(&shown).expect("JSON");
+        assert_eq!(back, value);
+        assert!(!shown.contains('\n'));
+    }
+
     #[test]
     fn exp_002_the_meta_tools_are_valid_tools() {
         let names: Vec<String> = meta_tools().iter().map(|t| t.name.to_string()).collect();
