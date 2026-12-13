@@ -4,6 +4,7 @@
 mod approval_answers;
 mod approval_channels;
 mod approval_expiry;
+mod approval_failures;
 mod approval_flows;
 mod approval_key;
 mod approval_mcp;
