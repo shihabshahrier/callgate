@@ -16,6 +16,7 @@ mod oracle;
 mod package;
 mod protected_diff;
 mod reconcile;
+mod schema_deps;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -75,6 +76,8 @@ commands:
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
+  schema-deps                            check that neither callgate nor callgate-cli links
+                                         jsonschema: only the schema worker does (ADR-019)
   install-check                          cargo install callgate-cli into a temporary root,
                                          check both binaries are there and execute_code runs";
 
@@ -117,6 +120,7 @@ fn main() -> ExitCode {
         ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
+        ["schema-deps"] => schema_deps::run(&workspace_root()),
         ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);

@@ -184,6 +184,8 @@ jobs:
       - run: cargo deny --locked check bans licenses sources
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+      # ADR-019: only the schema worker links jsonschema (#347).
+      - run: cargo xtask schema-deps
 
   # #343: a new RUSTSEC advisory or a yanked crate is an upstream event. On a
   # pull request it fails this job only when the pull request changes a
