@@ -2833,6 +2833,12 @@ mod tests {
     /// `Calls` over no servers and an in-memory journal, its conversations
     /// in `store`, secret `tok-CANARY-conv-0123456789` loaded.
     fn calls_over(store: Arc<dyn Conversations>) -> Calls {
+        // The schema work in this process: a unit test has no worker.
+        calls_checked_by(store, Arc::new(callgate_schema::InProcess::new()))
+    }
+
+    /// [`calls_over`], its schemas checked by `checker`.
+    fn calls_checked_by(store: Arc<dyn Conversations>, checker: Arc<dyn SchemaCheck>) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
@@ -2862,8 +2868,7 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
-            // The schema work in this process: a unit test has no worker.
-            Arc::new(callgate_schema::InProcess::new()),
+            checker,
         )
         .conversations(store, Duration::from_secs(3600), Some([7; 32]))
     }
@@ -3405,6 +3410,77 @@ mod tests {
         assert!(
             calls.conversation_taint(&bare).await.is_err(),
             "a run with no conversation read nothing and failed open"
+        );
+    }
+
+    /// A checker whose every check passes its CPU limit.
+    #[derive(Debug)]
+    struct PassesItsLimit;
+
+    impl SchemaCheck for PassesItsLimit {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: bool,
+            _: &'a str,
+            _: callgate_catalog::CheckPath,
+        ) -> callgate_catalog::CheckFuture<'a> {
+            Box::pin(std::future::ready(
+                callgate_catalog::SchemaOutcome::CheckFailed(callgate_catalog::Failure {
+                    limit: true,
+                    what: "1 s of CPU time".to_owned(),
+                }),
+            ))
+        }
+    }
+
+    /// Log lines, as a writer for a subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// F9 of the review of #372: a result whose check passed a limit is not
+    /// vouched for, its `structuredContent` dropped as an invalid one's is,
+    /// and the reason, naming the limit, is logged at warn with the tool.
+    #[test]
+    fn gat_002_a_result_that_could_not_be_checked_is_logged_with_the_reason() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let calls = calls_checked_by(Arc::new(MemoryStore::new()), Arc::new(PassesItsLimit));
+        let schema: Map<String, Value> =
+            serde_json::from_value(json!({"type": "object"})).expect("a schema");
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("{}")]);
+        result.structured_content = Some(json!({"n": 1}));
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let vetted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(calls.vetted("svc.get", result, Some(&schema)))
+        });
+        assert_eq!(vetted.structured_content, None);
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        assert!(text.contains("WARN") && text.contains("svc.get"), "{text}");
+        assert!(
+            text.contains("passed the limit of 1 s of CPU time"),
+            "{text}"
         );
     }
 }
