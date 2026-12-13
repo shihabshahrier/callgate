@@ -489,31 +489,54 @@ impl Scripts {
     /// another replica's live run, or one a process that died was running,
     /// until its wall-time deadline.
     pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
+        self.end_refused_until(calls, &AtomicBool::new(false)).await;
+    }
+
+    /// [`end_refused_runs`](Self::end_refused_runs), stopping between two
+    /// runs once `stopping` is set. It goes through every stored run, a
+    /// page of [`SWEEP_PAGE`] at a time, so runs that never clear (a row
+    /// that does not open, requests that cannot be read) never keep a
+    /// later refused run from being reached (N3 of the re-check of #291).
+    async fn end_refused_until(&self, calls: &Calls, stopping: &AtomicBool) {
         let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
         else {
             return;
         };
-        let rows = match suspensions.unclaimed(EXPIRY_SWEEP).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(error = %error, "the stored runs cannot be read");
-                return;
-            }
-        };
-        let now = suspensions.now_ms();
-        for row in rows {
-            // A row that does not open is left to its resume, which ends it
-            // with `journal_error` (F4 of the re-check of #285).
-            if suspensions.may_run(&row, now) {
-                continue;
-            }
-            let Some(waits) = sealed_waits(suspensions, &row) else {
-                continue;
+        let mut after = String::new();
+        loop {
+            let rows = match suspensions.unclaimed(&after, SWEEP_PAGE).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(error = %error, "the stored runs cannot be read");
+                    return;
+                }
             };
-            if let Ok(Standing::Refused(approval_id, refusal)) =
-                standing(approver, &waits, now).await
-            {
-                end_refused(calls, suspensions, &row, &waits, &approval_id, refusal).await;
+            let full = rows.len() >= usize::try_from(SWEEP_PAGE).unwrap_or(usize::MAX);
+            let Some(last) = rows.last() else {
+                return;
+            };
+            after.clone_from(&last.run_id);
+            let now = suspensions.now_ms();
+            for row in rows {
+                if stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if suspensions.may_run(&row, now) {
+                    continue;
+                }
+                // A row that does not open is left to its resume, which
+                // ends it with `journal_error` (F4 of the re-check of #285).
+                let Some(waits) = sealed_waits(suspensions, &row) else {
+                    continue;
+                };
+                if let Ok(Standing::Refused(approval_id, refusal)) =
+                    standing(approver, &waits, now).await
+                {
+                    end_refused(calls, suspensions, &row, &waits, &approval_id, refusal).await;
+                }
+            }
+            if !full {
+                return;
             }
         }
     }
@@ -529,7 +552,8 @@ impl Scripts {
         self.suspensions.as_ref()?;
         let woken = calls.approver()?.engine().refused().clone();
         let stop = Arc::new(tokio::sync::Notify::new());
-        let stopped = stop.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (stopped, halting) = (stop.clone(), stopping.clone());
         let scripts = self.clone();
         let task = tokio::spawn(async move {
             let mut every = tokio::time::interval(REFUSED_SWEEP);
@@ -543,10 +567,29 @@ impl Scripts {
                     () = woken.notified() => {}
                     _ = every.tick() => {}
                 }
-                scripts.end_refused_runs(&calls).await;
+                // Each pass is a task of its own: one that panics ends only
+                // itself, and is logged; the next runs at its time (N3 of
+                // the re-check of #291). Its message is not logged, since
+                // it is not known to hold no secret.
+                let pass = {
+                    let (scripts, calls, halting) =
+                        (scripts.clone(), calls.clone(), halting.clone());
+                    tokio::spawn(async move { scripts.end_refused_until(&calls, &halting).await })
+                };
+                if let Err(error) = pass.await
+                    && error.is_panic()
+                {
+                    tracing::error!(
+                        "a sweep of the stored runs panicked; the next one runs at its time"
+                    );
+                }
             }
         });
-        Some(Sweeper { stop, task })
+        Some(Sweeper {
+            stop,
+            stopping,
+            task,
+        })
     }
 
     /// The answer of run `run_id` of the caller that ended on its request's
@@ -1259,9 +1302,9 @@ enum Stop {
     Failed(ModelError),
 }
 
-/// Most stored runs one sweep of expired requests ends: the next start, or
-/// a `resume_run`, ends the rest.
-const EXPIRY_SWEEP: u32 = 1_000;
+/// The stored runs a sweep reads at a time: it goes through every one, a
+/// page at a time (N3 of the re-check of #291).
+const SWEEP_PAGE: u32 = 256;
 
 /// How often `serve` sweeps for stored runs whose request expired, or was
 /// denied by another process: well within the minute R6 of the re-check
@@ -1272,15 +1315,22 @@ const REFUSED_SWEEP: std::time::Duration = std::time::Duration::from_secs(10);
 #[derive(Debug)]
 pub(crate) struct Sweeper {
     stop: Arc<tokio::sync::Notify>,
+    /// Set to stop a pass between two runs.
+    stopping: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Sweeper {
     /// Stops the sweep between two runs it ends, never in the middle of
-    /// one, waiting at most `bound` for the one it is ending.
-    pub(crate) async fn stop(self, bound: std::time::Duration) {
+    /// one, and waits for it: for the run it is ending, if any, whose
+    /// store and journal writes are bounded by the store's own timeouts.
+    pub(crate) async fn stop(self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.stop.notify_one();
-        let _ = tokio::time::timeout(bound, self.task).await;
+        if self.task.await.is_err() {
+            tracing::warn!("the sweep of the stored runs had stopped before `serve` did");
+        }
     }
 }
 
@@ -1346,11 +1396,15 @@ fn sealed_waits(suspensions: &Suspensions, row: &SuspendedRow) -> Option<Vec<Wai
     match suspensions.open(row) {
         Ok(stored) => Some(stored.waits()),
         Err(error) => {
-            tracing::warn!(
-                run_id = %row.run_id,
-                error = %error,
-                "a stored run does not open; its requests are not read"
-            );
+            // Once per row and process, not at every sweep (N3 of the
+            // re-check of #291).
+            if suspensions.first_unopened(&row.run_id) {
+                tracing::warn!(
+                    run_id = %row.run_id,
+                    error = %error,
+                    "a stored run does not open; its requests are not read"
+                );
+            }
             None
         }
     }

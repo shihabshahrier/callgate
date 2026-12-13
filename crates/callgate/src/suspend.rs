@@ -197,7 +197,14 @@ pub(crate) struct Suspensions {
     /// The runs this process runs now, each counted once per run of it:
     /// no sweep here ends one (N2 of the re-check of #291).
     running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// The rows that did not open, already warned of (N3 of the re-check
+    /// of #291), at most [`UNOPENED_KEPT`].
+    unopened: std::sync::Mutex<std::collections::HashSet<String>>,
 }
+
+/// How many rows that do not open a process remembers it warned of: past
+/// that it forgets them all and warns again.
+const UNOPENED_KEPT: usize = 1_024;
 
 /// Run `.1` runs in this process while this lives
 /// ([`Suspensions::running_here`]).
@@ -241,7 +248,21 @@ impl Suspensions {
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
             running: std::sync::Mutex::default(),
+            unopened: std::sync::Mutex::default(),
         }
+    }
+
+    /// Whether this is the first time this process finds run `run_id`'s
+    /// row does not open.
+    pub(crate) fn first_unopened(&self, run_id: &str) -> bool {
+        let mut unopened = self
+            .unopened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unopened.len() >= UNOPENED_KEPT {
+            unopened.clear();
+        }
+        unopened.insert(run_id.to_owned())
     }
 
     fn running(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
@@ -303,10 +324,14 @@ impl Suspensions {
         }
     }
 
-    /// The rows not claimed yet, at most `limit`: runs that wait for a
-    /// request.
-    pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.store.unclaimed(limit).await
+    /// The rows not claimed yet whose run id sorts after `after`, at most
+    /// `limit`, by run id: runs that wait for a request, a page at a time.
+    pub(crate) async fn unclaimed(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.store.unclaimed(after, limit).await
     }
 
     /// Claims run `run_id`'s row for request `approval_id`, under a lease:
@@ -782,8 +807,8 @@ impl SuspendedStore for FailingPut {
         self.0.suspended(run_id).await
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.0.unclaimed(limit).await
+    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.0.unclaimed(after, limit).await
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {

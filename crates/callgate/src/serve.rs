@@ -315,7 +315,7 @@ impl Service {
             return Ok(());
         };
         if let Some(sweeper) = parts.sweeper.take() {
-            sweeper.stop(STOP_SETTLE).await;
+            sweeper.stop().await;
         }
         if let Some(listener) = &parts.listener {
             listener.abort();

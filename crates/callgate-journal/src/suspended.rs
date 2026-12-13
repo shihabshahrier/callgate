@@ -139,10 +139,11 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// Every row not claimed yet, at most `limit`, by run id: the runs that
-    /// wait for a request, for a sweep of those whose request expired (A8
-    /// of the review of #280).
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+    /// The rows not claimed yet whose run id sorts after `after` (`""` for
+    /// the first), at most `limit`, by run id: the runs that wait for a
+    /// request, a page at a time, for a sweep of those whose request was
+    /// refused (A8 of the review of #280; N3 of the re-check of #291).
+    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
     /// by compare-and-set: the row as stored, `None` when it waits for
@@ -325,11 +326,11 @@ impl SuspendedStore for MemoryStore {
         Ok(())
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken)
+            .filter(|row| !row.taken && row.run_id.as_str() > after)
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -491,13 +492,14 @@ impl SuspendedStore for SqliteStore {
         }
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                     claimer, lease_until_ms, live_until_ms
-             FROM suspended WHERE taken = 0 ORDER BY run_id LIMIT ?1",
+             FROM suspended WHERE taken = 0 AND run_id > ?2 ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
+        .bind(after)
         .fetch_all(self.pool())
         .await
         .map_err(sql)?;
