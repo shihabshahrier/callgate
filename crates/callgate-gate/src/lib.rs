@@ -381,8 +381,14 @@ impl LiveGrant {
                 .iter()
                 .all(|label| self.labels.iter().any(|seen| seen == label))
             && self.constraints.iter().all(|(key, value)| {
-                args.get(key)
-                    .is_some_and(|given| canonical_json(given) == canonical_json(value))
+                args.get(key).is_some_and(|given| {
+                    // A number past a double's exact range, written with a
+                    // fraction or an exponent, equals nothing (R9 of the
+                    // re-check of #289): its raw literal goes downstream.
+                    canonical::compares_exactly(given)
+                        && canonical::compares_exactly(value)
+                        && canonical_json(given) == canonical_json(value)
+                })
             })
             && asking
                 .iter()
