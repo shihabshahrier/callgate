@@ -1413,6 +1413,7 @@ mod tests {
             lease_until_ms: 0,
             sealed: vec![1],
             answer: None,
+            also: Vec::new(),
         };
         store.put_suspended(&row).await.expect("stored");
     }
