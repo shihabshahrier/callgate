@@ -67,11 +67,21 @@ struct Served {
 
 /// [`serve_and_calls`], then `callgate tools show svc.fanned --json`.
 async fn served(calls: &[(&str, Value)]) -> Served {
+    served_with(json!({"inputSchema": fanned()}), calls).await
+}
+
+/// [`served`] with `schemas` (`inputSchema`, and `outputSchema` if given)
+/// as `fanned`'s.
+async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
+    let mut fanned_tool = json!({"name": "fanned", "description": "A tool."});
+    for (key, schema) in schemas.as_object().expect("schemas") {
+        fanned_tool[key] = schema.clone();
+    }
     let scenario = Scenario::from_json(
         &json!({
             "name": "svc",
             "tools": [
-                {"name": "fanned", "description": "A tool.", "inputSchema": fanned()},
+                fanned_tool,
                 {"name": "plain", "description": "Another tool.",
                  "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}}},
             ],
@@ -318,4 +328,82 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
         tools_show.took
     );
     assert!(!tools_show.text.contains(SECRET), "{}", tools_show.text);
+}
+
+/// Untrusted text for F2 of the architect's review of #353: DEL, C1's NEL,
+/// a zero-width space, a bidi override and a tag character.
+const HOSTILE: &str = "\u{7f}\u{85}\u{200b}\u{202e}\u{e0041}";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_get_tool_shows_an_over_budget_tools_schemas_as_compact_ascii_json() {
+    // F2 of the architect's design review of #353, the ruling: the schemas
+    // `get_tool` adds for a tool over the stub budget are compact JSON in
+    // ASCII, every character outside U+0020 to U+007E written `\uXXXX`.
+    // `fanned`'s schemas carry HOSTILE in a description, a property name
+    // and an enum value, in its input and its output schema. Every byte of
+    // the block is 0x20 to 0x7E or a newline callgate wrote; each schema is
+    // one line, which parses back to the schema as listed.
+    let hostile_property = || {
+        let mut properties = Map::new();
+        properties.insert(
+            format!("name{HOSTILE}"),
+            json!({"type": "string", "description": format!("said{HOSTILE}"),
+                   "enum": [format!("value{HOSTILE}")]}),
+        );
+        properties
+    };
+    let mut input = fanned();
+    // No secret in it, so the schema shown is the schema listed (the
+    // redaction is the test above).
+    input["$defs"]["a8"]["description"] = json!("The last definition.");
+    input["properties"]
+        .as_object_mut()
+        .expect("properties")
+        .extend(hostile_property());
+    let output = json!({"type": "object", "description": format!("out{HOSTILE}"),
+                        "properties": Value::Object(hostile_property())});
+    let served = served_with(
+        json!({"inputSchema": input.clone(), "outputSchema": output.clone()}),
+        &[("get_tool", json!({"name": "svc.fanned"}))],
+    )
+    .await;
+    assert!(served.running, "serve ended");
+    let answer = &served.answers[0];
+    let result: Value = serde_json::from_str(
+        answer
+            .text
+            .strip_prefix("result: ")
+            .unwrap_or_else(|| panic!("{}", answer.text)),
+    )
+    .expect("a result");
+    let texts: Vec<&str> = result["content"]
+        .as_array()
+        .expect("content")
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("def fanned() -> Any:")),
+        "over the budget: {result}"
+    );
+    let block = texts
+        .iter()
+        .find(|t| t.contains("inputSchema"))
+        .unwrap_or_else(|| panic!("no schema block: {result}"));
+
+    let schemas: Vec<Value> = block
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("a schema is not one line of JSON ({e}): {block}"))
+        })
+        .collect();
+    assert_eq!(schemas, [input, output], "the schemas as listed: {block}");
+    let raw: Vec<String> = block
+        .chars()
+        .filter(|c| *c != '\n' && !(' '..='~').contains(c))
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect();
+    assert!(raw.is_empty(), "outside ASCII's printable range: {raw:?}");
 }

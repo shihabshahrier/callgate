@@ -354,3 +354,31 @@ fn typ_001_the_names_a_stopped_walk_reserved_are_free_for_the_next_tool() {
     };
     assert_eq!(classes(&with), classes(&alone), "{with}");
 }
+
+#[test]
+fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
+    // F1 of the architect's design review of #353: undoing a stopped walk
+    // costs what that walk claimed, not what the module holds. A module of
+    // 10,000 tools (`listing_tools`' most), each with one string parameter,
+    // is written within 5 s in the test profile. On `main` that is well
+    // under a second; with a copy of the module's names per tool it is
+    // minutes, so the bound does not hang on the box's load.
+    let tools: Vec<Tool> = (0..10_000)
+        .map(|i| {
+            tool(
+                &format!("tool_{i:05}"),
+                json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            )
+        })
+        .collect();
+    let (stub, took) = on_worker(Duration::from_secs(5), move || python_stub("svc", &tools))
+        .unwrap_or_else(|| panic!("no module stub of 10,000 tools within 5 s"));
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    for name in ["tool_00000", "tool_05000", "tool_09999"] {
+        assert!(
+            stub.contains(&format!("def {name}(")),
+            "{name} is not in the stub"
+        );
+    }
+    assert!(!stub.contains(REASON), "a small tool went over the budget");
+}
