@@ -219,9 +219,59 @@ fn bounded(text: &str, max: usize, redact: Option<&dyn Redact>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use callgate_proto::schema::{CheckFuture, Problem};
     use serde_json::json;
 
     use super::*;
+
+    /// `future`'s output, which the in-process checks give at once.
+    fn now<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("not ready at once"),
+        }
+    }
+
+    /// Checks made in this process (#347: in `serve`, in a schema worker).
+    fn schemas() -> InputSchemas {
+        InputSchemas::new(Arc::new(callgate_schema::InProcess::new()))
+    }
+
+    /// A checker that always gives `outcome`, and counts its calls.
+    #[derive(Debug)]
+    struct Fixed {
+        outcome: SchemaOutcome,
+        calls: AtomicUsize,
+    }
+
+    impl SchemaCheck for Fixed {
+        fn check<'a>(
+            &'a self,
+            _hash: &'a str,
+            _schema: &'a str,
+            _formats: bool,
+            _value: &'a str,
+            _path: CheckPath,
+        ) -> CheckFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(self.outcome.clone()))
+        }
+    }
+
+    fn fixed(outcome: SchemaOutcome) -> Arc<Fixed> {
+        Arc::new(Fixed {
+            outcome,
+            calls: AtomicUsize::new(0),
+        })
+    }
 
     fn find() -> Map<String, Value> {
         let Value::Object(schema) = json!({
@@ -241,7 +291,7 @@ mod tests {
     }
 
     fn invalid(arguments: Value) -> (String, String, String) {
-        match InputSchemas::new().check(&find(), &arguments) {
+        match now(schemas().check(&find(), &arguments)) {
             Err(ArgumentsError::Invalid {
                 pointer,
                 message,
@@ -253,14 +303,14 @@ mod tests {
 
     #[test]
     fn gat_002_arguments_are_checked_against_the_input_schema() {
-        let schemas = InputSchemas::new();
+        let schemas = schemas();
         assert_eq!(
-            schemas.check(&find(), &json!({"name": "x", "count": 3})),
+            now(schemas.check(&find(), &json!({"name": "x", "count": 3}))),
             Ok(())
         );
         // Formats are not asserted.
         assert_eq!(
-            schemas.check(&find(), &json!({"name": "x", "when": "soon"})),
+            now(schemas.check(&find(), &json!({"name": "x", "when": "soon"}))),
             Ok(())
         );
 
@@ -296,11 +346,11 @@ mod tests {
         else {
             unreachable!()
         };
-        let schemas = InputSchemas::new();
+        let schemas = schemas();
         for arguments in [json!({}), json!({"x": 1})] {
             assert!(
                 matches!(
-                    schemas.check(&broken, &arguments),
+                    now(schemas.check(&broken, &arguments)),
                     Err(ArgumentsError::SchemaInvalid { .. })
                 ),
                 "{arguments}"
@@ -311,17 +361,111 @@ mod tests {
             unreachable!()
         };
         assert!(matches!(
-            schemas.check(&remote, &json!({})),
+            now(schemas.check(&remote, &json!({}))),
             Err(ArgumentsError::SchemaInvalid { .. })
         ));
     }
 
+    /// #347: a schema refused for its own fault, or for a limit its
+    /// compile passed, is remembered by its hash and never sent to a worker
+    /// again; a check that passed a limit refuses only its call.
     #[test]
-    fn gat_002_a_schema_compiles_once() {
-        let schemas = InputSchemas::new();
-        for _ in 0..3 {
-            assert_eq!(schemas.check(&find(), &json!({"name": "x"})), Ok(()));
+    fn gat_002_a_refused_schema_is_not_sent_again() {
+        for (outcome, kept) in [
+            (SchemaOutcome::Refused("not a schema".into()), true),
+            (
+                SchemaOutcome::CompileFailed(Failure {
+                    limit: true,
+                    what: "5 s of CPU time".into(),
+                }),
+                true,
+            ),
+            (
+                SchemaOutcome::CompileFailed(Failure {
+                    limit: false,
+                    what: "the schema worker ended".into(),
+                }),
+                false,
+            ),
+            (
+                SchemaOutcome::CheckFailed(Failure {
+                    limit: true,
+                    what: "1 s of CPU time".into(),
+                }),
+                false,
+            ),
+        ] {
+            let checker = fixed(outcome.clone());
+            let schemas = InputSchemas::new(checker.clone());
+            for _ in 0..3 {
+                assert!(
+                    matches!(
+                        now(schemas.check(&find(), &json!({"name": "x"}))),
+                        Err(ArgumentsError::SchemaInvalid { .. })
+                    ),
+                    "{outcome:?}"
+                );
+            }
+            let sent = checker.calls.load(Ordering::SeqCst);
+            assert_eq!(sent, if kept { 1 } else { 3 }, "{outcome:?}");
         }
-        assert_eq!(schemas.compiled.lock().expect("cache").len(), 1);
+    }
+
+    /// #347: what a refusal for a limit says, naming the limit.
+    #[test]
+    fn gat_002_a_limit_passed_is_named() {
+        let reason = |outcome| match now(
+            InputSchemas::new(fixed(outcome)).check(&find(), &json!({"name": "x"}))
+        ) {
+            Err(ArgumentsError::SchemaInvalid { reason }) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reason(SchemaOutcome::CheckFailed(Failure {
+                limit: true,
+                what: "1 s of CPU time".into()
+            })),
+            "checking the arguments against this tool's schema passed the limit of 1 s of CPU \
+             time"
+        );
+        assert_eq!(
+            reason(SchemaOutcome::CompileFailed(Failure {
+                limit: true,
+                what: "512 MiB".into()
+            })),
+            "compiling it passed the limit of 512 MiB"
+        );
+    }
+
+    /// #347: the value an error quotes is read from the caller's own
+    /// arguments at the worker's pointer, never the worker's text; a
+    /// pointer outside them, or no problem at all, fails closed.
+    #[test]
+    fn gat_002_the_value_quoted_is_the_callers_own() {
+        let invalid = |pointer: &str| {
+            SchemaOutcome::Invalid(Some(Problem {
+                pointer: pointer.into(),
+                message: "the value is wrong".into(),
+            }))
+        };
+        let arguments = json!({"name": "x", "tags": ["a", "b"]});
+        let checked = now(InputSchemas::new(fixed(invalid("/tags/1"))).check(&find(), &arguments));
+        assert_eq!(
+            checked,
+            Err(ArgumentsError::Invalid {
+                pointer: "/tags/1".into(),
+                message: "the value is wrong".into(),
+                value: "\"b\"".into(),
+            })
+        );
+        for outcome in [invalid("/elsewhere"), SchemaOutcome::Invalid(None)] {
+            assert!(
+                matches!(
+                    now(InputSchemas::new(fixed(outcome.clone())).check(&find(), &arguments)),
+                    Err(ArgumentsError::SchemaInvalid { .. })
+                ),
+                "{outcome:?}"
+            );
+        }
     }
 }
