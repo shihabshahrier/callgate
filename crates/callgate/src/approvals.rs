@@ -859,6 +859,28 @@ impl Approvals {
         if candidates.is_empty() {
             return Err(Some(PlanMiss::Unbound));
         }
+        // A site answers only the rules in its sealed detail, so its seal is
+        // checked before they are read (R3 of the re-check of #288): a rule
+        // added in the store after approval answers nothing. A broken seal
+        // is journaled as `approval_invalid`, and the call asks.
+        for item in &candidates {
+            let sealed = stored_binding(&row, item)
+                .map_err(|_| Invalid::Tampered)
+                .and_then(|bound| {
+                    check_seal(
+                        &self.keys,
+                        &item.seal,
+                        &bound,
+                        &row.text,
+                        &item.detail,
+                        now_ms,
+                    )
+                });
+            if let Err(invalid) = sealed {
+                self.invalid(&row, invalid).await;
+                return Err(None);
+            }
+        }
         // A site the rules keep from answering, and not spent yet.
         let mut kept_by_rules = false;
         for item in candidates {
