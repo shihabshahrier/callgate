@@ -253,14 +253,18 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let (calls, parts) = open(loaded, redaction, schema_worker_path()).await?;
+        // Both workers' paths, or `serve` does not start (F10 of the review
+        // of #372).
+        let schema_worker = schema_worker_path().map_err(ServeError)?;
+        let worker = worker_path().map_err(ServeError)?;
+        let (calls, parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts = Scripts::new(worker_path(), size, limits, outputs)
-                    .redacting(calls.shared_secrets());
+                let mut scripts =
+                    Scripts::new(worker, size, limits, outputs).redacting(calls.shared_secrets());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
@@ -765,28 +769,31 @@ pub(crate) async fn start_schema_workers(
 /// The `callgate-schema-worker` binary schemas are compiled and checked in
 /// (#347): `CALLGATE_SCHEMA_WORKER` when it is set, otherwise the one next
 /// to this executable.
-pub fn schema_worker_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CALLGATE_SCHEMA_WORKER") {
-        return PathBuf::from(path);
+pub fn schema_worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-schema-worker", "CALLGATE_SCHEMA_WORKER")
+}
+
+/// `env` when it is set, else the binary `name` next to this executable.
+/// When callgate cannot find its own executable it says so (F10 of the
+/// review of #372): a bare name would resolve in the working directory,
+/// where anyone who can write a file there chooses what runs.
+fn beside_this_binary(name: &str, env: &str) -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os(env) {
+        return Ok(PathBuf::from(path));
     }
-    let name = format!("callgate-schema-worker{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let exe = std::env::current_exe().map_err(|error| {
+        format!("cannot find callgate's own binary, so not {name} beside it: {error}; set {env}")
+    })?;
+    exe.parent().map(|dir| dir.join(&file)).ok_or_else(|| {
+        format!("callgate's own binary has no directory to find {name} in; set {env}")
+    })
 }
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub fn worker_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
-        return PathBuf::from(path);
-    }
-    let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+pub fn worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-worker", "CALLGATE_WORKER")
 }
 
 /// Opens the journal database at `path`, the default one moved to its new

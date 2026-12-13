@@ -513,7 +513,10 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             &details,
         );
     }
-    let worker = crate::serve::worker_path();
+    let worker = match crate::serve::worker_path() {
+        Ok(worker) => worker,
+        Err(error) => return fail(error, "set CALLGATE_WORKER to the worker's path", &details),
+    };
     details.insert("worker".into(), json!(worker.display().to_string()));
     let sandbox = Sandbox::new(&worker);
     // The connect probe needs a port that would answer.
@@ -582,7 +585,16 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
     }
     // Every mode needs the schema worker (#347, ADR-019, point 6): it is
     // started as `serve` starts it, and checks a trivial schema.
-    let schema_worker = crate::serve::schema_worker_path();
+    let schema_worker = match crate::serve::schema_worker_path() {
+        Ok(schema_worker) => schema_worker,
+        Err(error) => {
+            return fail(
+                error,
+                "set CALLGATE_SCHEMA_WORKER to the schema worker's path",
+                &details,
+            );
+        }
+    };
     details.insert(
         "schema_worker".into(),
         json!(schema_worker.display().to_string()),
