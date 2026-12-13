@@ -6,6 +6,9 @@
 //!   processes, [`WorkerPool`] keeps them warm and runs scripts on them
 //!   behind the [`Executor`] trait, and [`Sandbox::probe`] checks the
 //!   confinement from inside a worker.
+//! - #347 (ADR-019): [`SchemaPool`] keeps confined `callgate-schema-worker`
+//!   children, started by the same [`Sandbox`], and sends every compile and
+//!   check of a server's JSON Schema to one of them.
 
 mod channel;
 mod executor;
@@ -13,6 +16,8 @@ mod executor;
 mod pool;
 #[cfg(unix)]
 mod sandbox;
+#[cfg(unix)]
+mod schema_pool;
 mod support;
 
 pub use callgate_proto::LimitKind;
@@ -25,4 +30,9 @@ pub use executor::{
 pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
 #[cfg(unix)]
 pub use sandbox::{Probe, ProbeReport, ProbeResult, Sandbox};
+#[cfg(unix)]
+pub use schema_pool::{
+    CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,
+    SchemaFailure, SchemaPool, SchemaVerdict,
+};
 pub use support::{LANDLOCK_ABI, Support, support};

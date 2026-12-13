@@ -1,13 +1,17 @@
 //! The schema worker's loop (ADR-019; runtime.md, "The schema worker").
 //!
 //! 1. **Its stack.** The library compiles and checks by recursion, so the
-//!    work runs on a deep stack: the main thread's, which grows as it is
-//!    used up to `RLIMIT_STACK`. The worker raises that limit to
-//!    [`STACK_BYTES`] (or the hard limit, if lower) and execs itself again,
-//!    once, before anything else: a thread's stack would be reserved whole
-//!    against the address space, and a thread made before confinement would
-//!    not be confined on Linux. A stack overflow ends the worker, which
-//!    the host reads as a failure and replaces.
+//!    work runs on a deep stack, [`STACK_BYTES`]. On Linux it is the main
+//!    thread's, which grows as it is used up to `RLIMIT_STACK`: the worker
+//!    raises that limit (or to the hard limit, if lower) and execs itself
+//!    again, once, before anything else. A thread's stack would be reserved
+//!    whole against `RLIMIT_AS`, and Landlock and seccomp confine only the
+//!    thread that applies them, so a thread made first would not be
+//!    confined. Elsewhere (macOS) the host's Seatbelt profile confines the
+//!    whole process from its start and denies `exec`, and `RLIMIT_AS` is
+//!    not enforced, so the work runs on a thread with that stack. A stack
+//!    overflow ends the worker, which the host reads as a failure and
+//!    replaces.
 //! 2. **Confinement** ([`callgate_confine`]), before it reads any input,
 //!    with [`LIMITS`]: 512 MiB of address space.
 //! 3. **`ready`**, then one answer per request, in order, until stdin
@@ -50,7 +54,7 @@ pub fn main() -> ExitCode {
         eprintln!("callgate-schema-worker: {error}");
         return ExitCode::from(EXIT_CONFINE);
     }
-    match serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock()) {
+    match on_deep_stack(|| serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fatal::Protocol(error)) => {
             eprintln!("callgate-schema-worker: {error}");
@@ -116,11 +120,32 @@ fn send(output: &mut impl Write, answer: &SchemaAnswer) -> Result<(), Fatal> {
     output.flush().map_err(Fatal::Io)
 }
 
+/// Runs `work` where the stack is deep: on Linux this thread, after
+/// [`deep_stack`]; elsewhere a thread of [`STACK_BYTES`].
+fn on_deep_stack(work: impl FnOnce() -> Result<(), Fatal> + Send) -> Result<(), Fatal> {
+    if cfg!(target_os = "linux") {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("callgate-schema-worker".into())
+            .stack_size(usize::try_from(STACK_BYTES).unwrap_or(usize::MAX))
+            .spawn_scoped(scope, work)
+            .map_err(Fatal::Io)?
+            .join()
+            .unwrap_or_else(|_| {
+                Err(Fatal::Io(std::io::Error::other(
+                    "the schema worker's thread panicked",
+                )))
+            })
+    })
+}
+
 /// Raises `RLIMIT_STACK` to [`STACK_BYTES`] (or the hard limit, if lower)
 /// and execs this binary again with the same arguments and environment,
 /// unless it is already that high: after the exec it is, so this happens
-/// once.
-#[cfg(unix)]
+/// once (Linux).
+#[cfg(target_os = "linux")]
 fn deep_stack() -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
 
@@ -140,6 +165,12 @@ fn deep_stack() -> Result<(), String> {
         .args(std::env::args_os().skip(1))
         .exec();
     Err(format!("cannot exec itself with a deeper stack: {error}"))
+}
+
+/// macOS: the work runs on a thread of [`STACK_BYTES`] ([`on_deep_stack`]).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn deep_stack() -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(not(unix))]

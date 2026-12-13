@@ -110,20 +110,14 @@ impl Sandbox {
 
     /// A worker, started, confined and ready.
     pub(crate) async fn spawn(&self) -> Result<Worker, ExecError> {
-        let scratch = self.scratch()?;
-        let mut command = self.command(scratch.path())?;
-        command.stdin(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| start_error(&format!("spawn: {e}")))?;
-        let stderr = Arc::new(Mutex::new(Tail::default()));
-        let mut drain = child
-            .stderr
-            .take()
-            .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            return Err(start_error("the worker's pipes were not set up"));
-        };
+        let Started {
+            mut child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            mut drain,
+        } = self.start()?;
         let ready =
             tokio::time::timeout(READY_LIMIT, WorkerChannel::handshake(stdout, stdin)).await;
         match ready {
@@ -139,6 +133,75 @@ impl Sandbox {
             Ok(Ok(_)) => Err(start_error("the worker offers no Python engine")),
             Ok(Err(ExecError::Closed | ExecError::Truncated { .. })) => {
                 // It exited before `ready`: most likely confinement failed.
+                let status = child.wait().await.ok();
+                let tail = drained_tail(&stderr, &mut drain, self.redact.as_deref()).await;
+                Err(start_error(&match status {
+                    Some(status) => format!("it exited ({status}) before it was ready: {tail}"),
+                    None => format!("it exited before it was ready: {tail}"),
+                }))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(start_error(&format!(
+                "it was not ready within {READY_LIMIT:?}"
+            ))),
+        }
+    }
+
+    /// The binary started, with its pipes and the task keeping the end of
+    /// its stderr, before any handshake: what both kinds of worker share.
+    fn start(&self) -> Result<Started, ExecError> {
+        let scratch = self.scratch()?;
+        let mut command = self.command(scratch.path())?;
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        let stderr = Arc::new(Mutex::new(Tail::default()));
+        let drain = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
+        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            return Err(start_error("the worker's pipes were not set up"));
+        };
+        Ok(Started {
+            child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            drain,
+        })
+    }
+
+    /// A schema worker (#347, ADR-019), started from this sandbox's binary
+    /// exactly as a script's worker is, confined and `ready`.
+    pub(crate) async fn spawn_schema(&self) -> Result<crate::schema_pool::SchemaWorker, ExecError> {
+        let Started {
+            mut child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            mut drain,
+        } = self.start()?;
+        let ready = tokio::time::timeout(
+            READY_LIMIT,
+            crate::schema_pool::SchemaChannel::handshake(stdout, stdin),
+        )
+        .await;
+        match ready {
+            Ok(Ok(channel)) => Ok(crate::schema_pool::SchemaWorker {
+                process: Process {
+                    child,
+                    _scratch: scratch,
+                    stderr,
+                    drain,
+                    redact: self.redact.clone(),
+                },
+                channel,
+            }),
+            Ok(Err(ExecError::Closed | ExecError::Truncated { .. })) => {
                 let status = child.wait().await.ok();
                 let tail = drained_tail(&stderr, &mut drain, self.redact.as_deref()).await;
                 Err(start_error(&match status {
@@ -428,6 +491,61 @@ fn tail_text(tail: &Mutex<Tail>, redact: Option<&dyn Redact>) -> String {
     }
 }
 
+/// A worker binary started, before its handshake.
+struct Started {
+    child: Child,
+    stdout: ChildStdout,
+    stdin: ChildStdin,
+    scratch: TempDir,
+    stderr: Arc<Mutex<Tail>>,
+    drain: Option<JoinHandle<()>>,
+}
+
+/// A started schema worker's process: what the pool kills, measures and
+/// quotes. Dropping it kills the process and removes its scratch
+/// directory.
+pub(crate) struct Process {
+    child: Child,
+    _scratch: TempDir,
+    stderr: Arc<Mutex<Tail>>,
+    drain: Option<JoinHandle<()>>,
+    redact: Option<Arc<dyn Redact>>,
+}
+
+impl fmt::Debug for Process {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Process")
+            .field("child", &self.child)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Process {
+    /// How the process ended (waits briefly for the exit to be reported).
+    pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
+        tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    /// Ends the process now.
+    pub(crate) async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+
+    /// The end of its stderr, redacted, once it has exited.
+    pub(crate) async fn stderr(&mut self) -> String {
+        drained_tail(&self.stderr, &mut self.drain, self.redact.as_deref()).await
+    }
+
+    /// Lets it use `budget` more CPU time, from now, as
+    /// [`Worker::limit_cpu`] does a script's worker (Linux only).
+    pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
+        limit_cpu_of(&self.child, budget)
+    }
+}
+
 /// A started, ready worker. Dropping it kills the process and removes its
 /// scratch directory.
 pub(crate) struct Worker {
@@ -478,37 +596,44 @@ impl Worker {
     /// rounded up to whole seconds (the limit's unit). Past it the kernel
     /// sends `SIGXCPU`, which ends the worker. Linux only; elsewhere wall time
     /// bounds a run.
-    #[cfg(target_os = "linux")]
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        use rustix::process::{Pid, Resource, Rlimit, prlimit};
-
-        let id = self
-            .child
-            .id()
-            .ok_or_else(|| std::io::Error::other("the worker has exited"))?;
-        let used = cpu_used(id)?;
-        let hard = cpu_hard_limit(id)?;
-        let soft = (used + budget).as_secs_f64().ceil();
-        // Seconds, never above the hard limit the worker set (if any).
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let soft = hard.map_or(soft as u64, |hard| (soft as u64).min(hard));
-        let pid = Pid::from_raw(i32::try_from(id).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("no worker pid"))?;
-        prlimit(
-            Some(pid),
-            Resource::Cpu,
-            Rlimit {
-                current: Some(soft),
-                maximum: hard,
-            },
-        )?;
-        Ok(())
+        limit_cpu_of(&self.child, budget)
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn limit_cpu(&self, _budget: Duration) -> std::io::Result<()> {
-        Ok(())
-    }
+/// Lets `child` use `budget` more CPU time, from now: its `RLIMIT_CPU` soft
+/// limit becomes what it has used, plus `budget`, rounded up to whole
+/// seconds (the limit's unit). Past it the kernel sends `SIGXCPU`, which
+/// ends it. Linux only; elsewhere wall time bounds the work.
+#[cfg(target_os = "linux")]
+fn limit_cpu_of(child: &Child, budget: Duration) -> std::io::Result<()> {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+
+    let id = child
+        .id()
+        .ok_or_else(|| std::io::Error::other("the worker has exited"))?;
+    let used = cpu_used(id)?;
+    let hard = cpu_hard_limit(id)?;
+    let soft = (used + budget).as_secs_f64().ceil();
+    // Seconds, never above the hard limit the worker set (if any).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let soft = hard.map_or(soft as u64, |hard| (soft as u64).min(hard));
+    let pid = Pid::from_raw(i32::try_from(id).map_err(std::io::Error::other)?)
+        .ok_or_else(|| std::io::Error::other("no worker pid"))?;
+    prlimit(
+        Some(pid),
+        Resource::Cpu,
+        Rlimit {
+            current: Some(soft),
+            maximum: hard,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_cpu_of(_child: &Child, _budget: Duration) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The CPU time process `pid` has used (user and system), from
