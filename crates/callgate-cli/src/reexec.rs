@@ -1,5 +1,6 @@
-//! A command that starts downstream servers (`serve`, `doctor`, `tools`)
-//! keeps no `env`-backend secret in its exec-time environment (CRD-002).
+//! A command that starts downstream servers or a script's worker (`serve`,
+//! `doctor`, `tools`, `replay`) keeps no `env`-backend secret in its
+//! exec-time environment (CRD-002).
 //! Any process of the same user, a downstream server among them, can read
 //! another's environment as it was at exec: on Linux from
 //! `/proc/<pid>/environ` (#312), on macOS through `KERN_PROCARGS2` (#111).

@@ -90,14 +90,14 @@ fn error_message(blocks: &[Value], redact: Option<&dyn Redact>) -> String {
     redact_and_cut_chars(&message, MAX_ERROR_CHARS + marker, TRUNCATED, redact)
 }
 
-/// Whether `instance` is valid against `schema`, compiled without fetching
-/// any reference and with linear-time patterns. A schema that does not
-/// compile validates nothing.
+/// Whether `instance` is valid against `schema`, compiled once, without
+/// fetching any reference, with linear-time patterns and within the bound,
+/// and checked on a schema thread within the validation budget (#334; R2
+/// and R3 of the review of #338). A schema that does not compile, a value
+/// over the budget, or a check that fails inside callgate vouches for
+/// nothing.
 fn valid(schema: &Value, instance: &Value) -> bool {
-    jsonschema::options()
-        .with_pattern_options(jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES))
-        .build(schema)
-        .is_ok_and(|validator| validator.is_valid(instance))
+    crate::compile::output_valid(schema, instance)
 }
 
 fn content_value(blocks: &[Value]) -> Value {

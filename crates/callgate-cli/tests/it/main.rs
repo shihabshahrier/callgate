@@ -30,6 +30,7 @@ mod idempotency;
 mod init;
 mod isolation;
 mod json_errors;
+mod kept_output_floor;
 mod kept_result_taint;
 mod label_literals;
 mod labels;
@@ -43,6 +44,7 @@ mod output;
 mod passthrough;
 mod pinning;
 mod policy_test;
+mod presets;
 mod progress;
 #[cfg(unix)]
 mod protected_paths;
@@ -50,10 +52,12 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod replay;
 mod resume_key;
 mod run_taint;
 mod runs;
 mod schema;
+mod schema_serve;
 mod secrets;
 mod serve;
 mod serve_logs;
