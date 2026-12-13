@@ -63,7 +63,7 @@ pub use results::{
 };
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
 };
 pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
 

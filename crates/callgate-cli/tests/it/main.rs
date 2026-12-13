@@ -52,6 +52,8 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod repeated_key_paths;
+mod repeated_keys;
 mod replay;
 mod resume_key;
 mod run_taint;
@@ -66,6 +68,7 @@ mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod store_modes;
 mod stub_budget;
 mod support;
 mod telemetry;

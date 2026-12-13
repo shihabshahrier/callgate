@@ -534,8 +534,15 @@ impl Approver {
                 Ok(Ok(_)) => {
                     tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
                 }
+                // F7 of the review of #339: callgate refused the client's
+                // answer (it repeated a key, or nested too deep) and read
+                // nothing of it, so nothing was approved (finding 3 of the
+                // re-review).
+                Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
+                    tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+                }
                 Ok(Err(error)) => {
-                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
+                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
                 }
                 Err(_) => {
                     tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");

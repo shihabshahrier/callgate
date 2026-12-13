@@ -130,6 +130,8 @@ pub struct Review {
     /// The most bytes the lock may hold ([`crate::config::Loaded::lock_bound`]).
     lock_bound: usize,
     journal: Option<PathBuf>,
+    /// The main config file, whose directory may be shared (#299).
+    config: PathBuf,
 }
 
 /// The lock at `path`, read strictly, and as `serve` reads it (a regular
@@ -176,6 +178,7 @@ impl Review {
             lock_path: loaded.lock_path.clone(),
             lock_bound: loaded.lock_bound(),
             journal: loaded.journal.path.clone(),
+            config: loaded.path.clone(),
         }
     }
 
@@ -189,6 +192,10 @@ impl Review {
         let Some(path) = self.journal.as_ref().filter(|path| path.exists()) else {
             return Ok((None, Vec::new()));
         };
+        // #299: refused as every opener refuses it.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        crate::protected::journal_access(path, Some(&self.config), &cwd)
+            .map_err(ReviewError::Io)?;
         let store = PendingTools::open(path).await.map_err(|error| {
             ReviewError::Io(format!(
                 "cannot open the journal at {}: {error}",

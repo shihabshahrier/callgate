@@ -675,6 +675,13 @@ mod tests {
             .await
             .expect("table");
         pool.close().await;
+        // Private, as every store file must be (#299, ruling B).
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("chmod");
         let reader = crate::JournalReader::open(&path).await.expect("reader");
         assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
     }
