@@ -2658,18 +2658,14 @@ async fn gat_006_no_trifecta_a_resumed_run_still_asks_for_the_send(#[case] resta
     } else {
         "resumed-live"
     };
+    // The probe in a loop of one, so the plan does not bind it and it asks
+    // when it runs (APP-001, ruling on #288).
     let code = format!(
-        "u = svc.read()\np = svc.secret()\nsvc.probe()\n{}",
+        "u = svc.read()\np = svc.secret()\nfor _ in range(1):\n    svc.probe()\n{}",
         send_script(to)
     );
     let (mut child, mut client) = setup.serve(&interplay_env()).await;
-    let waiting = call(
-        &client,
-        Some("res-a"),
-        "execute_code",
-        json!({"code": code}),
-    )
-    .await;
+    let waiting = planned(&setup, &client, Some("res-a"), &code).await;
     assert!(waits(&waiting), "{waiting}");
     let (probe, run_id) = one_pending(&setup).await;
     if restart {
@@ -2687,11 +2683,11 @@ async fn gat_006_no_trifecta_a_resumed_run_still_asks_for_the_send(#[case] resta
     )
     .await;
     // The resumer's conversation holds the run's labels afterwards.
-    let later = call(
+    let later = planned(
+        &setup,
         &client,
         Some("res-b"),
-        "execute_code",
-        json!({"code": send_script(&format!("{to}-later"))}),
+        send_script(&format!("{to}-later")),
     )
     .await;
     stop(child, client).await;

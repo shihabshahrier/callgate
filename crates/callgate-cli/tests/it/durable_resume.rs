@@ -4151,7 +4151,7 @@ fn replay_document(setup: &Setup, run_id: &str) -> (Option<i32>, Value, String) 
 async fn jrn_005_a_suspended_run_is_refused_and_a_resumed_one_replays() {
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
-    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let _ = planned(&setup, &client, SCRIPT).await;
     let (approval, run_id) = setup.one_pending().await;
 
     // Suspended: it waits for a person, and has no end to compare with.
@@ -4209,7 +4209,7 @@ async fn resumed_after_a_server_restart(then: &str) -> (Setup, Value) {
         "0s",
     );
     let (child, client) = setup.serve(&[]).await;
-    let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let waiting = planned(&setup, &client, SCRIPT).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     // While the run waits, `svc` is updated and restarted: its scenario

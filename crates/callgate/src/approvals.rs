@@ -1289,6 +1289,9 @@ mod tests {
         async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.spend_approval(id, item).await
         }
+        async fn approval_spent(&self, id: &str, item: u32) -> Result<bool, StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
         async fn claim_approval(&self, id: &str, claim: u32) -> Result<bool, StoreError> {
             self.inner.claim_approval(id, claim).await
         }
