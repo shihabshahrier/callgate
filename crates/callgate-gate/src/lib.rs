@@ -146,12 +146,34 @@ pub fn args_hash(args: &Value) -> ArgsHash {
     ArgsHash(Digest32::of(canonical_json(args).as_bytes()))
 }
 
-/// Identifies one decision.
-///
-/// Unique among the decisions of one [`Gate`]: a per-gate counter. Ids that
-/// stay unique across restarts and replicas come with the journal (JRN-001).
+/// Identifies one decision: `dec_<instance>_<n>`, `n` counting the
+/// gate's decisions from 1 (#298). The host gives each gate an instance
+/// unique within its journal ([`Gate::instance`]), so ids stay unique
+/// across restarts, processes sharing a store, and a run resumed in another
+/// process. A gate given none numbers `dec_<n>`, unique within itself only,
+/// as every gate did before #298; journals hold both forms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecisionId(String);
+
+/// The most characters a gate's instance has ([`Gate::instance`]).
+pub const MAX_INSTANCE_CHARS: usize = 32;
+
+/// What tells one gate's decision ids from another's ([`Gate::instance`]):
+/// 1 to [`MAX_INSTANCE_CHARS`] ASCII letters and digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance(String);
+
+impl Instance {
+    /// `text` as an instance, or `None` when it is empty, longer than
+    /// [`MAX_INSTANCE_CHARS`], or holds anything but ASCII letters and
+    /// digits.
+    pub fn new(text: &str) -> Option<Instance> {
+        let valid = !text.is_empty()
+            && text.len() <= MAX_INSTANCE_CHARS
+            && text.bytes().all(|b| b.is_ascii_alphanumeric());
+        valid.then(|| Instance(text.to_owned()))
+    }
+}
 
 impl fmt::Display for DecisionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -600,6 +622,9 @@ pub struct Gate {
     log: Arc<dyn DecisionLog>,
     ledger: Option<Arc<dyn BudgetLedger>>,
     next_id: AtomicU64,
+    /// What every decision id of this gate carries after `dec_`, with `_`
+    /// ([`Gate::instance`]); empty for `dec_<n>`.
+    instance: String,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
     /// The paths no call may name (#297; I4); none by default.
@@ -638,10 +663,27 @@ impl Gate {
             log,
             ledger: None,
             next_id: AtomicU64::new(1),
+            instance: String::new(),
             approvals: false,
             protected: Arc::new(ProtectedPaths::default()),
             offload: None,
         }
+    }
+
+    /// The gate, its decision ids `dec_<instance>_<n>` (#298). The host
+    /// gives each gate that writes to a journal an instance no other gate
+    /// on that journal has, such as random bits it reads from the
+    /// operating system: the gate reads none itself, so it stays
+    /// deterministic.
+    pub fn instance(mut self, instance: &Instance) -> Gate {
+        self.instance = format!("{}_", instance.0);
+        self
+    }
+
+    /// The next decision's id.
+    fn next_decision(&self) -> DecisionId {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        DecisionId(format!("dec_{}{n}", self.instance))
     }
 
     /// A gate whose asks wait for a person's answer when `in_use` (approvals
@@ -665,7 +707,7 @@ impl Gate {
     /// returns, and a permit is issued only when it was.
     pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome {
         let asked = ticket.decision;
-        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_decision();
         let (verdict, code, allowed_by, approval_id) = match answered {
             // A proof of another call allows nothing.
             Answered::Approved(approval)
@@ -705,7 +747,7 @@ impl Gate {
         };
         let answers = Some(asked.id.clone());
         let mut decision = Decision {
-            id: DecisionId(format!("dec_{sequence}")),
+            id,
             verdict,
             code,
             allowed_by,
@@ -839,9 +881,8 @@ impl Gate {
             (Verdict::Ask, None) => Some("approval_unavailable"),
             (Verdict::Allow | Verdict::Deny, None) => None,
         };
-        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut decision = Decision {
-            id: DecisionId(format!("dec_{sequence}")),
+            id: self.next_decision(),
             run_id: run.run_id.clone(),
             tool: call.tool.clone(),
             caller: call.caller,
@@ -973,6 +1014,40 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// #298: two gates with their own instances, as two `serve`s on one
+    /// store, never share a decision id, an answer's included; a gate
+    /// without one keeps `dec_<n>`.
+    #[tokio::test]
+    async fn gat_001_gates_with_instances_share_no_decision_id() {
+        let policy = || Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let call = Call::new("svc.t", json!({}));
+        let run = RunState::new("run_1");
+        let mut ids = std::collections::HashSet::new();
+        for instance in ["A1", "B2"] {
+            let gate = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()))
+                .approvals(true)
+                .instance(&Instance::new(instance).expect("an instance"));
+            let Outcome::NeedsApproval(ticket) = gate.check(&call, &run).await else {
+                panic!("an ask");
+            };
+            let asked = ticket.decision().id.to_string();
+            assert_eq!(asked, format!("dec_{instance}_1"));
+            let Outcome::Denied(answer) = gate.answer(ticket, Answered::Unavailable).await else {
+                panic!("a denial");
+            };
+            assert!(ids.insert(asked));
+            assert!(ids.insert(answer.id.to_string()));
+        }
+        let plain = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()));
+        let Outcome::Denied(decision) = plain.check(&call, &run).await else {
+            panic!("refused: no approvals");
+        };
+        assert_eq!(decision.id.to_string(), "dec_1");
+        for refused in ["", "a-b", "é", &"x".repeat(MAX_INSTANCE_CHARS + 1)] {
+            assert!(Instance::new(refused).is_none(), "{refused:?}");
+        }
+    }
 
     /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
     /// is checked for protected paths through the host's offload, a small

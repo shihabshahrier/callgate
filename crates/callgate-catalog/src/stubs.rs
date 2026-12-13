@@ -466,6 +466,14 @@ impl Module {
     /// The stub of one tool, named `name`, with `note` in its docstring.
     fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
+        // A schema over the bound is refused (R5 of the review of #338): no
+        // parameter is read from it, and the docstring says why.
+        let input_refused = crate::bounds::check_bounds(&input).err();
+        let input = if input_refused.is_some() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            input
+        };
         let mut root = Root::of(&input);
         let tool_class = pascal(name).unwrap_or_else(|| "Tool".to_owned());
         let (properties, required) = self.object_parts(&input, &mut root);
@@ -526,7 +534,11 @@ impl Module {
             .and_then(|note| note.observed.as_ref())
             .filter(|_| tool.output_schema.is_none());
         let classes_before = self.classes.len();
+        let output_refused = tool.output_schema.as_ref().and_then(|output| {
+            crate::bounds::check_bounds(&Value::Object((**output).clone())).err()
+        });
         let returns = match (&tool.output_schema, observed) {
+            (Some(_), _) if output_refused.is_some() => Ty::Any,
             (Some(output), _) => {
                 let output = Value::Object((**output).clone());
                 let mut root = Root::of(&output);
@@ -578,6 +590,17 @@ impl Module {
             doc.push_str("\n\n");
             doc.push_str(&sentence);
         }
+        if let Some(over) = &input_refused {
+            doc.push_str(&format!(
+                "\n\nIts input schema is refused: {over}. A call to it fails with \
+                 `tool_schema_invalid`."
+            ));
+        }
+        if let Some(over) = &output_refused {
+            doc.push_str(&format!(
+                "\n\nIts output schema is refused: {over}, so it returns `Any`."
+            ));
+        }
         if !param_docs.is_empty() {
             doc.push_str("\n\nParameters:");
             for line in &param_docs {
@@ -605,8 +628,10 @@ impl Module {
             return Ty::Any;
         };
         if let Some(reference) = object.get("$ref") {
+            // Each hop counts toward `MAX_DEPTH`, so a chain of references
+            // ends in `Any` (R5 of the review of #338).
             return match reference.as_str().and_then(local_def) {
-                Some(key) => self.def(&key, root, depth),
+                Some(key) => self.def(&key, root, depth + 1),
                 None => Ty::Any,
             };
         }

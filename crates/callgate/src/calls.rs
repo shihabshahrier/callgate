@@ -19,10 +19,10 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
-use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
+use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
-    ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
+    ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -42,7 +42,7 @@ use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
 use crate::suspend::{Kept, Suspend};
-use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
+use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
@@ -741,6 +741,18 @@ impl Calls {
         self
     }
 
+    /// Records `stubs` and `names`, what script run `run_id` binds its
+    /// tools with, when this records results (JRN-005, OQ1 on #222): a
+    /// replay binds the names the run had, whatever the catalog says since.
+    pub(crate) async fn record_stubs(&self, run_id: &str, stubs: &str, names: &[(String, String)]) {
+        if !self.recording {
+            return;
+        }
+        self.journal
+            .record_stubs(run_id, &json!({"stubs": stubs, "names": names}))
+            .await;
+    }
+
     /// Records `outcome`, what call `seq` of script run `run_id` gave the
     /// script, when this records results (data.md, "Recorded results"):
     /// a value or an error, as the script saw it. Direct and passthrough
@@ -890,6 +902,7 @@ impl Calls {
         &self,
         code: &str,
         wall_ms: u64,
+        facts: ReplayFacts,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
@@ -898,7 +911,8 @@ impl Calls {
             .mode("code")
             .script(code)
             .tier(0)
-            .wall_ms(wall_ms);
+            .wall_ms(wall_ms)
+            .replay(facts);
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
@@ -1005,6 +1019,21 @@ impl Calls {
                 ),
                 Some(self.secrets.as_ref()),
             ),
+            // R3 of the review of #338: no outside text, only two counts.
+            ArgumentsError::TooDeep { depth, containers } => ModelError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "`{name}` was not called: its arguments nest {depth} deep, too deep to check \
+                     against its input schema."
+                ),
+                format!(
+                    "callgate checks a call's arguments only while their depth times the schema's \
+                     objects and arrays ({containers}) is at most {}.",
+                    callgate_catalog::MAX_VALIDATION_COST
+                ),
+                "Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows \
+                 them, and call it again.",
+            ),
         }
     }
 
@@ -1086,9 +1115,10 @@ impl Calls {
             client: Some(from),
             suspend: None,
             resume: None,
+            recorded: None,
         };
         let shape = |result| answer(&run_id, result);
-        let (shown, end) = match self.call_shaped(call, arguments, shape).await {
+        let (shown, end) = match self.call(call, arguments, shape).await {
             CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
@@ -1131,6 +1161,26 @@ impl Calls {
         lock(&self.taints).get(run_id).cloned().unwrap_or_default()
     }
 
+    /// What a kept output of run `run_id` carries to a run that reads it
+    /// (#332): the run's own [`run_why`](Self::run_why), then each label of
+    /// the conversation floor the run was decided with that the run did not
+    /// add itself, as the conversation's (`from: "conversation"`): the
+    /// output was written by a model that had seen it, though no call of
+    /// this run returned it (J3 on #281).
+    pub(crate) fn output_why(&self, run_id: &str) -> Vec<Taint> {
+        let mut why = self.run_why(run_id);
+        let floor = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.floor.clone())
+            .unwrap_or_default();
+        for label in floor {
+            if !why.iter().any(|had| had.label == label) {
+                why.push(Taint::conversation(label, None));
+            }
+        }
+        why
+    }
+
     /// Adds `added` to run `run_id`'s taint, in order: a result's source
     /// labels, or a read output's run's taint, which comes in when the read
     /// happens. A label keeps the call that first added it and its place,
@@ -1155,21 +1205,28 @@ impl Calls {
     /// journaled, decided by the gate, made with the gate's permit (the only
     /// way to the dispatcher), and its result journaled. Arguments the
     /// schema refuses, or a schema that does not compile, end it before the
-    /// gate: a rejected call with reason `schema` (#113).
-    pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
-        self.call_shaped(call, arguments, Shaped::whole).await
-    }
-
-    /// [`call`](Self::call), with `shape` turning the tool's result into
-    /// what the caller gets before the result is journaled, so the record
-    /// says how it was cut (DAT-002). The record's size and hash are of the
-    /// server's own result.
-    pub(crate) async fn call_shaped(
+    /// gate: a rejected call with reason `schema` (#113). `shape` turns
+    /// the tool's result into what the caller gets before the result is
+    /// journaled, so the record says how it was cut (DAT-002;
+    /// [`Shaped::whole`] for all of it). The record's size and hash are of
+    /// the server's own result.
+    pub(crate) async fn call(
         &self,
         call: Dispatch<'_>,
         arguments: Value,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
+        match self.begin(call, arguments).await {
+            Started::Ended(end) => end,
+            Started::Begun(begun) => self.complete_shaped(*begun, None, shape).await,
+        }
+    }
+
+    /// The first half of [`call`](Self::call): the call's checks, its call
+    /// record and the gate's first decision, nothing sent. A batch decides
+    /// every call this way before it finishes any (EXE-006, ruling 1 on
+    /// #229). A call refused before the gate ends here.
+    pub(crate) async fn begin<'a>(&self, call: Dispatch<'a>, arguments: Value) -> Started<'a> {
         let Dispatch {
             run_id,
             seq,
@@ -1183,12 +1240,13 @@ impl Calls {
             client,
             suspend,
             resume,
+            recorded,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
         // Ended by whatever the call ends with; dropped, as a call cut off
         // when its run ended, it ends with the run.
-        let mut span = self.telemetry.call_started(run_id, seq, &namespaced);
+        let span = self.telemetry.call_started(run_id, seq, &namespaced);
         // EXP-004: the calling mode, in the one place every call passes,
         // after the lookup and before the gate (ruling 3 of the review of
         // #248). A code-only tool is refused to any caller but a script,
@@ -1220,7 +1278,7 @@ impl Calls {
                 error_code: Some(error.code().as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Rejected(error);
+            return Started::Ended(CallEnd::Rejected(error));
         }
         // C2 of the review of #275: the tool was looked up at a listing
         // epoch. When the server's epoch moved since (a reconnect, a server
@@ -1263,7 +1321,7 @@ impl Calls {
                         error_code: Some(error.code().as_str()),
                         ..SpanEnd::default()
                     });
-                    return CallEnd::Rejected(error);
+                    return Started::Ended(CallEnd::Rejected(error));
                 }
             },
         };
@@ -1291,7 +1349,7 @@ impl Calls {
                 error_code: Some(error.code().as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Rejected(error);
+            return Started::Ended(CallEnd::Rejected(error));
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision. A
@@ -1303,6 +1361,9 @@ impl Calls {
             self.journal.readmit(record).await;
         } else {
             self.journal.call(record).await;
+        }
+        if let Some(recorded) = recorded {
+            recorded.recorded(seq, name);
         }
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
@@ -1345,32 +1406,103 @@ impl Calls {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
-        let permit = match self.gate.check(&call, &state).await {
+        let outcome = self.gate.check(&call, &state).await;
+        // An ask names the call that first added each label of the taint
+        // the gate decided with (ruling 5 on #215).
+        let why = match &outcome {
+            Outcome::NeedsApproval(_) => self.run_why(run_id),
+            _ => Vec::new(),
+        };
+        Started::Begun(Box::new(Begun {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            pause,
+            client,
+            sources,
+            sampled: tool.output_schema.is_none(),
+            why,
+            suspend,
+            floor,
+            resume,
+            outcome,
+        }))
+    }
+
+    /// The second half of [`call`](Self::call), with `shape` as it takes it
+    /// (DAT-002): [`resolve`](Self::resolve), then, for an allowed call,
+    /// [`send_shaped`](Self::send_shaped).
+    pub(crate) async fn complete_shaped(
+        &self,
+        begun: Begun<'_>,
+        answered: Option<Waited>,
+        shape: impl FnOnce(CallToolResult) -> Shaped + Send,
+    ) -> CallEnd {
+        match self.resolve(begun, answered).await {
+            Resolved::Ended(end) => end,
+            Resolved::Ready(ready) => self.send_shaped(*ready, shape, None).await,
+        }
+    }
+
+    /// The first part of [`complete_shaped`](Self::complete_shaped): a begun call's final
+    /// decision, its ask answered (by `answered`, when its batch asked
+    /// already, else by asking now), and the journal's check. It ends here,
+    /// unsent, or is ready to send ([`send_shaped`](Self::send_shaped)).
+    /// A script's batch sends each of its ready calls before it delivers
+    /// any call that ended here (F1 of the re-check of #285).
+    pub(crate) async fn resolve<'a>(
+        &self,
+        begun: Begun<'a>,
+        answered: Option<Waited>,
+    ) -> Resolved<'a> {
+        let Begun {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            mut span,
+            begun,
+            argument_bytes,
+            progress,
+            pause,
+            client,
+            sources,
+            sampled,
+            why,
+            suspend,
+            floor,
+            resume,
+            outcome,
+        } = begun;
+        let ended = Resolved::Ended;
+        let permit = match outcome {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
-                let verdict = decision.verdict.as_str();
-                log_call(
+                return ended(denied_end(
                     run_id,
                     &namespaced,
-                    verdict,
-                    &decision.rules,
+                    name,
+                    &decision,
                     begun,
-                    "denied",
-                );
-                let error = denial(name, &decision);
-                span.end(SpanEnd {
-                    verdict: Some(verdict),
-                    rules: decision.rules.clone(),
-                    error_code: Some(error.code().as_str()),
-                    ..SpanEnd::default()
-                });
-                return CallEnd::Denied(error);
+                    span,
+                ));
             }
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                let waited = match &self.approver {
-                    Some(approver) => {
+                // A batch's asking calls each asked a request of their own
+                // already (EXE-006, `Approver::ask_each`); a lone one asks
+                // here, and its run can suspend.
+                let waited = match (answered, &self.approver) {
+                    (Some(waited), _) => waited,
+                    (None, Some(approver)) => {
                         approver
                             .ask(Ask {
                                 run_id,
@@ -1378,7 +1510,7 @@ impl Calls {
                                 tool: &namespaced,
                                 arguments: call.args(),
                                 decision: ticket.decision(),
-                                why: self.run_why(run_id),
+                                why,
                                 pause,
                                 client,
                                 suspend: suspend.map(|suspend| suspend.with_floor(&floor)),
@@ -1386,7 +1518,7 @@ impl Calls {
                             })
                             .await
                     }
-                    None => Waited::Answered(Answered::Unavailable),
+                    (None, None) => Waited::Answered(Answered::Unavailable),
                 };
                 let answered = match waited {
                     Waited::Answered(answered) => answered,
@@ -1409,10 +1541,10 @@ impl Calls {
                             rules: ticket.decision().rules.clone(),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Suspended {
+                        return ended(CallEnd::Suspended {
                             approval_id,
                             expires_at_ms,
-                        };
+                        });
                     }
                     Waited::Failed(error) => {
                         log_call(
@@ -1429,29 +1561,20 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Stopped(error);
+                        return ended(CallEnd::Stopped(error));
                     }
                 };
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
-                        let verdict = decision.verdict.as_str();
-                        log_call(
+                        return ended(denied_end(
                             run_id,
                             &namespaced,
-                            verdict,
-                            &decision.rules,
+                            name,
+                            &decision,
                             begun,
-                            "denied",
-                        );
-                        let error = denial(name, &decision);
-                        span.end(SpanEnd {
-                            verdict: Some(verdict),
-                            rules: decision.rules.clone(),
-                            error_code: Some(error.code().as_str()),
-                            ..SpanEnd::default()
-                        });
-                        return CallEnd::Denied(error);
+                            span,
+                        ));
                     }
                     // `answer` decides once: it never asks again.
                     Outcome::NeedsApproval(ticket) => {
@@ -1463,7 +1586,7 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Denied(error);
+                        return ended(CallEnd::Denied(error));
                     }
                 }
             }
@@ -1479,16 +1602,70 @@ impl Calls {
                 error_code: Some(ErrorCode::JournalError.as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Failed(ModelError::new(
+            return ended(CallEnd::Failed(ModelError::new(
                 ErrorCode::JournalError,
                 format!("callgate could not record the call to `{name}`, so it did not make it."),
                 "No call is made without its record in the journal.",
                 "Try again later; if it keeps failing, tell the user the journal is unavailable.",
-            ));
+            )));
         }
+        Resolved::Ready(Box::new(Ready {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            sources,
+            sampled,
+            permit,
+            rules,
+        }))
+    }
 
+    /// [`send_shaped`](Self::send_shaped), the whole result kept.
+    pub(crate) async fn send(
+        &self,
+        ready: Ready<'_>,
+        sent: tokio::sync::oneshot::Sender<()>,
+    ) -> CallEnd {
+        self.send_shaped(ready, Shaped::whole, Some(sent)).await
+    }
+
+    /// The second part of [`complete_shaped`](Self::complete_shaped): a call
+    /// [`resolve`](Self::resolve) left ready, made with the gate's permit
+    /// (the only way to the dispatcher), and its result journaled, with
+    /// `shape` as [`call`](Self::call) takes it (DAT-002). `sent` is told
+    /// once the request is out ([`Dispatcher::call_sending`]).
+    pub(crate) async fn send_shaped(
+        &self,
+        ready: Ready<'_>,
+        shape: impl FnOnce(CallToolResult) -> Shaped + Send,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> CallEnd {
+        let Ready {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            sources,
+            sampled,
+            permit,
+            rules,
+        } = ready;
         let started = Instant::now();
-        let outcome = self.dispatcher.call_reporting(permit, call, progress).await;
+        let outcome = self
+            .dispatcher
+            .call_sending(permit, call, progress, sent)
+            .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // GAT-004 criterion 4: a result carries the server's content, as an
         // answer, an `isError` result or a JSON-RPC error with the server's
@@ -1503,11 +1680,9 @@ impl Calls {
         let labels_added = if from_server { sources } else { Vec::new() };
         self.taint(
             run_id,
-            labels_added.iter().map(|label| Taint {
-                label: label.clone(),
-                tool: namespaced.clone(),
-                run_id: None,
-            }),
+            labels_added
+                .iter()
+                .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
@@ -1575,7 +1750,7 @@ impl Calls {
         if let (Some(observations), CallEnd::Answered(result, _)) = (&self.observations, &end)
             && status == CallStatus::Ok
             && !was_cut
-            && tool.output_schema.is_none()
+            && sampled
             && result_bytes <= MAX_SAMPLE_BYTES
             && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
         {
@@ -1725,31 +1900,58 @@ impl Calls {
     }
 
     /// Ends a script's run: its answer, what the script printed as the
-    /// client was shown it (`None` when the worker failed), and the limit
-    /// that stopped it (EXE-003). What the model receives, and what a
-    /// suspended run keeps for a later delivery (J1, L2).
+    /// client was shown it (`None` when the worker failed), and how the
+    /// script failed in its worker, with the limit that stopped it
+    /// (EXE-003). What the model receives, and what a suspended run keeps
+    /// for a later delivery (J1, L2).
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
         end: RunEnd,
         answer: &CallToolResult,
-        output: Option<&str>,
-        limit: Option<&str>,
+        printed: Option<Printed<'_>>,
+        failing: Option<Failing<'_>>,
     ) -> Ended {
         let ended = self.conclude(run_id, answer).await;
         let answer = &ended.answer;
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
-        if let Some(output) = output {
-            record = record.output(output);
+        if let Some(printed) = printed {
+            record = record
+                .output(printed.shown)
+                .printed_bytes(printed_bytes(answer, printed.shown));
+            if printed.redacted {
+                record = record.output_redacted();
+            }
         }
-        if let Some(limit) = limit {
-            record = record.limit(limit);
+        if let Some(failing) = failing {
+            record = record.failure(failing.kind);
+            if let Some(limit) = failing.limit {
+                record = record.limit(limit);
+            }
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
         ended
     }
+}
+
+/// What a script printed, for its run's end (JRN-002, JRN-005).
+pub(crate) struct Printed<'a> {
+    /// What the client was shown: redacted, and cut at `output_kb`.
+    pub(crate) shown: &'a str,
+    /// Whether redaction changed what the script printed (F2 of the review
+    /// of #277), so the output shown is not the output a replay would print.
+    pub(crate) redacted: bool,
+}
+
+/// How a script failed in its worker, for its run's end (F1 of the review
+/// of #277).
+pub(crate) struct Failing<'a> {
+    /// `syntax`, `unsupported_feature`, `runtime` or `limit`.
+    pub(crate) kind: &'a str,
+    /// The limit that stopped it, if one did.
+    pub(crate) limit: Option<&'a str>,
 }
 
 /// A run's answer withheld because what the run read could not be added to
@@ -1782,11 +1984,22 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
     answer.structured_content.as_ref()?.get("code")?.as_str()
 }
 
+/// How many bytes a script printed in all, before `shown` was cut at
+/// `output_kb` (JRN-005, OQ3 on #222): what its answer says was cut
+/// (`truncated.total_bytes`, in its details for a failed script), or
+/// `shown` whole.
+fn printed_bytes(answer: &CallToolResult, shown: &str) -> u64 {
+    let content = answer.structured_content.as_ref();
+    content
+        .and_then(|content| {
+            content["truncated"]["total_bytes"]
+                .as_u64()
+                .or_else(|| content["details"]["truncated"]["total_bytes"].as_u64())
+        })
+        .unwrap_or(u64::try_from(shown.len()).unwrap_or(u64::MAX))
+}
+
 /// The record that ends run `run_id`, with the size of `answer`.
-/// The canonical JSON of a call's `recorded` result, when its `span`
-/// records: the one serialization of it the call makes, for the span's
-/// size and the journal's record. `None` with telemetry off, and the
-/// journal makes its own (finding 3 of the review of #252).
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
@@ -1813,6 +2026,138 @@ fn log_call(
         outcome = %outcome,
         "call",
     );
+}
+
+/// A call past its checks and the gate's first decision ([`Calls::begin`]),
+/// to finish with [`Calls::complete_shaped`], or [`Calls::resolve`] and
+/// [`Calls::send`].
+pub(crate) struct Begun<'a> {
+    run_id: &'a str,
+    seq: u64,
+    name: &'a str,
+    namespaced: String,
+    call: Call,
+    span: OpenCall,
+    begun: Instant,
+    argument_bytes: usize,
+    progress: Option<&'a dyn ProgressSink>,
+    pause: Option<&'a PauseClock>,
+    client: Option<&'a CallContext>,
+    /// The source labels this call's result adds to the run's taint.
+    sources: Vec<String>,
+    /// Whether its tool has no `outputSchema`, so a successful result is a
+    /// sample of its observed type (TYP-004).
+    sampled: bool,
+    /// For an ask, the call that first added each label of the run's taint
+    /// when the gate decided.
+    why: Vec<Taint>,
+    /// How the run is stored if this call's ask suspends it (APP-006).
+    suspend: Option<Suspend<'a>>,
+    /// The conversation's taint the gate decided this call with: the
+    /// run's floor, which a run stored at this call keeps (GAT-005, J2).
+    floor: Vec<String>,
+    /// The request a resumed run's pending call asked before.
+    resume: Option<&'a str>,
+    outcome: Outcome,
+}
+
+impl Begun<'_> {
+    /// The conversation's taint the gate decided this call with (GAT-005):
+    /// the floor a run stored at this call keeps.
+    pub(crate) fn floor(&self) -> &[String] {
+        &self.floor
+    }
+
+    /// The approval request item this call needs, when the gate asked.
+    /// Whether it is a resumed run's call that asked before the run was
+    /// suspended: it answers from the request it asked (APP-006).
+    pub(crate) fn resumes(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    pub(crate) fn ask(&self) -> Option<Ask<'_>> {
+        match &self.outcome {
+            Outcome::NeedsApproval(ticket) => Some(Ask {
+                run_id: self.run_id,
+                seq: self.seq,
+                tool: &self.namespaced,
+                arguments: self.call.args(),
+                decision: ticket.decision(),
+                why: self.why.clone(),
+                pause: self.pause,
+                client: self.client,
+                // A batch's asking calls each ask a request of their own, and
+                // their run is stored and suspended once for all of them
+                // (`Approver::ask_each`): none suspends it on its own.
+                suspend: None,
+                resume: None,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How [`Calls::resolve`] left a begun call.
+pub(crate) enum Resolved<'a> {
+    /// It ends unsent: denied, suspended, stopped, or refused by the
+    /// journal's check.
+    Ended(CallEnd),
+    /// Allowed, by the policy or by its approval: to send.
+    Ready(Box<Ready<'a>>),
+}
+
+/// A call allowed and checked, to send ([`Calls::send_shaped`]).
+pub(crate) struct Ready<'a> {
+    run_id: &'a str,
+    seq: u64,
+    name: &'a str,
+    namespaced: String,
+    call: Call,
+    span: OpenCall,
+    begun: Instant,
+    argument_bytes: usize,
+    progress: Option<&'a dyn ProgressSink>,
+    sources: Vec<String>,
+    sampled: bool,
+    permit: Permit,
+    rules: Vec<String>,
+}
+
+/// How [`Calls::begin`] left a call.
+pub(crate) enum Started<'a> {
+    /// Refused before the gate: nothing to finish.
+    Ended(CallEnd),
+    /// Decided by the gate, to finish.
+    Begun(Box<Begun<'a>>),
+}
+
+/// The end of a call the gate denied: its log line, its span, and the error
+/// the caller gets.
+fn denied_end(
+    run_id: &str,
+    namespaced: &str,
+    name: &str,
+    decision: &Decision,
+    begun: Instant,
+    span: OpenCall,
+) -> CallEnd {
+    let verdict = decision.verdict.as_str();
+    log_call(
+        run_id,
+        namespaced,
+        verdict,
+        &decision.rules,
+        begun,
+        "denied",
+    );
+    let error = denial(name, decision);
+    span.end(SpanEnd {
+        verdict: Some(verdict),
+        rules: decision.rules.clone(),
+        error_code: Some(error.code().as_str()),
+        ..SpanEnd::default()
+    });
+    CallEnd::Denied(error)
 }
 
 /// A call to make: which run it belongs to and where, and to what.
@@ -1848,6 +2193,16 @@ pub(crate) struct Dispatch<'a> {
     /// The request this call asked before its run was suspended: a resumed
     /// run's pending call answers from it.
     pub(crate) resume: Option<&'a str>,
+    /// Told once the call's record is queued, before its decision: from
+    /// then on, a call cut off with its run is abandoned (K3 of the review
+    /// of #285). A call refused before the gate is never told.
+    pub(crate) recorded: Option<&'a dyn OnRecord>,
+}
+
+/// What [`Dispatch::recorded`] tells: that call `seq`, as its caller named
+/// it, has its record queued.
+pub(crate) trait OnRecord: Sync {
+    fn recorded(&self, seq: u64, name: &str);
 }
 
 /// How one call ended.
@@ -2338,6 +2693,23 @@ impl RunIds {
     }
 }
 
+/// A gate instance for decision ids (#298): 80 random bits from the
+/// operating system, as 16 Crockford base32 digits, so no two `serve`
+/// processes on one store share a decision id.
+pub(crate) fn gate_instance() -> Result<callgate_gate::Instance, String> {
+    let mut bits = [0u8; 10];
+    getrandom::fill(&mut bits)
+        .map_err(|error| format!("no operating-system randomness for decision ids: {error}"))?;
+    let mut value = [0u8; 16];
+    value[6..].copy_from_slice(&bits);
+    let value = u128::from_be_bytes(value);
+    let text: String = (0..16)
+        .rev()
+        .map(|digit| char::from(CROCKFORD[((value >> (digit * 5)) & 0x1f) as usize]))
+        .collect();
+    callgate_gate::Instance::new(&text).ok_or_else(|| format!("{text:?} is no gate instance"))
+}
+
 const LOW_80: u128 = (1 << 80) - 1;
 pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -2446,11 +2818,7 @@ mod tests {
     }
 
     fn untrusted(tool: &str) -> Taint {
-        Taint {
-            label: "untrusted".to_owned(),
-            tool: tool.to_owned(),
-            run_id: None,
-        }
+        Taint::call("untrusted".to_owned(), tool.to_owned(), None)
     }
 
     /// A result whose server put its own conversation in `_meta`.

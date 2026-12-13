@@ -51,6 +51,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bench: error: {err}", file=sys.stderr)
             return CONFIG_ERROR
         return OK
+    if args.command == "tools":
+        from callgate_bench.tools_list import tools
+        from callgate_bench.vendor import VendorError
+
+        try:
+            for line in tools(args.suite):
+                print(line)
+        except (VendorError, OSError, SyntaxError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        return OK
     if args.command == "report":
         return _report(Path(args.directory), as_json=args.json)
     if args.command == "images":
@@ -390,9 +401,13 @@ def _parser() -> argparse.ArgumentParser:
         help="where a real run writes results.jsonl and raw/ (a new directory)",
     )
     vendor = commands.add_parser(
-        "vendor", help="pin a utility suite under bench/suites/ at a commit (fetches)"
+        "vendor", help="pin a suite under bench/suites/ at a commit (fetches)"
     )
-    vendor.add_argument("suite", metavar="SUITE", help="mcpmark, mcp-universe or livemcpbench")
+    vendor.add_argument(
+        "suite",
+        metavar="SUITE",
+        help="mcpmark, mcp-universe, livemcpbench, agentdojo, mcpsecbench or mcptox",
+    )
     vendor.add_argument("commit", metavar="COMMIT", help="the full 40-hex commit to pin")
     fetch = commands.add_parser(
         "fetch",
@@ -402,6 +417,12 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument(
         "suites", nargs="*", metavar="SUITE", help="the suites to fetch for (default: all)"
     )
+    tools = commands.add_parser(
+        "tools",
+        help="print a security suite's tools, one line each: server, name, description"
+        " (reads the pinned suite; MCPTox needs `bench fetch mcptox` first)",
+    )
+    tools.add_argument("suite", metavar="SUITE", choices=("agentdojo", "mcptox"))
     images = commands.add_parser(
         "images", help="list the utility suites' server images; `build` builds missing ones"
     )
