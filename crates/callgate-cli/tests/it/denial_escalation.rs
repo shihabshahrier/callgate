@@ -780,6 +780,12 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
             "call {seq} has no end: {shape:#?}"
         );
     }
+    // The architect's review of #291, rule 1: the allowed call after the
+    // Nth denial is not sent, and ends `abandoned` with `run_ended`.
+    let fifth = of(EntryKind::Result, 5);
+    assert_eq!(fifth.len(), 1, "{shape:#?}");
+    assert_eq!(fifth[0].data["status"], "abandoned", "{shape:#?}");
+    assert_eq!(fifth[0].data["reason"], "run_ended", "{shape:#?}");
     for seq in [2, 4] {
         // A rule's deny: the gate's code for it is `denied_by_rule`.
         assert_eq!(
@@ -1039,6 +1045,518 @@ async fn app_008_the_stateless_log_line_says_there_is_no_conversation_denial_lim
         "it does not say there is no conversation denial limit: {}",
         all[0]
     );
+}
+
+// --- the architect's design review of #291 at 0339e6fe: the batch ruling, F1 to F5, A8 --------
+//
+// The batch ruling: a batch's certain denials are counted in `seq` order
+// before anything is sent; an ask counts when it is refused, whenever that
+// is; no call is held for an ask; a batch's answers are acted on in `seq`
+// order, so an approval after the Nth denial is not acted on.
+
+/// `[approvals]` with `line` added, such as `short_wait = "0s"`.
+fn with_approvals(setup: &Setup, line: &str) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"terminal\"]",
+        &format!("channels = [\"terminal\"]\n{line}"),
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the terminal channel");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// The run an answer is about: `details.run_id`, or `run_id`.
+fn run_id_of(answer: &Value) -> String {
+    let content = &answer["structuredContent"];
+    content["details"]["run_id"]
+        .as_str()
+        .or_else(|| content["run_id"].as_str())
+        .unwrap_or_else(|| panic!("no run id: {answer}"))
+        .to_owned()
+}
+
+/// The code of `run_id`'s `run_finished`, once it is journaled (15 s at
+/// most).
+async fn finished_code(setup: &Setup, run_id: &str) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let entries = journal_entries(setup.path()).await;
+        if let Some(finished) = entries
+            .iter()
+            .find(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        {
+            return finished.data["code"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{run_id} has no run_finished in 15 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `resume_run` for `run_id` from `conversation`, again every 100 ms while
+/// it still waits for an answer (15 s at most): a stored run is ended, or
+/// replayed, once its answer is in.
+async fn resumed_once_answered(client: &Client, conversation: &str, run_id: &str) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let answer = send(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await
+        .expect("task");
+        if code_of(&answer) != "approval_pending" {
+            return answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{run_id} still waits 15 s after its answer: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until `svc` has received `n` calls to `tool` (15 s at most).
+async fn until_received(setup: &Setup, tool: &str, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while setup.received(tool) < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{tool} was received {} times, not {n}, in 15 s",
+            setup.received(tool)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether `conversation` is spent: its next direct call, a ping the
+/// policy allows, is refused with `too_many_denials`.
+async fn spent(client: &Client, conversation: &str) -> bool {
+    code_of(&direct(client, conversation, "ping", json!({})).await) == "too_many_denials"
+}
+
+/// `callgate replay <run> --json`: its exit code and its document.
+fn replayed(setup: &Setup, run_id: &str) -> (Option<i32>, Value) {
+    let run = setup.callgate(&["replay", run_id, "--json"]);
+    let document = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|_| panic!("replay --json:\n{}\n{}", run.stdout, run.stderr));
+    (run.code, document)
+}
+
+const BATCH_ASK: &str = "import asyncio\n\
+                         try:\n\
+                         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), \
+                         svc.refund(n=3), svc.ping(n=4))\n\
+                         except Exception:\n\
+                         \x20   pass\n\
+                         print('after')\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batchs_allowed_call_goes_out_at_once_and_a_refusal_in_the_short_wait_ends_the_run()
+ {
+    // [deny, deny, ask, allow], `denials_per_run = 3`: the allowed call is
+    // sent before anyone answers, and a refusal within the short wait is
+    // the third denial, so the live run ends `too_many_denials`.
+    let setup = Setup::new("denials_per_run = 3", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let running = send(&client, "c-1", "execute_code", json!({"code": BATCH_ASK}));
+    let request = watch.next().await;
+    until_received(&setup, "ping", 1).await;
+    watch.answer(&request, "deny").await;
+    let answer = running.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("ping"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_refusal_after_the_short_wait_ends_the_stored_run_approval_denied_and_counts() {
+    // The same batch with `short_wait = "0s"`: the run is stored, its
+    // allowed call already sent. The refusal ends the stored run with its
+    // own code, `approval_denied` (rule 5), and still counts (F1): with
+    // `denials_per_conversation = 3` the conversation is spent.
+    let setup = Setup::new(
+        "denials_per_run = 3\ndenials_per_conversation = 3",
+        "60s",
+        "",
+    );
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", BATCH_ASK).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    until_received(&setup, "ping", 1).await;
+    let request = watch.next().await;
+    watch.answer(&request, "deny").await;
+    let ended = resumed_once_answered(&client, "c-1", &run_id).await;
+    let code = finished_code(&setup, &run_id).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    assert_eq!(code, "approval_denied");
+    assert!(
+        spent_after,
+        "two denials and a refused ask did not spend the conversation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_nothing_after() {
+    // [deny, deny, deny, allow, ask], `denials_per_run = 3`: decided before
+    // anything is sent, the third deny ends the run; the allowed call is
+    // not sent and the ask is never asked.
+    let setup = Setup::new("denials_per_run = 3", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3), \
+         svc.ping(n=4), svc.refund(n=5))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("ping"), 0);
+    assert_eq!(setup.received("refund"), 0);
+    let run_id = run_id_of(&answer);
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.run_id == run_id && e.kind == EntryKind::Approval),
+        "the ask was asked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
+    // [deny, ask 2, ask 3], `denials_per_run = 2`, ask 3 approved first and
+    // ask 2 refused: the answers are acted on in `seq` order, so the
+    // refusal is the second denial and ends the run. Call 3 is not sent,
+    // its approval is not spent (no `allow` for it), its request is
+    // journaled as decided, and the conversation's count is not reset.
+    let asks = "[[rule]]\nid      = \"unlisted-asks\"\ntools   = [\"svc.unlisted\"]\n\
+                verdict = \"ask\"\n";
+    let setup = Setup::new(
+        "denials_per_run = 2\ndenials_per_conversation = 3",
+        "60s",
+        asks,
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "import asyncio\n\
+                        try:\n\
+                        \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), \
+                        svc.unlisted(n=3))\n\
+                        except Exception:\n\
+                        \x20   pass\n"}),
+    );
+    let (first, second) = (watch.next().await, watch.next().await);
+    let (third, refund) = if first.to_string().contains("svc.unlisted") {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    watch.answer(&third, "approve").await;
+    watch.answer(&refund, "deny").await;
+    let answer = running.await.expect("task");
+    let _ = direct(&client, "c-1", "blocked", json!({"n": 4})).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("unlisted"), 0, "call 3 was sent");
+    assert_eq!(setup.received("refund"), 0);
+    let run_id = run_id_of(&answer);
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries.iter().any(|e| e.run_id == run_id
+            && e.kind == EntryKind::Decision
+            && e.data["tool"] == "svc.unlisted"
+            && e.data["verdict"] == "allow"),
+        "approval 3 was spent"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.run_id == run_id && e.kind == EntryKind::Approval)
+            .count(),
+        2,
+        "each request is journaled as decided"
+    );
+    assert!(spent_after, "approval 3 reset the conversation's count");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_too_many_denials_answer_carries_denials_per_run() {
+    // F5: errors.md says the answer's details carry the limit.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["details"]["denials_per_run"],
+        json!(2),
+        "{answer}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_ended_with_a_not_sent_call_replays_to_its_end() {
+    // F4: the five-call batch, `denials_per_run = 2`, whose fifth call is
+    // allowed and not sent: `callgate replay` answers that call from its
+    // `abandoned` record and ends where the run ended, `denied` with
+    // `too_many_denials`.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
+         svc.blocked(n=4), svc.ping(n=5))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let (exit, document) = replayed(&setup, &run_id_of(&answer));
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_run_ended_by_its_refusal_replays_to_its_end() {
+    // F4: a stored run whose ask was refused, ended by the resume that
+    // finds it refused, replays to the same end: `denied`.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let request = watch.next().await;
+    watch.answer(&request, "deny").await;
+    let ended = resumed_once_answered(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    let (exit, document) = replayed(&setup, &run_id);
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_each_stored_scripts_refused_ask_counts_once_and_five_spend_the_default() {
+    // F1: a script's ask refused after its run was stored counts one
+    // denial in the run's conversation, once. With the default limit, 5:
+    // after four such scripts the conversation is not spent (counted
+    // twice, it would be); after the fifth it is.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let mut codes = Vec::new();
+    let mut after_four = None;
+    for n in 0..5 {
+        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+        let request = watch.next().await;
+        watch.answer(&request, "deny").await;
+        let run_id = run_id_of(&pending);
+        codes.push(code_of(&resumed_once_answered(&client, "c-1", &run_id).await).clone());
+        if n == 3 {
+            after_four = Some(spent(&client, "c-1").await);
+        }
+    }
+    let after_five = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(codes, vec![json!("approval_denied"); 5]);
+    assert_eq!(
+        after_four,
+        Some(false),
+        "four refusals counted more than four"
+    );
+    assert!(
+        after_five,
+        "five refused stored asks did not spend the conversation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_scripts_ask_that_expires_counts() {
+    // F1: an ask left to expire after its run was stored counts too. Its
+    // run is ended `approval_expired` (by `serve`, or by the resume that
+    // finds it expired), and with `denials_per_conversation = 1` the
+    // conversation is then spent.
+    let setup = Setup::new("denials_per_conversation = 1", "1s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let _ = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    let code = finished_code(&setup, &run_id).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code, "approval_expired");
+    assert!(spent_after, "the expired ask did not count");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_the_sweep_at_start_counts_an_expired_stored_run_once() {
+    // F1: a stored run whose ask expired while `serve` was down is ended by
+    // the sweep at the next start, and counts once. With
+    // `denials_per_conversation = 2`: after the restart the conversation is
+    // not spent (counted twice, it would be), and one more denial spends it
+    // (not counted, it would not).
+    let setup = Setup::new("denials_per_conversation = 2", "1s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    stop(child, client).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let (child, client) = setup.serve(&[]).await;
+    let code = finished_code(&setup, &run_id).await;
+    let after_sweep = spent(&client, "c-1").await;
+    let _ = direct(&client, "c-1", "blocked", json!({"n": 1})).await;
+    let after_one_more = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code, "approval_expired");
+    assert!(!after_sweep, "the sweep counted the expired ask twice");
+    assert!(after_one_more, "the sweep did not count the expired ask");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resumed_run_counts_in_the_conversation_it_started_in() {
+    // F2: a run's own conversation is the one it started in, whoever
+    // resumes it. `denials_per_conversation = 2`. A has one denial; a
+    // script started in A asks and is stored; the approval of A's request
+    // resets A; the run is resumed from B and makes one denial, which
+    // counts in A (A = 1, not spent; B untouched). Then one denial in B
+    // leaves B unspent (B = 1), and one more in A spends A.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let _ = direct(&client, "conv-a", "blocked", json!({"n": 1})).await;
+    let pending = script(
+        &client,
+        "conv-a",
+        "print(svc.refund(n=1))\ntry:\n    svc.blocked(n=2)\nexcept Exception:\n    pass\n\
+         print('resumed')\n",
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let request = watch.next().await;
+    watch.answer(&request, "approve").await;
+    let resumed = resumed_once_answered(&client, "conv-b", &run_id).await;
+    let a_after_resume = spent(&client, "conv-a").await;
+    let _ = direct(&client, "conv-b", "blocked", json!({"n": 3})).await;
+    let b_after_one = spent(&client, "conv-b").await;
+    let _ = direct(&client, "conv-a", "blocked", json!({"n": 4})).await;
+    let a_after_two = spent(&client, "conv-a").await;
+    stop(child, client).await;
+
+    assert!(resumed.to_string().contains("resumed"), "{resumed}");
+    assert_eq!(setup.received("refund"), 1);
+    assert!(
+        !a_after_resume,
+        "A was not reset by its approval, or counted twice"
+    );
+    assert!(!b_after_one, "the resumed run's denial counted in B");
+    assert!(a_after_two, "the resumed run's denial did not count in A");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_new_script_fails_closed_when_the_count_cannot_be_read() {
+    // F3: the store cannot read the conversation's denials. A new script is
+    // refused with `taint_unavailable`, with a complete run record, and
+    // calls nothing.
+    let setup = Setup::new("", "60s", "");
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_STORE", "fail:conversation_denials")])
+        .await;
+    let answer = script(&client, "c-1", "print(svc.ping())\n").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "taint_unavailable", "{answer}");
+    assert_eq!(setup.received("ping"), 0);
+    let entries = journal_entries(setup.path()).await;
+    let started: Vec<_> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunStarted)
+        .collect();
+    assert_eq!(started.len(), 1, "one run record");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.run_id == started[0].run_id && e.kind == EntryKind::RunFinished),
+        "the run record is not complete"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resumed_run_counts_the_denials_it_is_served() {
+    // A8: two denials, then an ask that stores the run; once approved and
+    // resumed, the replay is served the two denials, and the next one is
+    // the run's third: `too_many_denials`.
+    let setup = Setup::new("denials_per_run = 3", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(
+        &client,
+        "c-1",
+        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n\
+         print(svc.refund(n=1))\n\
+         try:\n    svc.blocked(n=9)\nexcept Exception:\n    pass\nprint('after')\n",
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let request = watch.next().await;
+    watch.answer(&request, "approve").await;
+    let resumed = resumed_once_answered(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "too_many_denials", "{resumed}");
+    assert_eq!(setup.received("refund"), 1);
+    assert!(!resumed.to_string().contains("after"), "{resumed}");
 }
 
 // --- criteria 5 and 6: check, errors.md and the golden file -----------------------------------
