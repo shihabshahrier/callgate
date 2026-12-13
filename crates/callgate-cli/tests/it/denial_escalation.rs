@@ -1436,6 +1436,69 @@ async fn app_008_a_stored_refusal_is_an_answer_in_seq_order_live_and_resumed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resumed_run_journals_each_answered_request_once() {
+    // R4 of the re-check of #291: [deny, ask 2, ask 3], `denials_per_run =
+    // 2`, the same answers as the live case (3 approved, 2 denied), given
+    // after the short wait. The resumed run ends as the live run does, at
+    // call 2's refusal, `too_many_denials` (R2): call 1's served denial
+    // reaches the script only once the batch's calls are out, as live (F1),
+    // so the script's `gather` cannot end the run first. It never reaches
+    // call 3, yet each request a person answered gets its `approval`
+    // record, once, and call 3's approval is not spent.
+    let setup = Setup::new("denials_per_run = 2", "60s", UNLISTED_ASKS);
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), svc.unlisted(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    watch.answer(&unlisted, "approve").await;
+    watch.answer(&refund, "deny").await;
+    let answer = resumed_once_answered(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("unlisted"), 0, "call 3 was sent");
+    assert_eq!(setup.received("refund"), 0);
+    let entries = journal_entries(setup.path()).await;
+    let mut decided: Vec<String> = entries
+        .iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::Approval)
+        .map(|e| {
+            e.data["approval_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    decided.sort();
+    let mut answered = vec![
+        refund["id"].as_str().expect("an id").to_owned(),
+        unlisted["id"].as_str().expect("an id").to_owned(),
+    ];
+    answered.sort();
+    assert_eq!(
+        decided, answered,
+        "one `approval` record per answered request"
+    );
+    assert_eq!(
+        approval_spends(&setup).await,
+        Vec::<(String, i64)>::new(),
+        "approval 3 was spent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
     // [deny, ask 2, ask 3], `denials_per_run = 2`, ask 3 approved first and
     // ask 2 refused: the answers are acted on in `seq` order, so the
