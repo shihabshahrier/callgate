@@ -476,6 +476,67 @@ async fn app_005_at_most_16_mcp_failures_of_a_request_are_journaled_across_a_res
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_run_with_a_failure_record_replays_to_its_result() {
+    // #350, criterion 6, as the architect read it on 13 Dec: a run with a
+    // failure record and a later approved request replays to the same
+    // result, and `callgate replay` does not count the record as a
+    // divergence. `callgate runs show` and `callgate replay`, which verify
+    // the run's chain before anything else, both accept the run. Approvals
+    // in use record results (JRN-004), so the run can be replayed.
+    let setup = Setup::new(
+        "channels = [\"mcp\"]\ntimeout = \"10m\"\nshort_wait = \"0s\"",
+        "",
+    );
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\nprint('done')\n";
+    let refused = json!({"action": "accept", "content": {"answer": "maybe"}});
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let (_, state) = the_request(&input_required(once(&client, execute(code)).await));
+    once(&client, retry(execute(code), &state, refused)).await;
+    let done = complete(once(&client, retry(execute(code), &state, approve())).await);
+    stop(child, client).await;
+    assert_ne!(done.is_error, Some(true), "{done:?}");
+    let done = serde_json::to_value(&done).expect("json");
+    let run_id = done["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run id: {done}"))
+        .to_owned();
+    let output = done["structuredContent"]["output"].clone();
+    assert!(
+        output.as_str().is_some_and(|o| o.ends_with("done\n")),
+        "{done}"
+    );
+
+    let shown = setup.callgate(&["runs", "show", &run_id, "--json"]);
+    assert_eq!(shown.code, Some(0), "runs show: {}", shown.stderr);
+    let replayed = setup.callgate(&["replay", &run_id, "--json"]);
+    assert_eq!(
+        replayed.code,
+        Some(0),
+        "replay: {}\n{}",
+        replayed.stdout,
+        replayed.stderr
+    );
+    let document: Value = serde_json::from_str(&replayed.stdout).expect("replay --json");
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["output"], output, "{document}");
+
+    // The run's journal holds the record the replay passed over.
+    let (failures, approval) = failures_then_approval(setup.path()).await;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        failures[0]["error"], "the answer was refused",
+        "{failures:?}"
+    );
+    assert_eq!(
+        approval["delivery_failures"],
+        json!({"mcp": 1}),
+        "{approval}"
+    );
+}
+
 // --- the docs (criterion 8) ------------------------------------------------------------------
 
 #[test]
