@@ -11,15 +11,19 @@
 //!   `outputSchema`: a schema over the bound vouches for nothing, so the
 //!   result is read from its (empty) content.
 //!
-//! Compiling and checking run on the schema threads, whose stack is sized
-//! for the bound, so an input that aborts here is a bound that does not
-//! hold. Time and memory are not bounded until #347: this target runs with
-//! its own `-timeout=5 -rss_limit_mb=1024` (`fuzz/flags/schema_paths`), and
-//! a timeout or an out-of-memory is a finding for #347. The input is the
+//! Compiling and checking run in process here (`callgate_schema::InProcess`,
+//! on a thread with the schema worker's stack, sized for the bounds), so an
+//! input that aborts here is a bound that does not hold. In `serve` they
+//! run in a schema worker with fixed limits (#347, ADR-019); here this
+//! target runs with its own `-timeout=5 -rss_limit_mb=1024`
+//! (`fuzz/flags/schema_paths`), and a timeout or an out-of-memory is a
+//! shape the worker's limits would end. The input is the
 //! schema, then optionally the value after a NUL.
 #![no_main]
 
-use callgate_catalog::{ArgumentsError, InputSchemas, Normalized, check_bounds, normalize};
+use std::sync::Arc;
+
+use callgate_catalog::{ArgumentsError, InputSchemas, Normalized, OutputSchemas, check_bounds};
 use libfuzzer_sys::fuzz_target;
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
@@ -36,7 +40,10 @@ fuzz_target!(|data: &[u8]| {
     let whole = Value::Object(schema.clone());
     let bounded = check_bounds(&whole);
 
-    let checked = InputSchemas::new().check(&schema, &value);
+    // Checked in process here (on a thread with the schema worker's stack);
+    // in `serve`, in a schema worker (#347).
+    let checker = Arc::new(callgate_schema::InProcess::new());
+    let checked = callgate_fuzz::now(InputSchemas::new(checker.clone()).check(&schema, &value));
     if bounded.is_err() {
         assert!(
             matches!(&checked, Err(ArgumentsError::SchemaInvalid { reason })
@@ -51,7 +58,8 @@ fuzz_target!(|data: &[u8]| {
     })) else {
         return;
     };
-    let normalized = normalize(&result, Some(&whole));
+    let normalized =
+        callgate_fuzz::now(OutputSchemas::new(checker).normalize(&result, Some(&whole), None));
     if bounded.is_err() {
         assert_eq!(
             normalized,
