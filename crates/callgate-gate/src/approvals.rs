@@ -707,6 +707,10 @@ pub fn offer_constraints(
     Some(
         keys.into_iter()
             .filter(|key| !redacted.contains(key.as_str()))
+            // A key shown other than it is (escaped or cut) is not offered:
+            // the approver could only answer with its shown form, which
+            // names no argument (R8 of the re-check of #289).
+            .filter(|key| shown_text(key) == **key)
             .filter_map(|key| {
                 let value = &map[key.as_str()];
                 matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))

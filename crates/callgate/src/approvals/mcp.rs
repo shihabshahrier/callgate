@@ -632,6 +632,7 @@ impl Approver {
             Err(AnswerError::Invalid(_)) => Err(refusal(
                 "the request was changed in the store, so it takes no answer",
             )),
+            Err(AnswerError::Refused(why)) => Err(refusal(&why)),
             Err(AnswerError::Store(error)) => {
                 tracing::warn!(error = %error, "an answer could not be stored");
                 Err(refusal("callgate could not store the answer"))

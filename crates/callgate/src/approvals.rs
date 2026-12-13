@@ -187,6 +187,10 @@ pub(crate) enum AnswerError {
     /// An item's seal does not verify: the request was changed in the
     /// store (journaled as `approval_invalid`).
     Invalid(Invalid),
+    /// A grant names an item, a scope or a key the request did not offer
+    /// (`invalid_answer`): it is refused whole, never narrowed (R8 of the
+    /// re-check of #289). Callgate's words.
+    Refused(String),
     /// The store failed.
     Store(StoreError),
 }
@@ -571,25 +575,34 @@ impl Approvals {
                 decided.tokens.insert(bound.item, sign(&self.keys, bound));
             }
             for grant in grants {
+                // A grant the request did not offer is refused whole, never
+                // narrowed to what it did (R8 of the re-check of #289): a
+                // caller that skipped the answer's check gets no wider grant.
+                let refused = |what: &str| {
+                    AnswerError::Refused(format!("item {}'s grant {what}", grant.item))
+                };
                 let Some(item) = decided
                     .items
                     .iter_mut()
                     .find(|item| item.item == grant.item)
                 else {
-                    continue;
+                    return Err(refused("names no item of the request"));
                 };
+                let Some(offered) = answer::offer(&item.detail) else {
+                    return Err(refused("was not offered"));
+                };
+                if !answer::scopes(&item.detail).contains(&grant.scope) {
+                    return Err(refused("takes a scope it was not offered"));
+                }
                 // By key: the value is the call's own (finding 6 of the
                 // review of #273).
-                // The answer was checked against the request first: an item
-                // that offers no grant took none.
-                let Some(offered) = answer::offer(&item.detail) else {
-                    continue;
-                };
-                let constraints: serde_json::Map<String, Value> = grant
-                    .constraints
-                    .keys()
-                    .filter_map(|key| offered.get(key).map(|value| (key.clone(), value.clone())))
-                    .collect();
+                let mut constraints = serde_json::Map::new();
+                for key in grant.constraints.keys() {
+                    let Some(value) = offered.get(key) else {
+                        return Err(refused("names a key it was not offered"));
+                    };
+                    constraints.insert(key.clone(), value.clone());
+                }
                 item.detail["granted"] = json!({
                     "scope": match grant.scope {
                         AnswerScope::Run => "run",

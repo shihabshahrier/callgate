@@ -374,6 +374,7 @@ async fn answer(
         Err(AnswerError::Invalid(_)) => {
             invalid("the request was changed in the store, so it takes no answer")
         }
+        Err(AnswerError::Refused(why)) => invalid(&why),
         Err(AnswerError::Store(error)) => {
             tracing::warn!(error = %error, "an approval answer could not be stored");
             refused(

@@ -632,27 +632,37 @@ impl Calls {
             grant.mac = approver
                 .engine()
                 .sign_for(GRANT_PURPOSE, &grant.sealed_bytes());
-            match self.grants.insert_grant(&grant).await {
-                Ok(true) => {
-                    self.journal
-                        .grant(GrantRecord {
-                            run_id: run_id.to_owned(),
-                            grant_id: grant.grant_id.clone(),
-                            tool: grant.tool.clone(),
-                            constraints: grant.constraints.clone(),
-                            scope: grant.scope.clone(),
-                            expires_at_ms: grant.expires_at_ms,
-                            approver: grant.approver.clone(),
-                            channel: grant.channel.clone(),
-                            rules: grant.rules.clone(),
-                            at_ms: given,
-                        })
-                        .await;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(run_id = %run_id, error = %error, "a grant could not be kept; later calls ask");
-                }
+            // Made already (this run saw the answer before, or another
+            // process did): recorded then.
+            if let Ok(kept) = self.grants.grants_for(&grant.tool, now).await
+                && kept.iter().any(|row| row.grant_id == grant.grant_id)
+            {
+                continue;
+            }
+            // The record first, stored, then the row (R8 of the re-check of
+            // #289): a crash between the two leaves a record with no grant,
+            // never a grant with no record. Two processes that see one
+            // answer at once make one row, and may each record it.
+            self.journal
+                .grant(GrantRecord {
+                    run_id: run_id.to_owned(),
+                    grant_id: grant.grant_id.clone(),
+                    tool: grant.tool.clone(),
+                    constraints: grant.constraints.clone(),
+                    scope: grant.scope.clone(),
+                    expires_at_ms: grant.expires_at_ms,
+                    approver: grant.approver.clone(),
+                    channel: grant.channel.clone(),
+                    rules: grant.rules.clone(),
+                    at_ms: given,
+                })
+                .await;
+            if let Err(error) = self.journal.flush().await {
+                tracing::warn!(run_id = %run_id, error = %error, "a grant could not be recorded, so it is not made; later calls ask");
+                continue;
+            }
+            if let Err(error) = self.grants.insert_grant(&grant).await {
+                tracing::warn!(run_id = %run_id, error = %error, "a grant could not be kept; later calls ask");
             }
         }
     }
@@ -708,8 +718,13 @@ impl Calls {
         // request's (a client's id, or the one minted for it), never the
         // principal's that a stateless request also joins (F1 of the review
         // of #289).
+        // A context the front end gave no conversation has one minted for
+        // its run that nobody gets back (F4 of #281): no later request can
+        // name it, so it is no conversation of its own for a grant (R8 of
+        // the re-check of #289).
+        let named = from.conversation().is_some();
         let own = also
-            .or_else(|| keys.first().map(String::as_str))
+            .or_else(|| named.then(|| keys.first().map(String::as_str)).flatten())
             .filter(|key| !key.starts_with("principal/"))
             .map(str::to_owned);
         if let Some(also) = also

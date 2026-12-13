@@ -226,6 +226,7 @@ impl Terminal {
                     invalid.as_str()
                 ),
             )),
+            Err(AnswerError::Refused(why)) => Err(Refusal::new("invalid_answer", why)),
             Err(AnswerError::Store(error)) => Err(Refusal::new("io_error", error.to_string())),
         }
     }
