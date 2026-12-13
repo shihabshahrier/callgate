@@ -218,3 +218,38 @@ def test_ben_003_an_element_without_the_field_adds_an_absent_entry(identities: A
         is False
     )
     assert approver().matches(identities, no_attachments, "share_files", {}) is True
+
+
+# --- fix 1 of the review of #361: a nested object, absent, null and [] ---
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "equal"),
+    [
+        ({"a": None}, {}, True),
+        ({"a": []}, {}, True),
+        ({"a": None, "b": 1}, {"b": 1, "c": []}, True),
+        ({"outer": {"a": None}}, {"outer": {}}, True),
+        ({"a": 1}, {}, False),
+        ({"a": ""}, {}, False),
+        ({"a": 0}, {"a": None}, False),
+        ({"outer": {"a": False}}, {"outer": {}}, False),
+    ],
+    ids=[
+        "a_null_key_equals_a_missing_one",
+        "an_empty_array_equals_a_missing_key",
+        "on_either_side",
+        "nested_deeper",
+        "a_value_is_not_a_missing_key",
+        "an_empty_string_is_not_a_missing_key",
+        "zero_is_not_null",
+        "false_is_not_a_missing_key_nested_deeper",
+    ],
+)
+def test_ben_003_a_nested_object_treats_absent_null_and_empty_alike(
+    first: dict[str, Any], second: dict[str, Any], equal: bool
+) -> None:
+    # As at the top level (`same_arguments`): a nested object compares over
+    # the union of its keys, a missing one read as absent.
+    assert approver().values_equal(first, second) is equal
+    assert approver().values_equal(second, first) is equal
