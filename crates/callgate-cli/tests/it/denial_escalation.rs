@@ -1327,6 +1327,39 @@ async fn app_008_an_ask_before_the_nth_denial_replays_to_the_same_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_denies_after_the_nth_still_add_to_the_conversation() {
+    // F9 of the design review of #291 (the re-check asks for its test):
+    // three certain denies in one batch, `denials_per_run = 1` and
+    // `denials_per_conversation = 3`. The first ends the run; the two after
+    // it are not sent and the script never gets them, but each is a gate
+    // denial in the conversation, so the conversation is spent. Counted
+    // once each: a fourth would not be needed.
+    let setup = Setup::new(
+        "denials_per_run = 1\ndenials_per_conversation = 3",
+        "60s",
+        "",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let spent_after = spent(&client, "c-1").await;
+    let other = spent(&client, "c-2").await;
+    stop(child, client).await;
+    assert!(spent_after, "the denies after the run's end did not count");
+    assert!(!other, "another conversation is not spent");
+    assert_eq!(setup.received("blocked"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
     // [deny, ask 2, ask 3], `denials_per_run = 2`, ask 3 approved first and
     // ask 2 refused: the answers are acted on in `seq` order, so the
