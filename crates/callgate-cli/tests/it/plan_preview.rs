@@ -1306,6 +1306,38 @@ async fn app_001_a_deny_only_the_scripts_own_taint_reaches_is_not_certain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_certain_deny_names_the_rule_that_makes_it_certain() {
+    // R5 of the re-check of #288: `no-reply-after-untrusted` denies the
+    // reply on the taint the script's own read adds, and `replies-off`
+    // denies it always. The script replies, then reads: only `replies-off`
+    // is true at analysis, so the refusal names it and its reason, never
+    // the taint rule that is listed first.
+    let rules = format!(
+        "{DENY_TAINTED}\n[[rule]]\nid      = \"replies-off\"\ntools   = [\"shop.reply\"]\n\
+         verdict = \"deny\"\nreason  = \"Replies are switched off.\"\n"
+    );
+    let setup = Setup::with_rules("", &rules);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "shop.reply(to='c-1', text='Hello')\nprint(shop.read_message(id='m-1'))\n",
+    )
+    .await;
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "denied", "{answer}");
+    assert_eq!(structured["details"]["rule"], "replies-off", "{answer}");
+    let shown = answer.to_string();
+    assert!(shown.contains("Replies are switched off."), "{answer}");
+    assert!(
+        !shown.contains("no-reply-after-untrusted")
+            && !shown.contains("No reply after untrusted content."),
+        "{answer}"
+    );
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_when_label_on_a_dynamic_argument_never_makes_a_deny_certain() {
     // Ruling 4 on #213: `get_order` is untrusted only for `o-evil`, and its
     // `order` is dynamic. That label can add to the reply's `why`; it never
