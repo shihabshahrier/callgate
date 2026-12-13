@@ -1439,4 +1439,48 @@ mod tests {
             .expect("an example");
         assert_eq!(text, golden);
     }
+
+    /// Point 2 of the re-check of #368: a stop decides from the row and
+    /// the journal. Untaken, the run waits and `suspended` is journaled;
+    /// taken, it is claimed; its row gone and its `run_finished`
+    /// journaled, it ended, and no `suspended` follows.
+    #[tokio::test]
+    async fn app_006_a_stop_decides_waiting_claimed_or_ended() {
+        use callgate_journal::{EntryKind, RunEnd, RunFinished};
+
+        let (_, suspensions) = keyed([3; 32]);
+        let journal = suspensions.journal.clone();
+        let snapshot = snapshot();
+        let stored = AtomicBool::new(false);
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend
+            .store("apr_1", 2, &request("apr_1", &snapshot.run_id))
+            .await
+            .expect("stored");
+        let run = snapshot.run_id.as_str();
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
+        assert!(suspend.claim("apr_1").await);
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
+        suspensions.remove(run).await;
+        journal
+            .run_finished(RunFinished::new(run, RunEnd::Denied))
+            .await;
+        journal.flush().await.expect("flush");
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Ended));
+        journal.flush().await.expect("flush");
+        let states = journal
+            .entries(run)
+            .await
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::RunState)
+            .count();
+        assert_eq!(states, 1, "only the waiting stop's");
+    }
 }

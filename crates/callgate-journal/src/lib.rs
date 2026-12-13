@@ -2611,6 +2611,34 @@ fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 2 of the re-check of #368: a `run_state` queued after a run's
+    /// `run_finished` is dropped, by the writer that wrote the end and by a
+    /// later one that finds it in the stored chain.
+    #[tokio::test]
+    async fn app_006_no_run_state_follows_a_runs_end() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later.run_state("run_1", RunStateKind::Suspended).await;
+        later.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
+    }
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
