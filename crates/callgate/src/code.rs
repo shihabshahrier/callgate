@@ -245,8 +245,9 @@ impl CodeMode {
                 None,
                 |run_id, result| {
                     // A kept result carries its run's taint, this call's
-                    // labels, to a script that reads it (GAT-004).
-                    let taint = calls.run_why(run_id);
+                    // labels, and its conversation's floor, to a script that
+                    // reads it (GAT-004; #332).
+                    let taint = calls.output_why(run_id);
                     let keep: Keep<'_> =
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint));
                     normalized(name, &result, output_schema.as_ref(), secrets, max, keep)

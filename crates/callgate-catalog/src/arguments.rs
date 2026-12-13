@@ -8,20 +8,26 @@
 //! - A schema that does not compile fails every call to its tool: the check
 //!   fails closed and is never skipped.
 //! - Compiled schemas are cached by the SHA-256 of their JSON, so a tool's
-//!   schema compiles once per listing that changes it.
+//!   schema compiles once per listing that changes it, in a cache bounded by
+//!   entries and by the objects and arrays of the schemas it keeps compiled
+//!   (`SchemaCache`). A compile that fails inside callgate (a panic) is not
+//!   cached.
+//! - Compiling and checking run on the schema threads (`compile.rs`), and
+//!   arguments nested so deep that checking them could pass the threads'
+//!   stack ([`MAX_VALIDATION_COST`](crate::MAX_VALIDATION_COST)) are refused before they are checked.
 //! - An error names the JSON pointer of the first problem and what was
 //!   expected, with the value itself masked, and quotes at most
 //!   [`MAX_VALUE_CHARS`] characters of it, escaped.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use callgate_proto::text::{Redact, redact_and_cut_chars};
 
-use crate::normalize::MAX_PATTERN_BYTES;
+use crate::compile::{
+    CompileError, Formats, SchemaCache, compile, key_of, on_schema_thread, within_cost,
+};
 
 /// Most characters of a value an error quotes.
 pub const MAX_VALUE_CHARS: usize = 100;
@@ -29,9 +35,6 @@ pub const MAX_VALUE_CHARS: usize = 100;
 /// Longest error message, in characters; an unexpected key's name is the
 /// caller's and could be long.
 const MAX_MESSAGE_CHARS: usize = 400;
-
-/// Most compiled schemas kept; past it the cache starts again.
-const MAX_CACHED: usize = 4096;
 
 /// Why a call's arguments were refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,12 +54,21 @@ pub enum ArgumentsError {
         /// Why, as `jsonschema` says it, bounded.
         reason: String,
     },
+    /// The arguments nest so deep that checking them against this schema
+    /// is past [`MAX_VALIDATION_COST`](crate::MAX_VALIDATION_COST) (R3 of the review of #338): their
+    /// depth times the schema's containers.
+    TooDeep {
+        /// How deep the arguments nest.
+        depth: usize,
+        /// The schema's objects and arrays.
+        containers: usize,
+    },
 }
 
 /// Compiled input schemas, by the hash of their JSON.
 #[derive(Default)]
 pub struct InputSchemas {
-    compiled: Mutex<HashMap<[u8; 32], Arc<Compiled>>>,
+    compiled: Mutex<SchemaCache<Arc<Compiled>>>,
 }
 
 impl std::fmt::Debug for InputSchemas {
@@ -66,7 +78,7 @@ impl std::fmt::Debug for InputSchemas {
 }
 
 enum Compiled {
-    Valid(jsonschema::Validator),
+    Valid(crate::compile::Compiled),
     /// Why it does not compile, as the validator said it: the server's
     /// schema may be quoted, so it is redacted and cut when it is shown.
     Invalid(String),
@@ -98,53 +110,65 @@ impl InputSchemas {
     ) -> Result<(), ArgumentsError> {
         let schema = Value::Object(schema.clone());
         let compiled = self.compiled(&schema);
-        let validator = match compiled.as_ref() {
-            Compiled::Valid(validator) => validator,
+        let compiled = match compiled.as_ref() {
+            Compiled::Valid(compiled) => compiled,
             Compiled::Invalid(reason) => {
                 return Err(ArgumentsError::SchemaInvalid {
                     reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
                 });
             }
         };
-        let Some(error) = validator.iter_errors(arguments).next() else {
+        if let Err(depth) = within_cost(arguments, compiled.containers) {
+            return Err(ArgumentsError::TooDeep {
+                depth,
+                containers: compiled.containers,
+            });
+        }
+        // Checked on a schema thread: the first problem, as text.
+        let validator = compiled.validator.clone();
+        let arguments = arguments.clone();
+        let first = on_schema_thread(move || {
+            validator.iter_errors(&arguments).next().map(|error| {
+                (
+                    error.instance_path().to_string(),
+                    error.masked_with("the value").to_string(),
+                    error.instance().to_string(),
+                )
+            })
+        })
+        .map_err(|reason| ArgumentsError::SchemaInvalid { reason })?;
+        let Some((pointer, message, value)) = first else {
             return Ok(());
         };
         Err(ArgumentsError::Invalid {
-            pointer: error.instance_path().to_string(),
-            message: bounded(
-                &error.masked_with("the value").to_string(),
-                MAX_MESSAGE_CHARS,
-                redact,
-            ),
-            value: bounded(&error.instance().to_string(), MAX_VALUE_CHARS, redact),
+            pointer,
+            message: bounded(&message, MAX_MESSAGE_CHARS, redact),
+            value: bounded(&value, MAX_VALUE_CHARS, redact),
         })
     }
 
     fn compiled(&self, schema: &Value) -> Arc<Compiled> {
-        let key: [u8; 32] = Sha256::digest(schema.to_string().as_bytes()).into();
+        let key = key_of(schema);
         let mut cache = self
             .compiled
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(compiled) = cache.get(&key) {
-            return compiled.clone();
+            return compiled;
         }
-        let compiled = Arc::new(
-            match jsonschema::options()
-                .with_pattern_options(
-                    jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
-                )
-                .should_validate_formats(false)
-                .build(schema)
-            {
-                Ok(validator) => Compiled::Valid(validator),
-                Err(error) => Compiled::Invalid(error.to_string()),
-            },
-        );
-        if cache.len() >= MAX_CACHED {
-            cache.clear();
-        }
-        cache.insert(key, compiled.clone());
+        // Bounded first, then compiled on a schema thread (#334). A failure
+        // inside callgate is answered, and not kept (finding 8 of the review
+        // of #338).
+        let compiled = Arc::new(match compile(schema, Formats::Off) {
+            Ok(compiled) => Compiled::Valid(compiled),
+            Err(CompileError::Schema(reason)) => Compiled::Invalid(reason),
+            Err(CompileError::Callgate(reason)) => return Arc::new(Compiled::Invalid(reason)),
+        });
+        let containers = match compiled.as_ref() {
+            Compiled::Valid(valid) => valid.containers,
+            Compiled::Invalid(_) => 0,
+        };
+        cache.insert(key, compiled.clone(), containers);
         compiled
     }
 }

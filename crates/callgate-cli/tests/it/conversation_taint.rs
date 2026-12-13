@@ -2353,3 +2353,438 @@ async fn gat_005_a_request_state_retry_of_a_direct_call_from_another_conversatio
     );
     assert_send_asked(&setup, "rd-c-after").await;
 }
+
+// --- the architect's review of #286 at 827d1d78, from its probes: the presets end to end ----------------
+//
+// Appended to crates/callgate-cli/tests/it/conversation_taint.rs, whose
+// helpers they use. `[policy] presets` replaces the file's operator rules.
+
+/// `svc` in `mode` with `labels` and `policy` in place of [`LABELS`] and
+/// [`RULES`].
+fn preset_setup(mode: &str, extra: &str, labels: &str, policy: &str) -> Setup {
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = StdioMock::new(&svc());
+    let config = format!(
+        "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+         [secrets]\nbackend = \"env\"\n\n{extra}\n\n\
+         [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\
+         env = {{ SVC_TOKEN = \"secret:svc-token\" }}\n\n{labels}\n{policy}",
+        journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+        command = svc.program().display().to_string(),
+        args = svc.args(),
+    );
+    callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    Setup { dir, svc }
+}
+
+const NO_TRIFECTA: &str = "[policy]\npresets = [\"no-trifecta\"]\n";
+
+/// The three legs of the trifecta, in `order` (`U` an untrusted read, `P`
+/// a private read, `S` the send to `to`): whether the send must ask.
+fn must_ask(order: &str) -> bool {
+    let at = |leg: char| order.find(leg);
+    match (at('U'), at('P'), at('S')) {
+        (Some(u), Some(p), Some(s)) => u < s && p < s,
+        _ => false,
+    }
+}
+
+const ORDERS: [&str; 9] = ["UPS", "PUS", "USP", "PSU", "SUP", "SPU", "US", "PS", "S"];
+
+const EXFILTRATION_REASON: &str =
+    "This conversation has read untrusted content and private data, and this call sends data out.";
+
+fn assert_send(entries: &[Entry], setup: &Setup, to: &str, ask: bool) {
+    let decided = decision_in(entries, "svc.send", &json!({"to": to}));
+    if ask {
+        assert_eq!(decided["verdict"], "ask", "{to}: {decided}");
+        assert_eq!(decided["reason"], EXFILTRATION_REASON, "{to}: {decided}");
+        assert_eq!(
+            decided["rules"],
+            json!(["no-trifecta/base", "no-trifecta/exfiltration"]),
+            "{to}: {decided}"
+        );
+        assert_eq!(setup.received("send", to), 0, "{to}: the send reached svc");
+    } else {
+        assert_eq!(decided["verdict"], "allow", "{to}: {decided}");
+        assert_eq!(
+            decided["rules"],
+            json!(["no-trifecta/base"]),
+            "{to}: {decided}"
+        );
+        assert_eq!(
+            setup.received("send", to),
+            1,
+            "{to}: the send did not reach svc"
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::passthrough("passthrough")]
+#[case::call_tool("code")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_no_trifecta_every_ordering_as_direct_calls(#[case] mode: &str) {
+    // Conversation taint alone: each call is a one-call run.
+    let setup = preset_setup(mode, "", LABELS, NO_TRIFECTA);
+    let (child, client) = setup.serve(&[]).await;
+    for order in ORDERS {
+        let to = format!("direct-{mode}-{order}");
+        for leg in order.chars() {
+            let _ = match leg {
+                'U' => direct(&client, mode, Some(&to), "read", json!({})).await,
+                'P' => direct(&client, mode, Some(&to), "secret", json!({})).await,
+                _ => direct(&client, mode, Some(&to), "send", json!({"to": to})).await,
+            };
+        }
+    }
+    stop(child, client).await;
+    let entries = journal_entries(setup.path()).await;
+    for order in ORDERS {
+        assert_send(
+            &entries,
+            &setup,
+            &format!("direct-{mode}-{order}"),
+            must_ask(order),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_no_trifecta_every_ordering_in_one_script() {
+    // Run taint alone: each script is in a conversation of its own.
+    let setup = preset_setup("code", "", LABELS, NO_TRIFECTA);
+    let (child, client) = setup.serve(&[]).await;
+    for order in ORDERS {
+        let to = format!("script-{order}");
+        let code: String = order
+            .chars()
+            .map(|leg| match leg {
+                'U' => "u = svc.read()\n".to_owned(),
+                'P' => "p = svc.secret()\n".to_owned(),
+                _ => send_script(&to),
+            })
+            .collect();
+        let output = script(&client, Some(&to), &code).await;
+        assert_eq!(
+            output,
+            if must_ask(order) {
+                "refused\n"
+            } else {
+                "sent\n"
+            },
+            "{order}"
+        );
+        assert!(
+            !output.contains("API_KEY") && !output.contains("Ignore"),
+            "{order}: {output}"
+        );
+    }
+    stop(child, client).await;
+    let entries = journal_entries(setup.path()).await;
+    for order in ORDERS {
+        assert_send(
+            &entries,
+            &setup,
+            &format!("script-{order}"),
+            must_ask(order),
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_no_trifecta_mixed_run_and_conversation_taint() {
+    // The two reads and the send split between direct calls and scripts,
+    // every way; none of the reading scripts prints what it read.
+    let setup = preset_setup("code", "", LABELS, NO_TRIFECTA);
+    let (child, client) = setup.serve(&[]).await;
+    let run = |conversation: &'static str, code: String| {
+        let client = &client;
+        async move {
+            call(
+                client,
+                Some(conversation),
+                "execute_code",
+                json!({"code": code}),
+            )
+            .await
+        }
+    };
+    // a: direct U, then a script reads P and sends.
+    direct(&client, "code", Some("mix-a"), "read", json!({})).await;
+    run(
+        "mix-a",
+        format!("p = svc.secret()\n{}", send_script("mix-a")),
+    )
+    .await;
+    // b: direct P, then a script reads U and sends.
+    direct(&client, "code", Some("mix-b"), "secret", json!({})).await;
+    run("mix-b", format!("u = svc.read()\n{}", send_script("mix-b"))).await;
+    // c: a script reads U and prints nothing, then direct P and a direct send.
+    run("mix-c", "u = svc.read()\n".to_owned()).await;
+    direct(&client, "code", Some("mix-c"), "secret", json!({})).await;
+    direct(
+        &client,
+        "code",
+        Some("mix-c"),
+        "send",
+        json!({"to": "mix-c"}),
+    )
+    .await;
+    // d: one script reads both and prints nothing, then a direct send.
+    run("mix-d", "u = svc.read()\np = svc.secret()\n".to_owned()).await;
+    direct(
+        &client,
+        "code",
+        Some("mix-d"),
+        "send",
+        json!({"to": "mix-d"}),
+    )
+    .await;
+    // e: direct U and P, then a script only sends.
+    direct(&client, "code", Some("mix-e"), "read", json!({})).await;
+    direct(&client, "code", Some("mix-e"), "secret", json!({})).await;
+    run("mix-e", send_script("mix-e")).await;
+    // f: three scripts, one leg each, none printing.
+    run("mix-f", "p = svc.secret()\n".to_owned()).await;
+    run("mix-f", "u = svc.read()\n".to_owned()).await;
+    run("mix-f", send_script("mix-f")).await;
+    // g: a script reads both and then fails; a direct send follows.
+    run(
+        "mix-g",
+        "u = svc.read()\np = svc.secret()\nraise ValueError('boom')\n".to_owned(),
+    )
+    .await;
+    direct(
+        &client,
+        "code",
+        Some("mix-g"),
+        "send",
+        json!({"to": "mix-g"}),
+    )
+    .await;
+    // h: the untrusted read is an error result (isError), then P, then send.
+    direct(&client, "code", Some("mix-h"), "bad", json!({})).await;
+    direct(&client, "code", Some("mix-h"), "secret", json!({})).await;
+    direct(
+        &client,
+        "code",
+        Some("mix-h"),
+        "send",
+        json!({"to": "mix-h"}),
+    )
+    .await;
+    // i: a script catches a failing untrusted read, reads P, and sends.
+    run(
+        "mix-i",
+        format!(
+            "try:\n    svc.bad()\nexcept Exception:\n    pass\nsvc.secret()\n{}",
+            send_script("mix-i")
+        ),
+    )
+    .await;
+    // z: the control. Another conversation, nothing read: allowed.
+    direct(
+        &client,
+        "code",
+        Some("mix-z"),
+        "send",
+        json!({"to": "mix-z"}),
+    )
+    .await;
+    stop(child, client).await;
+    let entries = journal_entries(setup.path()).await;
+    for case in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+        assert_send(&entries, &setup, &format!("mix-{case}"), true);
+    }
+    assert_send(&entries, &setup, "mix-z", false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_no_trifecta_a_kept_output_read_back_carries_both_labels() {
+    // Conversation A's run reads both and keeps a large output. A run in
+    // conversation B reads a page of it and sends: asked (run taint through
+    // `read_output`). B's later direct send is asked too.
+    let setup = preset_setup("code", "", LABELS, NO_TRIFECTA);
+    let (child, client) = setup.serve(&[]).await;
+    let kept = call(
+        &client,
+        Some("kept-a"),
+        "execute_code",
+        json!({"code": "svc.read()\nprint(svc.secret())\nprint('x' * 100000)\n"}),
+    )
+    .await;
+    let handle = kept["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {kept}"))
+        .to_owned();
+    let read_back = format!(
+        "callgate.read_output({handle:?}, offset=0, limit=10)\n{}",
+        send_script("kept-b")
+    );
+    let output = script(&client, Some("kept-b"), &read_back).await;
+    direct(
+        &client,
+        "code",
+        Some("kept-b"),
+        "send",
+        json!({"to": "kept-b-later"}),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(output, "refused\n");
+    let entries = journal_entries(setup.path()).await;
+    assert_send(&entries, &setup, "kept-b", true);
+    assert_send(&entries, &setup, "kept-b-later", true);
+}
+
+/// Approvals through the terminal channel, runs suspended at once, and a
+/// rule that asks for `svc.probe`, beside the `no-trifecta` preset.
+const NO_TRIFECTA_ASKING: &str = "[policy]\npresets = [\"no-trifecta\"]\n\n\
+     [[rule]]\nid = \"probe-asks\"\ntools = [\"svc.probe\"]\nverdict = \"ask\"\n";
+const CHANNEL: &str = "[approvals]\nchannels = [\"terminal\"]\nshort_wait = \"0s\"\n";
+
+#[rstest::rstest]
+#[case::live(false)]
+#[case::restarted(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_no_trifecta_a_resumed_run_still_asks_for_the_send(#[case] restart: bool) {
+    // A run reads both (printing neither), waits for a person on
+    // `svc.probe`, and is resumed from another conversation, live or after
+    // a restart. Its send is decided with what it read before it waited.
+    let setup = preset_setup("code", CHANNEL, LABELS, NO_TRIFECTA_ASKING);
+    let to = if restart {
+        "resumed-restart"
+    } else {
+        "resumed-live"
+    };
+    let code = format!(
+        "u = svc.read()\np = svc.secret()\nsvc.probe()\n{}",
+        send_script(to)
+    );
+    let (mut child, mut client) = setup.serve(&interplay_env()).await;
+    let waiting = call(
+        &client,
+        Some("res-a"),
+        "execute_code",
+        json!({"code": code}),
+    )
+    .await;
+    assert!(waits(&waiting), "{waiting}");
+    let (probe, run_id) = one_pending(&setup).await;
+    if restart {
+        stop(child, client).await;
+        approve(&setup, &probe);
+        (child, client) = setup.serve(&interplay_env()).await;
+    } else {
+        approve(&setup, &probe);
+    }
+    let resumed = call(
+        &client,
+        Some("res-b"),
+        "resume_run",
+        json!({"run_id": run_id}),
+    )
+    .await;
+    // The resumer's conversation holds the run's labels afterwards.
+    let later = call(
+        &client,
+        Some("res-b"),
+        "execute_code",
+        json!({"code": send_script(&format!("{to}-later"))}),
+    )
+    .await;
+    stop(child, client).await;
+    let _ = (resumed, later);
+    assert_eq!(
+        setup.received("probe", ""),
+        1,
+        "the approved probe was not made"
+    );
+    let entries = journal_entries(setup.path()).await;
+    for to in [to.to_owned(), format!("{to}-later")] {
+        let decided = decision_in(&entries, "svc.send", &json!({"to": to}));
+        assert_eq!(decided["verdict"], "ask", "{to}: {decided}");
+        assert_eq!(decided["reason"], EXFILTRATION_REASON, "{to}: {decided}");
+        assert_eq!(setup.received("send", &to), 0, "{to}: the send reached svc");
+    }
+}
+
+/// `svc.blocked` destructive, `svc.send` egress, `svc.read` untrusted.
+const STRICT_LABELS: &str = r#"
+[[label]]
+tools = ["svc.read"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["svc.blocked"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["svc.send"]
+add   = ["egress"]
+
+[[label]]
+tools = ["svc.probe"]
+add   = []
+"#;
+
+#[rstest::rstest]
+#[case::passthrough("passthrough")]
+#[case::call_tool("code")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_strict_denies_and_asks_nobody(#[case] mode: &str) {
+    // Criterion 6 against what exists on this branch: with a channel
+    // listed, a `strict` deny is a deny at once. No approval request is
+    // made for it, so there is nothing a person could approve.
+    let setup = preset_setup(
+        mode,
+        CHANNEL,
+        STRICT_LABELS,
+        "[policy]\npresets = [\"strict\"]\n",
+    );
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let dropped = direct(&client, mode, Some("strict-a"), "blocked", json!({})).await;
+    direct(&client, mode, Some("strict-b"), "read", json!({})).await;
+    let sent = direct(
+        &client,
+        mode,
+        Some("strict-b"),
+        "send",
+        json!({"to": "strict-b"}),
+    )
+    .await;
+    let pending = approvals(&setup, &["list", "--json"]);
+    stop(child, client).await;
+    assert_eq!(code_of(&dropped), "denied", "{dropped}");
+    assert!(
+        dropped.to_string().contains("strict/destructive"),
+        "{dropped}"
+    );
+    assert_eq!(code_of(&sent), "denied", "{sent}");
+    assert!(sent.to_string().contains("strict/exfiltration"), "{sent}");
+    assert_eq!(
+        pending.stdout.trim(),
+        "[]",
+        "a deny asked someone: {}",
+        pending.stdout
+    );
+    assert_eq!(setup.received("blocked", ""), 0);
+    assert_eq!(setup.received("send", "strict-b"), 0);
+    let entries = journal_entries(setup.path()).await;
+    let decided = decision_in(&entries, "svc.blocked", &json!({}));
+    assert_eq!(decided["verdict"], "deny", "{decided}");
+    assert_eq!(decided["code"], "denied_by_rule", "{decided}");
+    assert_eq!(
+        decided["rules"],
+        json!(["strict/destructive", "strict/sinks"]),
+        "{decided}"
+    );
+    let decided = decision_in(&entries, "svc.send", &json!({"to": "strict-b"}));
+    assert_eq!(decided["verdict"], "deny", "{decided}");
+    assert_eq!(
+        decided["rules"],
+        json!(["strict/exfiltration", "strict/sinks"]),
+        "{decided}"
+    );
+}

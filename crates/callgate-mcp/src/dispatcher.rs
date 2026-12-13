@@ -251,6 +251,9 @@ impl Dispatcher {
             .map_err(|ended| match ended {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+                Ended::Refused(refusal) => {
+                    refused_answer(server.name(), &refusal, redactor.as_deref())
+                }
             })?;
             let Page {
                 page,
@@ -402,6 +405,7 @@ impl Dispatcher {
                 ),
             ),
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
+            Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
         let response = match progress {
             None => request(
@@ -1189,6 +1193,23 @@ fn json_kind(value: &Value) -> &'static str {
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
     }
+}
+
+/// `protocol_error`: `server`'s answer was refused before rmcp read it: it
+/// repeats a key in one of its objects, so it reads two ways, or it nests
+/// too deep (TRU-003, the ruling on #336; F4 of the review of #339). A key
+/// is the server's text: named through `redactor`, escaped and cut at 64
+/// characters, with no part of a secret at the cut (F3).
+fn refused_answer(
+    server: &str,
+    refusal: &crate::keys::Refusal,
+    redactor: Option<&dyn crate::LineRedactor>,
+) -> DispatchError {
+    DispatchError::new(
+        "protocol_error",
+        Some(server),
+        format!("its answer was refused: {}", refusal.reason(redactor)),
+    )
 }
 
 #[cfg(test)]

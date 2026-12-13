@@ -85,6 +85,15 @@ impl Setup {
         std::fs::create_dir_all(p.join("secrets")).expect("secrets");
         std::fs::create_dir_all(p.join("notes")).expect("notes");
         std::fs::create_dir_all(p.join(".local/share/callgate")).expect("state directory");
+        // callgate's own directories are the user's alone, or every command
+        // that opens the store refuses them (#299).
+        for own in ["state", "secrets", ".local/share/callgate"] {
+            std::fs::set_permissions(
+                p.join(own),
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+            )
+            .expect("chmod 700");
+        }
         std::fs::write(p.join(".local/share/callgate/marker"), "state").expect("marker");
         // callgate's own state file there (the keychain backend's index).
         std::fs::write(p.join(".local/share/callgate/keychain-names"), "").expect("index");

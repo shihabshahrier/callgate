@@ -31,8 +31,15 @@ unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
 # CRD-003 (#290): the redactor's numbers.
 callgate-secrets = { path = "../crates/callgate-secrets" }
+# sse_events reads what callgate passes on as rmcp does, with sse-stream
+# (F1 of the review of #339).
+bytes = "1"
+futures-util = "0.3"
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
+sse-stream = "0.2.6"
+# The repeated_keys target reads JSON with its own serde visitor (#336).
+serde = "1"
 serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
@@ -168,6 +175,20 @@ bench = false
 [[bin]]
 name = "redact_json"
 path = "fuzz_targets/redact_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repeated_keys"
+path = "fuzz_targets/repeated_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_paths"
+path = "fuzz_targets/schema_paths.rs"
 test = false
 doc = false
 bench = false

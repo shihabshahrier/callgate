@@ -37,8 +37,8 @@ use callgate_exec::{
 };
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    ApprovalState, OutputRead as ReadRecord, RunEnd, RunFinished, RunStateKind, SecretValues as _,
-    SuspendedRow,
+    ApprovalState, OutputRead as ReadRecord, ReplayFacts, RunEnd, RunFinished, RunStateKind,
+    SecretValues as _, SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -50,7 +50,8 @@ use serde_json::{Map, Value, json};
 
 use crate::approvals::{PauseClock, PlanAnswer, PlanAsk};
 use crate::calls::{
-    CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
+    CallEnd, Calls, Dispatch, Failing, LOCAL_USER, Printed, dispatch_error, quarantined_tool,
+    unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::{Lookup, RunListing};
@@ -63,6 +64,27 @@ use crate::suspend::{
     Kept, Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable,
     unknown_run, waiting,
 };
+
+/// The seed every script run's randomness starts from: `run_started`
+/// records it (JRN-005), so a replay gives the script the same.
+const SEED: u64 = 0;
+
+/// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
+/// OQ1 on #222).
+pub(crate) fn stubs_hash(stubs: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(stubs.as_bytes()).into()
+}
+
+/// `bytes` as lower-case hex, as `run_started` records a hash.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -232,14 +254,22 @@ impl Scripts {
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
+        let tools = calls.script_tools().await;
+        // The worker's clock is serve's (#266).
+        let clock_ms = calls.now_ms();
+        // What a replay needs beside the script (JRN-005): `run_started`
+        // holds it, the stubs are recorded with the run's results, and the
+        // request is built from the same facts.
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
         // APP-001: with an approval channel, the script's plan is decided
         // before any worker runs it; with none, nobody could be shown it,
         // and each call is decided when it runs (ruling on #213).
         let previewing = calls.approver().is_some();
         let skipped = (!previewing).then_some("no_channel");
         let run_id = calls
-            .start_script(code, self.limits.wall_ms, skipped, from)
+            .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
+        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
         let plan = if previewing {
             match self.preview(calls, &run_id, code, from).await {
                 Ok(plan) => plan,
@@ -248,11 +278,13 @@ impl Scripts {
         } else {
             None
         };
-        self.execute(calls, pool, &run_id, code, plan, from).await
+        self.execute(calls, pool, &run_id, code, (tools, facts), plan, from)
+            .await
     }
 
     /// Runs script `code` as run `run_id`, started and past its plan
-    /// preview, under the plan of request `plan` when a person approved one.
+    /// preview, with the tools and replay facts it started with, under the
+    /// plan of request `plan` when a person approved one.
     #[allow(clippy::too_many_arguments)]
     async fn execute(
         &self,
@@ -260,16 +292,19 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
+        ((stubs, names, listing), facts): (
+            (String, Vec<(String, String)>, RunListing),
+            ReplayFacts,
+        ),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = run_id.to_owned();
-        let (stubs, names, listing) = calls.script_tools().await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
-                // The worker's clock is serve's (#266).
-                .clock_ms(calls.now_ms()),
+                .seed(facts.seed)
+                .clock_ms(facts.clock_ms),
         );
         // What a resume needs to start the same run, when runs that ask can
         // be stored (APP-006): the clock included, so a replay reads the
@@ -383,11 +418,16 @@ impl Scripts {
             .journal()
             .run_state(run_id, RunStateKind::Running)
             .await;
+        // The run started, and its stubs were recorded, on the `serve` that
+        // asked; this one runs it with the tools and clock it has now.
+        let tools = calls.script_tools().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
         self.execute(
             calls,
             pool,
             run_id,
             code,
+            (tools, facts),
             Some(approval_id.to_owned()),
             from,
         )
@@ -852,9 +892,10 @@ impl Scripts {
             })
             .map(|replay| (replay.pending, replay.recorded.ended_before(replay.pending)));
         // The whole output, redacted, under a handle (EXE-004).
-        // With the run's taint at its end, which a read adds (GAT-004).
+        // With the run's taint at its end and its conversation's floor,
+        // which a read adds (GAT-004; #332).
         let keep = |output: String| {
-            let taint = calls.run_why(&run_id);
+            let taint = calls.output_why(&run_id);
             self.outputs.store(scope.clone(), &run_id, output, &taint)
         };
         let stop = host
@@ -912,9 +953,9 @@ impl Scripts {
             return ended.answer;
         }
         // The journal keeps what the client was shown of the output (JRN-002).
-        let (answer, end, shown) = match outcome {
+        let (answer, end, shown, failure) = match outcome {
             Ok(RunOutcome::Done { output, value, .. }) => {
-                let answer = done(
+                let (answer, redacted) = done_redacted(
                     &run_id,
                     output,
                     &value,
@@ -927,8 +968,8 @@ impl Scripts {
                     .structured_content
                     .as_ref()
                     .and_then(|content| content["output"].as_str())
-                    .map(str::to_owned);
-                (answer, RunEnd::Done, shown)
+                    .map(|text| (text.to_owned(), redacted));
+                (answer, RunEnd::Done, shown, None)
             }
             Ok(RunOutcome::Failed {
                 violation: Some(violation),
@@ -946,7 +987,12 @@ impl Scripts {
                     name = %name,
                     "a script's worker broke the sandbox protocol; it was killed",
                 );
-                (internal(&run_id, &summary, true), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, true),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
@@ -957,7 +1003,12 @@ impl Scripts {
                 // can quote what the worker sent (#147 review).
                 let message = calls.secrets().text(&message);
                 tracing::warn!(run_id = %run_id, error = %message, "a script's worker failed");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Ok(RunOutcome::Failed {
                 kind,
@@ -974,12 +1025,11 @@ impl Scripts {
                     line,
                     limit,
                 };
-                let partial = show(
-                    calls.secrets().text(&partial_output),
-                    self.limits.output_bytes(),
-                    keep,
-                );
-                let shown = partial.text.clone();
+                let redacted_text = calls.secrets().text(&partial_output);
+                let redacted = redacted_text != partial_output;
+                drop(partial_output);
+                let partial = show(redacted_text, self.limits.output_bytes(), keep);
+                let shown = (partial.text.clone(), redacted);
                 let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
                 // A limit the host enforced itself has no `LimitKind`: the
                 // results' (DAT-002) is journaled as `results`.
@@ -990,14 +1040,31 @@ impl Scripts {
                     // The answer as its conversation took it (GAT-005), then
                     // kept for a retry of a suspended run (APP-006).
                     let ended = calls
-                        .finish_script(&run_id, RunEnd::Failed, &answer, Some(&shown), Some(limit))
+                        .finish_script(
+                            &run_id,
+                            RunEnd::Failed,
+                            &answer,
+                            Some(Printed {
+                                shown: &shown.0,
+                                redacted: shown.1,
+                            }),
+                            Some(Failing {
+                                kind: failure_kind(kind),
+                                limit: Some(limit),
+                            }),
+                        )
                         .await;
                     if let Some(suspend) = suspend {
                         suspend.answered(&ended.kept).await;
                     }
                     return ended.answer;
                 }
-                (answer, RunEnd::Failed, Some(shown))
+                (
+                    answer,
+                    RunEnd::Failed,
+                    Some(shown),
+                    Some(failure_kind(kind)),
+                )
             }
             // The host stopped the run at a call (APP-006): it waits for a
             // person, stored, or it may not go on.
@@ -1044,20 +1111,44 @@ impl Scripts {
                 }
                 None => {
                     tracing::warn!(run_id = %run_id, seq, "a script was stopped with no reason");
-                    (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                    (
+                        internal(&run_id, &summary, false),
+                        RunEnd::Failed,
+                        None,
+                        None,
+                    )
                 }
             },
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
             Err(error) => {
                 tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
-                (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                (
+                    internal(&run_id, &summary, false),
+                    RunEnd::Failed,
+                    None,
+                    None,
+                )
             }
         };
         let ended = calls
-            .finish_script(&run_id, end, &answer, shown.as_deref(), None)
+            .finish_script(
+                &run_id,
+                end,
+                &answer,
+                shown.as_ref().map(|(text, redacted)| Printed {
+                    shown: text,
+                    redacted: *redacted,
+                }),
+                failure.map(|kind| Failing { kind, limit: None }),
+            )
             .await;
         if let Some(suspend) = suspend {
             suspend.answered(&ended.kept).await;
@@ -1917,6 +2008,25 @@ impl Shown {
     }
 }
 
+/// What a script that ended `done` printed, with its last expression's
+/// `value` after it, on a line of its own, as the model is shown it: a
+/// string as it is, anything else as JSON, `null` not at all.
+pub(crate) fn with_value(mut output: String, value: &Value) -> String {
+    let shown = match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
+    };
+    if let Some(shown) = shown {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&shown);
+        output.push('\n');
+    }
+    output
+}
+
 /// `output` as the model is shown it. Past `max` bytes it is cut at a
 /// character boundary, and `keep` stores the whole of it and returns its
 /// handle (`None`: it could not be kept).
@@ -1992,8 +2102,24 @@ impl ScriptLimits {
     }
 
     /// `output_kb`, in bytes: the most output the model is shown.
-    fn output_bytes(&self) -> usize {
+    pub(crate) fn output_bytes(&self) -> usize {
         usize::try_from(self.output_kb.saturating_mul(1024)).unwrap_or(usize::MAX)
+    }
+
+    /// What a replay of a run with these limits needs beside its script
+    /// (JRN-005): `seed` and `clock_ms` as the worker gets them, the
+    /// SHA-256 of `stubs`, and every limit beside `wall_ms`.
+    pub(crate) fn replay_facts(&self, seed: u64, clock_ms: u64, stubs: &str) -> ReplayFacts {
+        ReplayFacts {
+            seed,
+            clock_ms,
+            stubs_hash: stubs_hash(stubs),
+            cpu_ms: self.cpu_ms,
+            memory_mb: self.memory_mb,
+            output_kb: self.output_kb,
+            recursion: self.recursion,
+            calls_per_run: self.calls_per_run,
+        }
     }
 
     /// `request` with these limits.
@@ -2072,28 +2198,35 @@ fn trailer(run_id: &str, summary: &[Summary]) -> String {
 /// The answer to a script that finished: what it printed, then its final
 /// value on a line of its own (a string as it is, anything else as JSON;
 /// `None` adds nothing), redacted and shown as [`show`] cuts it.
+#[cfg(test)]
 fn done(
     run_id: &str,
-    mut output: String,
+    output: String,
     value: &Value,
     summary: &[Summary],
     secrets: &crate::redaction::LoadedSecrets,
     max: usize,
     keep: impl FnOnce(String) -> Option<String>,
 ) -> CallToolResult {
-    let shown = match value {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
-    };
-    if let Some(shown) = shown {
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&shown);
-        output.push('\n');
-    }
-    let shown = show(secrets.text(&output), max, keep);
+    done_redacted(run_id, output, value, summary, secrets, max, keep).0
+}
+
+/// [`done`]'s answer, and whether redaction changed what the script printed
+/// (`run_finished.output_redacted`, F2 of the review of #277).
+fn done_redacted(
+    run_id: &str,
+    output: String,
+    value: &Value,
+    summary: &[Summary],
+    secrets: &crate::redaction::LoadedSecrets,
+    max: usize,
+    keep: impl FnOnce(String) -> Option<String>,
+) -> (CallToolResult, bool) {
+    let output = with_value(output, value);
+    let redacted_text = secrets.text(&output);
+    let redacted = redacted_text != output;
+    drop(output);
+    let shown = show(redacted_text, max, keep);
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let text = if shown.text.is_empty() {
         format!(
@@ -2110,7 +2243,20 @@ fn done(
         "calls": calls,
         "truncated": shown.truncated,
     }));
-    result
+    (result, redacted)
+}
+
+/// `kind` as `run_finished.failure` records it (F1 of the review of
+/// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
+/// `internal`.
+pub(crate) fn failure_kind(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::Syntax => "syntax",
+        FailureKind::UnsupportedFeature => "unsupported_feature",
+        FailureKind::Runtime => "runtime",
+        FailureKind::Limit => "limit",
+        FailureKind::Internal => "internal",
+    }
 }
 
 /// How a script failed, as the executor reported it.

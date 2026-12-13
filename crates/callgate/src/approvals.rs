@@ -953,17 +953,7 @@ impl Approvals {
 pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
     detail["why"]
         .as_array()
-        .map(|why| {
-            why.iter()
-                .filter_map(|taint| {
-                    Some(Taint {
-                        label: taint["label"].as_str()?.to_owned(),
-                        tool: taint["tool"].as_str()?.to_owned(),
-                        run_id: taint["run_id"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
+        .map(|why| why.iter().filter_map(Taint::from_json).collect())
         .unwrap_or_default()
 }
 
@@ -1024,7 +1014,7 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
         "rules": asked.rules,
         "rule": asked.rule,
         "reason": asked.reason,
-        "why": asked.why.iter().map(|taint| json!({"label": taint.label, "tool": taint.tool, "run_id": taint.run_id})).collect::<Vec<_>>(),
+        "why": asked.why.iter().map(Taint::json).collect::<Vec<_>>(),
         "sequence": asked.sequence,
     })
 }
@@ -1269,11 +1259,11 @@ mod tests {
             rules: vec!["needs-a-person".to_owned()],
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
-            why: vec![Taint {
-                label: "untrusted".to_owned(),
-                tool: "github.get_issue".to_owned(),
-                run_id: None,
-            }],
+            why: vec![Taint::call(
+                "untrusted".to_owned(),
+                "github.get_issue".to_owned(),
+                None,
+            )],
             sequence: Some(3),
         }
     }
@@ -1678,11 +1668,11 @@ mod tests {
     async fn app_003_the_record_names_the_run_that_read_a_label() {
         for (name, fixture) in fixtures().await {
             let mut asked = asked();
-            asked.why.push(Taint {
-                label: "private".to_owned(),
-                tool: "github.get_file".to_owned(),
-                run_id: Some("run_0".to_owned()),
-            });
+            asked.why.push(Taint::call(
+                "private".to_owned(),
+                "github.get_file".to_owned(),
+                Some("run_0".to_owned()),
+            ));
             let pending = fixture
                 .engine
                 .request("run_1", Kind::Call, vec![asked], NOW_MS)

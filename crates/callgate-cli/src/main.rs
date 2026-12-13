@@ -71,6 +71,7 @@ mod panic;
 mod policy;
 #[cfg(unix)]
 mod reexec;
+mod replay;
 mod runs;
 mod tools;
 
@@ -258,6 +259,7 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(replay::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
@@ -362,6 +364,7 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("replay", args)) => replay::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
         Some(("policy", args)) => policy::run(args, output),
@@ -526,8 +529,15 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
             if output.json {
                 print_check_json(&name, Some(&summary), &[], &warnings, None);
             } else if !output.quiet {
+                // F3 of the review of #286: `rules` counts the operator's
+                // own rules, so the presets loaded are named beside them.
+                let presets = if summary.presets.is_empty() {
+                    String::new()
+                } else {
+                    format!(", presets: {}", summary.presets.join(", "))
+                };
                 outln!(
-                    "{name}: ok ({}, {})",
+                    "{name}: ok ({}, {}{presets})",
                     plural(summary.servers, "server"),
                     plural(summary.rules, "rule")
                 );
@@ -576,6 +586,7 @@ fn print_check_json(
         "valid": summary.is_some(),
         "servers": summary.map(|s| s.servers),
         "rules": summary.map(|s| s.rules),
+        "presets": summary.map_or(&[][..], |s| s.presets.as_slice()),
         "errors": errors.iter().map(problem).collect::<Vec<_>>(),
         "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
     });

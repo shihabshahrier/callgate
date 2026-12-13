@@ -923,9 +923,11 @@ async fn jrn_002_runs_reads_the_journal_read_only_while_serve_writes() {
         use std::os::unix::fs::PermissionsExt;
         let journal = setup.journal();
         let before = std::fs::read(&journal).expect("the journal");
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        // Read-only to its owner alone: a store file others can read is
+        // refused (#299).
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o400)).expect("chmod");
         let listed = setup.callgate(&["runs", "list", "--json"]);
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(!listed_ids(&listed).is_empty(), "{}", listed.stderr);
         assert_eq!(
             std::fs::read(&journal).expect("the journal"),
@@ -1884,6 +1886,13 @@ async fn crafted_copy(
         .expect("insert");
     }
     out.close().await;
+    // A store file is the user's alone, or `runs` refuses it (#299).
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        copy,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .expect("chmod 600");
 }
 
 /// The lines of `text` that a forged value started.

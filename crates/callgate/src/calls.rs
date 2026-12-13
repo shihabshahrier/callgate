@@ -22,7 +22,7 @@ use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
-    ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
+    ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -747,6 +747,18 @@ impl Calls {
         self
     }
 
+    /// Records `stubs` and `names`, what script run `run_id` binds its
+    /// tools with, when this records results (JRN-005, OQ1 on #222): a
+    /// replay binds the names the run had, whatever the catalog says since.
+    pub(crate) async fn record_stubs(&self, run_id: &str, stubs: &str, names: &[(String, String)]) {
+        if !self.recording {
+            return;
+        }
+        self.journal
+            .record_stubs(run_id, &json!({"stubs": stubs, "names": names}))
+            .await;
+    }
+
     /// Records `outcome`, what call `seq` of script run `run_id` gave the
     /// script, when this records results (data.md, "Recorded results"):
     /// a value or an error, as the script saw it. Direct and passthrough
@@ -891,13 +903,15 @@ impl Calls {
 
     /// Starts the run of the Python script `code` (`execute_code`, mode
     /// `code`), in Tier 0, with `wall_ms` to run. The journal stores the
-    /// script redacted, and why its plan preview was skipped, when it was
-    /// (APP-001: `no_channel`).
+    /// script redacted, what a replay needs beside it (`facts`, JRN-005),
+    /// and why its plan preview was skipped, when it was (APP-001:
+    /// `no_channel`).
     pub(crate) async fn start_script(
         &self,
         code: &str,
         wall_ms: u64,
         plan_skipped: Option<&str>,
+        facts: ReplayFacts,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
@@ -906,7 +920,8 @@ impl Calls {
             .mode("code")
             .script(code)
             .tier(0)
-            .wall_ms(wall_ms);
+            .wall_ms(wall_ms)
+            .replay(facts);
         if let Some(cause) = plan_skipped {
             run = run.plan_skipped(cause);
         }
@@ -1015,6 +1030,21 @@ impl Calls {
                     "Use another tool, or tell the user that the server `{server}` must fix the tool's schema."
                 ),
                 Some(self.secrets.as_ref()),
+            ),
+            // R3 of the review of #338: no outside text, only two counts.
+            ArgumentsError::TooDeep { depth, containers } => ModelError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "`{name}` was not called: its arguments nest {depth} deep, too deep to check \
+                     against its input schema."
+                ),
+                format!(
+                    "callgate checks a call's arguments only while their depth times the schema's \
+                     objects and arrays ({containers}) is at most {}.",
+                    callgate_catalog::MAX_VALIDATION_COST
+                ),
+                "Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows \
+                 them, and call it again.",
             ),
         }
     }
@@ -1140,6 +1170,26 @@ impl Calls {
     /// kept output carries to a run that reads it.
     pub(crate) fn run_why(&self, run_id: &str) -> Vec<Taint> {
         lock(&self.taints).get(run_id).cloned().unwrap_or_default()
+    }
+
+    /// What a kept output of run `run_id` carries to a run that reads it
+    /// (#332): the run's own [`run_why`](Self::run_why), then each label of
+    /// the conversation floor the run was decided with that the run did not
+    /// add itself, as the conversation's (`from: "conversation"`): the
+    /// output was written by a model that had seen it, though no call of
+    /// this run returned it (J3 on #281).
+    pub(crate) fn output_why(&self, run_id: &str) -> Vec<Taint> {
+        let mut why = self.run_why(run_id);
+        let floor = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.floor.clone())
+            .unwrap_or_default();
+        for label in floor {
+            if !why.iter().any(|had| had.label == label) {
+                why.push(Taint::conversation(label, None));
+            }
+        }
+        why
     }
 
     /// Adds `added` to run `run_id`'s taint, in order: a result's source
@@ -1567,11 +1617,9 @@ impl Calls {
         let labels_added = if from_server { sources } else { Vec::new() };
         self.taint(
             run_id,
-            labels_added.iter().map(|label| Taint {
-                label: label.clone(),
-                tool: namespaced.clone(),
-                run_id: None,
-            }),
+            labels_added
+                .iter()
+                .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
@@ -1842,31 +1890,58 @@ impl Calls {
     }
 
     /// Ends a script's run: its answer, what the script printed as the
-    /// client was shown it (`None` when the worker failed), and the limit
-    /// that stopped it (EXE-003). What the model receives, and what a
-    /// suspended run keeps for a later delivery (J1, L2).
+    /// client was shown it (`None` when the worker failed), and how the
+    /// script failed in its worker, with the limit that stopped it
+    /// (EXE-003). What the model receives, and what a suspended run keeps
+    /// for a later delivery (J1, L2).
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
         end: RunEnd,
         answer: &CallToolResult,
-        output: Option<&str>,
-        limit: Option<&str>,
+        printed: Option<Printed<'_>>,
+        failing: Option<Failing<'_>>,
     ) -> Ended {
         let ended = self.conclude(run_id, answer).await;
         let answer = &ended.answer;
         self.forget_run(run_id);
         let mut record = finished(run_id, end, answer);
-        if let Some(output) = output {
-            record = record.output(output);
+        if let Some(printed) = printed {
+            record = record
+                .output(printed.shown)
+                .printed_bytes(printed_bytes(answer, printed.shown));
+            if printed.redacted {
+                record = record.output_redacted();
+            }
         }
-        if let Some(limit) = limit {
-            record = record.limit(limit);
+        if let Some(failing) = failing {
+            record = record.failure(failing.kind);
+            if let Some(limit) = failing.limit {
+                record = record.limit(limit);
+            }
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
         ended
     }
+}
+
+/// What a script printed, for its run's end (JRN-002, JRN-005).
+pub(crate) struct Printed<'a> {
+    /// What the client was shown: redacted, and cut at `output_kb`.
+    pub(crate) shown: &'a str,
+    /// Whether redaction changed what the script printed (F2 of the review
+    /// of #277), so the output shown is not the output a replay would print.
+    pub(crate) redacted: bool,
+}
+
+/// How a script failed in its worker, for its run's end (F1 of the review
+/// of #277).
+pub(crate) struct Failing<'a> {
+    /// `syntax`, `unsupported_feature`, `runtime` or `limit`.
+    pub(crate) kind: &'a str,
+    /// The limit that stopped it, if one did.
+    pub(crate) limit: Option<&'a str>,
 }
 
 /// A run's answer withheld because what the run read could not be added to
@@ -1899,11 +1974,22 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
     answer.structured_content.as_ref()?.get("code")?.as_str()
 }
 
+/// How many bytes a script printed in all, before `shown` was cut at
+/// `output_kb` (JRN-005, OQ3 on #222): what its answer says was cut
+/// (`truncated.total_bytes`, in its details for a failed script), or
+/// `shown` whole.
+fn printed_bytes(answer: &CallToolResult, shown: &str) -> u64 {
+    let content = answer.structured_content.as_ref();
+    content
+        .and_then(|content| {
+            content["truncated"]["total_bytes"]
+                .as_u64()
+                .or_else(|| content["details"]["truncated"]["total_bytes"].as_u64())
+        })
+        .unwrap_or(u64::try_from(shown.len()).unwrap_or(u64::MAX))
+}
+
 /// The record that ends run `run_id`, with the size of `answer`.
-/// The canonical JSON of a call's `recorded` result, when its `span`
-/// records: the one serialization of it the call makes, for the span's
-/// size and the journal's record. `None` with telemetry off, and the
-/// journal makes its own (finding 3 of the review of #252).
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
@@ -2563,11 +2649,7 @@ mod tests {
     }
 
     fn untrusted(tool: &str) -> Taint {
-        Taint {
-            label: "untrusted".to_owned(),
-            tool: tool.to_owned(),
-            run_id: None,
-        }
+        Taint::call("untrusted".to_owned(), tool.to_owned(), None)
     }
 
     /// A result whose server put its own conversation in `_meta`.
