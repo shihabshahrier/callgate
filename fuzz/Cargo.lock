@@ -518,6 +518,7 @@ dependencies = [
  "libc",
  "nix",
  "seccompiler",
+ "serde_json",
 ]
 
 [[package]]
@@ -641,6 +642,7 @@ dependencies = [
  "callgate-confine",
  "callgate-proto",
  "jsonschema",
+ "libc",
  "nix",
  "serde",
  "serde_json",
