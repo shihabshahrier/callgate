@@ -964,13 +964,61 @@ async fn deny(setup: &Setup, id: &str) {
     assert!(run.status.success(), "deny {id}");
 }
 
-/// The same script three times in c1, the run's one request refused by
-/// `refuse` in between: the first resubmission answers `code`, ending the
-/// run, and starts nothing; the second starts a new run.
-async fn refusal_then_new_run(setup: &Setup, code: &str, refuse: impl AsyncFnOnce(&str)) {
-    let (child, client) = setup.serve().await;
+/// The test clock's file, set to 2031-05-06T07:08:09Z plus `seconds`.
+fn set_clock(file: &Path, seconds: u64) {
+    let total = 7 * 3600 + 8 * 60 + 9 + seconds;
+    let at = format!(
+        "2031-05-06T{:02}:{:02}:{:02}Z",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    );
+    std::fs::write(file, at).expect("write the clock");
+}
+
+/// `serve` as [`Setup::serve`] starts it, on the test clock in `clock`.
+async fn serve_clocked(setup: &Setup, clock: &Path) -> (Child, Client) {
+    let mut child = setup
+        .command(&["serve", "--stdio"])
+        .env("CALLGATE_TEST_CLOCK", clock)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+/// The same script three times in c1, on the test clock, the run's one
+/// request refused by `refuse` (given the request and the clock) in
+/// between: the first resubmission answers `code`, ending the run (or,
+/// after a `restart`, the refusal the start's sweep kept), and starts
+/// nothing; the second starts a new run.
+async fn refusal_then_new_run(
+    setup: &Setup,
+    code: &str,
+    restart: bool,
+    refuse: impl AsyncFnOnce(&str, &Path),
+) {
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (mut child, mut client) = serve_clocked(setup, &clock).await;
     let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    refuse(&requests[0]).await;
+    refuse(&requests[0], &clock).await;
+    if restart {
+        stop(child, client).await;
+        (child, client) = serve_clocked(setup, &clock).await;
+    }
     let refused = submit(&client, Some("c1"), SCRIPT).await;
     let refused_calls = setup.called("ping");
     let refused_runs = setup.runs().await.len();
@@ -984,24 +1032,69 @@ async fn refusal_then_new_run(setup: &Setup, code: &str, refuse: impl AsyncFnOnc
     assert_eq!(setup.called("ping"), 2);
 }
 
+/// Moves the test clock past a request's hour.
+async fn expire(_: &str, clock: &Path) {
+    set_clock(clock, 2 * 3600);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_resubmission_after_a_denial_answers_it_then_the_next_runs() {
     let setup = Setup::new("0s");
-    refusal_then_new_run(&setup, "approval_denied", async |id| deny(&setup, id).await).await;
+    refusal_then_new_run(&setup, "approval_denied", false, async |id, _| {
+        deny(&setup, id).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_resubmission_after_an_expiry_answers_it_then_the_next_runs() {
     let setup = Setup::new("0s");
-    let path = setup.path().join("callgate.toml");
-    let config = std::fs::read_to_string(&path).expect("config");
-    std::fs::write(
-        &path,
-        config.replace("timeout = \"1h\"", "timeout = \"1s\""),
-    )
-    .expect("config");
-    refusal_then_new_run(&setup, "approval_expired", async |_| {
-        tokio::time::sleep(Duration::from_millis(2_000)).await;
+    refusal_then_new_run(&setup, "approval_expired", false, expire).await;
+}
+
+// Point 3 of the re-check of #368: a refusal the sweep ends a run with is
+// kept for the first resubmission.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_after_a_restart_a_denied_runs_refusal_is_kept_for_its_script() {
+    let setup = Setup::new("0s");
+    refusal_then_new_run(&setup, "approval_denied", true, async |id, _| {
+        deny(&setup, id).await;
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_after_a_restart_an_expired_runs_refusal_is_kept_for_its_script() {
+    let setup = Setup::new("0s");
+    refusal_then_new_run(&setup, "approval_expired", true, expire).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_two_resubmissions_race_for_a_kept_refusal_and_one_run_starts() {
+    // The refusal kept by the start's sweep is taken once: of two
+    // resubmissions at once, one answers it and the other starts the one
+    // new run.
+    let setup = Setup::new("0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let (_, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    deny(&setup, &requests[0]).await;
+    stop(child, client).await;
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let (one, two) = tokio::join!(
+        submit(&client, Some("c1"), SCRIPT),
+        submit(&client, Some("c1"), SCRIPT)
+    );
+    stop(child, client).await;
+    let mut codes = vec![code_of(&one).to_owned(), code_of(&two).to_owned()];
+    codes.sort();
+    assert_eq!(
+        codes,
+        ["approval_denied", "approval_pending"],
+        "{one}\n{two}"
+    );
+    assert_eq!(setup.runs().await.len(), 2, "not exactly one new run");
+    assert_eq!(setup.called("ping"), 2);
 }
