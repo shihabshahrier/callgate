@@ -395,9 +395,8 @@ fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<N
     }
 }
 
-/// A result with one text block.
-/// The schemas of `tool` as callgate shows it (redacted), as JSON: what `get_tool` adds for a tool whose stub could not
-/// describe them (#349).
+/// The schemas of `tool` as callgate shows it (redacted), as JSON: what
+/// `get_tool` adds for a tool whose stub could not describe them (#349).
 fn schemas_shown(tool: &rmcp::model::Tool) -> String {
     // JSON escapes what is in the schemas; the tool's name, the server's
     // text, is not repeated here.
@@ -414,6 +413,7 @@ fn schemas_shown(tool: &rmcp::model::Tool) -> String {
     text
 }
 
+/// A result with one text block.
 fn text_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
 }
