@@ -65,20 +65,13 @@ fn dx_001_check_accepts_policy_example() {
     // give none since GAT-003 (criterion 7). Its preset gives none since
     // GAT-006 (#210, criterion 8). Its ask rule, with no `[approvals]
     // channels`, warns that every ask is refused at once (APP-005, #217).
+    // Its denial limits, `denials_per_run` on line 40 and
+    // `denials_per_conversation` on line 41, give none since APP-008 (#219,
+    // criterion 5).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
-        &[
-            ("policy.toml", 29, "names no channel"),
-            // The conversation's denial limit has no effect yet (the ruling
-            // on #177); `denials_per_run` on line 40 has, since APP-008
-            // (#219, criterion 5).
-            (
-                "policy.toml",
-                41,
-                "`denials_per_conversation` in [limits] has no effect until APP-008",
-            ),
-        ],
+        &[("policy.toml", 29, "names no channel")],
     );
 }
 
@@ -1271,12 +1264,8 @@ fn config_with_limit(key: &str, value: &str) -> String {
 fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
     for value in ["1", "5", "1000"] {
         let result = check_text(&config_with_limit("denials_per_conversation", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
 }
 
