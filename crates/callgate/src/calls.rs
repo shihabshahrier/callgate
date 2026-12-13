@@ -21,9 +21,9 @@ use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
 use callgate_journal::{
-    CallRecord, CallStatus, ConversationDenials, Conversations, Journal, KEPT_REFUSED, MemoryStore,
-    OutputRead, RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord,
-    RunStateKind, idempotency_key,
+    CallRecord, CallStatus, ConversationDenials, Conversations, Journal, MemoryStore, OutputRead,
+    RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
+    idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -166,6 +166,13 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// name it.
 fn principal_conversation(user: &str) -> String {
     format!("principal/{user}")
+}
+
+/// Whether `key` is a principal's conversation ([`principal_conversation`]),
+/// which never holds a denial count (APP-008; the ruling on the stateless
+/// client on #291).
+fn is_principal_conversation(key: &str) -> bool {
+    key.starts_with("principal/")
 }
 
 impl fmt::Debug for Calls {
@@ -407,7 +414,9 @@ impl Calls {
                         "a stateless client sent no conversation id: its requests share the \
                          conversation taint of every request of this principal that names none, \
                          until it sends back the id callgate returns in \
-                         `_meta[\"io.callgate/conversation\"]`",
+                         `_meta[\"io.callgate/conversation\"]`. This client has no conversation \
+                         denial limit (`denials_per_conversation`) until it sends a conversation \
+                         id.",
                     );
                 }
                 (
@@ -465,36 +474,25 @@ impl Calls {
         Ok(conversation.floor.clone())
     }
 
-    /// The denials of run `run_id`'s conversations now (APP-008): the most
-    /// any of them counted, and the tools they refused, in order, one of
-    /// each, at most [`KEPT_REFUSED`]. `Err` when the store cannot return
-    /// them. A run that joined no conversation has none.
+    /// The denials of run `run_id`'s own conversation now (APP-008): how
+    /// many it counted, and the tools it refused, in order, one of each, at
+    /// most [`KEPT_REFUSED`](callgate_journal::KEPT_REFUSED). `Err` when the
+    /// store cannot return them. A run with no conversation of its own here
+    /// has none.
     async fn conversation_denials(&self, run_id: &str) -> Result<ConversationDenials, ()> {
-        let Some(keys) = self.run_keys(run_id) else {
+        let Some(key) = self.denial_key(run_id) else {
             return Ok(ConversationDenials::default());
         };
-        let now = self.conversation_now();
-        let mut all = ConversationDenials::default();
-        for key in &keys {
-            let read = self
-                .conversations
-                .conversation_denials(key, now, self.conversation_ttl_ms)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(
-                        run_id = %run_id,
-                        error = %error,
-                        "a conversation's denials could not be read",
-                    );
-                })?;
-            all.count = all.count.max(read.count);
-            for tool in read.refused {
-                if all.refused.len() < KEPT_REFUSED && !all.refused.contains(&tool) {
-                    all.refused.push(tool);
-                }
-            }
-        }
-        Ok(all)
+        self.conversations
+            .conversation_denials(&key, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "a conversation's denials could not be read",
+                );
+            })
     }
 
     /// Why run `run_id`'s conversation refuses a direct call or a new
@@ -507,19 +505,24 @@ impl Calls {
             .then(|| spent_reason(&denials, self.denials_per_conversation)))
     }
 
-    /// The keys of the conversations run `run_id` joined, while it runs
-    /// here.
-    fn run_keys(&self, run_id: &str) -> Option<Vec<String>> {
-        lock(&self.run_conversations)
-            .get(run_id)
-            .map(|conversation| conversation.keys.clone())
+    /// The one conversation that counts run `run_id`'s denials, reads its
+    /// limit and resets it (APP-008; the ruling on the stateless client on
+    /// #291), while the run is live here: the run's own, the one its
+    /// request named or the id minted for it, which is the first of its
+    /// keys. Never a principal's: the taint a stateless request shares with
+    /// its principal's other requests (F2 of the review of #281) is not
+    /// shared for denials, so such a request that names none has no
+    /// conversation denial limit until it sends the minted id back.
+    fn denial_key(&self, run_id: &str) -> Option<String> {
+        self.run_conversation_key(run_id)
+            .filter(|key| !is_principal_conversation(key))
     }
 
     /// A call of run `run_id` to `tool` (`server.tool`) ended `end`: a
-    /// denial counts in each of the run's conversations (APP-008; ruling 3
-    /// on #219), whether a script or a direct call made it. A store that
-    /// fails is logged; a later read that fails refuses the conversation's
-    /// direct calls (`taint_unavailable`).
+    /// denial counts in the run's own conversation
+    /// ([`denial_key`](Self::denial_key); APP-008), whether a script or a
+    /// direct call made it. A store that fails is logged; a later read that fails refuses
+    /// the conversation's direct calls (`taint_unavailable`).
     async fn count_denial(&self, run_id: &str, tool: &str, end: &CallEnd) {
         let CallEnd::Denied(error) = end else {
             return;
@@ -527,45 +530,44 @@ impl Calls {
         if !counts_as_denial(error.code()) {
             return;
         }
-        let Some(keys) = self.run_keys(run_id) else {
+        let Some(key) = self.denial_key(run_id) else {
             return;
         };
-        let now = self.conversation_now();
-        for key in &keys {
-            if let Err(error) = self
-                .conversations
-                .add_conversation_denial(key, tool, now, self.conversation_ttl_ms)
-                .await
-            {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %error,
-                    "a conversation's denial could not be counted",
-                );
-            }
+        if let Err(error) = self
+            .conversations
+            .add_conversation_denial(
+                &key,
+                tool,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's denial could not be counted",
+            );
         }
     }
 
     /// A person approved a request of run `run_id` (APP-008; ruling 2 on
-    /// #219): each of the run's conversations counts its denials from none
-    /// again.
+    /// #219): the run's own conversation ([`denial_key`](Self::denial_key))
+    /// counts its denials from none again, and no other.
     async fn reset_denials(&self, run_id: &str) {
-        let Some(keys) = self.run_keys(run_id) else {
+        let Some(key) = self.denial_key(run_id) else {
             return;
         };
-        let now = self.conversation_now();
-        for key in &keys {
-            if let Err(error) = self
-                .conversations
-                .reset_conversation_denials(key, now, self.conversation_ttl_ms)
-                .await
-            {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %error,
-                    "a conversation's denials could not be reset",
-                );
-            }
+        if let Err(error) = self
+            .conversations
+            .reset_conversation_denials(&key, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's denials could not be reset",
+            );
         }
     }
 
