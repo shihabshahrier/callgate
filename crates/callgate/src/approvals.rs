@@ -55,6 +55,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, PlanSite, PlanSummary, PlanView, Request,
     Spend, Taint, approve, check, check_seal, render, render_plan, seal, sign,
@@ -503,11 +504,31 @@ impl Approvals {
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
-        let bound = items
+        let mut bound = items
             .iter()
             .map(|asked| journal.bind_arguments(&asked.arguments))
             .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()
             .map_err(RequestError::Unbound)?;
+        // A plan site's dynamic argument shows its expression's text, cut
+        // only now that it is redacted, so the cut leaves no part of a
+        // secret (finding 3 of the review of #288).
+        if let Some(plan) = &plan {
+            for ((shown, _), site) in bound.iter_mut().zip(&plan.sites) {
+                let Value::Object(fields) = shown else {
+                    continue;
+                };
+                for key in &site.dynamic {
+                    if let Some(Value::String(text)) = fields.get_mut(key)
+                        && let Some(expression) = text
+                            .strip_prefix("dynamic(")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                    {
+                        let cut = journal.shown_text(expression, MAX_DYNAMIC_CHARS);
+                        *text = format!("dynamic({cut})");
+                    }
+                }
+            }
+        }
         let request = Request {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -649,12 +670,19 @@ impl Approvals {
             .await
             .map_err(AnswerError::Invalid)?;
         let mut decided = row.clone();
+        decided.decided_ms = Some(now_ms);
         if answer == Answer::Approve {
             // A plan's site that binds nothing gets no token: it is decided
-            // when it runs (APP-001).
+            // when it runs (APP-001). A plan's token lasts `timeout` from
+            // this approval (ruling 6 on #288).
+            let ends = plan_ends_ms(&decided);
             for (stored, bound) in row.items.iter().zip(&bindings) {
                 if binds(&row, stored) {
-                    decided.tokens.insert(bound.item, sign(&self.keys, bound));
+                    let mut bound = bound.clone();
+                    if let Some(ends) = ends {
+                        bound.expires_at_ms = ends;
+                    }
+                    decided.tokens.insert(bound.item, sign(&self.keys, &bound));
                 }
             }
         }
@@ -664,7 +692,6 @@ impl Approvals {
         };
         decided.approver = Some(approver.to_owned());
         decided.channel = Some(channel.to_owned());
-        decided.decided_ms = Some(now_ms);
         if !self.store.decide_approval(&decided, now_ms).await? {
             // Someone else decided it meanwhile, or it expired.
             let now = self.store.approval(approval_id).await?;
@@ -699,10 +726,17 @@ impl Approvals {
     /// is left: each site covers one call (I3), so a second identical call
     /// asks when it runs. A token that does not verify is journaled as
     /// `approval_invalid`, as [`permit`](Self::permit) does.
+    ///
+    /// A site answers only the question it was asked (ruling 7 on #288):
+    /// each rule in `asking`, the rules that ask in this decision, must be
+    /// among the rules the site was shown with. And the plan answers only
+    /// until `timeout` after it was approved (ruling 6): after that, `None`,
+    /// and nothing is journaled, since no check failed.
     pub(crate) async fn permit_plan(
         &self,
         approval_id: &str,
         call: &Called<'_>,
+        asking: &[String],
         now_ms: u64,
     ) -> Option<Approval> {
         let row = match self.store.approval(approval_id).await {
@@ -716,15 +750,22 @@ impl Approvals {
         if row.kind != Kind::Plan.as_str()
             || row.state != ApprovalState::Approved
             || row.run_id != call.run_id
+            || plan_ends_ms(&row).is_none_or(|ends| ends <= now_ms)
         {
             return None;
         }
         let (_, args) = self.journal().ok()?.bind_arguments(call.arguments).ok()?;
         let args = args.to_string();
-        let candidates = row
-            .items
-            .iter()
-            .filter(|item| binds(&row, item) && item.tool == call.tool && item.args == args);
+        let candidates = row.items.iter().filter(|item| {
+            let shown: Vec<&str> = item.detail["rules"]
+                .as_array()
+                .map(|rules| rules.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            binds(&row, item)
+                && item.tool == call.tool
+                && item.args == args
+                && asking.iter().all(|rule| shown.contains(&rule.as_str()))
+        });
         for item in candidates {
             match self
                 .permit_item(approval_id, item.item, call, now_ms, Used::Quiet)
@@ -843,7 +884,7 @@ impl Approvals {
             .iter()
             .find(|stored| stored.item == item)
             .ok_or(Invalid::WrongBinding)
-            .and_then(|stored| stored_binding(&row, stored))
+            .and_then(|stored| token_binding(&row, stored))
             .and_then(|bound| {
                 let token = row.tokens.get(&item).ok_or(Invalid::Malformed)?;
                 check(&self.keys, token, &bound, called, now_ms)?;
@@ -1004,6 +1045,27 @@ fn binding(row: &ApprovalRow, item: &ApprovalItem, args: BoundArgs) -> Binding {
         user: row.user.clone(),
         expires_at_ms: row.expires_at_ms,
     }
+}
+
+/// When approved plan `row` stops answering its sites (APP-001, ruling 6
+/// on #288): its own `timeout`, from its creation to its expiry, after it
+/// was approved. `None` for a request that is no decided plan.
+pub(crate) fn plan_ends_ms(row: &ApprovalRow) -> Option<u64> {
+    if row.kind != Kind::Plan.as_str() {
+        return None;
+    }
+    let timeout = row.expires_at_ms.saturating_sub(row.created_ms);
+    row.decided_ms.map(|decided| decided.saturating_add(timeout))
+}
+
+/// What item `item`'s token binds: what it [binds](stored_binding), until
+/// [`plan_ends_ms`] for an approved plan's site.
+fn token_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Invalid> {
+    let mut bound = stored_binding(row, item)?;
+    if let Some(ends) = plan_ends_ms(row) {
+        bound.expires_at_ms = ends;
+    }
+    Ok(bound)
 }
 
 /// What a stored item binds; bound arguments that do not parse bind

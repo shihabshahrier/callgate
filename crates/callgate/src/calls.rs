@@ -19,7 +19,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
-use callgate_gate::{Answered, Call, Decision, Gate, Outcome, Permit, RunState, args_hash};
+use callgate_gate::{
+    Answered, Call, Decision, Gate, Outcome, Permit, Previewed, RunState, args_hash,
+};
 use callgate_journal::{
     CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
     ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
@@ -29,7 +31,7 @@ use callgate_mcp::{
     Dispatcher, ProgressSink, error_result,
 };
 use callgate_policy::labels::LabelUse;
-use callgate_policy::{Caller, Preview, Unknowns};
+use callgate_policy::{Caller, Unknowns};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
@@ -1245,9 +1247,15 @@ impl Calls {
     }
 
     /// The gate's preview of `call` in `run`, with `unknowns` not known
-    /// before the script runs (APP-001): nothing is recorded or allowed.
-    pub(crate) fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
-        self.gate.preview(call, run, unknowns)
+    /// before the script runs (APP-001): its protected paths, then its
+    /// policy, as `check` decides. Nothing is recorded or allowed.
+    pub(crate) async fn preview(
+        &self,
+        call: &Call,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Previewed {
+        self.gate.preview_call(call, run, unknowns).await
     }
 
     /// One call of a run: checked against its tool's input schema,
@@ -1466,15 +1474,20 @@ impl Calls {
         // answers its ask, and is spent; a resumed call asked already, so
         // no plan covered it. Decided here, so a batch never asks a person
         // about a call its plan answers.
+        // A site answers only the question it was shown: each rule that asks
+        // now must be among its rules (ruling 7 on #288).
         let planned = match (&outcome, &self.approver, resume, self.plan_of(run_id)) {
-            (Outcome::NeedsApproval(_), Some(approver), None, Some(plan)) => {
+            (Outcome::NeedsApproval(ticket), Some(approver), None, Some(plan)) => {
                 let engine = approver.engine();
                 let called = Called {
                     run_id,
                     tool: &namespaced,
                     arguments: call.args(),
                 };
-                engine.permit_plan(&plan, &called, engine.now_ms()).await
+                let asking = self.gate.asking_rules(ticket.decision());
+                engine
+                    .permit_plan(&plan, &called, &asking, engine.now_ms())
+                    .await
             }
             _ => None,
         };

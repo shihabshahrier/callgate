@@ -675,7 +675,12 @@ impl Resolved {
             .filter_map(|entry| {
                 if let Some(dynamic) = dynamic.filter(|dynamic| !dynamic.is_empty()) {
                     let reads = crate::condition_reads(entry.program.expression());
-                    if reads.all_args || reads.args.iter().any(|key| dynamic.contains(key)) {
+                    // An opaque key (`**`, `#1`) leaves every argument
+                    // unknown (finding 2 of the review of #288).
+                    if reads.all_args
+                        || (crate::every_argument_unknown(dynamic) && !reads.args.is_empty())
+                        || reads.args.iter().any(|key| dynamic.contains(key))
+                    {
                         return Some((entry.as_ref(), false));
                     }
                 }

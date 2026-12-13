@@ -440,6 +440,17 @@ pub struct Decision {
     pub answers: Option<DecisionId>,
 }
 
+/// A plan site's preview ([`Gate::preview_call`]; APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Previewed {
+    /// Its known arguments name a protected path (#297): the runtime
+    /// refuses the call before its policy runs, so this is a certain deny,
+    /// `protected_path`.
+    Protected,
+    /// The policy's preview of it.
+    Policy(Preview),
+}
+
 /// Proof that the gate allowed one exact call (its tool and its arguments),
 /// and recorded the decision.
 ///
@@ -786,6 +797,39 @@ impl Gate {
     pub fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
         let (_, facts) = Self::facts(call, run);
         self.policy.preview(&facts, unknowns)
+    }
+
+    /// A plan site's preview (APP-001): the question [`check`](Self::check)
+    /// asks at runtime, in its order. First the protected paths, through
+    /// the same function: a site whose known arguments name one is refused
+    /// whatever its other arguments are, a certain deny (the ruling of 9
+    /// Dec on #288). Arguments in `unknowns` are not judged for this: the
+    /// runtime check stands for them. Then the policy
+    /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
+    pub async fn preview_call(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Previewed {
+        let known = match &call.args {
+            _ if unknowns.every_argument() => Value::Null,
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| !unknowns.arguments.contains(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            _ if !unknowns.arguments.is_empty() => Value::Null,
+            other => other.clone(),
+        };
+        if self.names_protected(&known).await {
+            return Previewed::Protected;
+        }
+        Previewed::Policy(self.preview(call, run, unknowns))
+    }
+
+    /// The rules that ask in `decision`, an ask: those of its matching
+    /// rules whose verdict is `ask` (APP-001). An approved plan's site
+    /// answers the ask only if each of them is among the rules the site
+    /// was shown with (ruling 7 on #288).
+    pub fn asking_rules(&self, decision: &Decision) -> Vec<String> {
+        self.policy.asking(&decision.rules)
     }
 
     /// The gate, refusing with `protected_path`, before its policy, every

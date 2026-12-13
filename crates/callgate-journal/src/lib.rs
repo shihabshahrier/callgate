@@ -1252,6 +1252,13 @@ impl Journal {
         }
     }
 
+    /// `text` redacted, then cut at `max` characters ending with `…`, the
+    /// start of a secret at the cut dropped (#146): how the journal shows a
+    /// text it cuts.
+    pub fn shown_text(&self, text: &str, max: usize) -> String {
+        shown(&self.config, text, max)
+    }
+
     /// A call's `arguments` as an approval request shows and binds them
     /// (R7.2 on #241), as the call's record stores them: redacted, and
     /// bound by their hash when nothing in them was redacted, else by their

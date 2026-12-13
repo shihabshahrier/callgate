@@ -509,6 +509,21 @@ impl Policy {
         self.rules.iter().any(|rule| rule.verdict == Verdict::Ask)
     }
 
+    /// Of the rule ids `matched`, those whose verdict is `ask`, in order:
+    /// the rules that ask in an evaluation that matched them (APP-001,
+    /// ruling 7 on #288). An id that is no rule of this policy is left out.
+    pub fn asking(&self, matched: &[String]) -> Vec<String> {
+        matched
+            .iter()
+            .filter(|id| {
+                self.rules
+                    .iter()
+                    .any(|rule| &rule.id == *id && rule.verdict == Verdict::Ask)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
@@ -615,18 +630,27 @@ impl Compiled {
             return false;
         }
         let reads = &self.reads;
-        let arguments = (reads.all_args && !unknowns.arguments.is_empty())
-            || reads
-                .args
-                .iter()
-                .any(|key| unknowns.arguments.contains(key));
+        // An opaque key (`**`, `#1`) leaves every argument unknown.
+        let arguments = !unknowns.arguments.is_empty()
+            && (reads.all_args
+                || (unknowns.every_argument() && !reads.args.is_empty())
+                || reads
+                    .args
+                    .iter()
+                    .any(|key| unknowns.arguments.contains(key)));
+        let run_taint = !unknowns.run_taint.is_empty()
+            && (reads.run_taint_whole
+                || reads
+                    .run_labels
+                    .iter()
+                    .any(|label| unknowns.run_taint.contains(label)));
         let labels = !unknowns.labels.is_empty()
             && (self
                 .tested
                 .iter()
                 .any(|tested| unknowns.labels.contains(&tested.label))
                 || (self.needs.labels && self.tested.is_empty()));
-        arguments || (reads.run_calls && unknowns.run_calls) || labels
+        arguments || (reads.run_calls && unknowns.run_calls) || labels || run_taint
     }
 
     fn matches_tool(&self, tool: &str) -> bool {
@@ -901,7 +925,10 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
 /// script runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unknowns {
-    /// The arguments whose values are dynamic, by key.
+    /// The arguments whose values are dynamic, by key. A key that stands
+    /// for arguments known under no key, `**` (a `**mapping`) or a
+    /// position (`#1`), makes every argument unknown ([`opaque_key`];
+    /// finding 2 of the review of #288).
     pub arguments: Vec<String>,
     /// The labels a `when` entry adds only on a dynamic argument: counted
     /// as added, but not known to be.
@@ -909,6 +936,35 @@ pub struct Unknowns {
     /// Whether the run's call count (`run.calls`) is unknown: before a
     /// script runs, it is.
     pub run_calls: bool,
+    /// The labels of the run's taint that the script's own calls may add
+    /// before this one: counted as held, but not known to be, since the
+    /// analysis does not know the order calls run in (finding 4 of the
+    /// review of #288). A rule that tests one, or reads the run's taint as
+    /// a whole, is not decided.
+    pub run_taint: Vec<String>,
+}
+
+impl Unknowns {
+    /// Whether no argument is known under its key: one of
+    /// [`arguments`](Self::arguments) is an [`opaque_key`].
+    pub fn every_argument(&self) -> bool {
+        every_argument_unknown(&self.arguments)
+    }
+}
+
+/// Whether `key`, a plan site's argument key, stands for arguments known
+/// under no key: `**` for a `**mapping`, or a position such as `#1`.
+pub fn opaque_key(key: &str) -> bool {
+    key == "**"
+        || key
+            .strip_prefix('#')
+            .is_some_and(|position| !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `dynamic`, a preview's unknown argument keys, holds an
+/// [`opaque_key`]: then every argument is unknown.
+pub(crate) fn every_argument_unknown(dynamic: &[String]) -> bool {
+    dynamic.iter().any(|key| opaque_key(key))
 }
 
 /// A plan preview's evaluation of a call (APP-001).
@@ -930,6 +986,12 @@ struct Reads {
     all_args: bool,
     /// Whether it reads `run.calls`, or `run` as a whole.
     run_calls: bool,
+    /// The labels it tests in the run's taint, by `run.seen("x")` or
+    /// `"x" in run.seen` (also `run["seen"]`).
+    run_labels: Vec<String>,
+    /// Whether it reads the run's taint other than by such a test, or
+    /// `run` as a whole.
+    run_taint_whole: bool,
 }
 
 /// What `root` reads of a call that a plan preview may not know: argument
@@ -988,7 +1050,63 @@ fn condition_reads(root: &cel::IdedExpr) -> Reads {
     reads.run_calls |= run_uses > run_fields;
     reads.args.sort();
     reads.args.dedup();
+    let (run_labels, run_taint_whole) = run_taint_reads(root);
+    reads.run_labels = run_labels;
+    reads.run_taint_whole = run_taint_whole || run_uses > run_fields;
     reads
+}
+
+/// The labels `root` tests in the run's taint, by `run.seen("x")` or
+/// `"x" in run.seen` (also `run["seen"]`), and whether it reads the run's
+/// taint any other way (APP-001, finding 4 of the review of #288).
+fn run_taint_reads(root: &cel::IdedExpr) -> (Vec<String>, bool) {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+    let literal = |expr: &cel::IdedExpr| match &expr.expr {
+        Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
+        _ => None,
+    };
+    let (mut labels, mut accesses, mut tests) = (Vec::new(), 0usize, 0usize);
+    for node in nodes(root) {
+        match &node.expr {
+            // `run.seen("x")`: one access, a test when "x" is a literal.
+            Expr::Call(call) if call.func_name == "seen" && call.target.as_deref().is_some_and(is_run) => {
+                accesses += 1;
+                if let [label] = call.args.as_slice()
+                    && let Some(label) = literal(label)
+                {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            // `"x" in run.seen`: the list is counted as an access below.
+            Expr::Call(call)
+                if call.func_name == operators::IN
+                    && call.args.len() == 2
+                    && taint_list(&call.args[1]) == Some(Within::RunTaint) =>
+            {
+                if let Some(label) = literal(&call.args[0]) {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            Expr::Select(select) if !select.test && select.field == "seen" && is_run(&select.operand) => {
+                accesses += 1;
+            }
+            Expr::Call(call)
+                if call.func_name == operators::INDEX
+                    && call.args.len() == 2
+                    && is_run(&call.args[0])
+                    && literal(&call.args[1]).as_deref() == Some("seen") =>
+            {
+                accesses += 1;
+            }
+            _ => {}
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    (labels, accesses > tests)
 }
 
 /// The patterns of every `matches()` call in the expression, compiled: each
