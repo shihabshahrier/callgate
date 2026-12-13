@@ -1,0 +1,26 @@
+[package]
+name = "callgate-confine"
+description = "A worker process's start-up confinement: descriptors, resource limits, Landlock and seccomp."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# Published with `callgate-cli`, whose two worker binaries use it (#347).
+readme = "README.md"
+include = ["src/**/*", "README.md"]
+
+[target.'cfg(unix)'.dependencies]
+# Closing inherited descriptors, rlimits and `no_new_privs`, without unsafe
+# code.
+nix = { workspace = true, features = ["fs", "process", "resource"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
+# allowlist, with libc's syscall numbers.
+landlock.workspace = true
+libc.workspace = true
+seccompiler.workspace = true
+
+[lints]
+workspace = true

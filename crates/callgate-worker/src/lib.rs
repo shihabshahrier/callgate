@@ -15,13 +15,22 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-mod confine;
 mod gather;
 #[cfg(unix)]
 mod probe;
 mod script;
 mod serve;
 mod value;
+
+/// The script worker's resource limits (ADR-007): the interpreter's memory
+/// limit is enforced by its allocator, well below this address space, which
+/// bounds everything else; the CPU seconds are over the worker's life (it
+/// serves at most a few dozen runs, and the host kills a run that outlives
+/// its wall-clock limit).
+pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
+    address_space_bytes: 4 * 1024 * 1024 * 1024,
+    cpu_seconds: 3600,
+};
 
 /// Every allocation is counted, so the interpreter's memory limit holds and
 /// a worker over its hard ceiling exits with `OOM_EXIT_CODE` (EXE-003). The

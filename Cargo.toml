@@ -15,6 +15,7 @@ rust-version = "1.99"
 # The worker depends only on proto.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
+callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
 callgate-exec = { path = "crates/callgate-exec", version = "0.0.1" }
 callgate-gate = { path = "crates/callgate-gate", version = "0.0.1" }
 callgate-journal = { path = "crates/callgate-journal", version = "0.0.1" }

@@ -14,8 +14,6 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::confine;
-
 /// The probes, as named on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Probe {
@@ -115,7 +113,7 @@ pub(crate) fn main(args: &[OsString]) -> u8 {
         return 2;
     };
     let prepared = prepare();
-    if let Err(error) = confine::confine() {
+    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
         eprintln!("callgate-worker probe: {error}");
         return 3;
     }

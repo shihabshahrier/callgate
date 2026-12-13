@@ -713,6 +713,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "callgate-confine"
+version = "0.0.1"
+dependencies = [
+ "landlock",
+ "libc",
+ "nix",
+ "seccompiler",
+]
+
+[[package]]
 name = "callgate-exec"
 version = "0.0.1"
 dependencies = [
@@ -875,8 +885,8 @@ dependencies = [
 name = "callgate-worker"
 version = "0.0.1"
 dependencies = [
+ "callgate-confine",
  "callgate-proto",
- "landlock",
  "libc",
  "monty",
  "monty-alloc",
@@ -886,7 +896,6 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",
- "seccompiler",
  "serde_json",
 ]
 

@@ -1,5 +1,6 @@
-//! The worker's start-up confinement (runtime.md, "Start-up sequence";
-//! ADR-007), before it reads any input:
+//! A worker's start-up confinement (runtime.md, "Start-up sequence";
+//! ADR-007), before it reads any input. Shared by the script worker and the
+//! schema worker (#347, ADR-019), each with its own [`Limits`]:
 //!
 //! 1. every descriptor above stderr is closed, whatever the host passed;
 //! 2. resource limits: no new processes (not on macOS, where Seatbelt
@@ -14,24 +15,27 @@
 //! On macOS the host starts the worker under a `(deny default)` Seatbelt
 //! profile (callgate-exec), and the worker applies steps 1 and 2.
 //!
-//! Any step that fails stops the worker: it never runs a script, or a probe,
-//! less confined than it should be.
+//! Any step that fails stops the worker: it never runs a script, a schema
+//! or a probe less confined than it should be.
 
 use std::fmt;
 
-/// The address space a worker may use: the interpreter's memory limit is
-/// enforced by its allocator (well below this); this bounds everything else.
-#[cfg(all(unix, not(target_os = "macos")))]
-const ADDRESS_SPACE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// CPU seconds over a worker's life (it serves at most a few dozen runs, and
-/// the host kills a run that outlives its wall-clock limit).
-#[cfg(unix)]
-const CPU_SECONDS: u64 = 3600;
+/// A worker's resource limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The address space it may use, in bytes (`RLIMIT_AS`; not on macOS,
+    /// where the kernel does not enforce it).
+    pub address_space_bytes: u64,
+    /// The CPU seconds over its life (`RLIMIT_CPU`): a backstop, since the
+    /// host bounds each request on its own.
+    pub cpu_seconds: u64,
+}
 
 /// Why confinement failed.
 #[derive(Debug)]
-pub(crate) struct ConfineError(String);
+pub struct ConfineError(String);
+
+impl std::error::Error for ConfineError {}
 
 impl fmt::Display for ConfineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,11 +48,11 @@ fn failed(what: &str, error: impl fmt::Display) -> ConfineError {
     ConfineError(format!("{what}: {error}"))
 }
 
-/// Confines this process. On return it can read stdin, write stdout and
-/// stderr, compute, and exit; nothing else.
-pub(crate) fn confine() -> Result<(), ConfineError> {
+/// Confines this process within `limits`. On return it can read stdin,
+/// write stdout and stderr, compute, and exit; nothing else.
+pub fn confine(limits: Limits) -> Result<(), ConfineError> {
     close_inherited();
-    limit_resources()?;
+    limit_resources(limits)?;
     #[cfg(target_os = "linux")]
     linux::restrict()?;
     #[cfg(target_os = "macos")]
@@ -96,16 +100,16 @@ fn open_descriptors() -> Vec<std::os::fd::RawFd> {
 }
 
 #[cfg(unix)]
-fn limit_resources() -> Result<(), ConfineError> {
+fn limit_resources(limits: Limits) -> Result<(), ConfineError> {
     use nix::sys::resource::{Resource, setrlimit};
 
     let set = |resource: Resource, value: u64, what: &str| {
         setrlimit(resource, value, value).map_err(|e| failed(what, e))
     };
     set(Resource::RLIMIT_CORE, 0, "RLIMIT_CORE")?;
-    set(Resource::RLIMIT_CPU, CPU_SECONDS, "RLIMIT_CPU")?;
+    set(Resource::RLIMIT_CPU, limits.cpu_seconds, "RLIMIT_CPU")?;
     #[cfg(not(target_os = "macos"))]
-    set(Resource::RLIMIT_AS, ADDRESS_SPACE_BYTES, "RLIMIT_AS")?;
+    set(Resource::RLIMIT_AS, limits.address_space_bytes, "RLIMIT_AS")?;
     // No new processes (for a non-root user; seccomp covers root on Linux).
     // nix has no RLIMIT_NPROC on macOS, where the Seatbelt profile denies
     // `process-fork` instead.
@@ -115,7 +119,7 @@ fn limit_resources() -> Result<(), ConfineError> {
 }
 
 #[cfg(not(unix))]
-fn limit_resources() -> Result<(), ConfineError> {
+fn limit_resources(_limits: Limits) -> Result<(), ConfineError> {
     Err(ConfineError(
         "this platform has no worker sandbox yet (Windows is Phase 5)".into(),
     ))
