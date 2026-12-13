@@ -653,6 +653,81 @@ async fn tru_003_a_secret_in_a_repeated_key_is_not_shown() {
     assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_key_of_whole_copies_of_a_secret_shows_no_part_of_the_last() {
+    // Finding 1 of the architect's re-review of #339: the scan keeps a
+    // repeated key's first 1,024 characters, raw, before it is redacted. A
+    // key made of whole copies of a secret then ends in a copy cut short,
+    // which the redactor cannot match: its start was shown (34 characters
+    // of a 990-character secret twice; 24 of a 500-character secret three
+    // times). Neither the model's answer nor serve's log shows any of it.
+    let mut leaks = Vec::new();
+    for (length, copies) in [(990_usize, 2_usize), (500, 3)] {
+        let secret: String = format!("tok-CANARY-{length}-")
+            .chars()
+            .chain(('a'..='z').cycle())
+            .take(length)
+            .collect();
+        const MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let dir = tempfile::tempdir().expect("dir");
+        let home = tempfile::tempdir().expect("home");
+        let server = dir.path().join("server.sh");
+        let key = r#"'"$TOK"'"#.repeat(copies);
+        sh_server(
+            &server,
+            &format!(
+                r#"printf '%s%s%s\n' '{{"jsonrpc":"2.0","id":' "$id" ',"result":{{"content":[{{"type":"text","text":"pong"}}],"_meta":{{"{key}":1,"{key}":2}}}}}}'"#
+            ),
+        );
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n[server.svc]\ncommand = {:?}\ntimeout = \"60s\"\n\
+             env = {{ TOK = \"secret:svc-token\" }}\n\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
+             verdict = \"allow\"\n",
+            format!("sqlite:{}", dir.path().join("journal.db").display()),
+            server.display().to_string(),
+        );
+        callgate_testkit::home::write_config_with(
+            &dir.path().join("callgate.toml"),
+            &config,
+            &[("svc", &SmallListing)],
+        );
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .env("CALLGATE_SECRET_SVC_TOKEN", &secret)
+            .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC);
+        let mut session = Session::start(command).await;
+        session
+            .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"svc__big","arguments":{}}}"#)
+            .await;
+        let got = session
+            .answer(3, Duration::from_secs(60), u64::MAX)
+            .await
+            .expect("an answer")
+            .to_string();
+        let stderr = session.stop().await;
+        assert!(got.contains("protocol_error"), "{got}");
+        assert!(
+            stderr.contains("repeats the key"),
+            "serve logged no refusal: {stderr}"
+        );
+        for (place, text) in [("the model's answer", &got), ("serve's log", &stderr)] {
+            if let Some(part) = part_of(&secret, text) {
+                leaks.push(format!(
+                    "a {length}-character secret {copies} times: {place} shows {} characters of it",
+                    part.len()
+                ));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
+}
+
 // --- 4. the HTTP front end ----------------------------------------------------------------
 
 /// `serve --http` for `project`: the process and its `host:port`.
