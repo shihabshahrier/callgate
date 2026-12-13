@@ -2396,13 +2396,6 @@ impl ToolHost for Host<'_> {
             for (seq, outcome) in held {
                 self.settled_outcome(seq, outcome, &done).await;
             }
-            // The run's end, recorded at its own call above, for each ask
-            // before it that was not asked (R1).
-            if let Some(error) = self.denials.end() {
-                for &seq in &unasked {
-                    let _ = done.send((seq, ToolOutcome::End(self.redacted(&error))));
-                }
-            }
         };
         tokio::join!(join_all(allowed), asked, deliver);
         // The run stops at a call only once the batch's other calls are
@@ -2427,6 +2420,16 @@ impl ToolHost for Host<'_> {
         );
         for (seq, outcome) in served {
             self.settled_served(seq, outcome, &done);
+        }
+        // The run's end, recorded at its own call above, for each ask
+        // before it that was not asked (R1). Last, once every call the
+        // batch sent is back and recorded (N1 of the re-check of #291):
+        // the pool hands outcomes over in `seq` order, so an ask's end
+        // before them would end the run while one is still out.
+        if let Some(error) = self.denials.end() {
+            for &seq in &unasked {
+                let _ = done.send((seq, ToolOutcome::End(self.redacted(&error))));
+            }
         }
     }
 
