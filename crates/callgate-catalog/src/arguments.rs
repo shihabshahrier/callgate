@@ -50,9 +50,17 @@ pub enum ArgumentsError {
         /// The start of the value, as JSON, at most [`MAX_VALUE_CHARS`].
         value: String,
     },
-    /// The tool's schema does not compile, so no call to it is made.
+    /// The tool's schema does not compile, is past a bound, or its compile
+    /// passed the schema worker's limits: no call to it is made.
     SchemaInvalid {
-        /// Why, as `jsonschema` says it, bounded.
+        /// Why, as `jsonschema` says it or in callgate's words, bounded.
+        reason: String,
+    },
+    /// This call's arguments could not be checked: the check passed the
+    /// schema worker's limits, or the worker failed (#347). The call is
+    /// not made; another may be.
+    CheckFailed {
+        /// Why, in callgate's words, naming the limit.
         reason: String,
     },
     /// The arguments nest so deep that checking them against this schema
@@ -111,6 +119,9 @@ impl InputSchemas {
         let refuse = |reason: &str| ArgumentsError::SchemaInvalid {
             reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
         };
+        let unchecked = |reason: &str| ArgumentsError::CheckFailed {
+            reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
+        };
         let schema = Value::Object(schema.clone());
         check_bounds(&schema).map_err(|over| refuse(&over.to_string()))?;
         let hash = schema_hash(&schema);
@@ -136,7 +147,7 @@ impl InputSchemas {
                 // The value shown is read from the caller's own arguments,
                 // at the pointer: never the worker's text (#347).
                 let Some(at) = arguments.pointer(&problem.pointer) else {
-                    return Err(refuse(CHECK_PROBLEM_ELSEWHERE));
+                    return Err(unchecked(CHECK_PROBLEM_ELSEWHERE));
                 };
                 Err(ArgumentsError::Invalid {
                     pointer: problem.pointer.clone(),
@@ -144,7 +155,7 @@ impl InputSchemas {
                     value: bounded(&at.to_string(), MAX_VALUE_CHARS, redact),
                 })
             }
-            SchemaOutcome::Invalid(None) => Err(refuse(CHECK_NO_PROBLEM)),
+            SchemaOutcome::Invalid(None) => Err(unchecked(CHECK_NO_PROBLEM)),
             SchemaOutcome::Refused(reason) => {
                 self.refused.insert(hash, reason.clone());
                 Err(refuse(&reason))
@@ -156,7 +167,7 @@ impl InputSchemas {
                 }
                 Err(refuse(&reason))
             }
-            SchemaOutcome::CheckFailed(failure) => Err(refuse(&check_failed(&failure))),
+            SchemaOutcome::CheckFailed(failure) => Err(unchecked(&check_failed(&failure))),
         }
     }
 }
@@ -401,7 +412,8 @@ mod tests {
                 assert!(
                     matches!(
                         now(schemas.check(&find(), &json!({"name": "x"}))),
-                        Err(ArgumentsError::SchemaInvalid { .. })
+                        Err(ArgumentsError::SchemaInvalid { .. }
+                            | ArgumentsError::CheckFailed { .. })
                     ),
                     "{outcome:?}"
                 );
@@ -417,7 +429,9 @@ mod tests {
         let reason = |outcome| match now(
             InputSchemas::new(fixed(outcome)).check(&find(), &json!({"name": "x"}))
         ) {
-            Err(ArgumentsError::SchemaInvalid { reason }) => reason,
+            Err(
+                ArgumentsError::SchemaInvalid { reason } | ArgumentsError::CheckFailed { reason },
+            ) => reason,
             other => panic!("{other:?}"),
         };
         assert_eq!(
@@ -462,7 +476,7 @@ mod tests {
             assert!(
                 matches!(
                     now(InputSchemas::new(fixed(outcome.clone())).check(&find(), &arguments)),
-                    Err(ArgumentsError::SchemaInvalid { .. })
+                    Err(ArgumentsError::CheckFailed { .. })
                 ),
                 "{outcome:?}"
             );

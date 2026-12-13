@@ -1027,6 +1027,24 @@ impl Calls {
                 ),
                 Some(self.secrets.as_ref()),
             ),
+            // #347: the check, not the schema, failed: this call is not made.
+            ArgumentsError::CheckFailed { reason } => ModelError::with_outside_reason(
+                ErrorCode::ToolSchemaInvalid,
+                format!(
+                    "`{name}` was not called: its arguments could not be checked against its \
+                     input schema."
+                ),
+                &format!(
+                    "callgate checks every call against its tool's schema and never skips the \
+                     check: {}.",
+                    reason.trim_end_matches('.')
+                ),
+                format!(
+                    "Do not retry with the same arguments; use another tool, or tell the user \
+                     that the server `{server}`'s schema for it is too costly to check."
+                ),
+                Some(self.secrets.as_ref()),
+            ),
             // R3 of the review of #338: no outside text, only two counts.
             ArgumentsError::TooDeep { depth, containers } => ModelError::new(
                 ErrorCode::InvalidArguments,
