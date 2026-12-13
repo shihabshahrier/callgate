@@ -2363,6 +2363,7 @@ async fn grant_keys(setup: &Setup) -> Vec<(String, Vec<String>)> {
         .live_grants(0)
         .await
         .expect("grants")
+        .live
         .into_iter()
         .map(|grant| (grant.scope, grant.keys))
         .collect()

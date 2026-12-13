@@ -1228,7 +1228,7 @@ async fn rows(setup: &Setup) -> Vec<GrantRow> {
     let store = SqliteStore::open(setup.path().join("journal.db"))
         .await
         .expect("store");
-    store.live_grants(0).await.expect("grants")
+    store.live_grants(0).await.expect("grants").live
 }
 
 /// Runs `statements` on the store's file, as a writer to it can.
