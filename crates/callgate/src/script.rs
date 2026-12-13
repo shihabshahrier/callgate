@@ -2338,11 +2338,15 @@ impl ToolHost for Host<'_> {
             // counts in the conversation (F9), and reaches no one. Nothing
             // waits for an ask once the run's end is certain, so no ask of a
             // batch whose decision ended the run is asked, even one before
-            // the end.
-            let asks = started.begun.ask().is_some();
+            // the end. A refusal found in the store is an answer (R2), and
+            // the live run acts on no answer once its end is certain, so it
+            // is taken as its ask is: not acted on, and no denial (N5 of
+            // the re-check of #291).
+            let answer = started.begun.refused().is_some_and(answered_before);
+            let asks = started.begun.ask().is_some() || answer;
             let after = self.denials.ended_before(call.seq);
             if after || (asks && self.denials.ended()) {
-                if started.begun.refused().is_some() {
+                if started.begun.refused().is_some() && !answer {
                     let _ = self.calls.resolve(started.begun, None).await;
                     self.denial_cut_off(call.seq).await;
                 } else {
@@ -2363,8 +2367,7 @@ impl ToolHost for Host<'_> {
             let (out, is_out) = tokio::sync::oneshot::channel();
             outs.push(is_out);
             // A refusal found in the store is acted on with the answers (R2).
-            if started.begun.ask().is_some() || started.begun.refused().is_some_and(answered_before)
-            {
+            if asks {
                 asking.push((call, started, out));
             } else {
                 allowed.push((call, started, out));
