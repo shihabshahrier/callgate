@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_with,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
+    python_tool_stub_checked,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -165,7 +166,7 @@ impl CodeMode {
                 let note = with_observed(self.calls.note(server, tool), observed);
                 match self.calls.secrets().tools(vec![found]).pop() {
                     Some(shown) => {
-                        let stub = python_tool_stub_with(
+                        let stub = python_tool_stub_checked(
                             server,
                             &shown,
                             note.as_ref(),
@@ -174,15 +175,15 @@ impl CodeMode {
                         // A tool whose schema is too large to describe
                         // (TYP-001, #349): its stub is `Any` and says to see
                         // `get_tool`, so `get_tool` shows the schemas
-                        // themselves too, as listed and redacted.
-                        if callgate_catalog::stub_visits(&shown) > callgate_catalog::MAX_STUB_VISITS
-                        {
+                        // themselves too, as listed and redacted. The stub's
+                        // own walk says so (F3 of the design review of #353).
+                        if stub.over_budget {
                             return Ok(CallToolResult::success(vec![
-                                ContentBlock::text(stub),
+                                ContentBlock::text(stub.text),
                                 ContentBlock::text(schemas_shown(&shown)),
                             ]));
                         }
-                        Ok(text_result(stub))
+                        Ok(text_result(stub.text))
                     }
                     None => Err(unknown_tool(
                         name,
@@ -395,22 +396,41 @@ fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<N
     }
 }
 
-/// The schemas of `tool` as callgate shows it (redacted), as JSON: what
-/// `get_tool` adds for a tool whose stub could not describe them (#349).
+/// The schemas of `tool` as callgate shows it (redacted): what `get_tool`
+/// adds for a tool whose stub could not describe them (#349). Each is one
+/// line of [`ascii_json`], after a label of callgate's own; the tool's
+/// name, the server's text, is not repeated here.
 fn schemas_shown(tool: &rmcp::model::Tool) -> String {
-    // JSON escapes what is in the schemas; the tool's name, the server's
-    // text, is not repeated here.
     let mut text = format!(
         "Its schemas, as its server lists them:\n\ninputSchema:\n{}",
-        serde_json::to_string_pretty(&*tool.input_schema).unwrap_or_default()
+        ascii_json(&*tool.input_schema)
     );
     if let Some(output) = &tool.output_schema {
-        text.push_str(&format!(
-            "\n\noutputSchema:\n{}",
-            serde_json::to_string_pretty(&**output).unwrap_or_default()
-        ));
+        text.push_str(&format!("\n\noutputSchema:\n{}", ascii_json(&**output)));
     }
     text
+}
+
+/// `value` as compact JSON in ASCII: every character outside U+0020 to
+/// U+007E is written as `\uXXXX`, a surrogate pair above U+FFFF (F2 of the
+/// design review of #353). It shows all of a server's text and loses none,
+/// with no control, invisible or bidi character left raw, and is at most
+/// six times the compact JSON that `tool_schema_kb` bounds. JSON allows
+/// such characters only inside strings, where the escape means the same.
+fn ascii_json(value: &impl serde::Serialize) -> String {
+    let compact = serde_json::to_string(value).unwrap_or_default();
+    let mut out = String::with_capacity(compact.len());
+    for c in compact.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// A result with one text block.

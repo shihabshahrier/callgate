@@ -134,6 +134,39 @@ pub fn python_stub_with(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> String {
+    module_stub(server, tools, notes, lock).text
+}
+
+/// One tool's stub, and whether its schemas were over [`MAX_STUB_VISITS`],
+/// so that it is the stub a refused schema gets (#349). One walk decides
+/// both (F3 of the design review of #353).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStub {
+    /// The stub, as [`python_tool_stub_with`] writes it.
+    pub text: String,
+    /// Whether the tool's schemas were over the budget.
+    pub over_budget: bool,
+}
+
+/// [`python_tool_stub_with`], with whether the tool went over the stub
+/// budget: what `get_tool` needs to show the schemas themselves.
+pub fn python_tool_stub_checked(
+    server: &str,
+    tool: &Tool,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> ToolStub {
+    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock)
+}
+
+/// The module stub of [`python_stub_with`]; `over_budget` when any of its
+/// tools was over the budget.
+fn module_stub(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> ToolStub {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -175,11 +208,15 @@ pub fn python_stub_with(
         out.push_str("\n\n");
         out.push_str(&class.render());
     }
+    let over_budget = functions.iter().any(|function| function.over_budget);
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
     }
-    out
+    ToolStub {
+        text: out,
+        over_budget,
+    }
 }
 
 /// One tool as one line of Python (DIS-002's `signature` detail): its
@@ -334,6 +371,9 @@ struct Function {
     params: Vec<String>,
     returns: String,
     doc: String,
+    /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
+    /// refused schema gets (#349).
+    over_budget: bool,
 }
 
 impl Function {
@@ -443,6 +483,10 @@ struct Module {
     classes: Vec<Class>,
     /// Module-level names in use: imports, functions and classes.
     taken: HashSet<String>,
+    /// The names the tool being written has claimed in `taken`, in order:
+    /// what a walk stopped at the budget gives back (#349, F1 of the
+    /// design review of #353). Never a copy of `taken`.
+    claimed: Vec<String>,
     /// Nodes entered for the tool being written (#349).
     visits: usize,
 }
@@ -488,21 +532,37 @@ impl Module {
     /// The stub of one tool, named `name`, with `note` in its docstring:
     /// written within [`MAX_STUB_VISITS`], or, past it, the stub a refused
     /// schema gets, with nothing the stopped walk made kept (#349).
+    ///
+    /// The stopped walk's classes are dropped, and only the names it
+    /// claimed are given back: the cost is the walk's, not the module's.
     fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let classes = self.classes.len();
-        let taken = self.taken.clone();
+        self.claimed.clear();
         self.visits = 0;
         let function = self.walked(server, tool, name, note);
         if self.visits <= MAX_STUB_VISITS {
             return function;
         }
         self.classes.truncate(classes);
-        self.taken = taken;
+        for claimed in self.claimed.drain(..) {
+            self.taken.remove(&claimed);
+        }
         Function {
             name: name.to_owned(),
             params: Vec::new(),
             returns: Ty::Any.render(),
             doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
+            over_budget: true,
+        }
+    }
+
+    /// Takes `name` at module level, if it is free: whether it was.
+    fn claim(&mut self, name: &str) -> bool {
+        if self.taken.insert(name.to_owned()) {
+            self.claimed.push(name.to_owned());
+            true
+        } else {
+            false
         }
     }
 
@@ -640,6 +700,7 @@ impl Module {
             params,
             returns: returns.render(),
             doc,
+            over_budget: false,
         }
     }
 
@@ -942,7 +1003,7 @@ impl Module {
                 Some(_) => continue,
                 None if self.taken.contains(&candidate) => continue,
                 None => {
-                    self.taken.insert(candidate.clone());
+                    self.claim(&candidate);
                     return candidate;
                 }
             }
@@ -999,7 +1060,7 @@ impl Module {
             } else {
                 format!("{base}_{n}")
             };
-            if self.taken.insert(candidate.clone()) {
+            if self.claim(&candidate) {
                 return candidate;
             }
         }
