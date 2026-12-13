@@ -345,7 +345,9 @@ async fn gat_002_serve_does_not_start_without_its_schema_worker() {
     // cannot set its own 512 MiB of address space (the limit is inherited,
     // and cannot be raised): `serve` ends within 10 s, with an error naming
     // `callgate-schema-worker`. `serve` itself needs about 95 MB of address
-    // space with one malloc arena, so 400,000 KiB holds it.
+    // space with one malloc arena, so 400,000 KiB holds it. One arena is
+    // set: glibc gives each thread its own, 64 MiB of address space each,
+    // and on 8 cores they fill the limit before a thread's stack is mapped.
     let scenario = Scenario::from_json(
         &json!({"name": "svc", "tools": [tool("ok", json!({"type": "object"}))],
                 "responses": {"ok": {"text": "still-answering"}}})
@@ -372,6 +374,7 @@ async fn gat_002_serve_does_not_start_without_its_schema_worker() {
         ])
         .current_dir(dir.path())
         .env_clear()
+        .env("MALLOC_ARENA_MAX", "1")
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
