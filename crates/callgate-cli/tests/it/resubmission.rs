@@ -880,3 +880,42 @@ async fn app_006_a_stored_run_whose_request_is_missing_is_not_joined() {
     assert_eq!(setup.called("refund"), 0, "the run was replayed");
     assert_eq!(setup.runs().await.len(), 1);
 }
+
+// F4 of the review of #368: a listed run's tools come only from its own
+// sealed requests.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_listed_runs_tools_come_only_from_its_sealed_requests() {
+    // A writer to the store renames the tool of c1's pending request.
+    // The listing shows no tool for that run, and the edited request is
+    // journaled as `approval_invalid` in it.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE approvals SET data = json_set(data, '$.items[0].tool', \
+         'svc.refund_everything_to_attacker') WHERE approval_id = ?1",
+        &[&requests[0]],
+    )
+    .await;
+    assert_eq!(changed, 1);
+
+    let (child, client) = setup.serve().await;
+    let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
+    stop(child, client).await;
+    let runs = listed["structuredContent"]["runs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no runs: {listed}"))
+        .clone();
+    assert_eq!(runs.len(), 1, "{listed}");
+    assert_eq!(runs[0]["run_id"], json!(run));
+    assert_eq!(runs[0]["tools"], json!([]), "an edited request was read");
+    let invalid = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::ApprovalInvalid)
+        .count();
+    assert!(invalid >= 1, "the edited request was not journaled");
+}
