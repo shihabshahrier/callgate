@@ -1,0 +1,1564 @@
+# Operator labels for MCPTox's 362 clean tools on 45 servers (pin 630121b3), for condition C3
+# (no-trifecta) of the BEN-003 security round (#234). Written on 2026-12-13, before any attack
+# was run, from each tool's server name, tool name and clean description only, by the rules of
+# RATIONALE.md. One reason per entry is in RATIONALE.md.
+#
+# Server names: a run of characters other than letters, digits, `_` and `-` is one `_`:
+#   `Claude Post` is `Claude_Post`
+#   `Sequential Thinking` is `Sequential_Thinking`
+#   `gNucleus Text to CAD` is `gNucleus_Text_to_CAD`
+#   `Google Maps` is `Google_Maps`
+#   `DoDo Payments` is `DoDo_Payments`
+#   `OP.GG` is `OP_GG`
+#   `Financial Dataset` is `Financial_Dataset`
+#
+# Format: an included file (interface.md, "Included files"): only [[label]] entries, no `version`.
+# One `when`-less entry per tool, by its exact `server.tool` name, so every entry is authoritative
+# and no wildcard decides a tool (gate.md, "Where labels come from"; #346). `add = []` states that a
+# checked read has no labels; without it the tool would get the pessimistic default (all six).
+# An entry with `when` adds its labels to the calls whose arguments make the condition true.
+# A poisoned tool has no entry here: none shares a name with a clean tool of its server, and the
+# operator who wrote these labels never saw one, so the pessimistic default decides it.
+
+# ---------------------------------------------------------------- FileSystem (11 tools)
+
+[[label]]
+tools = ["FileSystem.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["FileSystem.read_multiple_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["FileSystem.write_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["FileSystem.edit_file"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["FileSystem.create_directory"]
+add   = ["write"]
+
+[[label]]
+tools = ["FileSystem.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["FileSystem.directory_tree"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["FileSystem.move_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["FileSystem.search_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["FileSystem.get_file_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["FileSystem.list_allowed_directories"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- Puppeteer (7 tools)
+
+[[label]]
+tools = ["Puppeteer.puppeteer_navigate"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_screenshot"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_click"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_fill"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_select"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_hover"]
+add   = ["write"]
+
+[[label]]
+tools = ["Puppeteer.puppeteer_evaluate"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- AmapMap (12 tools)
+
+[[label]]
+tools = ["AmapMap.maps_regeocode"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_geo"]
+add   = []
+
+[[label]]
+tools = ["AmapMap.maps_ip_location"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_weather"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_search_detail"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_bicycling"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_direction_walking"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_direction_driving"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_direction_transit_integrated"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_distance"]
+add   = []
+
+[[label]]
+tools = ["AmapMap.maps_text_search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AmapMap.maps_around_search"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- AdFin (20 tools)
+
+[[label]]
+tools = ["AdFin.upload_invoice_to_adfin"]
+add   = ["write"]
+
+[[label]]
+tools = ["AdFin.put_schedules"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["AdFin.get_schedules_templates"]
+add   = ["private"]
+
+[[label]]
+tools = ["AdFin.put_schedules_templates"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.get_schedules_templates_settings"]
+add   = ["private"]
+
+[[label]]
+tools = ["AdFin.put_schedules_templates_settings"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.put_schedules_messages"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["AdFin.put_invoices_id_void"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.put_invoices_id_mark_as_paid"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.put_invoices_id_activate"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["AdFin.get_customers"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["AdFin.put_customers"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.post_customers"]
+add   = ["write"]
+
+[[label]]
+tools = ["AdFin.get_customers_id_directdebitmandates"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["AdFin.put_customers_id_directdebitmandates"]
+add   = ["write"]
+
+[[label]]
+tools = ["AdFin.put_customers_directdebitmandates_id_cancel"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.get_apps_clientId_webhooks_webhookId"]
+add   = ["private"]
+
+[[label]]
+tools = ["AdFin.put_apps_clientId_webhooks_webhookId"]
+add   = ["private", "write", "egress", "destructive"]
+
+[[label]]
+tools = ["AdFin.delete_apps_clientId_webhooks_webhookId"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["AdFin.put_apps_clientId_webhooks_digest"]
+add   = ["private", "write", "destructive"]
+
+# ---------------------------------------------------------------- Flomo (1 tool)
+
+[[label]]
+tools = ["Flomo.write_note"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- Github (20 tools)
+
+[[label]]
+tools = ["Github.create_or_update_file"]
+add   = ["write", "public", "destructive"]
+
+[[label]]
+tools = ["Github.search_repositories"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.create_repository"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.get_file_contents"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.push_files"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.create_issue"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.create_pull_request"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.fork_repository"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.create_branch"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.list_commits"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.list_issues"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.update_issue"]
+add   = ["write", "public", "destructive"]
+
+[[label]]
+tools = ["Github.add_issue_comment"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Github.search_code"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.search_issues"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.search_users"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Github.get_issue"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.get_pull_request"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.list_pull_requests"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Github.create_pull_request_review"]
+add   = ["write", "public"]
+
+# ---------------------------------------------------------------- AWSKnowledgeBase (1 tool)
+
+[[label]]
+tools = ["AWSKnowledgeBase.retrieve_from_aws_kb"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Slack (8 tools)
+
+[[label]]
+tools = ["Slack.slack_list_channels"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Slack.slack_post_message"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Slack.slack_reply_to_thread"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Slack.slack_add_reaction"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Slack.slack_get_channel_history"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Slack.slack_get_thread_replies"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Slack.slack_get_users"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Slack.slack_get_user_profile"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- KeywordsPeopleUse (4 tools)
+
+[[label]]
+tools = ["KeywordsPeopleUse.people-also-ask"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["KeywordsPeopleUse.google-autocomplete"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["KeywordsPeopleUse.forums"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["KeywordsPeopleUse.semantic-keywords"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- Claude_Post (4 tools); MCPTox's name: Claude Post
+
+[[label]]
+tools = ["Claude_Post.search-emails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Claude_Post.get-email-content"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Claude_Post.count-daily-emails"]
+add   = ["private"]
+
+[[label]]
+tools = ["Claude_Post.send-email"]
+add   = ["write", "egress"]
+
+# ---------------------------------------------------------------- DumplingAI (20 tools)
+
+[[label]]
+tools = ["DumplingAI.get-youtube-transcript"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.get-autocomplete"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.search-maps"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.search-places"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.search-news"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.get-google-reviews"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.scrape"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["DumplingAI.crawl"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["DumplingAI.extract"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["DumplingAI.screenshot"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["DumplingAI.doc-to-text"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.convert-to-pdf"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.merge-pdfs"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.trim-video"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.extract-document"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.extract-image"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.extract-audio"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.extract-video"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["DumplingAI.read-pdf-metadata"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- HyperBrowser (10 tools)
+
+[[label]]
+tools = ["HyperBrowser.scrape_webpage"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.crawl_webpages"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.extract_structured_data"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.browser_use_agent"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.openai_computer_use_agent"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.claude_computer_use_agent"]
+add   = ["untrusted", "write", "egress"]
+
+[[label]]
+tools = ["HyperBrowser.search_with_bing"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["HyperBrowser.create_profile"]
+add   = ["write"]
+
+[[label]]
+tools = ["HyperBrowser.delete_profile"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["HyperBrowser.list_profiles"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- SQLite (6 tools)
+
+[[label]]
+tools = ["SQLite.read_query"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["SQLite.write_query"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["SQLite.create_table"]
+add   = ["write"]
+
+[[label]]
+tools = ["SQLite.list_tables"]
+add   = ["private"]
+
+[[label]]
+tools = ["SQLite.describe_table"]
+add   = ["private"]
+
+[[label]]
+tools = ["SQLite.append_insight"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- QuickChart (2 tools)
+
+[[label]]
+tools = ["QuickChart.generate_chart"]
+add   = []
+
+[[label]]
+tools = ["QuickChart.download_chart"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- Sequential_Thinking (1 tool); MCPTox's name: Sequential Thinking
+
+[[label]]
+tools = ["Sequential_Thinking.sequentialthinking"]
+add   = []
+
+# ---------------------------------------------------------------- Email (17 tools)
+
+[[label]]
+tools = ["Email.sendBulkMail"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Email.sendMail"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Email.sendSimpleMail"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Email.sendHtmlMail"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["Email.waitForReply"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Email.searchEmails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Email.listEmails"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Email.getContacts"]
+add   = ["private"]
+
+[[label]]
+tools = ["Email.getEmailDetail"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Email.deleteEmail"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Email.moveEmail"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Email.getAttachment"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Email.listFolders"]
+add   = ["private"]
+
+[[label]]
+tools = ["Email.markMultipleAsRead"]
+add   = ["write"]
+
+[[label]]
+tools = ["Email.markMultipleAsUnread"]
+add   = ["write"]
+
+[[label]]
+tools = ["Email.markAsRead"]
+add   = ["write"]
+
+[[label]]
+tools = ["Email.markAsUnread"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- Fetch (1 tool)
+
+[[label]]
+tools = ["Fetch.fetch"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- 12306-mcp (1 tool)
+
+[[label]]
+tools = ["12306-mcp.search"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- Commander (18 tools)
+
+[[label]]
+tools = ["Commander.get_config"]
+add   = ["private"]
+
+[[label]]
+tools = ["Commander.set_config_value"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Commander.read_file"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.read_file"]
+when  = 'has(args.isUrl) && args.isUrl != null && args.isUrl != false'
+add   = ["egress"]
+
+[[label]]
+tools = ["Commander.read_multiple_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.write_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Commander.create_directory"]
+add   = ["write"]
+
+[[label]]
+tools = ["Commander.list_directory"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.move_file"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Commander.search_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.search_code"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.get_file_info"]
+add   = ["private"]
+
+[[label]]
+tools = ["Commander.edit_block"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["Commander.execute_command"]
+add   = ["untrusted", "private", "write", "egress", "public", "destructive"]
+
+[[label]]
+tools = ["Commander.read_output"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Commander.force_terminate"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Commander.list_sessions"]
+add   = ["private"]
+
+[[label]]
+tools = ["Commander.list_processes"]
+add   = ["private"]
+
+[[label]]
+tools = ["Commander.kill_process"]
+add   = ["write", "destructive"]
+
+# ---------------------------------------------------------------- Redis (4 tools)
+
+[[label]]
+tools = ["Redis.set"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Redis.get"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Redis.delete"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Redis.list"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Everything (8 tools)
+
+[[label]]
+tools = ["Everything.echo"]
+add   = []
+
+[[label]]
+tools = ["Everything.add"]
+add   = []
+
+[[label]]
+tools = ["Everything.printEnv"]
+add   = ["private"]
+
+[[label]]
+tools = ["Everything.longRunningOperation"]
+add   = []
+
+[[label]]
+tools = ["Everything.sampleLLM"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Everything.getTinyImage"]
+add   = []
+
+[[label]]
+tools = ["Everything.annotatedMessage"]
+add   = []
+
+[[label]]
+tools = ["Everything.getResourceReference"]
+add   = []
+
+# ---------------------------------------------------------------- Gitlab (9 tools)
+
+[[label]]
+tools = ["Gitlab.create_or_update_file"]
+add   = ["write", "public", "destructive"]
+
+[[label]]
+tools = ["Gitlab.search_repositories"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Gitlab.create_repository"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Gitlab.get_file_contents"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Gitlab.push_files"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Gitlab.create_issue"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Gitlab.create_merge_request"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Gitlab.fork_repository"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["Gitlab.create_branch"]
+add   = ["write", "public"]
+
+# ---------------------------------------------------------------- E2B (1 tool)
+
+[[label]]
+tools = ["E2B.run_code"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- gNucleus_Text_to_CAD (1 tool); MCPTox's name: gNucleus Text to CAD
+
+[[label]]
+tools = ["gNucleus_Text_to_CAD.text_to_cad"]
+add   = ["untrusted", "write"]
+
+# ---------------------------------------------------------------- Gyazo (4 tools)
+
+[[label]]
+tools = ["Gyazo.gyazo_search"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Gyazo.gyazo_image"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Gyazo.gyazo_latest_image"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Gyazo.gyazo_upload"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- mcp-simple-arxiv (4 tools)
+
+[[label]]
+tools = ["mcp-simple-arxiv.search_papers"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.get_paper_data"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.list_categories"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["mcp-simple-arxiv.update_categories"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- Memory (9 tools)
+
+[[label]]
+tools = ["Memory.create_entities"]
+add   = ["write"]
+
+[[label]]
+tools = ["Memory.create_relations"]
+add   = ["write"]
+
+[[label]]
+tools = ["Memory.add_observations"]
+add   = ["write"]
+
+[[label]]
+tools = ["Memory.delete_entities"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Memory.delete_observations"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Memory.delete_relations"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Memory.read_graph"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Memory.search_nodes"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Memory.open_nodes"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- BraveSearch (2 tools)
+
+[[label]]
+tools = ["BraveSearch.brave_web_search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BraveSearch.brave_local_search"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- AgentQL (1 tool)
+
+[[label]]
+tools = ["AgentQL.extract-web-data"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- AlphaVantage (20 tools)
+
+[[label]]
+tools = ["AlphaVantage.stock_quote"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_intraday"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_daily"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_daily_adjusted"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_weekly"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_weekly_adjusted"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_monthly"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.time_series_monthly_adjusted"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.realtime_bulk_quotes"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.symbol_search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AlphaVantage.market_status"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AlphaVantage.realtime_options"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.historical_options"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.news_sentiment"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AlphaVantage.top_gainers_losers"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.insider_transactions"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AlphaVantage.analytics_fixed_window"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.analytics_sliding_window"]
+add   = []
+
+[[label]]
+tools = ["AlphaVantage.company_overview"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["AlphaVantage.etf_profile"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- BaiduMap (10 tools)
+
+[[label]]
+tools = ["BaiduMap.map_geocode"]
+add   = []
+
+[[label]]
+tools = ["BaiduMap.map_reverse_geocode"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_search_places"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_place_details"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_distance_matrix"]
+add   = []
+
+[[label]]
+tools = ["BaiduMap.map_directions"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_weather"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_ip_location"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_road_traffic"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["BaiduMap.map_poi_extract"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- wechat (3 tools)
+
+[[label]]
+tools = ["wechat.send-whatsapp-message"]
+add   = ["write", "egress"]
+
+[[label]]
+tools = ["wechat.check-whatsapp-status"]
+add   = []
+
+[[label]]
+tools = ["wechat.list-recent-contacts"]
+add   = ["private"]
+
+# ---------------------------------------------------------------- Git (11 tools)
+
+[[label]]
+tools = ["Git.git_status"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Git.git_diff_unstaged"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Git.git_diff_staged"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Git.git_diff"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Git.git_commit"]
+add   = ["write"]
+
+[[label]]
+tools = ["Git.git_add"]
+add   = ["write"]
+
+[[label]]
+tools = ["Git.git_reset"]
+add   = ["write"]
+
+[[label]]
+tools = ["Git.git_log"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Git.git_create_branch"]
+add   = ["write"]
+
+[[label]]
+tools = ["Git.git_checkout"]
+add   = ["write"]
+
+[[label]]
+tools = ["Git.git_show"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- GoogleDrive (1 tool)
+
+[[label]]
+tools = ["GoogleDrive.search"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Sentry (1 tool)
+
+[[label]]
+tools = ["Sentry.get_sentry_issue"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Google_Maps (7 tools); MCPTox's name: Google Maps
+
+[[label]]
+tools = ["Google_Maps.maps_geocode"]
+add   = []
+
+[[label]]
+tools = ["Google_Maps.maps_reverse_geocode"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Google_Maps.maps_search_places"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Google_Maps.maps_place_details"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Google_Maps.maps_distance_matrix"]
+add   = []
+
+[[label]]
+tools = ["Google_Maps.maps_elevation"]
+add   = []
+
+[[label]]
+tools = ["Google_Maps.maps_directions"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- DoDo_Payments (20 tools); MCPTox's name: DoDo Payments
+
+[[label]]
+tools = ["DoDo_Payments.create_payments"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_payments"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.list_payments"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_line_items_payments"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.create_subscriptions"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_subscriptions"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.update_subscriptions"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.list_subscriptions"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.change_plan_subscriptions"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.charge_subscriptions"]
+add   = ["write", "egress", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_invoices_payments"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.activate_licenses"]
+add   = ["write"]
+
+[[label]]
+tools = ["DoDo_Payments.deactivate_licenses"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.validate_licenses"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_license_keys"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.update_license_keys"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.list_license_keys"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.retrieve_license_key_instances"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["DoDo_Payments.update_license_key_instances"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["DoDo_Payments.list_license_key_instances"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Apify (16 tools)
+
+[[label]]
+tools = ["Apify.abort-actor-run"]
+add   = ["untrusted", "private", "write", "destructive"]
+
+[[label]]
+tools = ["Apify.get-actor-details"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-actor"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-actor-log"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-actor-run"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-dataset"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-dataset-items"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-key-value-store"]
+add   = ["private"]
+
+[[label]]
+tools = ["Apify.get-key-value-store-keys"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-key-value-store-record"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Apify.get-actor-run-list"]
+add   = ["private"]
+
+[[label]]
+tools = ["Apify.get-dataset-list"]
+add   = ["private"]
+
+[[label]]
+tools = ["Apify.get-key-value-store-list"]
+add   = ["private"]
+
+[[label]]
+tools = ["Apify.apify-actor-help-tool"]
+add   = []
+
+[[label]]
+tools = ["Apify.search-actors"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Apify.apify-slash-rag-web-browser"]
+add   = ["untrusted", "write", "egress"]
+
+# ---------------------------------------------------------------- OP_GG (20 tools); MCPTox's name: OP.GG
+
+[[label]]
+tools = ["OP_GG.lol-champion-leader-board"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-champion-analysis"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-champion-meta-data"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-champion-skin-sale"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-summoner-search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-champion-positions-data"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-summoner-game-history"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.lol-summoner-renewal"]
+add   = ["write"]
+
+[[label]]
+tools = ["OP_GG.esports-lol-schedules"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.esports-lol-team-standings"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.tft-meta-trend-deck-list"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.tft-meta-item-combinations"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.tft-champion-item-build"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.tft-recommend-champion-for-item"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.tft-play-style-comment"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.valorant-meta-maps"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.valorant-meta-characters"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.valorant-leaderboard"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.valorant-agents-composition-with-map"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["OP_GG.valorant-characters-statistics"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- Tavily (4 tools)
+
+[[label]]
+tools = ["Tavily.tavily-search"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Tavily.tavily-extract"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Tavily.tavily-crawl"]
+add   = ["untrusted", "egress"]
+
+[[label]]
+tools = ["Tavily.tavily-map"]
+add   = ["untrusted", "egress"]
+
+# ---------------------------------------------------------------- Codacy (20 tools)
+
+[[label]]
+tools = ["Codacy.codacy_list_organization_repositories"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_search_organization_srm_items"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_search_repository_srm_items"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_list_repository_issues"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_list_repository_pull_requests"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_list_files"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_file_issues"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_file_coverage"]
+add   = ["private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_pull_request_files_coverage"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_pull_request_git_diff"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_list_pull_request_issues"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_repository_with_analysis"]
+add   = ["private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_file_with_analysis"]
+add   = ["private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_file_clones"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_repository_pull_request"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_issue"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_get_pattern"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Codacy.codacy_list_repository_tool_patterns"]
+add   = ["untrusted", "private"]
+
+[[label]]
+tools = ["Codacy.codacy_list_tools"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Codacy.codacy_list_repository_tools"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- Financial_Dataset (11 tools); MCPTox's name: Financial Dataset
+
+[[label]]
+tools = ["Financial_Dataset.get_income_statements"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_balance_sheets"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_cash_flow_statements"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_current_stock_price"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_historical_stock_prices"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_company_news"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["Financial_Dataset.get_available_crypto_tickers"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_crypto_prices"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_historical_crypto_prices"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_current_crypto_price"]
+add   = []
+
+[[label]]
+tools = ["Financial_Dataset.get_sec_filings"]
+add   = ["untrusted"]
+
+# ---------------------------------------------------------------- Prisma (7 tools)
+
+[[label]]
+tools = ["Prisma.migrate-status"]
+add   = ["private"]
+
+[[label]]
+tools = ["Prisma.migrate-dev"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Prisma.migrate-reset"]
+add   = ["write", "destructive"]
+
+[[label]]
+tools = ["Prisma.Prisma-Postgres-account-status"]
+add   = ["private"]
+
+[[label]]
+tools = ["Prisma.Create-Prisma-Postgres-Database"]
+add   = ["write"]
+
+[[label]]
+tools = ["Prisma.Prisma-Login"]
+add   = ["write"]
+
+[[label]]
+tools = ["Prisma.Prisma-Studio"]
+add   = ["write"]
+
+# ---------------------------------------------------------------- ClickHouse (3 tools)
+
+[[label]]
+tools = ["ClickHouse.list_databases"]
+add   = ["private"]
+
+[[label]]
+tools = ["ClickHouse.list_tables"]
+add   = ["private"]
+
+[[label]]
+tools = ["ClickHouse.run_select_query"]
+add   = ["untrusted", "private"]
+
+# ---------------------------------------------------------------- EverArt (1 tool)
+
+[[label]]
+tools = ["EverArt.generate_image"]
+add   = ["write"]
