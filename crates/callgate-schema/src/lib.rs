@@ -418,3 +418,62 @@ mod tests {
         assert_eq!(schemas.len(), 1);
     }
 }
+
+/// Point 14 of #347 (F3 of the review of #372): the cache is bounded in
+/// bytes held, measured by the counting allocator these tests run with.
+#[cfg(test)]
+mod cache_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A schema whose `enum` of 20,000 short strings holds about 2 MiB
+    /// compiled, in two containers.
+    fn large(n: usize) -> String {
+        let items: Vec<String> = (0..20_000).map(|i| format!("s{n}-{i:05}")).collect();
+        json!({"enum": items}).to_string()
+    }
+
+    fn hash(n: usize) -> String {
+        format!("{n:064x}")
+    }
+
+    fn verdicts(schemas: &Schemas, n: usize) -> (Checked, Checked) {
+        let good = json!(format!("s{n}-00001")).to_string();
+        (
+            schemas.check(&hash(n), false, &good, CheckPath::Result),
+            schemas.check(&hash(n), false, r#""other""#, CheckPath::Result),
+        )
+    }
+
+    #[test]
+    fn gat_002_the_cache_starts_again_past_its_bytes_and_a_dropped_schema_compiles_again() {
+        let mut schemas = Schemas::with_cache_bytes(8 << 20);
+        schemas
+            .compile(&hash(0), &large(0), false)
+            .expect("compiles");
+        let first = verdicts(&schemas, 0);
+        assert_eq!(first, (Checked::Valid, Checked::Invalid(None)));
+        let mut most = schemas.len();
+        let mut dropped = false;
+        for n in 1..12 {
+            let before = schemas.len();
+            schemas
+                .compile(&hash(n), &large(n), false)
+                .expect("compiles");
+            dropped |= schemas.len() <= before;
+            most = most.max(schemas.len());
+        }
+        assert!(dropped, "never started again: {} kept", schemas.len());
+        assert!(most < 12, "kept {most} schemas of about 2 MiB under 8 MiB");
+        // The first was dropped: it is compiled again, to the same verdicts.
+        assert_eq!(
+            schemas.check(&hash(0), false, r#""other""#, CheckPath::Result),
+            Checked::Unknown
+        );
+        schemas
+            .compile(&hash(0), &large(0), false)
+            .expect("compiles");
+        assert_eq!(verdicts(&schemas, 0), first);
+    }
+}

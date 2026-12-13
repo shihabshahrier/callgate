@@ -245,3 +245,71 @@ async fn gat_002_a_check_that_holds_more_than_512_mib_fails_closed_on_memory() {
         SchemaOutcome::Valid
     );
 }
+
+/// A schema whose `enum` of 100,000 short strings is two containers and
+/// about 10 MiB compiled.
+fn large_enum(n: usize) -> (String, String) {
+    let items: Vec<String> = (0..100_000).map(|i| format!("s{n}-{i:06}")).collect();
+    (
+        json!({"enum": items}).to_string(),
+        json!(format!("s{n}-000001")).to_string(),
+    )
+}
+
+/// F3 of the review of #372: one server's tools fill a worker with large
+/// schemas (64 of about 10 MiB each, more than its 512 MiB together), then
+/// another server's first call compiles its schema in that worker: it
+/// works, and so did every call before it. The cache starts again past
+/// 256 MiB, and a compile that passes a limit is tried in a fresh worker
+/// before the schema is refused.
+#[tokio::test]
+async fn gat_002_a_worker_full_of_one_servers_schemas_still_compiles_anothers() {
+    let pool = pool(1);
+    for n in 0..64 {
+        let (schema, value) = large_enum(n);
+        let key = hash(1000 + u32::try_from(n).expect("small"));
+        assert_eq!(
+            pool.check(&key, &schema, false, &value, CheckPath::Arguments)
+                .await,
+            SchemaOutcome::Valid,
+            "server A's tool {n}"
+        );
+    }
+    assert_eq!(
+        pool.check(
+            &hash(2000),
+            r#"{"type":"object"}"#,
+            false,
+            "{}",
+            CheckPath::Arguments
+        )
+        .await,
+        SchemaOutcome::Valid,
+        "server B's first call"
+    );
+}
+
+/// F3 (b): a compile that passes a limit is sent once more, to a fresh
+/// worker, and only a second limit fails it, which the host then keeps
+/// refused. Nested relative `$id`s of 1,000 bytes, 2,000 deep, make the
+/// resolved base URIs grow quadratically as it compiles.
+#[tokio::test]
+async fn gat_002_a_compile_that_passes_a_limit_is_tried_once_more_in_a_fresh_worker() {
+    let pool = pool(1);
+    // As text: a `Value` 2,000 deep would overflow this thread's stack.
+    let id = format!(r#"{{"$id":"{}/","properties":{{"a":"#, "a".repeat(1000));
+    let schema = format!(
+        r#"{{"$id":"http://example.test/","properties":{{"a":{}{{"type":"string"}}{}}}}}"#,
+        id.repeat(2000),
+        "}}".repeat(2000)
+    );
+    let before = pool.compiles();
+    let verdict = pool
+        .check(&hash(50), &schema, false, "{}", CheckPath::Arguments)
+        .await;
+    let SchemaOutcome::CompileFailed(failure) = verdict else {
+        panic!("not failed closed: {verdict:?}");
+    };
+    assert!(failure.limit, "{failure:?}");
+    assert_eq!(pool.compiles() - before, 2, "not tried in a fresh worker");
+}
