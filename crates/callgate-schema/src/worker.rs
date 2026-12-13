@@ -44,8 +44,26 @@ const EXIT_CONFINE: u8 = 4;
 const EXIT_PROTOCOL: u8 = 5;
 const EXIT_IO: u8 = 6;
 
-/// Runs the worker until the host closes stdin.
+/// Runs the worker until the host closes stdin; or, as `probe <name>
+/// [port]`, attempts one forbidden operation, confined as the worker is, and
+/// reports whether the sandbox refused it (#347, criterion 7).
 pub fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match args.split_first() {
+        None => {}
+        #[cfg(unix)]
+        Some((command, rest)) if command == "probe" => {
+            return ExitCode::from(callgate_confine::probe::main(
+                "callgate-schema-worker",
+                LIMITS,
+                rest,
+            ));
+        }
+        Some(_) => {
+            eprintln!("usage: callgate-schema-worker [probe <name> [port]]");
+            return ExitCode::from(2);
+        }
+    }
     if let Err(error) = deep_stack() {
         eprintln!("callgate-schema-worker: {error}");
         return ExitCode::from(EXIT_STACK);

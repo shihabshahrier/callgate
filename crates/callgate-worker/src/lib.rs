@@ -16,8 +16,6 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod gather;
-#[cfg(unix)]
-mod probe;
 mod script;
 mod serve;
 mod value;
@@ -46,7 +44,9 @@ pub fn main() -> ExitCode {
     match args.split_first() {
         None => serve::main(),
         #[cfg(unix)]
-        Some((command, rest)) if command == "probe" => ExitCode::from(probe::main(rest)),
+        Some((command, rest)) if command == "probe" => ExitCode::from(
+            callgate_confine::probe::main("callgate-worker", LIMITS, rest),
+        ),
         Some(_) => {
             eprintln!("usage: callgate-worker [probe <name> [port]]");
             ExitCode::from(2)

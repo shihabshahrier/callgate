@@ -20,6 +20,11 @@
 
 use std::fmt;
 
+/// `<worker> probe <name> [port]`: the sandbox's own check (decision on
+/// #27), shared by both workers.
+#[cfg(unix)]
+pub mod probe;
+
 /// A worker's resource limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
