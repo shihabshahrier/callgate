@@ -11,8 +11,10 @@
 //! - [`WorkerPool::metrics`] gives the size, the busy workers, start
 //!   latency and kills by reason.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::os::unix::process::ExitStatusExt as _;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -21,14 +23,14 @@ use callgate_proto::python::READ_OUTPUT;
 use callgate_proto::text::join_error_text;
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, PROTOCOL_VERSION,
-    ProtocolError, Stats, Stream, WorkerMessage,
+    ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 use crate::ExecError;
 use crate::executor::{
-    Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome,
-    Violation, ViolationKind,
+    BatchCall, Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost,
+    ToolOutcome, Violation, ViolationKind,
 };
 use crate::sandbox::{Sandbox, Worker};
 
@@ -43,6 +45,11 @@ const REPORT_GRACE: Duration = Duration::from_millis(250);
 /// Most bytes a run may log, stdout and stderr together: the hard output
 /// cap (runtime.md, "Limits"), as the worker counts it too.
 const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most calls a run may have out at once: a batch's, with any still out
+/// before it (EXE-006, ruling 5 on #229). The worker refuses a gather of
+/// more first, so only a worker that breaks the protocol passes it.
+pub const MAX_IN_FLIGHT: u64 = callgate_proto::MAX_CALLS_IN_FLIGHT;
 
 /// The exit status a worker over its hard memory ceiling ends with
 /// (`monty_types::OOM_EXIT_CODE`).
@@ -416,14 +423,16 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
                 // A direct-only tool's refusal is a denial too (EXP-004),
-                // and so are a person's (APP-005), a budget's (GAT-007)
-                // and an unreadable conversation taint's (GAT-005).
+                // and so are a person's (APP-005), a budget's (GAT-007), an
+                // unreadable conversation taint's (GAT-005) and a protected
+                // path's (#297).
                 ErrorCode::Denied
                 | ErrorCode::ApprovalUnavailable
                 | ErrorCode::ApprovalDenied
                 | ErrorCode::NotCallableFromCode
                 | ErrorCode::BudgetExceeded
-                | ErrorCode::TaintUnavailable => CallErrorKind::Denied,
+                | ErrorCode::TaintUnavailable
+                | ErrorCode::ProtectedPath => CallErrorKind::Denied,
                 ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,
@@ -568,11 +577,45 @@ impl Run<'_> {
             .await
             .map_err(|_| Broken::Timeout)?
             .map_err(Broken::from)?;
+        // Calls go out concurrently: a batch's (EXE-006), and a call the
+        // worker sends while earlier ones are still out. Each outcome comes
+        // back on `done`; the worker gets the results in `seq` order (ruling
+        // 2 on #229), each once every earlier one has gone back.
+        let (done, mut outcomes) = tokio::sync::mpsc::unbounded_channel::<(u64, ToolOutcome)>();
+        let mut drivers: Vec<Driver<'_>> = Vec::new();
+        let mut ready: BTreeMap<u64, ToolOutcome> = BTreeMap::new();
+        // The results the worker has had: every `seq` up to this one.
+        let mut answered: u64 = 0;
         loop {
-            let message = tokio::time::timeout_at(kill_at(), worker.channel.recv())
-                .await
-                .map_err(|_| Broken::Timeout)?
-                .map_err(Broken::from)?;
+            while let Some(outcome) = ready.remove(&(answered + 1)) {
+                answered += 1;
+                // A host's stop (DAT-002) ends the run at its turn: the
+                // worker never gets that result, nor any after it.
+                let result = HostMessage::Result {
+                    seq: answered,
+                    outcome: answer(outcome, answered)?,
+                };
+                tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
+                    .await
+                    .map_err(|_| Broken::Timeout)?
+                    .map_err(Broken::from)?;
+            }
+            // While calls are out the host's deadline holds; while the worker
+            // runs, it has a grace to report its own limit.
+            let out = u64::from(self.calls) > answered;
+            let message = tokio::select! {
+                biased;
+                Some((seq, outcome)) = outcomes.recv() => {
+                    ready.insert(seq, outcome);
+                    continue;
+                }
+                () = drive(&mut drivers), if !drivers.is_empty() => continue,
+                // A wait for a person moves the deadline on (APP-005).
+                () = expired(|| if out { deadline() } else { kill_at() }) => {
+                    return Err(Broken::Timeout);
+                }
+                message = worker.channel.recv() => message.map_err(Broken::from)?,
+            };
             match message {
                 WorkerMessage::Log { stream, chunk } => {
                     // A compromised worker could log without end: the bytes
@@ -598,78 +641,18 @@ impl Run<'_> {
                     arguments,
                     position,
                 } => {
-                    if seq != u64::from(self.calls) + 1 {
-                        return Err(Broken::Protocol(
-                            Violation {
-                                kind: ViolationKind::BadSeq,
-                                seq: Some(seq),
-                                name: Some(tool),
-                                outside: None,
-                            },
-                            format!("call {seq} after call {}", self.calls),
-                        ));
-                    }
-                    // callgate's own function: answered by the host, never a
-                    // tool (EXE-004).
-                    if tool == READ_OUTPUT {
-                        let Some(read) = OutputRead::from_arguments(&arguments) else {
-                            return Err(Broken::Protocol(
-                                Violation {
-                                    kind: ViolationKind::Malformed,
-                                    seq: Some(seq),
-                                    name: Some(tool),
-                                    outside: None,
-                                },
-                                "a `read_output` call with arguments the worker never sends"
-                                    .to_owned(),
-                            ));
-                        };
-                        self.calls += 1;
-                        let outcome = within(deadline, host.read_output(seq, read))
-                            .await
-                            .ok_or(Broken::Timeout)?;
-                        let result = HostMessage::Result {
-                            seq,
-                            outcome: answer(outcome, seq)?,
-                        };
-                        tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
-                            .await
-                            .map_err(|_| Broken::Timeout)?
-                            .map_err(Broken::from)?;
-                        continue;
-                    }
-                    let Some(name) = request.names.get(&tool) else {
-                        return Err(Broken::Protocol(
-                            Violation {
-                                kind: ViolationKind::UnknownName,
-                                seq: Some(seq),
-                                name: Some(tool),
-                                outside: None,
-                            },
-                            "a call to a name the run's stubs do not offer".to_owned(),
-                        ));
-                    };
-                    // `[limits] calls_per_run`: the call past it is never
-                    // made, and the run ends (EXE-003).
-                    if self.tool_calls >= request.max_calls {
-                        return Err(Broken::Limit(
-                            LimitKind::ToolCalls,
-                            format!("the script made more than {} tool calls", request.max_calls),
-                        ));
-                    }
-                    self.calls += 1;
-                    self.tool_calls += 1;
-                    let outcome = within(deadline, host.call(seq, name, arguments, position))
-                        .await
-                        .ok_or(Broken::Timeout)?;
-                    let result = HostMessage::Result {
+                    let call = ToolCall {
                         seq,
-                        outcome: answer(outcome, seq)?,
+                        tool,
+                        arguments,
+                        position,
                     };
-                    tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
-                        .await
-                        .map_err(|_| Broken::Timeout)?
-                        .map_err(Broken::from)?;
+                    let admitted = self.admit(vec![call], answered)?;
+                    self.dispatch(admitted, host, &done, &mut drivers);
+                }
+                WorkerMessage::Calls { calls } => {
+                    let admitted = self.admit(calls, answered)?;
+                    self.dispatch(admitted, host, &done, &mut drivers);
                 }
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
@@ -712,6 +695,125 @@ impl Run<'_> {
                     ));
                 }
             }
+        }
+    }
+
+    /// Checks the calls of one `call` or `calls` message before any goes
+    /// out: each `seq` the next one (none reused, no gap), at most
+    /// [`MAX_IN_FLIGHT`] out at once, each a name the run's stubs offer
+    /// (`callgate.read_output` with the arguments the worker sends), and the
+    /// tool calls within `calls_per_run`. A batch that would pass the limit
+    /// ends the run, and none of it goes out (ruling 3 on #229). What passes
+    /// is counted and returned with each tool's name mapped back.
+    fn admit(&mut self, calls: Vec<ToolCall>, answered: u64) -> Result<Vec<Admitted>, Broken> {
+        let request = self.request;
+        let first = u64::from(self.calls) + 1;
+        for (index, call) in calls.iter().enumerate() {
+            let expected = first + u64::try_from(index).unwrap_or(u64::MAX);
+            if call.seq != expected {
+                return Err(Broken::Protocol(
+                    Violation {
+                        kind: ViolationKind::BadSeq,
+                        seq: Some(call.seq),
+                        name: Some(call.tool.clone()),
+                        outside: None,
+                    },
+                    format!("call {} where call {expected} was next", call.seq),
+                ));
+            }
+        }
+        let count = u64::try_from(calls.len()).unwrap_or(u64::MAX);
+        let out = u64::from(self.calls).saturating_sub(answered);
+        if out.saturating_add(count) > MAX_IN_FLIGHT {
+            return Err(Broken::Protocol(
+                Violation {
+                    kind: ViolationKind::BadSeq,
+                    seq: calls.last().map(|call| call.seq),
+                    name: None,
+                    outside: None,
+                },
+                format!("more than {MAX_IN_FLIGHT} calls in flight at once"),
+            ));
+        }
+        let mut admitted = Vec::with_capacity(calls.len());
+        let mut tool_calls = 0u32;
+        for call in calls {
+            // callgate's own function: answered by the host, never a tool
+            // (EXE-004).
+            if call.tool == READ_OUTPUT {
+                let Some(read) = OutputRead::from_arguments(&call.arguments) else {
+                    return Err(Broken::Protocol(
+                        Violation {
+                            kind: ViolationKind::Malformed,
+                            seq: Some(call.seq),
+                            name: Some(call.tool),
+                            outside: None,
+                        },
+                        "a `read_output` call with arguments the worker never sends".to_owned(),
+                    ));
+                };
+                admitted.push(Admitted::Read(call.seq, read));
+                continue;
+            }
+            let Some(name) = request.names.get(&call.tool) else {
+                return Err(Broken::Protocol(
+                    Violation {
+                        kind: ViolationKind::UnknownName,
+                        seq: Some(call.seq),
+                        name: Some(call.tool),
+                        outside: None,
+                    },
+                    "a call to a name the run's stubs do not offer".to_owned(),
+                ));
+            };
+            tool_calls += 1;
+            admitted.push(Admitted::Tool(BatchCall::new(
+                call.seq,
+                name.clone(),
+                call.arguments,
+                call.position,
+            )));
+        }
+        // `[limits] calls_per_run`: no call past it is made, and the run
+        // ends (EXE-003).
+        if self.tool_calls.saturating_add(tool_calls) > request.max_calls {
+            return Err(Broken::Limit(
+                LimitKind::ToolCalls,
+                format!("the script made more than {} tool calls", request.max_calls),
+            ));
+        }
+        self.calls = self
+            .calls
+            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+        self.tool_calls += tool_calls;
+        Ok(admitted)
+    }
+
+    /// Starts the admitted calls: each read of an output on its own, the tool
+    /// calls as one batch the host decides as a whole (EXE-006). Each
+    /// outcome comes back on `done`.
+    fn dispatch<'h, H: ToolHost>(
+        &self,
+        admitted: Vec<Admitted>,
+        host: &'h H,
+        done: &mpsc::UnboundedSender<(u64, ToolOutcome)>,
+        drivers: &mut Vec<Driver<'h>>,
+    ) {
+        let mut batch = Vec::new();
+        for call in admitted {
+            match call {
+                Admitted::Read(seq, read) => {
+                    let done = done.clone();
+                    drivers.push(Box::pin(async move {
+                        let outcome = host.read_output(seq, read).await;
+                        let _ = done.send((seq, outcome));
+                    }));
+                }
+                Admitted::Tool(call) => batch.push(call),
+            }
+        }
+        if !batch.is_empty() {
+            drivers.push(Box::pin(host.calls(batch, done.clone())));
         }
     }
 
@@ -813,18 +915,53 @@ fn started_worker(
 /// `future`'s output, if it finishes by `deadline()`. The deadline is read
 /// again when it passes: a wait for a person's approval moves it on
 /// (APP-005), and the future then has until the new one.
+/// A batch of calls, or a read of an output, in flight: driven beside the
+/// worker until its outcomes are all sent.
+type Driver<'h> = Pin<Box<dyn Future<Output = ()> + Send + 'h>>;
+
+/// A call admitted to go out.
+enum Admitted {
+    /// `callgate.read_output`, answered by the host.
+    Read(u64, OutputRead),
+    /// A tool call, its name mapped back to `server.tool`.
+    Tool(BatchCall),
+}
+
+/// Polls every driver; ready when one of them finishes, which it drops.
+fn drive<'a, 'h>(drivers: &'a mut Vec<Driver<'h>>) -> impl Future<Output = ()> + 'a {
+    std::future::poll_fn(move |cx| {
+        let before = drivers.len();
+        drivers.retain_mut(|driver| driver.as_mut().poll(cx).is_pending());
+        if drivers.len() < before {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+}
+
+/// Ready once `deadline` has passed and not moved on: it is read again when
+/// it passes, so a wait for a person that moved it on (APP-005) gives the
+/// run until the new one.
+async fn expired(deadline: impl Fn() -> tokio::time::Instant) {
+    loop {
+        let at = deadline();
+        tokio::time::sleep_until(at).await;
+        if deadline() <= at {
+            return;
+        }
+    }
+}
+
+/// `future`'s value, or `None` once [`expired`] says `deadline` passed.
+#[cfg(test)]
 async fn within<T>(
     deadline: impl Fn() -> tokio::time::Instant,
     future: impl Future<Output = T>,
 ) -> Option<T> {
-    let mut future = std::pin::pin!(future);
-    loop {
-        let at = deadline();
-        match tokio::time::timeout_at(at, &mut future).await {
-            Ok(value) => return Some(value),
-            Err(_) if deadline() > at => {}
-            Err(_) => return None,
-        }
+    tokio::select! {
+        value = future => Some(value),
+        () = expired(deadline) => None,
     }
 }
 

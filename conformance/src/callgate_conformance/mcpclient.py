@@ -88,7 +88,10 @@ class Client:
 
     def request(self, method: str, params: dict | None = None, timeout: float = 300.0) -> dict:
         params = dict(params or {})
-        if self.revision == V2026 and method != "server/discover":
+        # 2026-07-28: every request carries the client's version and
+        # capabilities in `_meta`, `server/discover` included (callgate's MCP
+        # library refuses a discover without them, #317).
+        if self.revision == V2026:
             meta = dict(params.get("_meta") or {})
             meta[META_VERSION] = V2026
             meta[META_CAPABILITIES] = {}

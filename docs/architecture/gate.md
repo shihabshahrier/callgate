@@ -108,6 +108,8 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 
 `[limits]` also holds the four listing limits, which bound what one downstream server's `tools/list` may hold (#162): `listing_mb`, `listing_tools`, `tool_description_kb` and `tool_schema_kb`. data.md ("Downstream connections", "Listing limits") gives their defaults, bounds and what each counts.
 
+A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334). **Still open until #347:** inside every bound, a schema can make compiling or checking take time and memory without bound (two references per level against a deep value, many embedded `$id`s), and the library cannot be stopped from outside. #347 moves every compile and check into a sandboxed child that `serve` can kill, with fixed limits, failing closed.
+
 ### Expression context
 
 | Name | Type | Meaning |
@@ -159,14 +161,17 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
 ## How a decision is made
 
 ```
+0. Protected paths (#297; I4): if any string in the call's arguments names a path callgate keeps for itself,
+   the decision is deny (`protected_path`), and steps 1 to 5 do not run: no rule, preset, grant, approval or
+   budget is consulted. See "Protected paths" below.
 1. Resolve the tool's labels (operator → trusted annotations → pessimistic default, plus argument-dependent labels).
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
    No matching rule → deny (`no_matching_rule`).
-   During Phase 1, before approvals exist (they arrive in Phase 2), an ask verdict is enforced as deny (`approval_unavailable`), so
-   policies written for later phases fail closed.
-4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
-   Grants never override deny.
+   With no approval channel (`[approvals] channels` names none, the default), an ask verdict is refused at once
+   (`approval_unavailable`), so a policy that asks fails closed.
+4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow
+   (planned: grants with APP-004, plans with APP-001). Grants never override deny.
 5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about. A rule's deny is not checked, and
    keeps its own code and reason. The gate asks the host's `BudgetLedger`, which reads the host's clock, to check an
    ask, or to check and take an allow, in one store transaction. A spent budget → deny (`budget_exceeded`), before
@@ -186,8 +191,9 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | Code | When |
 |---|---|
 | `no_matching_rule` | No rule matched (default deny) |
+| `protected_path` | The arguments name a protected path (step 0, #297); before any rule |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
-| `approval_unavailable` | The verdict is ask, and no approval channel is configured (in Phase 1, always) (#217) |
+| `approval_unavailable` | The verdict is ask, and no approval channel is configured (the default), or the request could not be made (#217) |
 | `approval_denied` | The verdict is ask, and the approver refused. The model gets this code, not `denied`: a person refused, so it must not retry and should ask the user (#238 item 3) |
 | `approval_expired` | The verdict is ask, and the approval request expired unanswered |
 | `budget_exceeded` | A budget refused the call; the reason names the first refusing budget's id (GAT-007, #211) |
@@ -196,6 +202,32 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | `decision_log_unavailable` | The decision record could not be written, so the call is refused |
 
 A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
+
+### Protected paths
+
+No call may name a path callgate keeps for itself (#297; invariant I4). A sandboxed script cannot write callgate's files, but an allowed tool of a server with file access could, so the gate refuses such calls before its policy.
+
+- **What is protected,** computed when `serve` starts (ruling (B) on #297):
+  - **files**, always, by exact path and by name: the config file and every file it includes, `callgate.lock`, the journal's store with its SQLite side files (`-wal`, `-shm`, `-journal`), the `file` secrets backend's file, and callgate's state files in its state directory (`keychain-names`, the `keychain` backend's index, with its `.lock` and `.new`, and `init-undo.json`);
+  - **callgate's own directories**, with everything under them: the journal's directory, the `file` secrets backend's directory, and callgate's state directory (`callgate/` in the user data directory).
+  - A directory is **shared** when it is the config's directory or the working directory, an ancestor of either, the home directory or `/`. A shared directory protects only callgate's files in it: a call may write a new file beside a journal kept in the project, but not over the journal, its side files, the config or the secrets file. The default layout, with the journal in the user data directory, protects that directory whole.
+  - Each path is taken as configured (made absolute against `serve`'s working directory) and canonical, with symlinks resolved.
+- **What names one: the skeleton rule** (probe round 3 on #309). No server's reading of a string can be known: URL readers drop tabs and newlines, others trim controls or Unicode spaces, some read `~` literally, and the kernel follows `/proc` links before `..`. So the gate does not model the shape of a string. Any string in the arguments, a key or a value at any depth, is refused when **any** reading of it names something protected:
+  1. **Readings, all linear.** The string, and the string with tab, CR and LF dropped, then, up to 3 rounds each, lossy percent-decoding (bytes that are not UTF-8 become U+FFFD) and lexical JSON-unescaping (`\uXXXX` with surrogate pairs, `\"`, `\\`, `\/`, `\n` and the rest, applied as text, with no JSON parser), each applied to every reading so far: at most 32 readings. Each reading is also read up to its first NUL, as a C reader reads it.
+  2. **The skeleton** of a reading: NFKC, lower-cased, with every character that is not `[a-z0-9]` deleted. `~/Callgate.TOML`, `callgate%2Etoml`, `"\u0063allgate.toml"` and `c a l l g a t e . t o m l` all have the skeleton `callgatetoml`.
+  3. **The file rule.** A string is refused when any reading's skeleton contains the skeleton of a protected file's name (`callgatetoml`, `callgatelock`, `callgatejournaldb`, `secretstoml`, an included file's), whatever surrounds it: separators, quotes, whitespace, control characters, URLs, JSON or `~`. This catches every spelling of a protected file, through any directory, symlink, rename, `/proc` link or reader, and a path split across two arguments in one string.
+  4. **The `/proc` and `/dev` rule.** A string is refused when any reading, NFKC-folded and lower-cased with control characters removed, holds `/proc/`, `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` anywhere, also after doubled `/` and `/./` are collapsed. It is also refused when the reading, or a token of it cut out of quotes, JSON or a shell string, resolves to a path that starts with one: `..` resolved lexically (`"/dev/shm/../fd/1"`), a URL's path read as absolute (`file:proc/self/environ`), and a relative path read from each working directory (`proc/self/environ` when one is `/`). Each is read with `\` as `/` too, as a WHATWG URL reader reads `file:///proc\self\environ`. And it is refused when the reading, normalized lexically one step at a time (empty and `.` components dropped, each `..` taking off the component before it), holds one at **any step**: the kernel follows a link as soon as it reaches it, so a later `..` does not undo it (`/dev/x/../fd/..` passes `/dev/fd`, and `'/dev/=/../fd` does once a reader strips its quotes). No link is followed, and every check is linear: `/proc/self/cwd`, `/proc/thread-self/../../<pid>/environ` and `/dev/stdin` are all refused.
+  5. **Directories, best effort.** A reading that holds a protected directory's absolute path anywhere (followed by its end, `/`, a quote, `#`, `?`, a space, `,`, `;`, `]` or `}`) is refused. So is a reading that resolves lexically to a protected directory or under one, both as the kernel resolves `.` and `..` and as a URL reader does before it decodes (an empty segment kept for `..` to take off, `%2e` a dot, `%2f` no separator): with `\` read as `/`, control characters removed or read as separators, NFKC-folded or plainly lower-cased, a leading `scheme:` and `//host` removed, split into tokens on whitespace, quotes, brackets and `,;=|:?#`, a relative path read against each working directory, and `~` read both as `serve`'s `HOME` and literally. The working directory, the project root and other ancestors are not refused themselves, so listing a project still works.
+  6. **Size.** The work is linear, at most 32 readings of each string, so no call is refused for its size. A call whose strings and keys hold over 1 MiB is checked on a blocking thread (`spawn_blocking`), so a large argument cannot stall `serve`.
+- **False positives** (ruled (a) on #309): text that merely mentions a protected name is refused, wherever it appears: a note saying "edit callgate.toml", a file `lint/rules.toml` when the policy includes a `rules.toml`, `callgate.toml.bak`, or a string whose letters happen to run into `secretstoml`. Give policy files distinctive names (`callgate-policy.toml` rather than `rules.toml`). `callgate check` warns about a protected file whose name has fewer than 10 letters and digits, since a short name refuses more.
+- **Residuals** (documented, not patched; the ruling on #309):
+  - **A new file in a protected directory** with a name that is not protected (`state/planted.txt`), written by a spelling rule 5 does not resolve. callgate never reads it: every file it reads is protected by name under rule 3.
+  - **Relocation at run time** by a server with real file system access: a protected directory deleted or renamed whole, a symlink to the project made by one call, or the project renamed away and back. Only OS-level confinement closes this (#313). Rule 3 still refuses any later call that names a protected file, and a config in callgate's own config directory, which is protected whole, narrows it.
+  - **Servers that expand `$VAR`** or run shell strings: rule 3 covers the file's name, not what the expansion gives.
+  - **Windows paths** (Phase 5).
+- **Checked, two ways.** The `protected_paths` fuzz target checks the gate against models of Node's and Python's path, URL and JSON readers and of Linux's `/proc` links. `cargo xtask protected-diff`, in CI's bench job, runs the gate against the real Node and Python readers: the corpus of earlier misses, then 100,000 new cases at seed 309. It counts misses by kind: protected files, process files and directories. Any file or process-file miss fails it. A directory miss is reported but does not fail it, since it is the first residual below: a new file in a protected directory, which callgate never reads.
+- **Reported.** `callgate check` lists the protected paths and the shared directories. `callgate doctor`'s policy check warns of a stdio server whose command, arguments or working directory lie inside a protected directory, and of a config, journal or secrets file kept in a shared directory.
+- **Deterministic.** The host gives the paths, its working directories and its home, as `/`-separated text. The gate reads only strings, never the file system, and does not use `std::path`.
 
 ## Presets
 
@@ -210,7 +242,7 @@ Each preset ships with a fixture suite of at least 30 calls and expected verdict
 
 ### Preset rules (normative)
 
-Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. A preset that allows reads does so explicitly, so default deny still applies to anything no rule matches.
+Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. With any preset loaded, every call matches a rule, so `no_matching_rule` never applies. What protects a tool nobody labelled is the pessimistic label default ("Where labels come from"): it has every built-in sink, `destructive` among them, so `read-only` and `strict` deny it, and `ask-on-write` and `no-trifecta` ask for it. `no-trifecta` allows every tool whose labels lack `destructive`, with no operator rule needed (`no-trifecta/base`), unless the call completes the trifecta. So a preset is only as safe as the labels its tools get from `[[label]]` entries and trusted annotations (F4 of the review of #286; #345 and #346 track two gaps there).
 
 A preset rule's id is `<preset>/<rule>`, and decisions, denials and `policy explain` name it. `/` is reserved for these ids: `check` refuses it in an operator's rule id, whether or not a preset is loaded, so a preset added later never collides with an operator's rule. `check` also refuses a preset named twice (rulings 3 and 4 on #210).
 
@@ -288,7 +320,8 @@ verdict = "deny"
   - The labels added are the call's source labels as resolved for its arguments: a `when` source label taints only where its condition holds. Declared custom sources taint like the built-in ones; sink labels never do.
   - Each decision records the run taint it read (`run_taint`, sorted), and each result the labels it added (`labels_added`; data.md, "Phase 2 records").
   - Each label keeps the call that first added it, so an approval request's `why` names it (ruling 5 on #215): "this run read untrusted content (github.get_issue)", or, for a label a read output carried in, the run that printed it.
-  - A kept output (EXE-004) carries its run's taint at the run's end. `callgate.read_output` adds that taint to the reading run, and its `read_output` record lists it as `labels_added`; a read of an unknown handle adds nothing (ruling 4 on #208).
+  - A kept output (EXE-004) carries its run's taint at the run's end, and the conversation floor the run was decided with (#332): a script written by a tainted conversation's model has tainted output even when the run read nothing itself, as J3 holds for `resume_run`. The same holds for a `call_tool` result and a direct result in hybrid, kept by DAT-002. `callgate.read_output` adds that taint to the reading run, from any conversation and on every page (`offset`, `limit`), and its `read_output` record lists it as `labels_added`; a read of an unknown handle adds nothing (ruling 4 on #208).
+  - A floor label has no call that returned it in the printing run, so it is kept as the conversation's, never under a tool's name: an approval's `why` in the reading run says "this run read output of run `<id>`, whose conversation had read untrusted content", naming no tool. A label the printing run added itself is attributed to its call, as before (the ruling on #332).
 - **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
 - **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server, which callgate reports as `protocol_error`), because error text can carry untrusted content. Errors produced by callgate itself (denials, schema refusals, limits, `timeout`, `server_unavailable`, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
@@ -344,7 +377,7 @@ Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate:
 
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything. Grants are planned (APP-004): until then, a `grant` answer is accepted and approves only the call it answers.
 
 ### Channels
 
@@ -368,7 +401,19 @@ A call waits for an answer until `[approvals] timeout`, and its run's wall time 
 
 Waiting for a person must not hold resources or break on restarts (APP-006). A script's run is stored before its approval request goes out: its results so far, then its state, sealed (data.md, "Suspended runs"); a run that cannot be stored stops with `journal_error`, and no request exists. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read. An answer within it claims the stored run and continues the live run. Past it, the worker goes back to the pool, the run is `suspended`, and the client gets the error `approval_pending`, whose `details` name the request, the run and when the request expires (errors.md). `resume_run` continues the run once the request is answered, on any replica, by replay (see [runtime.md](runtime.md#suspend-and-resume)); the stored run is claimed once (decisions on #214 and #218).
 
+An approval is used only when the run resumes, and only before the request's `expires_at`: its token expires with the request. So an approved request past its expiry counts as expired, in `resume_run`, `serve`'s sweep, `runs list` and `doctor`. A run with no request open and no approval it can still use ends `approval_expired`, unreplayed, the first time `serve` sees it, as a run whose request expired with nobody answering does (A8 of the review of #280); its message says the request was approved but the run was not resumed before the approval expired, so whoever approved it can see their answer was not lost (F3 of the re-check of #285). A run resumed in time with some approvals usable is replayed, and each call whose request was refused gets its error.
+
 At resume, the calls the run made are served from its recorded results, with no decision. The call that asked is checked again against the current catalog and pins (a quarantined tool is refused) and decided again under the current policy: its approval applies only if the verdict is still `ask` and the binding matches, and a new `deny` wins, its decision naming the new policy hash (ruling 6 on #218).
+
+**A batch with several asking calls** (an `asyncio.gather`, EXE-006) suspends like a single call (K4 of the review of #285):
+
+- Each asking call asks its own request, so each is answered on its own. The run is stored once, waiting on all of them, before any goes out; the `suspended` row holds the first, and `suspended_requests` the others (data.md, "Suspended runs").
+- The live run waits for every answer within one short wait. If all come, it claims itself and each call is decided with its own answer. Otherwise it is suspended once, and `approval_pending` lists the requests still open in `details.approvals`, each with its call's `seq` and expiry; `approval_id` and `expires_at` name the first.
+- `resume_run` answers `approval_pending` while any request is open. Once none is, a run whose every request refused its call ends unreplayed, with the first denial (else the first approval that expired unused, else the first expiry), as a single call does (A3 and A8 of the review of #280; F3 of its re-check). Otherwise the run is replayed, each call decided with its own request's answer: a refused call gets its error, which is final for it, and the others keep their answers. `serve`'s sweep and `runs list` read the requests the same way.
+- A 2026-07-28 client holds one request at a time: it is handed the next once the one before is answered, live or by a `requestState` retry, and the retry that answers the last resumes the run.
+- A script that can ask can always be stored: in code mode, a configured channel makes `serve` keep the store and need the result key (config.md, `[approvals]`). So every asking call of a batch asks its own request (F6 of the re-check of #285, which replaced ruling 6 on #229). One gather can raise up to 64 prompts, one per call, all at once.
+- **One rule for a batch, however its calls came to be allowed** (F1 of the re-check of #285). Every call of the batch that is allowed, by the policy or by its own approval, goes out before any refusal of that batch reaches the script: an approval is never spent on a call that is not sent, and an approved call is sent exactly once. The script still fails fast: a refusal waits for its batch's allowed calls to be out, not for their results. It also waits for the batch's asking calls to be answered, or for the run to suspend, since one of them may be approved and must go out first: under a long `short_wait`, a refusal gathered with an asking call reaches the script only then. This holds live, after a short wait, and on replay.
+- A 2026-07-28 client, which holds one request at a time, is asked in `seq` order: the batch's first asking call first, then each next one once the one before is answered.
 
 ### Escalation and fatigue
 

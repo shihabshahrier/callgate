@@ -238,6 +238,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // Every command that opens the store refuses it when its files
+            // are wider than 600, or others can reach callgate's own journal
+            // directory (#299, ruling (B)).
+            if let Some(problem) = loaded.journal.path.as_deref().and_then(|journal| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::protected::journal_access(journal, Some(&loaded.path), &cwd).err()
+            }) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {problem}"));
+                check.status = Status::Fail;
+                check = check.fix(
+                    "make the journal's directory (`chmod 700`) and files (`chmod 600`) the \
+                     user's alone, as named; every command that opens the store refuses it \
+                     until they are",
+                );
+            }
             // `serve` refuses to start on a lock that does not parse (CON-004).
             if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
@@ -1261,7 +1276,85 @@ fn policy_check(loaded: &Loaded) -> Check {
     let details = json!({
         "rules": rules.len(), "presets": presets, "broad_allows": broad,
     });
-    if broad.is_empty() {
+    let mut warnings = Vec::new();
+    let mut fixes = Vec::new();
+    for id in &broad {
+        warnings.push(format!(
+            "rule `{id}` allows every tool without a `when`, so the gate denies nothing"
+        ));
+    }
+    if !broad.is_empty() {
+        fixes.push("narrow its `tools`, or give it a `when`".to_owned());
+    }
+    // #297 criterion 5: a stdio server whose command, arguments or working
+    // directory (callgate's own, which it inherits) lie inside a protected
+    // directory would have every call naming its own files refused, and can
+    // reach callgate's files besides.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected = crate::protected::Protected::of(loaded, &cwd, home.as_deref());
+    let protected_dirs = protected.dirs_both();
+    let works_inside = crate::protected::inside(&cwd, &protected_dirs);
+    let inside: Vec<&str> = loaded
+        .servers
+        .iter()
+        .filter(|server| {
+            let Some(command) = server.command() else {
+                return false;
+            };
+            works_inside
+                || std::iter::once(command.to_path_buf())
+                    .chain(
+                        server
+                            .configured()
+                            .args
+                            .iter()
+                            .map(std::path::PathBuf::from),
+                    )
+                    .filter(|path| path.is_absolute() || path.components().count() > 1)
+                    .any(|path| crate::protected::inside(&cwd.join(path), &protected_dirs))
+        })
+        .map(|server| server.name())
+        .collect();
+    for name in &inside {
+        warnings.push(format!(
+            "server `{name}` runs from inside a protected directory (callgate's journal, \
+             secrets or state directory): every call that names a path there is refused"
+        ));
+    }
+    if !inside.is_empty() {
+        fixes.push("move the server's program out of callgate's own directories".to_owned());
+    }
+    // Ruling (B) on #297 and the ruling on #309: a config, journal or
+    // secrets file kept in a shared directory (the project's, the home, an
+    // ancestor) has only callgate's own files protected there, not the
+    // directory; a server with file access can move them about (#313).
+    for shared in protected
+        .shared
+        .iter()
+        .filter(|shared| shared.what != "state")
+    {
+        warnings.push(format!(
+            "the {} is kept in `{}`, a directory shared with the project: callgate protects \
+             only its own files there, not the directory",
+            shared.what,
+            shown(&shared.dir, &cwd)
+        ));
+        fixes.push(match shared.what {
+            "config" => "keep the config in callgate's own config directory \
+                         (`callgate/callgate.toml` in the user config directory), which is \
+                         protected whole"
+                .to_owned(),
+            "secrets file" => "give the secrets file a directory of its own, such as the \
+                               default in the user config directory (`callgate/secrets.toml`)"
+                .to_owned(),
+            what => format!(
+                "give the {what} a directory of its own, such as the default in the user \
+                 data directory (`callgate/callgate-journal.db`)"
+            ),
+        });
+    }
+    if warnings.is_empty() {
         let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
@@ -1281,14 +1374,8 @@ fn policy_check(loaded: &Loaded) -> Check {
         };
         return Check::new("policy", Status::Ok, message).details(details);
     }
-    let warnings: Vec<String> = broad
-        .iter()
-        .map(|id| {
-            format!("rule `{id}` allows every tool without a `when`, so the gate denies nothing")
-        })
-        .collect();
     Check::new("policy", Status::Warn, warnings.join("; "))
-        .fix("narrow its `tools`, or give it a `when`")
+        .fix(fixes.join("; "))
         .details(details)
 }
 
@@ -1326,6 +1413,7 @@ mod tests {
             lease_until_ms: 0,
             sealed: vec![1],
             answer: None,
+            also: Vec::new(),
         };
         store.put_suspended(&row).await.expect("stored");
     }

@@ -50,6 +50,10 @@ pub struct Change {
     /// Whether the listed definition held a loaded secret's value, so it
     /// cannot be accepted.
     pub holds_secret: bool,
+    /// Why one of the listed definition's schemas is refused (#334;
+    /// [`schema_refusal`](crate::tools::schema_refusal)): shown before it is
+    /// accepted, though it may be.
+    pub schema_refused: Option<String>,
 }
 
 /// What `accept` did for one tool.
@@ -59,6 +63,8 @@ pub struct Accepted {
     pub tool: String,
     /// The pin it recorded; `None` when it dropped a removed tool's pin.
     pub pin: Option<String>,
+    /// Why one of its schemas is refused (#334), when one is.
+    pub schema_refused: Option<String>,
 }
 
 /// Why a review command did nothing. Each leaves the lock as it was.
@@ -124,6 +130,8 @@ pub struct Review {
     /// The most bytes the lock may hold ([`crate::config::Loaded::lock_bound`]).
     lock_bound: usize,
     journal: Option<PathBuf>,
+    /// The main config file, whose directory may be shared (#299).
+    config: PathBuf,
 }
 
 /// The lock at `path`, read strictly, and as `serve` reads it (a regular
@@ -170,6 +178,7 @@ impl Review {
             lock_path: loaded.lock_path.clone(),
             lock_bound: loaded.lock_bound(),
             journal: loaded.journal.path.clone(),
+            config: loaded.path.clone(),
         }
     }
 
@@ -183,6 +192,10 @@ impl Review {
         let Some(path) = self.journal.as_ref().filter(|path| path.exists()) else {
             return Ok((None, Vec::new()));
         };
+        // #299: refused as every opener refuses it.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        crate::protected::journal_access(path, Some(&self.config), &cwd)
+            .map_err(ReviewError::Io)?;
         let store = PendingTools::open(path).await.map_err(|error| {
             ReviewError::Io(format!(
                 "cannot open the journal at {}: {error}",
@@ -262,6 +275,7 @@ impl Review {
                     accepted.push(Accepted {
                         tool: change.tool.clone(),
                         pin: None,
+                        schema_refused: None,
                     });
                 }
                 (_, Some(definition)) if Some(pin(definition)) == tool.pin => {
@@ -269,6 +283,7 @@ impl Review {
                     accepted.push(Accepted {
                         tool: change.tool.clone(),
                         pin: tool.pin.clone(),
+                        schema_refused: change.schema_refused.clone(),
                     });
                 }
                 _ => {
@@ -357,6 +372,12 @@ fn change(lock: &Lock, tool: &PendingTool) -> Option<Change> {
         pinned_pin: pinned.map(|pinned| pinned.pin.clone()),
         fields,
         holds_secret: tool.holds_secret,
+        schema_refused: match tool.kind {
+            PendingKind::Removed => None,
+            _ => {
+                crate::tools::schema_refusal(listed.get("inputSchema"), listed.get("outputSchema"))
+            }
+        },
     })
 }
 

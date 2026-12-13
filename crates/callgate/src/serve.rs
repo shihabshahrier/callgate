@@ -243,6 +243,10 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        // Every schema is compiled and checked on these threads, with their
+        // fixed stack (R2 of the review of #338): `serve` does not start
+        // without them.
+        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
@@ -348,7 +352,7 @@ pub(crate) fn admit(
 
 /// Creates the directory of the journal at `path` when it is missing,
 /// readable only by this user (the journal holds call arguments).
-pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -361,7 +365,10 @@ pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
             )
         })?;
     }
-    Ok(())
+    // Refused when others can reach callgate's own journal directory, or
+    // a store file is wider than 600 (#299), before anything is made in it.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, Some(config), &cwd)
 }
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
@@ -378,6 +385,11 @@ pub(crate) async fn open(
     let approvals = loaded.needs_approval_key();
     let sealing = loaded.needs_result_key();
     let recording = loaded.records_results();
+    // #297 (I4): the paths no call may name, from where `serve` runs.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected =
+        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
@@ -441,7 +453,7 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let store = Arc::new(open_store(path, &loaded.path, loaded.journal.durability).await?);
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
@@ -546,7 +558,9 @@ pub(crate) async fn open(
     let conversations = crate::test_store::from_env(conversations);
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .protecting(protected)
+        .offloading(Arc::new(crate::protected::BlockingThreads));
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
@@ -720,7 +734,7 @@ pub(crate) fn dispatcher(
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub(crate) fn worker_path() -> PathBuf {
+pub fn worker_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
         return PathBuf::from(path);
     }
@@ -731,13 +745,16 @@ pub(crate) fn worker_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Opens the journal database at `path`. Missing directories are created,
+/// Opens the journal database at `path`, the default one moved to its new
+/// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
+    config: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
-    journal_dir(path).map_err(ServeError)?;
+    crate::journal_store::migrate(path).map_err(ServeError)?;
+    journal_dir(path, config).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await
         .map_err(|error| {

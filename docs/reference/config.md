@@ -144,7 +144,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 | `id` | string | required | non-empty, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
-| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
+| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
 ## `[[budget]]`
@@ -196,7 +196,7 @@ per = "20/h"
 | `tool_schema_kb` | integer | `64` | 1 to 1024 | KiB of one tool's `inputSchema` and `outputSchema` together, as compact JSON. |
 | `listing_ttl_max` | duration | `"24h"` | `1m` to `7d`, no `ms` | The longest a server's listing is kept (CON-005). A server's `ttlMs` is cut to it, and a listing without `ttlMs` is listed again when it passes, or sooner on the server's `notifications/tools/list_changed` or a request for a tool the listing lacks. |
 | `result_kb` | integer | `64` | 1 to 16,384 | KiB of one direct or passthrough result the client gets (DAT-002). A `call_tool` answer past it is cut at a character boundary, with EXE-004's notice line and `_meta["io.callgate/truncated"]`, and the whole kept behind a handle for `callgate.read_output`. A passthrough result is cut block by block and nothing is kept; in `hybrid`, the whole result is kept, as JSON (interface.md, "Result size"). A script's results are not cut. |
-| `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it (DAT-002). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
+| `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it, in canonical form, the `size` its result record holds (DAT-002). A resumed run's replayed results count again (#311). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
 
 A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
 
@@ -225,7 +225,7 @@ The record of every run and call (data.md, "Journal").
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `store` | string | `callgate/journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |
+| `store` | string | `callgate/callgate-journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. A default journal from before the rename, `callgate/journal.db`, is moved to the new name by the first command that writes it, such as `serve`; commands that only read it read it where it is (data.md, "Storage"). On Unix the store's files are made at mode 600, and every command that opens the store refuses a store file wider than 600, and callgate's own journal directory when group or world can reach it (data.md, "Storage"; #299). |
 | `redact` | array of strings | `[]` | argument paths | Arguments kept out of the journal: the journal keeps their MAC, not their value (data.md, "Redaction"). |
 | `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
