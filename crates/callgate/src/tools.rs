@@ -373,7 +373,7 @@ impl Tools {
         let pending = match &loaded.journal.path {
             Some(path) => {
                 crate::journal_store::migrate(path).map_err(OpenError)?;
-                serve::journal_dir(path).map_err(OpenError)?;
+                serve::journal_dir(path, &loaded.path).map_err(OpenError)?;
                 PendingTools::open(path).await.map_err(|error| {
                     OpenError(format!(
                         "cannot open the journal at {}: {error}",
