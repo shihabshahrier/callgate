@@ -148,6 +148,18 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
 - Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls, but not a call's wait for a person's approval (APP-005): the deadline moves on by the time the run has waited, and is read again when it passes. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails with the `wall_time` limit, with the output the worker had logged.
 
+## The schema worker (#347, ADR-019)
+
+`serve` never runs the schema library on a server's schema in its own process. Every compile of a tool's input or output schema, and every check of a call's arguments or a result's `structuredContent` against one, runs in `callgate-schema-worker`, the binary of the `callgate-schema` crate, the only crate that links `jsonschema`.
+
+**Start-up.** The host starts it as it starts a script's worker (`Sandbox`): an empty environment, a fresh scratch directory, only stdin, stdout and stderr, the Seatbelt profile on macOS. On Linux the worker first raises its `RLIMIT_STACK` to 256 MiB and execs itself once, so its work runs on the main thread's stack, which grows as it is used (a thread's stack would count whole against `RLIMIT_AS`, and a thread made before confinement would not be confined). On macOS it runs on a thread with that stack instead. Then it confines itself with `callgate-confine`, the script worker's code, with 512 MiB of address space, and says `ready`.
+
+**Protocol** (`callgate_proto::schema`): the sandbox protocol's framing. The host sends `compile {id, hash, schema, formats}` and `check {id, hash, value, path}`, the schema and the value as JSON text; the worker answers `compiled`, `refused {reason}`, `valid`, `invalid {problem}` (the first problem's pointer and masked message on the arguments path, `null` on the result path) or `unknown {hash}` (it does not keep that schema: the host compiles it and checks again once). Answers are untrusted (the worker read a hostile schema): a frame is at most 64 KiB, each text at most 4,000 characters, every field strict, and an answer must echo its request's `id`. The value an error quotes is read from the host's own copy at the pointer, never from the worker.
+
+**Limits**, fixed: a check may take 1 s of the worker's CPU time and a compile 5 s (on Linux the host sets `RLIMIT_CPU` to the time used plus that before each request, so the kernel ends it), ten times those in wall time (10 s, 50 s), past which the host kills it, and 512 MiB of address space. A worker that passes a limit, crashes, or answers out of turn, too much or nonsense is killed, its request fails closed, and the next request starts another.
+
+**Pool.** `min(4, cores)` workers, one request each at a time, each keeping the schemas it compiled (at most 4,096, and 262,144 objects and arrays together). `serve` starts one and refuses to start without it; `doctor` starts one and checks a trivial schema. The host remembers a schema refused for its own fault or for a compile limit, by hash, and does not send it again.
+
 ## Run lifecycle
 
 ```
