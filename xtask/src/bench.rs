@@ -449,7 +449,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// The 1-minute load average, where the system reports one.
-fn load() -> Option<f64> {
+pub(crate) fn load() -> Option<f64> {
     fs::read_to_string("/proc/loadavg")
         .ok()?
         .split_whitespace()

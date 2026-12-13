@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 mod advisories;
 mod bench;
+mod bench_ab;
 mod changelog;
 mod check_fuzz;
 mod ci;
@@ -78,6 +79,10 @@ commands:
                                          allowlist in xtask/data/worker-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
+  bench-ab-build <dir>                   build this checkout's bench binaries and workers in
+                                         release into <dir> (#347, criterion 10)
+  bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
+                                         rounds under load 4: a checked call's added cost
   install-check                          cargo install callgate-cli and callgate-schema into a
                                          temporary root, check the three binaries are there
                                          and execute_code runs";
@@ -122,6 +127,8 @@ fn main() -> ExitCode {
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
         ["schema-deps"] => schema_deps::run(&workspace_root()),
+        ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
+        ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
         ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);
