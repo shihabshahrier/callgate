@@ -781,9 +781,10 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
         );
     }
     for seq in [2, 4] {
+        // A rule's deny: the gate's code for it is `denied_by_rule`.
         assert_eq!(
             of(EntryKind::Decision, seq)[0].data["code"],
-            "denied",
+            "denied_by_rule",
             "{shape:#?}"
         );
     }
