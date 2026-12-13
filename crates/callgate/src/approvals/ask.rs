@@ -119,6 +119,15 @@ pub(crate) struct Ask<'a> {
 pub(crate) enum Waited {
     /// The answer, which the gate decides with.
     Answered(Answered),
+    /// One ask of a batch: its request `approval_id` was approved and is
+    /// journaled as decided, and nothing is spent yet. The approval becomes
+    /// the call's permit proof only when the batch acts on the call, in
+    /// `seq` order ([`Approver::spend`]), so a call the run never reaches
+    /// spends nothing (R3 of the re-check of #291).
+    Approved {
+        /// The approved request.
+        approval_id: String,
+    },
     /// The run is stored and waits on without its worker: it stops at
     /// this call, and resumes once request `approval_id` is answered.
     Suspended {
@@ -136,8 +145,9 @@ pub(crate) enum Waited {
 #[derive(Debug)]
 pub(crate) enum EachWaited {
     /// Every request was answered within the short wait, and the live run
-    /// claimed itself: one answer per ask, in order.
-    Answered(Vec<Answered>),
+    /// claimed itself: one per ask, in order, an answer or an approval not
+    /// yet spent ([`Waited::Answered`], [`Waited::Approved`]).
+    Answered(Vec<Waited>),
     /// The run is stored and stops at its batch: each ask's request and
     /// its expiry, in order, and the requests still open, by sequence.
     Suspended {
@@ -366,8 +376,13 @@ impl Approver {
         asks: Vec<Ask<'_>>,
         suspend: Suspend<'_>,
     ) -> EachWaited {
-        let unavailable =
-            || EachWaited::Answered(asks.iter().map(|_| Answered::Unavailable).collect());
+        let unavailable = || {
+            EachWaited::Answered(
+                asks.iter()
+                    .map(|_| Waited::Answered(Answered::Unavailable))
+                    .collect(),
+            )
+        };
         let Some(first) = asks.first() else {
             return EachWaited::Answered(Vec::new());
         };
@@ -497,11 +512,23 @@ impl Approver {
                 arguments: ask.arguments,
             };
             answers.push(match end {
-                WaitEnd::Decided(row) => self.act(&row, &call).await,
-                WaitEnd::ExpiredHere => Answered::Expired {
+                // Journaled as decided now; spent only at the call's turn
+                // (R3 of the re-check of #291).
+                WaitEnd::Decided(row) if row.state == ApprovalState::Approved => {
+                    self.engine
+                        .journal_decided(&row, self.engine.now_ms())
+                        .await;
+                    Waited::Approved {
+                        approval_id: row.approval_id.clone(),
+                    }
+                }
+                WaitEnd::Decided(row) => Waited::Answered(self.act(&row, &call).await),
+                WaitEnd::ExpiredHere => Waited::Answered(Answered::Expired {
                     approval_id: approval_id.clone(),
-                },
-                WaitEnd::Unavailable | WaitEnd::ShortWaitOver => Answered::Unavailable,
+                }),
+                WaitEnd::Unavailable | WaitEnd::ShortWaitOver => {
+                    Waited::Answered(Answered::Unavailable)
+                }
             });
         }
         self.journal.run_state(run_id, RunStateKind::Running).await;
@@ -666,6 +693,32 @@ impl Approver {
         Some(refused)
     }
 
+    /// The approval of request `approval_id`, journaled as decided already,
+    /// made the permit proof of `call`, its one item, and spent: called when
+    /// the batch acts on the call, in `seq` order ([`Waited::Approved`]; R3
+    /// of the re-check of #291).
+    pub(crate) async fn spend(&self, approval_id: &str, call: &Called<'_>) -> Answered {
+        let id = approval_id.to_owned();
+        self.permit(&id, 1, call, self.engine.now_ms()).await
+    }
+
+    /// Item `item` of approved request `id` made the permit proof of `call`
+    /// through the engine, which verifies and spends it.
+    async fn permit(&self, id: &String, item: u32, call: &Called<'_>, now: u64) -> Answered {
+        match self.engine.permit(id, item, call, now).await {
+            Ok(approval) => Answered::Approved(approval),
+            Err(PermitError::Expired) => Answered::Expired {
+                approval_id: id.clone(),
+            },
+            Err(error) => {
+                // Journaled as `approval_invalid` where the token was
+                // refused; the call is not made.
+                tracing::warn!(approval_id = %id, item, error = ?error, "an approval permits nothing");
+                Answered::Unavailable
+            }
+        }
+    }
+
     /// What a decided request means for `call`, its one item: see
     /// [`act_each`](Self::act_each).
     async fn act(&self, row: &ApprovalRow, call: &Called<'_>) -> Answered {
@@ -689,18 +742,7 @@ impl Approver {
                 let mut answers = Vec::with_capacity(calls.len());
                 for (index, call) in calls.iter().enumerate() {
                     let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
-                    answers.push(match self.engine.permit(id, item, call, now).await {
-                        Ok(approval) => Answered::Approved(approval),
-                        Err(PermitError::Expired) => Answered::Expired {
-                            approval_id: id.clone(),
-                        },
-                        Err(error) => {
-                            // Journaled as `approval_invalid` where the
-                            // token was refused; the call is not made.
-                            tracing::warn!(approval_id = %id, item, error = ?error, "an approval permits nothing");
-                            Answered::Unavailable
-                        }
-                    });
+                    answers.push(self.permit(id, item, call, now).await);
                 }
                 answers
             }

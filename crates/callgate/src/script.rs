@@ -2531,7 +2531,7 @@ impl Host<'_> {
             .into_iter()
             .collect();
         match approver.ask_each(asks, suspend.with_floor(&floor)).await {
-            EachWaited::Answered(answers) => answers.into_iter().map(Waited::Answered).collect(),
+            EachWaited::Answered(answers) => answers,
             EachWaited::Suspended { each, open } => {
                 // The run stops at its batch, waiting on the requests still
                 // open; each call stops with its own.

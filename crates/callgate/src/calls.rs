@@ -34,7 +34,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::approvals::{Approver, Ask, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -1731,6 +1731,25 @@ impl Calls {
                         answered
                     }
                     Waited::Answered(answered) => answered,
+                    // A batch's approval is spent now, at the call's turn
+                    // (R3 of the re-check of #291).
+                    Waited::Approved { approval_id } => {
+                        let answered = match &self.approver {
+                            Some(approver) => {
+                                let called = Called {
+                                    run_id,
+                                    tool: &namespaced,
+                                    arguments: call.args(),
+                                };
+                                approver.spend(&approval_id, &called).await
+                            }
+                            None => Answered::Unavailable,
+                        };
+                        if matches!(answered, Answered::Approved(_)) {
+                            self.reset_denials(run_id).await;
+                        }
+                        answered
+                    }
                     // APP-006: the run is stored and stops here; the call
                     // is decided again when it resumes.
                     Waited::Suspended {
