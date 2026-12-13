@@ -158,3 +158,38 @@ async fn gat_002_checks_in_a_row_of_one_schema_compile_it_once() {
         "compiled on more than one worker"
     );
 }
+
+/// F1 of the review of #372: one schema as one tool's input schema and
+/// another's output schema, through one pool, in both orders. The input
+/// check never asserts `format`; the output check does where its draft
+/// does (draft-07). Neither verdict depends on which came first.
+#[tokio::test]
+async fn gat_002_a_schema_used_for_arguments_and_results_keeps_both_verdicts() {
+    let schema = json!({"$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object", "properties": {"when": {"type": "string", "format": "date"}}})
+    .to_string();
+    let value = r#"{"when":"soon"}"#;
+    for arguments_first in [true, false] {
+        let pool = pool(1);
+        let key = hash(30);
+        let arguments = || pool.check(&key, &schema, false, value, CheckPath::Arguments);
+        let result = || pool.check(&key, &schema, true, value, CheckPath::Result);
+        let (as_arguments, as_result) = if arguments_first {
+            let a = arguments().await;
+            (a, result().await)
+        } else {
+            let r = result().await;
+            (arguments().await, r)
+        };
+        assert_eq!(
+            as_arguments,
+            SchemaOutcome::Valid,
+            "arguments first: {arguments_first}"
+        );
+        assert_eq!(
+            as_result,
+            SchemaOutcome::Invalid(None),
+            "arguments first: {arguments_first}"
+        );
+    }
+}
