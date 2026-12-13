@@ -40,7 +40,7 @@ const MAX_ID_CHARS: usize = 64;
 
 /// The longest a `run` grant may last: a grant ends with its run anyway,
 /// and no run lasts longer than callgate's longest timeout.
-const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How long a grant lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

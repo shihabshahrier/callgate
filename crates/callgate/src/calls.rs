@@ -722,7 +722,7 @@ impl Calls {
     ///   binding) gets one minted for its run, which reads and writes the
     ///   store like any other (F4); without randomness, the principal's.
     async fn join_conversation(&self, run_id: &str, from: &CallContext, direct: bool) -> String {
-        self.join_conversations(run_id, from, None, &[], direct)
+        self.join_conversations(run_id, from, None, false, &[], direct)
             .await
     }
 
@@ -736,6 +736,7 @@ impl Calls {
         run_id: &str,
         from: &CallContext,
         also: Option<&str>,
+        also_own: bool,
         floor: &[String],
         direct: bool,
     ) -> String {
@@ -748,11 +749,15 @@ impl Calls {
         // its run that nobody gets back (F4 of #281): no later request can
         // name it, so it is no conversation of its own for a grant (R8 of
         // the re-check of #289).
+        // A resumed run's stored key is its own only when the run had one
+        // (R8 (d) of the re-check of #289 at `ca1ab657`).
         let named = from.conversation().is_some();
-        let own = also
-            .or_else(|| named.then(|| keys.first().map(String::as_str)).flatten())
-            .filter(|key| !key.starts_with("principal/"))
-            .map(str::to_owned);
+        let own = match also {
+            Some(also) => also_own.then_some(also),
+            None => named.then(|| keys.first().map(String::as_str)).flatten(),
+        }
+        .filter(|key| !key.starts_with("principal/"))
+        .map(str::to_owned);
         if let Some(also) = also
             && !keys.iter().any(|key| key == also)
         {
@@ -814,6 +819,16 @@ impl Calls {
                 (vec![key], None)
             }
         }
+    }
+
+    /// Whether run `run_id` has a conversation of its own (a client's, or
+    /// one minted and returned to it): what its stored run keeps, so a
+    /// resume offers a `conversation` grant only then (R8 (d) of the
+    /// re-check of #289 at `ca1ab657`).
+    pub(crate) fn has_own_conversation(&self, run_id: &str) -> bool {
+        lock(&self.run_conversations)
+            .get(run_id)
+            .is_some_and(|conversation| conversation.own.is_some())
     }
 
     /// The key of the conversation run `run_id` joined, as its
@@ -2293,6 +2308,7 @@ impl Calls {
         run_id: &str,
         from: &CallContext,
         started_in: Option<&str>,
+        started_own: bool,
         floor: &[String],
     ) {
         // GAT-005 x APP-006 (the ruling on #281): the resumed run belongs to
@@ -2302,7 +2318,7 @@ impl Calls {
         // of their taint, and its answer taints both. Its floor starts from
         // the one its stored run kept (`floor`), so a wait longer than
         // `conversation_ttl` clears none of it (J2 of the delta re-review).
-        self.join_conversations(run_id, from, started_in, floor, false)
+        self.join_conversations(run_id, from, started_in, started_own, floor, false)
             .await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry

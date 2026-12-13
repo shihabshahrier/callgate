@@ -270,6 +270,7 @@ impl Scripts {
         let snapshot = self.suspensions.as_ref().map(|_| {
             Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
                 .run_results_mb(self.limits.run_results_mb)
+                .own_conversation(calls.has_own_conversation(&run_id))
         });
         let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
@@ -698,6 +699,7 @@ impl Scripts {
                 run_id,
                 from,
                 stored.snapshot.conversation.as_deref(),
+                stored.snapshot.own_conversation,
                 &stored.snapshot.floor,
             )
             .await;

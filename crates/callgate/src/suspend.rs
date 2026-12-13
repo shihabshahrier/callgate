@@ -62,6 +62,13 @@ pub(crate) struct Snapshot {
     /// had seen (J2 of the delta re-review of #281).
     #[serde(default)]
     pub(crate) floor: Vec<String>,
+    /// Whether `conversation` is the run's own: a client's, or one minted
+    /// and returned to it, never one minted for a context that named none,
+    /// which nobody gets back. A resumed run offers a `conversation` grant
+    /// only then (R8 (d) of the re-check of #289 at `ca1ab657`); a run
+    /// stored before this was kept offers none.
+    #[serde(default)]
+    pub(crate) own_conversation: bool,
 }
 
 impl Snapshot {
@@ -85,7 +92,14 @@ impl Snapshot {
             run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
             conversation: conversation.map(str::to_owned),
             floor: Vec::new(),
+            own_conversation: false,
         }
+    }
+
+    /// This snapshot, whose conversation is the run's own when `own`.
+    pub(crate) fn own_conversation(mut self, own: bool) -> Self {
+        self.own_conversation = own;
+        self
     }
 
     /// This snapshot, for a run whose results may add up to `mb` MiB

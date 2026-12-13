@@ -658,11 +658,23 @@ impl Approvals {
                 else {
                     return Err(refused("names no item of the request"));
                 };
+                if item.detail["verdict"] != "ask" {
+                    return Err(refused("is for an item that did not ask"));
+                }
                 let Some(offered) = answer::offer(&item.detail) else {
                     return Err(refused("was not offered"));
                 };
                 if !answer::scopes(&item.detail).contains(&grant.scope) {
                     return Err(refused("takes a scope it was not offered"));
+                }
+                // Held to its scope's cap here too (R8 (b) of the re-check
+                // of #289 at `ca1ab657`), not only by the answer's check.
+                let cap = match grant.scope {
+                    AnswerScope::Run => answer::RUN_CAP,
+                    AnswerScope::Conversation => self.grant_cap(),
+                };
+                if grant.expires.is_some_and(|expires| expires > cap) {
+                    return Err(refused("expires past its scope's cap"));
                 }
                 // By key: the value is the call's own (finding 6 of the
                 // review of #273).
