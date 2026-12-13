@@ -472,6 +472,12 @@ impl Scripts {
             let Some(waits) = sealed_waits(suspensions, &row) else {
                 continue;
             };
+            // A run whose live wait may still claim it, here or on another
+            // replica, acts on its answer itself (R6 of the re-check of
+            // #291).
+            if maybe_live(approver, &waits, now, suspensions.short_wait()).await {
+                continue;
+            }
             if let Ok(Standing::Refused(approval_id, refusal)) =
                 standing(approver, &waits, now).await
             {
@@ -1313,6 +1319,42 @@ fn sealed_waits(suspensions: &Suspensions, row: &SuspendedRow) -> Option<Vec<Wai
             None
         }
     }
+}
+
+/// What a sweep allows past a request's short wait before it takes the
+/// stored run: the live run that got its answer in time claims the row
+/// within it.
+const LIVE_GRACE_MS: u64 = 5_000;
+
+/// Whether a live run may still wait on one of `waits` at `now_ms`, and so
+/// claim its stored run once answered (`Suspend::claim`): the run's row is
+/// unclaimed while it waits, so a sweep that took it would end the run
+/// under the live run. A sweep leaves it until every request is past
+/// `short_wait` and [`LIVE_GRACE_MS`] (R6 of the re-check of #291).
+async fn maybe_live(
+    approver: &Approver,
+    waits: &[Waits],
+    now_ms: u64,
+    short_wait: Duration,
+) -> bool {
+    for wait in waits {
+        if let Ok(Some(request)) = approver.engine().row(&wait.approval_id).await
+            && within_short_wait(request.created_ms, now_ms, short_wait)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a request made at `created_ms` is, at `now_ms`, within
+/// `short_wait` and [`LIVE_GRACE_MS`] after it.
+fn within_short_wait(created_ms: u64, now_ms: u64, short_wait: Duration) -> bool {
+    let wait_ms = u64::try_from(short_wait.as_millis()).unwrap_or(u64::MAX);
+    now_ms
+        < created_ms
+            .saturating_add(wait_ms)
+            .saturating_add(LIVE_GRACE_MS)
 }
 
 /// Where the requests `waits` stand at `now_ms` ([`Standing`]); an error
@@ -3678,6 +3720,21 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R6 of the re-check of #291: a sweep leaves a stored run to its live
+    /// run while a request is within the short wait and its grace.
+    #[test]
+    fn app_008_a_sweep_leaves_a_run_within_its_short_wait_to_the_live_run() {
+        let short = Duration::from_secs(30);
+        assert!(within_short_wait(1_000, 1_000, short));
+        assert!(within_short_wait(1_000, 1_000 + 30_000, short), "the grace");
+        assert!(within_short_wait(1_000, 1_000 + 34_999, short));
+        assert!(!within_short_wait(1_000, 1_000 + 35_000, short));
+        assert!(within_short_wait(1_000, 1_000 + 4_999, Duration::ZERO));
+        assert!(!within_short_wait(1_000, 1_000 + 5_000, Duration::ZERO));
+        // A huge short wait saturates, never wraps to the past.
+        assert!(within_short_wait(1_000, u64::MAX - 1, Duration::MAX));
+    }
 
     /// F5 of the re-check of #285: a stored run whose every request, one
     /// per asking call of its batch, was denied or expired ends with
