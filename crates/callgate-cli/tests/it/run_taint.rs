@@ -15,9 +15,10 @@
 //! - **A kept output carries its run's taint at the run's end,** and reading
 //!   it adds that taint; an unknown handle adds nothing.
 //!
-//! `no-trifecta`'s rules are written as operator rules, with the preset's
-//! ids and `run.seen` for `seen`, until GAT-006 lands the preset and GAT-005
-//! conversation taint (criterion 1 allows this form).
+//! `no-trifecta`'s rules are written as operator rules, with `run.seen` for
+//! `seen` (criterion 1 allows this form), so these tests need no
+//! conversation taint (GAT-005). Their ids are the preset's with `-` for
+//! `/`, which is reserved for preset rule ids (ruling 3 on #210).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -41,7 +42,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// rule on run taint plays no part in them.
 const BASE: &str = r#"
 [[rule]]
-id      = "no-trifecta/base"
+id      = "no-trifecta-base"
 verdict = "allow"
 
 [[rule]]
@@ -54,13 +55,13 @@ verdict = "deny"
 /// "Preset rules"), with `run.seen` for `seen`.
 const TRIFECTA: &str = r#"
 [[rule]]
-id      = "no-trifecta/exfiltration"
+id      = "no-trifecta-exfiltration"
 when    = 'run.seen("untrusted") && (run.seen("private") || "private" in tool.sources) && ("egress" in tool.sinks || "public" in tool.sinks)'
 verdict = "ask"
 reason  = "This run has read untrusted content and private data, and this call sends data out."
 
 [[rule]]
-id      = "no-trifecta/destructive"
+id      = "no-trifecta-destructive"
 when    = '"destructive" in tool.sinks'
 verdict = "ask"
 "#;
@@ -376,7 +377,7 @@ async fn gat_004_the_github_leak_replay_asks_for_the_pull_request() {
     // Criterion 1: read an untrusted issue, read a private file, open a
     // public pull request. The pull request gets `ask` (with no approval
     // channel, `approval_unavailable`), the server never receives it, and
-    // the decision names `no-trifecta/exfiltration` and run taint
+    // the decision names `no-trifecta-exfiltration` and run taint
     // `{private, untrusted}`, in the journal and in `runs show --json`.
     let setup = Setup::trifecta("code");
     let (child, client) = setup.serve().await;
@@ -405,7 +406,7 @@ async fn gat_004_the_github_leak_replay_asks_for_the_pull_request() {
     assert!(
         pr["rules"]
             .as_array()
-            .is_some_and(|rules| rules.contains(&json!("no-trifecta/exfiltration"))),
+            .is_some_and(|rules| rules.contains(&json!("no-trifecta-exfiltration"))),
         "{pr}"
     );
     assert_eq!(pr["run_taint"], json!(["private", "untrusted"]), "{pr}");

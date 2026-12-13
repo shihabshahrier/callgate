@@ -50,11 +50,11 @@ For each tool, in this order:
 
    | Hint | Labels |
    |---|---|
-   | `openWorldHint` (true when missing) | `untrusted`, read or write: an open-world tool's results come from the world, and a write that echoes back a posted comment or a created issue's thread carries it to the model too. For a tool that is not read-only, also `egress` |
+   | `openWorldHint` (true when missing) | `untrusted` and `egress`, read or write: an open-world tool's results come from the world, and a write that echoes back a posted comment or a created issue's thread carries it to the model too; and its arguments go out to the world, a fetch's URL or a search's query as much as a post's body. A hint cannot tell "reads from the service" from "sends its arguments anywhere", so the gate takes the worse reading (the ruling on #345) |
    | `readOnlyHint` false (or missing) | `write`, and `destructive` unless `destructiveHint` is false |
-   | `readOnlyHint` true | no sink labels; `destructiveHint` does not count |
+   | `readOnlyHint` true | no `write`, no `destructive`; `destructiveHint` does not count |
 
-   So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`, and a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted`.
+   So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`; a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted` and `egress`; and one with `openWorldHint: false` gets no labels from hints. For a search or a fetch the operator has checked sends nothing that matters, a `when`-less `[[label]]` entry such as `add = ["untrusted"]` is authoritative and takes the `egress` away.
 3. **Pessimistic default.** Otherwise the tool gets all six built-in labels: sources `untrusted` and `private`, and sinks `write`, `egress`, `public` and `destructive` (R2 and R2.1 on #207). That is the worst case, since nothing says what the tool does. A Phase 1 rule that denies on `"private" in tool.sources` or `"public" in tool.sinks`, or allows on their absence, so still treats an unlabeled tool as private and as publishing. A trusted server's tool keeps the hint table above: MCP has no privacy or publishing hint, so mark a trusted server's private reads and public writes with an operator entry.
 
 A custom label is only as good as the operator's entries: no default gives it, so a tool no entry labels never has it. `check` warns when an `allow` rule's condition reads a custom label negated (`!("finance" in tool.sources)`), since that allows every tool the entries miss.
@@ -107,6 +107,8 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 ```
 
 `[limits]` also holds the four listing limits, which bound what one downstream server's `tools/list` may hold (#162): `listing_mb`, `listing_tools`, `tool_description_kb` and `tool_schema_kb`. data.md ("Downstream connections", "Listing limits") gives their defaults, bounds and what each counts.
+
+A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334). **Still open until #347:** inside every bound, a schema can make compiling or checking take time and memory without bound (two references per level against a deep value, many embedded `$id`s), and the library cannot be stopped from outside. #347 moves every compile and check into a sandboxed child that `serve` can kill, with fixed limits, failing closed.
 
 ### Expression context
 
@@ -238,9 +240,13 @@ No call may name a path callgate keeps for itself (#297; invariant I4). A sandbo
 
 Each preset ships with a fixture suite of at least 30 calls and expected verdicts (GAT-006).
 
+A trusted server's open-world read has `egress` (the hint table above; #345), so `read-only` denies it, `ask-on-write` and `strict` ask for it, and `no-trifecta` asks for it once the run or conversation has seen both `untrusted` and `private`, until an operator entry labels the tool.
+
 ### Preset rules (normative)
 
-Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. A preset that allows reads does so explicitly, so default deny still applies to anything no rule matches.
+Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. With any preset loaded, every call matches a rule, so `no_matching_rule` never applies. What protects a tool nobody labelled is the pessimistic label default ("Where labels come from"): it has every built-in sink, `destructive` among them, so `read-only` and `strict` deny it, and `ask-on-write` and `no-trifecta` ask for it. `no-trifecta` allows every tool whose labels lack `destructive`, with no operator rule needed (`no-trifecta/base`), unless the call completes the trifecta. So a preset is only as safe as the labels its tools get from `[[label]]` entries and trusted annotations (F4 of the review of #286). A trusted server's open-world read gets `egress` from the hint table above (#345); #346 tracks a gap that remains: a wildcard `[[label]]` entry with no sink label makes a server's writes count as reads.
+
+A preset rule's id is `<preset>/<rule>`, and decisions, denials and `policy explain` name it. `/` is reserved for these ids: `check` refuses it in an operator's rule id, whether or not a preset is loaded, so a preset added later never collides with an operator's rule. `check` also refuses a preset named twice (rulings 3 and 4 on #210).
 
 ```toml
 # read-only
@@ -316,7 +322,8 @@ verdict = "deny"
   - The labels added are the call's source labels as resolved for its arguments: a `when` source label taints only where its condition holds. Declared custom sources taint like the built-in ones; sink labels never do.
   - Each decision records the run taint it read (`run_taint`, sorted), and each result the labels it added (`labels_added`; data.md, "Phase 2 records").
   - Each label keeps the call that first added it, so an approval request's `why` names it (ruling 5 on #215): "this run read untrusted content (github.get_issue)", or, for a label a read output carried in, the run that printed it.
-  - A kept output (EXE-004) carries its run's taint at the run's end. `callgate.read_output` adds that taint to the reading run, and its `read_output` record lists it as `labels_added`; a read of an unknown handle adds nothing (ruling 4 on #208).
+  - A kept output (EXE-004) carries its run's taint at the run's end, and the conversation floor the run was decided with (#332): a script written by a tainted conversation's model has tainted output even when the run read nothing itself, as J3 holds for `resume_run`. The same holds for a `call_tool` result and a direct result in hybrid, kept by DAT-002. `callgate.read_output` adds that taint to the reading run, from any conversation and on every page (`offset`, `limit`), and its `read_output` record lists it as `labels_added`; a read of an unknown handle adds nothing (ruling 4 on #208).
+  - A floor label has no call that returned it in the printing run, so it is kept as the conversation's, never under a tool's name: an approval's `why` in the reading run says "this run read output of run `<id>`, whose conversation had read untrusted content", naming no tool. A label the printing run added itself is attributed to its call, as before (the ruling on #332).
 - **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
 - **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server, which callgate reports as `protocol_error`), because error text can carry untrusted content. Errors produced by callgate itself (denials, schema refusals, limits, `timeout`, `server_unavailable`, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
@@ -406,7 +413,19 @@ A call waits for an answer until `[approvals] timeout`, and its run's wall time 
 
 Waiting for a person must not hold resources or break on restarts (APP-006). A script's run is stored before its approval request goes out: its results so far, then its state, sealed (data.md, "Suspended runs"); a run that cannot be stored stops with `journal_error`, and no request exists. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read. An answer within it claims the stored run and continues the live run. Past it, the worker goes back to the pool, the run is `suspended`, and the client gets the error `approval_pending`, whose `details` name the request, the run and when the request expires (errors.md). `resume_run` continues the run once the request is answered, on any replica, by replay (see [runtime.md](runtime.md#suspend-and-resume)); the stored run is claimed once (decisions on #214 and #218).
 
+An approval is used only when the run resumes, and only before the request's `expires_at`: its token expires with the request. So an approved request past its expiry counts as expired, in `resume_run`, `serve`'s sweep, `runs list` and `doctor`. A run with no request open and no approval it can still use ends `approval_expired`, unreplayed, the first time `serve` sees it, as a run whose request expired with nobody answering does (A8 of the review of #280); its message says the request was approved but the run was not resumed before the approval expired, so whoever approved it can see their answer was not lost (F3 of the re-check of #285). A run resumed in time with some approvals usable is replayed, and each call whose request was refused gets its error.
+
 At resume, the calls the run made are served from its recorded results, with no decision. The call that asked is checked again against the current catalog and pins (a quarantined tool is refused) and decided again under the current policy: its approval applies only if the verdict is still `ask` and the binding matches, and a new `deny` wins, its decision naming the new policy hash (ruling 6 on #218).
+
+**A batch with several asking calls** (an `asyncio.gather`, EXE-006) suspends like a single call (K4 of the review of #285):
+
+- Each asking call asks its own request, so each is answered on its own. The run is stored once, waiting on all of them, before any goes out; the `suspended` row holds the first, and `suspended_requests` the others (data.md, "Suspended runs").
+- The live run waits for every answer within one short wait. If all come, it claims itself and each call is decided with its own answer. Otherwise it is suspended once, and `approval_pending` lists the requests still open in `details.approvals`, each with its call's `seq` and expiry; `approval_id` and `expires_at` name the first.
+- `resume_run` answers `approval_pending` while any request is open. Once none is, a run whose every request refused its call ends unreplayed, with the first denial (else the first approval that expired unused, else the first expiry), as a single call does (A3 and A8 of the review of #280; F3 of its re-check). Otherwise the run is replayed, each call decided with its own request's answer: a refused call gets its error, which is final for it, and the others keep their answers. `serve`'s sweep and `runs list` read the requests the same way.
+- A 2026-07-28 client holds one request at a time: it is handed the next once the one before is answered, live or by a `requestState` retry, and the retry that answers the last resumes the run.
+- A script that can ask can always be stored: in code mode, a configured channel makes `serve` keep the store and need the result key (config.md, `[approvals]`). So every asking call of a batch asks its own request (F6 of the re-check of #285, which replaced ruling 6 on #229). One gather can raise up to 64 prompts, one per call, all at once.
+- **One rule for a batch, however its calls came to be allowed** (F1 of the re-check of #285). Every call of the batch that is allowed, by the policy or by its own approval, goes out before any refusal of that batch reaches the script: an approval is never spent on a call that is not sent, and an approved call is sent exactly once. The script still fails fast: a refusal waits for its batch's allowed calls to be out, not for their results. It also waits for the batch's asking calls to be answered, or for the run to suspend, since one of them may be approved and must go out first: under a long `short_wait`, a refusal gathered with an asking call reaches the script only then. This holds live, after a short wait, and on replay.
+- A 2026-07-28 client, which holds one request at a time, is asked in `seq` order: the batch's first asking call first, then each next one once the one before is answered.
 
 ### Escalation and fatigue
 

@@ -134,7 +134,6 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 enum Config {
     Loaded {
         loaded: Box<Loaded>,
-        bytes: Vec<u8>,
     },
     /// Why the checks that need it are skipped.
     Missing(String),
@@ -156,7 +155,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     };
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
-        Config::Loaded { loaded, bytes } => {
+        Config::Loaded { loaded } => {
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
@@ -182,7 +181,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
             checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
             checks.push(secrets_check(&loaded, &opened, &read));
-            checks.push(policy_check(&loaded, &bytes));
+            checks.push(policy_check(&loaded));
         }
         Config::Missing(why) => {
             for name in ["servers", "secrets", "policy"] {
@@ -239,6 +238,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // Every command that opens the store refuses it when its files
+            // are wider than 600, or others can reach callgate's own journal
+            // directory (#299, ruling (B)).
+            if let Some(problem) = loaded.journal.path.as_deref().and_then(|journal| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::protected::journal_access(journal, Some(&loaded.path), &cwd).err()
+            }) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {problem}"));
+                check.status = Status::Fail;
+                check = check.fix(
+                    "make the journal's directory (`chmod 700`) and files (`chmod 600`) the \
+                     user's alone, as named; every command that opens the store refuses it \
+                     until they are",
+                );
+            }
             // `serve` refuses to start on a lock that does not parse (CON-004).
             if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
@@ -257,7 +271,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check,
                 Config::Loaded {
                     loaded: Box::new(loaded),
-                    bytes,
                 },
             )
         }
@@ -1236,15 +1249,21 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
 }
 
 /// The policy compiled and each preset is one callgate has (the config
-/// check would have failed otherwise, #149); lint: an `allow` rule that
-/// matches every tool without a `when`, and presets, which have no effect
-/// yet.
-fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+/// check would have failed otherwise, #149); lint: an operator's `allow`
+/// rule that matches every tool without a `when`. A preset's rules are
+/// gate.md's on purpose (`no-trifecta/base` is such a rule, with the
+/// preset's asks beside it), so they are not linted (GAT-006).
+fn policy_check(loaded: &Loaded) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
-    let presets = config::presets(bytes);
+    let presets = &loaded.presets;
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            !rule["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(callgate_policy::presets::ID_SEPARATOR))
+        })
         .filter(|rule| {
             let tools: Vec<&str> = rule["tools"]
                 .as_array()
@@ -1266,13 +1285,6 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     }
     if !broad.is_empty() {
         fixes.push("narrow its `tools`, or give it a `when`".to_owned());
-    }
-    if !presets.is_empty() {
-        warnings.push(format!(
-            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
-            presets.join(", ")
-        ));
-        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
     }
     // #297 criterion 5: a stdio server whose command, arguments or working
     // directory (callgate's own, which it inherits) lie inside a protected
@@ -1343,15 +1355,24 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
         });
     }
     if warnings.is_empty() {
-        return Check::new(
-            "policy",
-            Status::Ok,
+        let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
                 count(rules.len(), "rule")
-            ),
-        )
-        .details(details);
+            )
+        } else {
+            format!(
+                "{} compiled, with the {} {}, and no `[[rule]]` that allows everything",
+                count(rules.len(), "rule"),
+                if presets.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                presets.join(", ")
+            )
+        };
+        return Check::new("policy", Status::Ok, message).details(details);
     }
     Check::new("policy", Status::Warn, warnings.join("; "))
         .fix(fixes.join("; "))
@@ -1392,6 +1413,7 @@ mod tests {
             lease_until_ms: 0,
             sealed: vec![1],
             answer: None,
+            also: Vec::new(),
         };
         store.put_suspended(&row).await.expect("stored");
     }

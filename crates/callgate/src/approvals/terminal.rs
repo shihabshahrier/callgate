@@ -127,6 +127,10 @@ impl Terminal {
                 clock,
             });
         };
+        // #299: refused as every opener refuses it.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        crate::protected::journal_access(&path, Some(&loaded.path), &cwd)
+            .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
             Refusal::new(
                 "io_error",

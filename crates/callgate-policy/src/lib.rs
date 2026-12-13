@@ -26,6 +26,7 @@ use serde_json::Value as Json;
 
 pub mod budgets;
 pub mod labels;
+pub mod presets;
 
 /// A rule's or a decision's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

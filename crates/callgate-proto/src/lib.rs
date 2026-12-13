@@ -29,8 +29,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// The protocol version both sides must agree on.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The protocol version both sides must agree on. Version 2 added the
+/// `calls` message (EXE-006).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
+/// the worker refuses a gather of more before it sends anything, and the
+/// host treats more in flight as `bad_seq`.
+pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 
 /// Largest payload of one frame, in bytes (after the 4-byte length).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -89,6 +95,16 @@ pub enum WorkerMessage {
         arguments: Map<String, Value>,
         /// Where in the script the call is.
         position: Position,
+    },
+    /// Every call of one `asyncio.gather` (EXE-006; ruling 1 on the
+    /// testability review of #229): the host decides all of them before it
+    /// dispatches any, and answers each with a `result`, in `seq` order. The
+    /// worker blocks until the last of them is answered. Never empty.
+    Calls {
+        /// The calls, in the order the script made them: each with the
+        /// fields of one `call`, and the next sequence numbers.
+        #[schemars(length(min = 1))]
+        calls: Vec<ToolCall>,
     },
     /// A chunk the script printed (bounded by the worker).
     Log {
@@ -259,6 +275,20 @@ pub enum Stream {
     Stderr,
 }
 
+/// One call of a `calls` batch: the fields of a single `call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCall {
+    /// Sequence number, echoed by the host's `result`.
+    pub seq: u64,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments (a JSON object).
+    pub arguments: Map<String, Value>,
+    /// Where in the script the call is.
+    pub position: Position,
+}
+
 /// A place in a script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -408,11 +438,15 @@ impl WorkerMessage {
     }
 
     /// What the schema cannot say, checked on what the host receives: a
-    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003).
-    /// The worker is untrusted, so a mismatch would let it record a limit
-    /// that was never hit, or hide which one was.
+    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003),
+    /// and a `calls` holds at least one call (EXE-006). The worker is
+    /// untrusted, so a mismatch would let it record a limit that was never
+    /// hit, or hide which one was.
     fn check(&self) -> Result<(), ProtocolError> {
         match self {
+            Self::Calls { calls } if calls.is_empty() => Err(ProtocolError::Malformed {
+                reason: "a `calls` holds no call".into(),
+            }),
             Self::Failed { kind, limit, .. }
                 if (*kind == FailureKind::Limit) != limit.is_some() =>
             {
@@ -433,6 +467,7 @@ impl WorkerMessage {
         match self {
             Self::Ready { .. } => "ready",
             Self::Call { .. } => "call",
+            Self::Calls { .. } => "calls",
             Self::Log { .. } => "log",
             Self::Snapshot { .. } => "snapshot",
             Self::Done { .. } => "done",

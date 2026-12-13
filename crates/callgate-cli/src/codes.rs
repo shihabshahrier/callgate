@@ -64,6 +64,28 @@ pub(crate) const STALE_PIN: &str = "stale_pin";
 /// `tools accept`: the listed definition held a loaded secret's value.
 pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 
+/// `replay`: the run ran no script, a direct or passthrough call (JRN-005,
+/// OQ2 on #222).
+pub(crate) const NOT_A_SCRIPT_RUN: &str = "not_a_script_run";
+/// `replay`: the journal kept the run's script cut at 1 MiB.
+pub(crate) const SCRIPT_TRUNCATED: &str = "script_truncated";
+/// `replay`: the journal kept the run's script redacted.
+pub(crate) const SCRIPT_REDACTED: &str = "script_redacted";
+/// `replay`: a call's outcome, or the run's stubs, is not recorded (item 4
+/// on #222).
+pub(crate) const RESULTS_MISSING: &str = "results_missing";
+/// `replay`: a recorded row does not open, or the run's journal does not
+/// verify (item 4 on #222).
+pub(crate) const RESULTS_UNREADABLE: &str = "results_unreadable";
+/// `replay`: the run has no end in the journal, so there is no output to
+/// compare (F4 of the review of #277).
+pub(crate) const RUN_NOT_FINISHED: &str = "run_not_finished";
+/// `replay`: the run's end kept no output (F4 of the review of #277).
+pub(crate) const OUTPUT_MISSING: &str = "output_missing";
+/// `replay`: the journal kept the run's output redacted (F2 of the review
+/// of #277).
+pub(crate) const OUTPUT_REDACTED: &str = "output_redacted";
+
 /// `policy test`: a fixture's decision is not the one it expects (GAT-008).
 pub(crate) const FIXTURES_FAILED: &str = "fixtures_failed";
 /// `policy test`, `policy explain`: the fixture or call file cannot be
@@ -121,6 +143,14 @@ pub(crate) const ALL: &[&str] = &[
     HOLDS_SECRET,
     FIXTURES_FAILED,
     FIXTURE_INVALID,
+    NOT_A_SCRIPT_RUN,
+    SCRIPT_TRUNCATED,
+    SCRIPT_REDACTED,
+    RESULTS_MISSING,
+    RESULTS_UNREADABLE,
+    RUN_NOT_FINISHED,
+    OUTPUT_MISSING,
+    OUTPUT_REDACTED,
     // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
     // has the id, it is decided already, the answer is refused.
     "unknown_approval",

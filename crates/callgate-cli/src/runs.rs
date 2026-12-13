@@ -241,7 +241,7 @@ pub(crate) fn reading_path(path: &Path, output: Output) -> Result<PathBuf, Strin
 
 /// The journal `--store` or the config names, opened read-only, and its path.
 async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
-    let path = journal_path(args, output)?;
+    let (path, config) = journal_path(args, output)?;
     let path = reading_path(&path, output).map_err(|error| Failure::new(code::IO_ERROR, error))?;
     if !path.exists() {
         return Err(Failure::new(
@@ -253,13 +253,14 @@ async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Fa
             ),
         ));
     }
-    let reader = runs::open(&path)
+    let reader = runs::open(&path, config.as_deref())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
     Ok((reader, path))
 }
 
-fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
+/// The journal to read, and the config it came from, if any.
+fn journal_path(args: &ArgMatches, output: Output) -> Result<(PathBuf, Option<PathBuf>), Failure> {
     let cwd = std::env::current_dir().map_err(|error| {
         Failure::new(
             code::IO_ERROR,
@@ -268,6 +269,7 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
     })?;
     if let Some(store) = args.get_one::<String>("store") {
         return config::journal_path(store, &cwd)
+            .map(|path| (path, None))
             .ok_or_else(|| Failure::new(code::JOURNAL_MISSING, "--store must be sqlite:<path>"));
     }
     let flag = args.get_one::<PathBuf>("config").map(PathBuf::as_path);
@@ -275,12 +277,14 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
         Ok((path, _)) => path,
         // No config: the default journal, as serve would write it.
         Err(_) => {
-            return config::default_journal_path().ok_or_else(|| {
-                Failure::new(
-                    code::JOURNAL_MISSING,
-                    "no config and no user data directory: pass --store sqlite:<path>",
-                )
-            });
+            return config::default_journal_path()
+                .map(|path| (path, None))
+                .ok_or_else(|| {
+                    Failure::new(
+                        code::JOURNAL_MISSING,
+                        "no config and no user data directory: pass --store sqlite:<path>",
+                    )
+                });
         }
     };
     let name = path.display().to_string();
@@ -293,12 +297,13 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
             format!("{name} is not a valid config; pass --store to read a journal anyway"),
         )
     })?;
-    loaded.journal.path.ok_or_else(|| {
+    let journal = loaded.journal.path.ok_or_else(|| {
         Failure::new(
             code::JOURNAL_MISSING,
             format!("{name} names no journal, and no user data directory is known"),
         )
-    })
+    })?;
+    Ok((journal, Some(path)))
 }
 
 async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {

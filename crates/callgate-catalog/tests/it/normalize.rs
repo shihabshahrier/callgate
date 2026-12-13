@@ -425,3 +425,31 @@ fn typ_003_an_output_schema_with_a_file_ref_is_not_read() {
 
     assert_eq!(value(normalized), json!("plain"));
 }
+
+#[test]
+fn typ_003_an_output_schema_with_a_long_ref_chain_is_not_compiled() {
+    // The output-schema path of the same shape: a server's `outputSchema`
+    // whose `$ref`s chain 10,000 deep under `unevaluatedProperties: false`.
+    // Compiled, it overflows the stack, which aborts `serve`. callgate does
+    // not compile it, so it vouches for nothing, and the text stands.
+    let mut defs = serde_json::Map::new();
+    for i in 0..10_000 {
+        defs.insert(
+            format!("d{i}"),
+            json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+        );
+    }
+    defs.insert("d10000".to_owned(), json!({"type": "object"}));
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": defs,
+        "$ref": "#/$defs/d0",
+        "unevaluatedProperties": false
+    });
+    let normalized = normalize(
+        &result(json!({"content": [text("plain")], "structuredContent": {"a": 1}})),
+        Some(&schema),
+    );
+
+    assert_eq!(value(normalized), json!("plain"));
+}
