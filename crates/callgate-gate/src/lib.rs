@@ -1629,4 +1629,33 @@ mod tests {
         assert_eq!(records[0].labels, [read]);
         assert_eq!(records[1].labels, labels::pessimistic());
     }
+
+    /// R9 of the re-check of #289: a number with a fraction or an exponent
+    /// whose double is 2^53 or more equals nothing a grant names; an
+    /// integer literal compares by its digits, and a smaller number by its
+    /// value.
+    #[test]
+    fn app_004_a_number_past_a_doubles_exact_range_equals_nothing() {
+        let number = |text: &str| -> Value { serde_json::from_str(text).expect("a number") };
+        let grant = |value: Value| LiveGrant {
+            grant_id: "grt_1".to_owned(),
+            tool: "svc.get".to_owned(),
+            constraints: [("id".to_owned(), value)].into_iter().collect(),
+            rules: Vec::new(),
+            labels: Vec::new(),
+        };
+        let covers = |grant: &LiveGrant, given: Value| {
+            grant.covers("svc.get", &serde_json::json!({"id": given}), &[], &[])
+        };
+        let big = grant(number("9007199254740992"));
+        assert!(covers(&big, number("9007199254740992")));
+        assert!(!covers(&big, number("9007199254740993.0")));
+        assert!(!covers(&big, number("9.007199254740993e15")));
+        assert!(!covers(&big, number("9007199254740993")));
+        let small = grant(number("1.5"));
+        assert!(covers(&small, number("1.50")));
+        assert!(covers(&small, number("15e-1")));
+        let huge = grant(number("1e300"));
+        assert!(!covers(&huge, number("1e300")));
+    }
 }
