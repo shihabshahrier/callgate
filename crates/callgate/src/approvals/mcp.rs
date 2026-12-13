@@ -520,17 +520,23 @@ impl Approver {
         ))
     }
 
-    /// Asks a 2025-era client about `row`, and takes its answer.
     /// Asks a 2025-era client about `row`, and takes its answer. When
-    /// `decided` is notified first (another channel answered, or the
-    /// request expired), the client is sent `notifications/cancelled` for
-    /// the elicitation, so it closes its dialog (finding 12 of the
-    /// architect's review of #273).
+    /// `decided` is notified first (another channel answered, the request
+    /// expired, or the call that asked ended), the client is sent
+    /// `notifications/cancelled` for the elicitation, so it closes its
+    /// dialog (finding 12 of the architect's review of #273). When `ended`
+    /// resolves first, the call that asked has ended for its client while
+    /// its request was pending (the client cancelled it, or its session
+    /// ended): the client went away (#350, the ruling of 05:20), as it did
+    /// when its session ends before it answers. Neither is recorded while
+    /// `serve` itself is stopping. Each ask records at most one failure:
+    /// this task takes one branch.
     pub(crate) async fn elicit(
         self: Arc<Self>,
         peer: rmcp::Peer<rmcp::RoleServer>,
         row: ApprovalRow,
         decided: Arc<tokio::sync::Notify>,
+        ended: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     ) {
         let Ok(params) = serde_json::from_value(elicitation(&row)) else {
             return;
@@ -559,32 +565,54 @@ impl Approver {
                 // Every way the answer can fail the request is recorded
                 // (#350); an elicitation result that `take` refuses is
                 // recorded there.
-                if let Some(error) = answered_failure(&answered) {
+                if let Some(error) = answered_failure(&answered)
+                    && !(error == WENT_AWAY && self.engine().stopping())
+                {
                     self.failed(&row.approval_id, error).await;
                 }
                 match answered {
-                Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
-                    let response = serde_json::to_value(&result).unwrap_or(Value::Null);
-                    if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
-                        tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                    Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
+                        let response = serde_json::to_value(&result).unwrap_or(Value::Null);
+                        if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
+                            tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                        }
+                    }
+                    Ok(Ok(_)) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+                    }
+                    // F7 of the review of #339: callgate refused the client's
+                    // answer (it repeated a key, or nested too deep) and read
+                    // nothing of it, so nothing was approved (finding 3 of the
+                    // re-review).
+                    Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
+                    }
+                    Err(_) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
                     }
                 }
-                Ok(Ok(_)) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+            }
+            // The call that asked ended for its client while its request
+            // was pending: the client cancelled it, or its session ended.
+            // A call that answered notifies `decided` before rmcp ends it,
+            // which `biased` takes first. The store counts the failure only
+            // while the request is pending.
+            () = async {
+                match ended {
+                    Some(ended) => ended.await,
+                    None => std::future::pending().await,
                 }
-                // F7 of the review of #339: callgate refused the client's
-                // answer (it repeated a key, or nested too deep) and read
-                // nothing of it, so nothing was approved (finding 3 of the
-                // re-review).
-                Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+            } => {
+                if !self.engine().stopping() {
+                    tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
+                    self.failed(&row.approval_id, WENT_AWAY).await;
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
-                }
-                Err(_) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
-                }
+                let reason = Some("the call that asked ended".to_owned());
+                if let Err(error) = handle.cancel(reason).await {
+                    tracing::debug!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
                 }
             }
         }

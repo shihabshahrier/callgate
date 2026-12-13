@@ -49,6 +49,7 @@ pub(crate) use mcp::{Joins, Replay, Resume};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use callgate_gate::approvals::{
@@ -244,6 +245,9 @@ pub(crate) struct Approvals {
     timeout_ms: u64,
     /// The host's clock, which dates every request and answer (#266).
     clock: Arc<dyn Clock>,
+    /// Set once `serve` has begun its own shutdown: a call it cancels then
+    /// is not a client going away (#350, the ruling of 05:20).
+    stopping: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Approvals {
@@ -271,6 +275,7 @@ impl Approvals {
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             clock: Arc::new(SystemClock),
+            stopping: Arc::default(),
         }
     }
 
@@ -284,6 +289,7 @@ impl Approvals {
             journal: None,
             timeout_ms: 0,
             clock: Arc::new(SystemClock),
+            stopping: Arc::default(),
         }
     }
 
@@ -292,6 +298,19 @@ impl Approvals {
     pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// The engine, told by `stopping` when `serve` begins its own shutdown.
+    pub(crate) fn stopping_with(mut self, stopping: Arc<AtomicBool>) -> Self {
+        self.stopping = stopping;
+        self
+    }
+
+    /// Whether `serve` has begun its own shutdown: from then on, a call it
+    /// cancels, or a client session it ends, is not a channel failing, and
+    /// no `the client went away` is recorded (#350).
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Now on the engine's clock, in milliseconds since 1970.
