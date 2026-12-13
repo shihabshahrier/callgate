@@ -1024,3 +1024,56 @@ mod redteam {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }
+
+#[test]
+fn gat_002_tools_list_shows_a_refused_schema_with_its_server_text_escaped() {
+    // #334, under R1 of the review of #338: `tools list` says, before the
+    // tool is accepted, that its input schema is refused and why: more
+    // containers than the bound. The schema's keys are the server's text;
+    // ones starting with an escape sequence never reach the terminal raw,
+    // in text or in JSON.
+    let key = "\u{1b}[31mX";
+    let properties: serde_json::Map<String, Value> =
+        (0..4).map(|i| (format!("{key}{i}"), json!({}))).collect();
+    // Over 4,096 containers in about 12 KB: empty arrays, which count as
+    // much as subschemas do.
+    let filler: Vec<Value> = (0..4096).map(|_| json!([])).collect();
+    let evil = mock(json!({"name": "evil", "tools": [
+        {"name": "looped", "description": "Too large.",
+         "inputSchema": {"type": "object", "properties": properties, "x-filler": filler}}
+    ]}));
+    let setup = Setup::with_servers(&[server_entry("evil", &evil, "")]);
+    let text = setup.tools(&["list"]);
+    let json = setup.tools(&["list", "--json"]);
+    drop(evil);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    for (how, run) in [("text", &text), ("json", &json)] {
+        assert!(
+            !run.stdout.contains('\u{1b}') && !run.stderr.contains('\u{1b}'),
+            "{how}: a raw escape reached the terminal"
+        );
+    }
+    let line = text
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("evil.looped:"))
+        .unwrap_or_else(|| panic!("no refusal line:\n{}", text.stdout));
+    assert!(
+        line.contains("its input schema is refused") && line.contains("4096"),
+        "{line}"
+    );
+    let document = document("tools list --json", &json);
+    let looped = document["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|tool| tool["name"] == "evil.looped")
+        .unwrap_or_else(|| panic!("no evil.looped: {document}"));
+    assert!(
+        looped["schema_refused"]
+            .as_str()
+            .is_some_and(|why| why.contains("4096")),
+        "{looped}"
+    );
+}

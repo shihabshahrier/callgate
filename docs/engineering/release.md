@@ -89,7 +89,7 @@ Steps:
 | No `pull_request_target`, no `workflow_run` | Classic injection paths (Nx 2025); crates.io refuses them for trusted publishing |
 | No AI agent runs in CI with secrets on untrusted input | Agents in Actions have leaked secrets |
 | `zizmor` (v1.31) lints every workflow in CI | Catches unpinned actions, template injection, dangerous triggers |
-| `cargo-deny` (0.20): licenses, advisories, bans, sources | Dependency hygiene |
+| `cargo-deny` (0.20): licenses, advisories, bans, sources | Dependency hygiene. Advisories block a pull request only when it changes dependencies, and always block `main` and a release commit (#343) |
 | `cargo-audit` (0.22) on built binaries | Known vulnerabilities in what we ship |
 | `cargo-vet` (0.10) once the dependency set stabilizes | Reviewed dependencies |
 | OpenSSF Scorecard action | Public signal; catches regressions |

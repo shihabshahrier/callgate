@@ -19,12 +19,20 @@ pub const RESULT_KEY_SECRET: &str = "callgate.result-key";
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bytes of an XChaCha20-Poly1305 nonce, which a sealed row starts with.
-const NONCE_BYTES: usize = 24;
+pub(crate) const NONCE_BYTES: usize = 24;
 
 /// The domain tag of a call's result row, the first part of its associated
 /// data. Other kinds of row (a run's stubs, a suspended run's state) get
 /// tags of their own.
 const RESULT_TAG: &[u8] = b"callgate.result.v1";
+
+/// The domain tag of a run's stubs row (JRN-005, OQ1 on #222).
+const STUBS_TAG: &[u8] = b"callgate.stubs.v1";
+
+/// The sequence a run's stubs are kept under in the `results` table: 0,
+/// which no call has (calls count from 1). Its own domain tag keeps it from
+/// opening as a call's result, or a result from opening as stubs.
+pub const STUBS_SEQUENCE: u64 = 0;
 
 /// The `results` table (data.md, "Recorded results"): one sealed row per
 /// call, by run and sequence. A row, once stored, is never changed; only
@@ -123,9 +131,44 @@ impl ResultKey {
         }
     }
 
+    /// The cipher, for the other kinds of sealed row (a suspended run's
+    /// state).
+    pub(crate) fn cipher(&self) -> &XChaCha20Poly1305 {
+        &self.cipher
+    }
+
     /// `result`, the outcome of call `sequence` of run `run_id`, sealed: a
     /// fresh nonce, then the ciphertext and its tag.
     pub fn seal(&self, run_id: &str, sequence: u64, result: &[u8]) -> Result<Vec<u8>, ResultError> {
+        self.seal_row(RESULT_TAG, run_id, sequence, result)
+    }
+
+    /// The result `row` holds, if it is the one sealed for call `sequence` of
+    /// run `run_id` under this key.
+    pub fn open(&self, run_id: &str, sequence: u64, row: &[u8]) -> Result<Vec<u8>, ResultError> {
+        self.open_row(RESULT_TAG, run_id, sequence, row)
+    }
+
+    /// `stubs`, the stubs and names run `run_id` started with, sealed as
+    /// its stubs row (JRN-005, OQ1 on #222), under [`STUBS_SEQUENCE`].
+    pub fn seal_stubs(&self, run_id: &str, stubs: &[u8]) -> Result<Vec<u8>, ResultError> {
+        self.seal_row(STUBS_TAG, run_id, STUBS_SEQUENCE, stubs)
+    }
+
+    /// The stubs `row` holds, if it is run `run_id`'s stubs row sealed
+    /// under this key.
+    pub fn open_stubs(&self, run_id: &str, row: &[u8]) -> Result<Vec<u8>, ResultError> {
+        self.open_row(STUBS_TAG, run_id, STUBS_SEQUENCE, row)
+    }
+
+    /// `bytes`, sealed as a row of kind `tag` for `sequence` of `run_id`.
+    fn seal_row(
+        &self,
+        tag: &[u8],
+        run_id: &str,
+        sequence: u64,
+        result: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
         if result.len() > MAX_RESULT_BYTES {
             return Err(ResultError::TooLarge {
                 run_id: run_id.to_owned(),
@@ -135,7 +178,7 @@ impl ResultKey {
         }
         let mut nonce = [0u8; NONCE_BYTES];
         getrandom::fill(&mut nonce).map_err(|e| ResultError::Randomness(e.to_string()))?;
-        let aad = associated_data(RESULT_TAG, run_id, sequence);
+        let aad = associated_data(tag, run_id, sequence);
         let sealed = self
             .cipher
             .encrypt(
@@ -158,9 +201,15 @@ impl ResultKey {
         Ok(row)
     }
 
-    /// The result `row` holds, if it is the one sealed for call `sequence` of
-    /// run `run_id` under this key.
-    pub fn open(&self, run_id: &str, sequence: u64, row: &[u8]) -> Result<Vec<u8>, ResultError> {
+    /// What `row` holds, if it is the row of kind `tag` sealed for
+    /// `sequence` of run `run_id` under this key.
+    fn open_row(
+        &self,
+        tag: &[u8],
+        run_id: &str,
+        sequence: u64,
+        row: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
         let does_not_open = || ResultError::DoesNotOpen {
             run_id: run_id.to_owned(),
             sequence,
@@ -168,7 +217,7 @@ impl ResultKey {
         let (nonce, sealed) = row
             .split_first_chunk::<NONCE_BYTES>()
             .ok_or_else(does_not_open)?;
-        let aad = associated_data(RESULT_TAG, run_id, sequence);
+        let aad = associated_data(tag, run_id, sequence);
         self.cipher
             .decrypt(
                 &XNonce::from(*nonce),

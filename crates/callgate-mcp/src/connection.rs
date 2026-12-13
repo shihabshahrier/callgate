@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
@@ -26,6 +27,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
+use crate::probe::{Probe, patience};
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -92,6 +94,10 @@ pub(crate) struct Server {
     /// One permit per request in flight ([`ServerConfig::concurrency`]).
     slots: Semaphore,
     state: Mutex<State>,
+    /// Moves on each time the server's tool list may have changed (CON-005):
+    /// a new connection, or its `notifications/tools/list_changed`. A
+    /// listing taken at an older epoch is listed again.
+    epoch: Arc<AtomicU64>,
 }
 
 struct State {
@@ -167,6 +173,7 @@ impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
         Self {
             slots: Semaphore::new(config.concurrency),
+            epoch: Arc::new(AtomicU64::new(0)),
             config,
             state: Mutex::new(State {
                 connection: None,
@@ -182,6 +189,11 @@ impl Server {
 
     pub(crate) fn name(&self) -> &str {
         &self.config.name
+    }
+
+    /// The server's listing epoch now (see [`Server::epoch`]'s field).
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -240,11 +252,13 @@ impl Server {
         let limit = self.config.timeout;
         let routes = Arc::new(Routes::default());
         let oversized = Arc::new(Oversized::default());
+        oversized.redacting(start.stderr);
         let connecting = connect(
             &self.config,
             start,
             Arc::clone(&routes),
             Arc::clone(&oversized),
+            Arc::clone(&self.epoch),
         );
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
@@ -258,6 +272,8 @@ impl Server {
             Ok((client, group)) => {
                 let peer = client.peer().clone();
                 state.generation += 1;
+                // A new process, or a new session, may offer other tools.
+                self.epoch.fetch_add(1, Ordering::SeqCst);
                 state.connection = Some(Connection {
                     client,
                     group,
@@ -425,6 +441,7 @@ async fn connect(
     start: Start<'_>,
     routes: Arc<Routes>,
     oversized: Arc<Oversized>,
+    epoch: Arc<AtomicU64>,
 ) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
     let Start {
         secrets,
@@ -485,11 +502,22 @@ async fn connect(
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
+            // #295: the server answers a `server/discover` of callgate's
+            // before rmcp's 10 s probe starts, so a server slow to start is
+            // not lost to it. The patience leaves a server that ignores the
+            // probe its fallback within the timeout, which bounds the whole
+            // start (#300).
+            let config_for_client = client_config();
+            let mut probe = Probe::new(transport);
+            probe
+                .warm(&config_for_client, patience(config.timeout))
+                .await;
             let transport = Watched {
-                inner: transport,
+                inner: probe,
                 routes,
+                epoch,
             };
-            client_config()
+            config_for_client
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
@@ -525,9 +553,13 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // A slow server's late answer to the `server/discover` probe
+            // is dropped once rmcp falls back to `initialize` (#295).
+            // A late answer to a given-up probe is dropped (#295).
             let transport = Watched {
-                inner: transport,
+                inner: Probe::new(transport),
                 routes,
+                epoch,
             };
             let served = client_config()
                 .serve_with_lifecycle(transport, lifecycle())
@@ -645,7 +677,7 @@ impl Revision {
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets
 /// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
-fn lifecycle() -> ClientLifecycleMode {
+pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -654,7 +686,7 @@ fn lifecycle() -> ClientLifecycleMode {
 
 /// callgate as an MCP client: no client capabilities (no sampling, roots or
 /// elicitation are offered to downstream servers).
-fn client_config() -> ClientConfig {
+pub(crate) fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("callgate", env!("CARGO_PKG_VERSION")),

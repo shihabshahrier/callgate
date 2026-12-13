@@ -25,7 +25,7 @@ use callgate::secrets::{
     EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretName, SecretStore, SecretString,
     env_var_name,
 };
-use callgate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
+use callgate::serve::{HostKey, JOURNAL_MAC, host_keys};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -995,7 +995,13 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     // Removed again if the config is not written (#183).
     let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
-    let stored = store_secrets(options.store, &config_text, &secrets, &again(options))?;
+    let stored = store_secrets(
+        options.store,
+        &config_path,
+        &config_text,
+        &secrets,
+        &again(options),
+    )?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
         return Err(Failure::io(format!(
@@ -1295,12 +1301,16 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
 
 /// Makes sure every secret is in `store`: stores them in the keychain, or,
 /// for `env` and `file`, says what to add and stops when one is missing,
-/// then to run `again`. Those two cannot create the journal MAC key, which
-/// `serve` needs once the config refers to a secret, so it is checked with
-/// them (#179); the keychain `serve` writes it to itself.
+/// then to run `again`. Those two cannot create the keys `serve` needs for
+/// the config at `config_path` (`config_text`): the journal MAC key once it
+/// refers to a secret, and the approval, resume and result keys once it
+/// can ask or keep suspended runs. So they are checked with them, by the
+/// rule `serve` and `doctor` use (#179; Q5 on #280); the keychain `serve`
+/// writes them to itself.
 /// The names stored, so a later failure can remove them.
 fn store_secrets(
     store: Store,
+    config_path: &Path,
     config_text: &str,
     secrets: &[&Setting],
     again: &str,
@@ -1313,11 +1323,16 @@ fn store_secrets(
             Setting::Literal(_) => None,
         })
         .collect();
-    if wanted.is_empty() {
+    let keys = match callgate::config::load(config_path, config_text.as_bytes()) {
+        Ok(loaded) => host_keys(&loaded),
+        // `init`'s own config always loads; failing that, the journal MAC
+        // key, as before Q5.
+        Err(_) if wanted.is_empty() => Vec::new(),
+        Err(_) => vec![JOURNAL_MAC],
+    };
+    if wanted.is_empty() && keys.is_empty() {
         return Ok(Vec::new());
     }
-    let journal_mac = SecretName::parse(JOURNAL_MAC_SECRET)
-        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
     match store {
         Store::Env => {
             let env = EnvStore::from_process();
@@ -1326,7 +1341,10 @@ fn store_secrets(
                 .filter(|(name, _)| block_on(env.get(name, None)).is_err())
                 .map(|(name, _)| format!("export {}=…", env_var_name(name)))
                 .collect();
-            lines.extend(journal_mac_line(Store::Env, Some(&env), &journal_mac));
+            lines.extend(
+                keys.iter()
+                    .filter_map(|key| key_line(Store::Env, Some(&env), *key)),
+            );
             if lines.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1360,7 +1378,10 @@ fn store_secrets(
                 .map(|(name, _)| FileStore::line(name))
                 .collect();
             let reader = file.as_ref().map(|file| file as &dyn SecretStore);
-            lines.extend(journal_mac_line(Store::File, reader, &journal_mac));
+            lines.extend(
+                keys.iter()
+                    .filter_map(|key| key_line(Store::File, reader, *key)),
+            );
             if lines.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1395,26 +1416,22 @@ fn store_secrets(
     }
 }
 
-/// The line to add for the journal MAC key to `store` (`env` or `file`,
-/// read from `reader`, or `None` when the file does not exist yet), with
-/// what it is as a comment; `None` when it holds a valid key.
-fn journal_mac_line(
-    store: Store,
-    reader: Option<&dyn SecretStore>,
-    name: &SecretName,
-) -> Option<String> {
-    let why = match reader.map(|reader| block_on(reader.get(name, None))) {
-        Some(Ok(value)) => format!(
-            "{}; replace it",
-            journal_mac_problem(value.expose_secret())?
-        ),
-        _ => "the journal MAC key, which serve needs".to_owned(),
+/// The line to add for `key`, one of `serve`'s own keys, to `store`
+/// (`env` or `file`, read from `reader`, or `None` when the file does not
+/// exist yet), with what it is as a comment; `None` when it holds a valid
+/// key. A new key of each is 32 random bytes as base64.
+fn key_line(store: Store, reader: Option<&dyn SecretStore>, key: HostKey) -> Option<String> {
+    let name = SecretName::parse(key.secret).ok()?;
+    let why = match reader.map(|reader| block_on(reader.get(&name, None))) {
+        Some(Ok(value)) => format!("{}; replace it", key.problem(value.expose_secret())?),
+        _ => format!("the {}, which serve needs", key.noun),
     };
     Some(match store {
-        Store::Env => format!("{}  # {why}", journal_mac_how_to("env")),
+        Store::Env => format!("{}  # {why}", key.how_to("env")),
         _ => format!(
-            "\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"  # {why}: 32 random bytes as base64, from \
-             `head -c 32 /dev/urandom | base64`"
+            "\"{}\" = \"<base64>\"  # {why}: 32 random bytes as base64, from \
+             `head -c 32 /dev/urandom | base64`",
+            key.secret
         ),
     })
 }
@@ -2098,7 +2115,14 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
         .map_err(|error| Failure::io(error.to_string()))?;
     bytes.push(b'\n');
     let dir = record.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)
+    // callgate's own data directory, which also holds the default journal:
+    // the user's alone (#299).
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(dir)
         .map_err(|error| Failure::io(format!("cannot create {}: {error}", dir.display())))?;
     replace(&record, &bytes, 0o600)
         .map_err(|error| Failure::io(format!("cannot write {}: {error}", record.display())))

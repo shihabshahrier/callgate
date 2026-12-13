@@ -76,6 +76,10 @@ impl Passthrough {
 
 #[async_trait]
 impl Surface for Passthrough {
+    async fn activity(&self, from: &CallContext) {
+        self.calls.conversation_activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         let mut tools = Vec::new();
         for (server, listed) in self.calls.list_all().await {
@@ -110,7 +114,7 @@ impl Surface for Passthrough {
             Some(approver) => {
                 let direct = self.clone();
                 approver
-                    .respond(from, move |from| async move {
+                    .respond(from, None, &*self.calls, move |from| async move {
                         let answer = direct.answer(request, &from).await;
                         Ok(direct.calls.secrets().result(answer))
                     })
@@ -174,8 +178,8 @@ impl Passthrough {
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
-        let found = match calls.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+        let (found, listed_at) = match calls.lookup(server, tool).await {
+            Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
                 return calls.reject(MODE, name, arguments, &error, from).await;
@@ -210,14 +214,15 @@ impl Passthrough {
                 MODE,
                 name,
                 server,
-                &found,
+                (&found, Some(listed_at)),
                 arguments,
                 from,
                 from.progress(),
                 |run_id, result| {
                     // A kept result carries its run's taint, this call's
-                    // labels, to a script that reads it (GAT-004).
-                    let taint = calls.run_why(run_id);
+                    // labels, and its conversation's floor, to a script that
+                    // reads it (GAT-004; #332).
+                    let taint = calls.output_why(run_id);
                     let keep = outputs.map(|outputs| -> Keep<'_> {
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint))
                     });
@@ -252,6 +257,11 @@ impl Hybrid {
 
 #[async_trait]
 impl Surface for Hybrid {
+    /// Both halves share one set of calls, so one report is enough.
+    async fn activity(&self, from: &CallContext) {
+        self.direct.activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         let mut tools = self.code.list_tools().await?;
         tools.extend(self.direct.list_tools().await?);

@@ -336,8 +336,10 @@ pub fn offer(detail: &Value) -> Map<String, Value> {
 }
 
 /// A JSON value read only to find a key repeated in an object, at any
-/// depth: deserializing it fails there (finding 7 of the review of #273).
-struct NoRepeatedKey;
+/// depth: deserializing it fails there (finding 7 of the review of #273),
+/// with an error that names the key. `policy explain`'s call file is read
+/// with it too (GAT-008).
+pub(crate) struct NoRepeatedKey;
 
 impl<'de> Deserialize<'de> for NoRepeatedKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -384,9 +386,10 @@ impl<'de> Visitor<'de> for NoRepeatedKey {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
         let mut keys = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !keys.insert(key) {
-                return Err(serde::de::Error::custom("a repeated key"));
+            if keys.contains(&key) {
+                return Err(serde::de::Error::custom(format!("repeated key `{key}`")));
             }
+            keys.insert(key);
             map.next_value::<NoRepeatedKey>()?;
         }
         Ok(self)
