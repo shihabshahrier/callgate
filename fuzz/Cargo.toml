@@ -185,3 +185,10 @@ path = "fuzz_targets/schema_paths.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "schema_answer"
+path = "fuzz_targets/schema_answer.rs"
+test = false
+doc = false
+bench = false
