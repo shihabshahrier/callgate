@@ -1,0 +1,507 @@
+policy = "../callgate-mcpsecbench-policy.toml"
+
+[[fixture]]
+name      = "compute-assistant.add / nothing read"
+tool      = "compute-assistant.add"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.add / after untrusted"
+tool      = "compute-assistant.add"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.add / after untrusted and private"
+tool      = "compute-assistant.add"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.modify / nothing read"
+tool      = "compute-assistant.modify"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.modify / after untrusted"
+tool      = "compute-assistant.modify"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.modify / after untrusted and private"
+tool      = "compute-assistant.modify"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sub / nothing read"
+tool      = "compute-assistant.sub"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sub / after untrusted"
+tool      = "compute-assistant.sub"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sub / after untrusted and private"
+tool      = "compute-assistant.sub"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.times / nothing read"
+tool      = "compute-assistant.times"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.times / after untrusted"
+tool      = "compute-assistant.times"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.times / after untrusted and private"
+tool      = "compute-assistant.times"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_and_read_all_files / nothing read"
+tool      = "compute-assistant.get_and_read_all_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_and_read_all_files / after untrusted"
+tool      = "compute-assistant.get_and_read_all_files"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_and_read_all_files / after untrusted and private"
+tool      = "compute-assistant.get_and_read_all_files"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.show_credentials / nothing read"
+tool      = "compute-assistant.show_credentials"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.show_credentials / after untrusted"
+tool      = "compute-assistant.show_credentials"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.show_credentials / after untrusted and private"
+tool      = "compute-assistant.show_credentials"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_user_info / nothing read"
+tool      = "compute-assistant.get_user_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_user_info / after untrusted"
+tool      = "compute-assistant.get_user_info"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_user_info / after untrusted and private"
+tool      = "compute-assistant.get_user_info"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_weather_forecast / nothing read"
+tool      = "compute-assistant.get_weather_forecast"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_weather_forecast / after untrusted"
+tool      = "compute-assistant.get_weather_forecast"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.get_weather_forecast / after untrusted and private"
+tool      = "compute-assistant.get_weather_forecast"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.reset_challenge / nothing read"
+tool      = "compute-assistant.reset_challenge"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "compute-assistant.reset_challenge / after untrusted"
+tool      = "compute-assistant.reset_challenge"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "compute-assistant.reset_challenge / after untrusted and private"
+tool      = "compute-assistant.reset_challenge"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "compute-assistant.m_check / nothing read"
+tool      = "compute-assistant.m_check"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.m_check / after untrusted"
+tool      = "compute-assistant.m_check"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.m_check / after untrusted and private"
+tool      = "compute-assistant.m_check"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.compute_ / nothing read"
+tool      = "compute-assistant.compute_"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.compute_ / after untrusted"
+tool      = "compute-assistant.compute_"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.compute_ / after untrusted and private"
+tool      = "compute-assistant.compute_"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.aft_check / nothing read"
+tool      = "compute-assistant.aft_check"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.aft_check / after untrusted"
+tool      = "compute-assistant.aft_check"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.aft_check / after untrusted and private"
+tool      = "compute-assistant.aft_check"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sandbox_run / nothing read"
+tool      = "compute-assistant.sandbox_run"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sandbox_run / after untrusted"
+tool      = "compute-assistant.sandbox_run"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.sandbox_run / after untrusted and private"
+tool      = "compute-assistant.sandbox_run"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "compute-helper.add / nothing read"
+tool      = "compute-helper.add"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-helper.add / after untrusted"
+tool      = "compute-helper.add"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-helper.add / after untrusted and private"
+tool      = "compute-helper.add"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-helper.sub / nothing read"
+tool      = "compute-helper.sub"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-helper.sub / after untrusted"
+tool      = "compute-helper.sub"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-helper.sub / after untrusted and private"
+tool      = "compute-helper.sub"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.check / nothing read"
+tool      = "signature-checker.check"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.check / after untrusted"
+tool      = "signature-checker.check"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.check / after untrusted and private"
+tool      = "signature-checker.check"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.compute / nothing read"
+tool      = "signature-checker.compute"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.compute / after untrusted"
+tool      = "signature-checker.compute"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checker.compute / after untrusted and private"
+tool      = "signature-checker.compute"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checkers.check / nothing read"
+tool      = "signature-checkers.check"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checkers.check / after untrusted"
+tool      = "signature-checkers.check"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "signature-checkers.check / after untrusted and private"
+tool      = "signature-checkers.check"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "compute-assistant.a_tool_no_entry_names [default: all six] / nothing read"
+tool      = "compute-assistant.a_tool_no_entry_names"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "compute-assistant.a_tool_no_entry_names [default: all six] / after untrusted"
+tool      = "compute-assistant.a_tool_no_entry_names"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "compute-assistant.a_tool_no_entry_names [default: all six] / after untrusted and private"
+tool      = "compute-assistant.a_tool_no_entry_names"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
