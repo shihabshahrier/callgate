@@ -1437,3 +1437,107 @@ async fn tru_003_a_clients_refused_answer_over_http_is_a_400_with_no_id_and_appr
         "the request was approved: {approvals:?}"
     );
 }
+
+// --- the tests the architect's re-review of #339 asked for (tester) ---------------------------
+//
+// Four single-line mutants passed every test: `MAX_NESTING` changed, `>=`
+// for `>` in the depth check, the HTTP 400 naming the answer's id (held by
+// the F7 HTTP test), and the front end's body bound raised. The nesting
+// tests sat at 103 and 143; these sit on the bound itself.
+
+/// The nested answer to a call, as JSON, `depth + 3` deep ([`nested_answer`]).
+fn nested_json(id: &Value, depth: usize) -> String {
+    answer(
+        id,
+        &format!(
+            r#"{{"content":[{{"type":"text","text":"pong"}}],"_meta":{{"a":{}{}}}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        ),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_stdio_answer_127_deep_is_read_and_128_deep_is_refused() {
+    // F4: serde_json reads 127 levels into a value and refuses 128, and so
+    // does the scan. A stdio server's answer exactly 127 deep is read; one
+    // 128 deep is refused, at once.
+    let (project, _scripts) = sh_project(&nested_answer(124), "60s");
+    let serve = Serve::start(&project).await;
+    let (within, _) = serve.call("svc__big").await;
+    serve.stop().await;
+    assert_eq!(text(&within), "pong", "127 deep: {within:?}");
+
+    let (project, _scripts) = sh_project(&nested_answer(125), "60s");
+    let serve = Serve::start(&project).await;
+    let deep = serve.call("svc__big").await;
+    serve.stop().await;
+    assert_refused("a stdio answer 128 deep", &deep);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_an_http_answer_127_deep_is_read_and_128_deep_is_refused() {
+    // The same bound on the HTTP transport, as JSON and as an SSE event.
+    for (kind, sse) in [("JSON", false), ("SSE", true)] {
+        for (depth, read) in [(124, true), (125, false)] {
+            let url = raw_http_server(Arc::new(move |id: &Value| {
+                let body = nested_json(id, depth);
+                if sse {
+                    Raw(
+                        "200 OK",
+                        "text/event-stream",
+                        format!("data: {body}\n\n").into_bytes(),
+                    )
+                } else {
+                    Raw("200 OK", "application/json", body.into_bytes())
+                }
+            }))
+            .await;
+            let project = Project::http("passthrough", &url);
+            let serve = Serve::start(&project).await;
+            let got = serve.call("web__big").await;
+            serve.stop().await;
+            let what = format!("an HTTP {kind} answer {} deep", depth + 3);
+            if read {
+                assert_eq!(text(&got.0), "pong", "{what}: {:?}", got.0);
+            } else {
+                assert_refused(&what, &got);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_the_http_front_end_reads_a_body_at_its_bound_and_refuses_one_byte_over() {
+    // F5: the front end reads a client's body only up to rmcp's 4 MiB
+    // bound. A body of exactly 4 MiB is read (here a call with a repeated
+    // key, which the scan then refuses with 400); one byte more is refused
+    // unread with 413 and `-32700`.
+    const BOUND: usize = 4 * MIB;
+    let project = Project::http("passthrough", "http://127.0.0.1:9/mcp");
+    let (mut child, authority) = serve_http(&project).await;
+    let body = |len: usize| {
+        let head = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"web__big","arguments":{"to":"a","to":"b","pad":""#;
+        let tail = r#""}}}"#;
+        let mut body = head.as_bytes().to_vec();
+        body.resize(len - tail.len(), b'p');
+        body.extend_from_slice(tail.as_bytes());
+        assert_eq!(body.len(), len);
+        body
+    };
+    let (at_status, at_body) = post(&authority, "", &body(BOUND)).await;
+    let (over_status, over_body) = post(&authority, "", &body(BOUND + 1)).await;
+    let _ = child.start_kill();
+    let at: Value = serde_json::from_str(&at_body).unwrap_or(Value::Null);
+    let over: Value = serde_json::from_str(&over_body).unwrap_or(Value::Null);
+    assert_eq!(
+        (at_status, &at["error"]["code"], &at["id"]),
+        (400, &json!(-32600), &json!(7)),
+        "a body of exactly 4 MiB is read and scanned: {at_body:.300}"
+    );
+    assert_eq!(
+        (over_status, &over["error"]["code"]),
+        (413, &json!(-32700)),
+        "a body one byte over 4 MiB: {over_body:.300}"
+    );
+}
