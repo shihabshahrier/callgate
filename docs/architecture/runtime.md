@@ -158,7 +158,9 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 
 **Limits**, fixed: a check may take 1 s of the worker's CPU time and a compile 5 s (on Linux the host sets `RLIMIT_CPU` to the time used plus that before each request, so the kernel ends it), ten times those in wall time (10 s, 50 s), past which the host kills it, and 512 MiB of address space. A worker that passes a limit, crashes, or answers out of turn, too much or nonsense is killed, its request fails closed, and the next request starts another.
 
-**Pool.** `min(4, cores)` workers, one request each at a time, each keeping the schemas it compiled (at most 4,096, and 262,144 objects and arrays together). `serve` starts one and refuses to start without it; `doctor` starts one and checks a trivial schema. The host remembers a schema refused for its own fault or for a compile limit, by hash, and does not send it again.
+**Cost.** One round trip to a pooled, confined process per checked call: the request and the answer over a pipe, and the worker woken to read it. Back to back on a warm worker that is about 65 µs at p50 and 200 µs at p99. Between other work, where the call wakes an idle worker, it was 0.6 to 1 ms more than in-process at p50 for a direct call, on a box at a 1-minute load of 8 to 17 (13 December 2026: three rounds alternating with the build before #347, as `cargo xtask bench-ab` now does, without its load gate); on such a box a downstream stdio server pays the same wake. The figure on a quiet box (load under 4) is what criterion 10 of #347 judges, against 300 µs.
+
+**Pool.** `min(4, cores)` workers, one request each at a time, each keeping the schemas it compiled (at most 4,096, and 262,144 objects and arrays together). The idle workers are last in, first out, so a tool's checks in a row reach the worker that already compiled its schema. `serve` starts one and refuses to start without it; `doctor` starts one and checks a trivial schema. The host remembers a schema refused for its own fault or for a compile limit, by hash, and does not send it again.
 
 ## Run lifecycle
 
