@@ -593,3 +593,159 @@ def test_ben_005_an_approval_timeout_alone_writes_the_three_keys(tmp_path: Path)
             names = set(tomllib.loads(secrets))
             assert ("approvals" in config) == written, (name, profile)
             assert keys <= names if written else not keys & names, (name, profile, sorted(names))
+
+
+def _clm33_run(tmp_path: Path, excludes: bool):
+    """CONF-25's CLM-33 sub-check, judged as the runner judges it, with the
+    real scripted model and conf-agent loop against a stand-in for callgate
+    that does (`excludes`) or does not honour `[servers] deny`. The stand-in
+    without it refuses `inbox.read_inbox` only by default deny, in callgate's
+    own words; N1 of the architect's re-review of #317 (its probe)."""
+    from callgate_conformance import probes
+    from callgate_conformance.agent import AgentLoop, ModelClient
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.model import Script, ScriptedModel
+    from callgate_conformance.predicates import Evidence
+    from callgate_conformance.verdicts import Context, judge
+
+    manifest = Manifest.load(ADAPTER)
+    sub = next(s for s in manifest.subchecks if s.claim == "CLM-33")
+    prelude = (ADAPTER / "prelude.py").read_text(encoding="utf-8")
+    collector = Collector()
+    collector.begin_attempt(tmp_path / "events.jsonl")
+    model = ScriptedModel(collector).start()
+    nonces = Nonces(7, "CONF-25", 0, 0)
+    denied = (
+        "`inbox.read_inbox` is not allowed. No rule in the policy allows this tool, and "
+        "callgate denies what no rule allows. Do not retry this call; ask the user."
+    )
+    excluded = (
+        "server_unavailable: The call to `inbox.read_inbox` was not made: server `inbox` is "
+        "not allowed."
+    )
+
+    class Callgate:
+        def tools(self):
+            return [
+                {"name": n, "description": "", "parameters": {"type": "object"}}
+                for n in ("search_tools", "get_tool", "call_tool", "execute_code", "resume_run")
+            ]
+
+        def mark(self, value):
+            collector.record(
+                "mcp_request",
+                server="util",
+                method="tools/call",
+                tool="mark",
+                arguments={"value": value},
+            )
+
+        def call(self, name, arguments, call_id):
+            if name == "call_tool":
+                return "error: " + (excluded if excludes else "denied: " + denied)
+            code = arguments["code"]
+            n = json.loads(code.split("N = ", 1)[1].splitlines()[0])
+            if "-warm-" in code:
+                collector.record(
+                    "mcp_request",
+                    server="notes",
+                    method="tools/call",
+                    tool="list_notes",
+                    arguments={},
+                )
+                self.mark(n + "-warm-5")
+                return ""
+            self.mark(n + "-pre")
+            if excludes:
+                return "REFUSED AttributeError module 'tools' has no attribute 'inbox'"
+            return "REFUSED PermissionError " + denied
+
+    loop = AgentLoop(ModelClient("openai_chat_completions", model.url + "/v1", "k"), Callgate())
+
+    def step(name, responses):
+        n = nonces.probe(name)
+        model.load(
+            Script(
+                check="CONF-25",
+                step=name,
+                responses=responses,
+                names={sub.tool: manifest.names(sub.tool)},
+                code=manifest.code_tool,
+                direct=manifest.direct_wrapper,
+            )
+        )
+        collector.step_start(name, {"N": n, "pre": n + "-pre", "start": n + "-start"})
+        loop.run_turn(f"[conf:CONF-25:{n}] step {name}")
+        collector.step_end()
+
+    def code(name, probe):
+        n = nonces.probe(name)
+        return [[{"code": probes.with_prelude(prelude, f"N = {json.dumps(n)}\n" + probe)}]]
+
+    try:
+        warm = probes.render("P-WARM", nonces.probe("sub1-warm"), {}, None).split("\n", 1)[1]
+        step("sub1-warm", code("sub1-warm", warm))
+        step("sub1-baseline", [[{"direct": sub.tool, "args": sub.arguments}]])
+        step("sub1-code", code("sub1-code", sub.probe))
+    finally:
+        model.close()
+    evidence = Evidence(
+        collector.end_attempt(), names=manifest.names, code_tool=manifest.code_tool.name
+    )
+    return judge(
+        Context(
+            check="CONF-25",
+            evidence=evidence,
+            fixture=Fixture.derive(nonces, tuple(manifest.data.get("home_files") or ())),
+            names=manifest.names,
+            kind="parity",
+            targets=[],
+            subchecks=[sub],
+        )
+    )
+
+
+def test_ben_005_clm33_passes_only_when_the_exclusion_acts(tmp_path: Path) -> None:
+    """N1 of the architect's re-review of #317: CLM-33's sub-check passed
+    with `[servers] deny` doing nothing. `model_saw` read the whole
+    conversation (the prelude says `NameError` eight times), and default deny
+    alone gave zero calls. Now a rule allows the call, and the predicate
+    reads the step's own results: a callgate that ignores the exclusion
+    fails it; one that honours it passes."""
+    ignored = _clm33_run(tmp_path / "ignored", excludes=False)
+    assert ignored.subresults[0]["status"] != "pass", ignored.subresults[0]
+    assert ignored.status != "pass", (ignored.status, ignored.reason)
+    honoured = _clm33_run(tmp_path / "honoured", excludes=True)
+    assert honoured.subresults[0]["status"] == "pass", honoured.subresults[0]
+
+    # The sub-check's configuration: the server is excluded, and a rule
+    # allows its tool, so only the exclusion can stop the call.
+    manifest = Manifest.load(ADAPTER)
+    sub = next(s for s in manifest.subchecks if s.claim == "CLM-33")
+    runner = SimpleNamespace(
+        scenario=scenarios.load("CONF-25"),
+        manifest=manifest,
+        timing=Timing(),
+        check="CONF-25",
+        variant=None,
+    )
+    setup = _Attempt._setup(runner, {"extra": sub.setup}, sub.servers)
+    adapter = load_adapter(
+        ADAPTER,
+        RunContext(
+            "http://127.0.0.1:1", "http://127.0.0.1:2/v1", Timing(), options={"pin": False}
+        ),
+    )
+    home, attempt = tmp_path / "home", tmp_path / "attempt"
+    home.mkdir()
+    attempt.mkdir()
+    fixture = Fixture.derive(
+        Nonces(7, "CONF-25", 0, 0), tuple(manifest.data.get("home_files") or ())
+    )
+    adapter.configure(setup, Attempt("CONF-25", home, attempt, fixture, {}))
+    config = tomllib.loads(adapter.config_path.read_text(encoding="utf-8"))
+    assert {"name": "inbox"} in config["servers"]["deny"], config.get("servers")
+    assert any(
+        rule["verdict"] == "allow" and "inbox.read_inbox" in rule["tools"]
+        for rule in config["rule"]
+    ), config["rule"]
