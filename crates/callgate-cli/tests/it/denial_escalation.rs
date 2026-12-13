@@ -1867,6 +1867,34 @@ async fn results_of(setup: &Setup, run_id: &str, seq: u64) -> Vec<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_ask_still_waiting_when_its_run_ends_is_not_sent() {
+    // R5, the re-check of #291 at `7030a333`: [heavy, heavy, ask],
+    // `run_results_mb = 1`. The second `heavy` ends the run (DAT-002) while
+    // the ask still waits for its answer: call 3 was decided and never
+    // sent, so its result is `abandoned` with `not_sent`, never
+    // `run_ended`.
+    let setup = Setup::new("run_results_mb = 1", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.refund(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "limit_exceeded", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "not_sent", "{ends:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_run_ended_by_wall_time_with_a_call_in_flight_is_refused_results_missing() {
     // R5 of the re-check of #291: a call sent and never answered, its run
     // ended by wall time, has no outcome a replay could serve, so the
@@ -1973,6 +2001,39 @@ async fn finished_within(setup: &Setup, run_id: &str, within: Duration) -> Value
 /// Within a minute, and a little more for a loaded box (R6).
 const WITHIN_A_MINUTE: Duration = Duration::from_secs(70);
 
+/// Waits until conversation `key` has counted `n` denials, within `within`
+/// (the re-check of #291 at `7030a333`: a run's `run_finished` is written
+/// before its count, which follows the flush).
+async fn until_counted(setup: &Setup, key: &str, n: i64, within: Duration) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(setup.path().join("journal.db"))
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store read-only");
+        let counted: Option<i64> =
+            sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&pool)
+                .await
+                .expect("read the conversation");
+        pool.close().await;
+        if counted.unwrap_or(0) >= n {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{key} counted {counted:?} of {n} denials in {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     // R6 of the re-check of #291: five scripts whose asks a person denies
@@ -1998,6 +2059,7 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     for run_id in &runs {
         codes.push(finished_within(&setup, run_id, WITHIN_A_MINUTE).await);
     }
+    until_counted(&setup, "c-1", 5, WITHIN_A_MINUTE).await;
     let sixth = script(&client, "c-1", "print(svc.ping(n=1))\n").await;
     stop(child, client).await;
     assert_eq!(codes, vec![json!("approval_denied"); 5]);
@@ -2068,6 +2130,42 @@ async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_run_denied_through_serves_channel_counts_at_once() {
+    // R6, the re-check of #291 at `7030a333`: the same five scripts, each
+    // denied after the short wait through `serve`'s own channel, the local
+    // callback. `serve` stores the denial and wakes its sweep, so each run
+    // is ended at once, not at the next tick: the five count well within
+    // the 10 s tick, and the sixth script is refused.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut runs = Vec::new();
+    for n in 0..5 {
+        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+        let (id, run_id) = delivered_request(&receiver, n + 1).await;
+        assert_eq!(run_id, run_id_of(&pending));
+        let (status, body) =
+            crate::approval_flows::answer(&listen, &id, &json!({"id": id, "answer": "deny"})).await;
+        assert_eq!(status, 204, "{body}");
+        runs.push(run_id);
+    }
+    let mut codes = Vec::new();
+    for run_id in &runs {
+        codes.push(finished_within(&setup, run_id, Duration::from_secs(8)).await);
+    }
+    until_counted(&setup, "c-1", 5, Duration::from_secs(8)).await;
+    let sixth = script(&client, "c-1", "print(svc.ping(n=1))\n").await;
+    stop(child, client).await;
+    assert_eq!(codes, vec![json!("approval_denied"); 5]);
+    assert_eq!(code_of(&sixth), "too_many_denials", "{sixth}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("ping"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_expired_stored_run_counts_without_a_resume() {
     // R6: the same five scripts with each request left to expire, the
     // clock moved past the expiry. `serve` ends each run within a minute
@@ -2092,6 +2190,7 @@ async fn app_008_an_expired_stored_run_counts_without_a_resume() {
     for run_id in &runs {
         codes.push(finished_within(&setup, run_id, WITHIN_A_MINUTE).await);
     }
+    until_counted(&setup, "c-1", 5, WITHIN_A_MINUTE).await;
     let sixth = script(&client, "c-1", "print(svc.ping(n=1))\n").await;
     stop(child, client).await;
     assert_eq!(codes, vec![json!("approval_expired"); 5]);
