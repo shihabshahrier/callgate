@@ -530,13 +530,21 @@ impl Calls {
         let own = lock(&self.run_conversations)
             .get(run_id)
             .and_then(|conversation| conversation.own.clone());
-        let given = row.decided_ms.unwrap_or(now);
         let policy_hash = self.gate.policy_hash().to_string();
         for item in &row.items {
             let granted = &item.detail["granted"];
             if granted.is_null() || item.tool != tool {
                 continue;
             }
+            // When it was given, as the item's seal covers it (N1 of the
+            // re-check of #289), and never later than now: the row's
+            // `decided_ms` is outside every seal, so a writer to the store
+            // could move it ahead.
+            let Some(answered) = granted["answered_ms"].as_u64() else {
+                tracing::warn!(run_id = %run_id, "an approved request's grant has no sealed answer time; none is made");
+                continue;
+            };
+            let given = answered.min(now);
             // Given under the policy and the tool's definition the request
             // was made under, as its sealed item names them, or not at all
             // (R2 of the re-check of #289): a run resumed after the policy
@@ -608,6 +616,11 @@ impl Calls {
                     continue;
                 }
             };
+            // Past its life when it would be made (a run resumed long after
+            // the answer): no record and no row.
+            if expires_at_ms.is_some_and(|at| at <= now) {
+                continue;
+            }
             let mut grant = GrantRow {
                 grant_id: grant_id(approval_id, item.item),
                 approval_id: approval_id.to_owned(),

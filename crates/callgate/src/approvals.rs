@@ -682,6 +682,10 @@ impl Approvals {
                     "expires_ms": grant
                         .expires
                         .map(|expires| u64::try_from(expires.as_millis()).unwrap_or(u64::MAX)),
+                    // When it was given, under the item's seal (N1 of the
+                    // re-check of #289): a grant's life counts from here,
+                    // never from the row's `decided_ms`, which no seal covers.
+                    "answered_ms": now_ms,
                 });
                 // The grant is sealed with the item, so whoever can write
                 // the store cannot widen it (APP-004; R7.1 on #241).
@@ -1365,8 +1369,9 @@ mod tests {
                 .expect("approved, and its seals verify");
             assert_eq!(
                 approved.items[0].detail["granted"],
-                json!({"scope": "run", "constraints": {"owner": "acme"}, "expires_ms": null}),
-                "{name}: the call's own value"
+                json!({"scope": "run", "constraints": {"owner": "acme"}, "expires_ms": null,
+                       "answered_ms": NOW_MS + 1_000}),
+                "{name}: the call's own value, and the answer's time"
             );
             journal_decided(&fixture, id, NOW_MS + 1_000).await;
             let records = fixture.records("run_1").await;
