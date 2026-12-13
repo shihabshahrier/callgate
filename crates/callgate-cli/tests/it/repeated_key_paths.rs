@@ -1142,3 +1142,300 @@ async fn tru_003_a_clients_refused_answer_to_an_approval_request_approves_nothin
         "the request was approved: {approvals:?}"
     );
 }
+
+// --- 8. a client's refused answer over HTTP (F7) ----------------------------------------------
+
+/// A raw HTTP/1.1 response to one POST to `/mcp`: its status, its headers
+/// (names lowercased), and its body read as it comes, chunked or not.
+struct RawResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    reader: BufReader<tokio::net::TcpStream>,
+    chunked: bool,
+    /// Bytes of the body still to read, when it is not chunked.
+    left: Option<usize>,
+    /// The body read so far and not yet taken.
+    body: String,
+    done: bool,
+}
+
+impl RawResponse {
+    /// POSTs `body` to `authority`'s `/mcp`, in session `session`, and
+    /// reads the response's head.
+    async fn post(authority: &str, session: Option<&str>, body: &[u8]) -> RawResponse {
+        Self::request(authority, "POST", session, Some(body)).await
+    }
+
+    /// Opens the session's own event stream (a GET), on which callgate
+    /// sends its own requests, such as an approval prompt.
+    async fn events(authority: &str, session: Option<&str>) -> RawResponse {
+        Self::request(authority, "GET", session, None).await
+    }
+
+    async fn request(
+        authority: &str,
+        method: &str,
+        session: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> RawResponse {
+        let mut stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .expect("connect");
+        let session = session.map_or(String::new(), |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let (accept, sent) = match body {
+            Some(body) => (
+                format!(
+                    "Content-Type: application/json\r\nAccept: application/json, \
+                     text/event-stream\r\nContent-Length: {}\r\n",
+                    body.len()
+                ),
+                body,
+            ),
+            None => ("Accept: text/event-stream\r\n".to_owned(), &b""[..]),
+        };
+        let head = format!(
+            "{method} /mcp HTTP/1.1\r\nHost: {authority}\r\n{session}{accept}\
+             MCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.expect("send");
+        stream.write_all(sent).await.expect("send");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("status line");
+        let status = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.expect("header") == 0 || line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.trim_end().split_once(':') {
+                headers.push((name.trim().to_lowercase(), value.trim().to_owned()));
+            }
+        }
+        let chunked = headers
+            .iter()
+            .any(|(n, v)| n == "transfer-encoding" && v.contains("chunked"));
+        let left = headers
+            .iter()
+            .find(|(n, _)| n == "content-length")
+            .and_then(|(_, v)| v.parse().ok());
+        RawResponse {
+            status,
+            headers,
+            reader,
+            chunked,
+            left,
+            body: String::new(),
+            done: false,
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Reads more of the body; false when there is no more.
+    async fn more(&mut self) -> bool {
+        if self.done {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        if self.chunked {
+            let mut size = String::new();
+            if self.reader.read_line(&mut size).await.unwrap_or(0) == 0 {
+                self.done = true;
+                return false;
+            }
+            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16)
+                .unwrap_or(0);
+            if size == 0 {
+                self.done = true;
+                return false;
+            }
+            bytes.resize(size + 2, 0);
+            if self.reader.read_exact(&mut bytes).await.is_err() {
+                self.done = true;
+                return false;
+            }
+            bytes.truncate(size);
+        } else {
+            let want = self.left.unwrap_or(64 * 1024).min(64 * 1024);
+            bytes.resize(want, 0);
+            let n = self.reader.read(&mut bytes).await.unwrap_or(0);
+            bytes.truncate(n);
+            if let Some(left) = self.left.as_mut() {
+                *left -= n;
+            }
+            if n == 0 || self.left == Some(0) {
+                self.done = true;
+            }
+        }
+        self.body.push_str(&String::from_utf8_lossy(&bytes));
+        true
+    }
+
+    /// The next JSON-RPC message of the body: an SSE event's `data`, or the
+    /// whole body when it is JSON.
+    async fn message(&mut self) -> Option<Value> {
+        let sse = self
+            .header("content-type")
+            .is_some_and(|t| t.starts_with("text/event-stream"));
+        loop {
+            if sse {
+                let body = self.body.replace("\r\n", "\n");
+                if let Some((event, rest)) = body.split_once("\n\n") {
+                    self.body = rest.to_owned();
+                    let data: String = event
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data:"))
+                        .map(str::trim_start)
+                        .collect();
+                    if data.is_empty() {
+                        continue;
+                    }
+                    return serde_json::from_str(&data).ok();
+                }
+                self.body = body;
+            } else if self.done {
+                let body = std::mem::take(&mut self.body);
+                return serde_json::from_str(&body).ok();
+            }
+            if !self.more().await {
+                if sse {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_clients_refused_answer_over_http_is_a_400_with_no_id_and_approves_nothing() {
+    // F7 over HTTP (the architect's answer of 06:28 on #339): the client is
+    // told itself, which stdio cannot do. The POST that carries its answer
+    // gets HTTP 400 with no id; callgate's request ends by its timeout; the
+    // call ends `approval_expired`, nothing is approved, and the refund is
+    // never made. The answer reads `deny` first and `approve` last.
+    let setup = crate::approval_flows::Setup::new("channels = [\"mcp\"]\ntimeout = \"2s\"", "");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--http", "127.0.0.1:0"])
+        .current_dir(setup.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", setup.path())
+        .envs(crate::approval_flows::Setup::env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve --http");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        .await
+        .expect("the listening line in time")
+        .expect("read")
+        .expect("a listening line");
+    let authority = line
+        .strip_prefix("listening http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("listening http://host:port")
+        .to_owned();
+
+    let mut initialized = RawResponse::post(
+        &authority,
+        None,
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"raw","version":"1"}}}"#,
+    )
+    .await;
+    assert_eq!(initialized.status, 200, "initialize");
+    let session = initialized.header("mcp-session-id").map(str::to_owned);
+    let answer = initialized.message().await.expect("initialize's answer");
+    assert!(answer["result"].is_object(), "{answer}");
+    let notified = RawResponse::post(
+        &authority,
+        session.as_deref(),
+        br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    assert!(notified.status < 300, "initialized: {}", notified.status);
+
+    // callgate's approval prompt is a request of its own: it comes on the
+    // session's event stream, not on the call's.
+    let mut events = RawResponse::events(&authority, session.as_deref()).await;
+    assert_eq!(events.status, 200, "the session's event stream");
+    let mut call = RawResponse::post(
+        &authority,
+        session.as_deref(),
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_tool","arguments":{"tool":"svc.refund","arguments":{"order":"o-1"}}}}"#,
+    )
+    .await;
+    assert_eq!(call.status, 200, "tools/call");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut refused = None;
+    while refused.is_none() && Instant::now() < deadline {
+        let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_secs(30), events.message()).await
+        else {
+            break;
+        };
+        if message["method"] == "elicitation/create" {
+            let id = message["id"].clone();
+            let mut sent = RawResponse::post(
+                &authority,
+                session.as_deref(),
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"action":"accept","content":{{"answer":"deny","answer":"approve"}}}}}}"#
+                )
+                .as_bytes(),
+            )
+            .await;
+            let status = sent.status;
+            refused = Some((status, sent.message().await));
+        }
+    }
+    let mut answered = None;
+    while answered.is_none() && Instant::now() < deadline {
+        let Ok(Some(message)) = tokio::time::timeout(Duration::from_secs(30), call.message()).await
+        else {
+            break;
+        };
+        if message["id"] == 2 {
+            answered = Some(message);
+        }
+    }
+    let _ = child.start_kill();
+    let (status, body) = refused.expect("callgate asked the client to approve");
+    assert_eq!(status, 400, "the answer's POST: {body:?}");
+    let body = body.expect("a JSON-RPC error");
+    assert_eq!(body["id"], Value::Null, "{body}");
+    assert_eq!(body["error"]["code"], -32600, "{body}");
+    let answered = answered.expect("the call was answered within 60 s");
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "the refund was made: {answered}"
+    );
+    assert_eq!(
+        answered["result"]["structuredContent"]["code"], "approval_expired",
+        "{answered}"
+    );
+    let approvals: Vec<Value> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Approval)
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        !approvals.iter().any(|a| a["response"] == "approved"),
+        "the request was approved: {approvals:?}"
+    );
+}
