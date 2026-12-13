@@ -117,3 +117,58 @@ async fn app_005_the_store_takes_only_the_first_answer() {
     let sqlite = SqliteStore::open(&path).await.expect("open");
     first_answer_decides(Arc::new(sqlite), "sqlite").await;
 }
+
+/// #350 (`883ff70b`): many requests expiring at once all expire. Each
+/// expiry reads its row, then writes it. A transaction that took its write
+/// lock only at the write was refused (`SQLITE_BUSY`, which the busy
+/// timeout does not wait out) when another connection had written since
+/// its read, so some requests stayed pending. 64 expiries race over the
+/// pool's four connections, with as many failure counts written beside
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn app_003_requests_expiring_at_once_all_expire() {
+    const REQUESTS: usize = 64;
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let store = Arc::new(
+        SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("open"),
+    );
+    let ids: Vec<String> = (0..REQUESTS).map(|n| format!("apr_{n}")).collect();
+    for id in &ids {
+        store
+            .insert_approval(&pending(id, 1_000))
+            .await
+            .expect("insert");
+    }
+    let mut racing = tokio::task::JoinSet::new();
+    for id in &ids {
+        let (expiring, id_) = (store.clone(), id.clone());
+        racing.spawn(async move {
+            let expired = expiring.expire_approval(&id_, 2_000).await;
+            ("expire", id_, expired.map(|row| row.is_some()))
+        });
+        let (counting, id_) = (store.clone(), id.clone());
+        racing.spawn(async move {
+            let counted = counting.note_delivery_failure(&id_, "mcp", 16).await;
+            ("count", id_, counted.map(|_| true))
+        });
+    }
+    let mut refused = Vec::new();
+    let mut expired = 0;
+    while let Some(joined) = racing.join_next().await {
+        let (what, id, result) = joined.expect("task");
+        match (what, result) {
+            ("expire", Ok(true)) => expired += 1,
+            ("expire", Ok(false)) => refused.push(format!("{id}: not expired")),
+            (_, Err(error)) => refused.push(format!("{what} {id}: {error}")),
+            _ => {}
+        }
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
+    assert_eq!(expired, REQUESTS);
+    for id in &ids {
+        let row = store.approval(id).await.expect("read").expect("row");
+        assert_eq!(row.state, ApprovalState::Expired, "{id}");
+    }
+}
