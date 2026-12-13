@@ -686,22 +686,28 @@ fn undecodable_once(error: &StoreError) {
     }
 }
 
+/// A column of a row read that does not decode.
+fn bad(error: sqlx::Error) -> StoreError {
+    StoreError::undecodable(error.to_string())
+}
+
 fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
-    let sequence: i64 = row.try_get("sequence").map_err(sql)?;
-    let taken: i64 = row.try_get("taken").map_err(sql)?;
-    let wall_ms: i64 = row.try_get("wall_ms").map_err(sql)?;
-    let lease: i64 = row.try_get("lease_until_ms").map_err(sql)?;
+    let sequence: i64 = row.try_get("sequence").map_err(bad)?;
+    let taken: i64 = row.try_get("taken").map_err(bad)?;
+    let wall_ms: i64 = row.try_get("wall_ms").map_err(bad)?;
+    let lease: i64 = row.try_get("lease_until_ms").map_err(bad)?;
     Ok(SuspendedRow {
-        run_id: row.try_get("run_id").map_err(sql)?,
-        user: row.try_get("user").map_err(sql)?,
-        approval_id: row.try_get("approval_id").map_err(sql)?,
-        sequence: u64::try_from(sequence).map_err(|_| StoreError::new("a negative sequence"))?,
+        run_id: row.try_get("run_id").map_err(bad)?,
+        user: row.try_get("user").map_err(bad)?,
+        approval_id: row.try_get("approval_id").map_err(bad)?,
+        sequence: u64::try_from(sequence)
+            .map_err(|_| StoreError::undecodable("a negative sequence"))?,
         taken: taken != 0,
         wall_ms: u64::try_from(wall_ms).unwrap_or(0),
-        claimer: row.try_get("claimer").map_err(sql)?,
+        claimer: row.try_get("claimer").map_err(bad)?,
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
-        sealed: row.try_get("sealed").map_err(sql)?,
-        answer: row.try_get("answer").map_err(sql)?,
+        sealed: row.try_get("sealed").map_err(bad)?,
+        answer: row.try_get("answer").map_err(bad)?,
         also: Vec::new(),
     })
 }

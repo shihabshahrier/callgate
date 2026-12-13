@@ -160,6 +160,9 @@ fn charge_rows(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
+    /// A row was read and does not decode, as opposed to a store that
+    /// could not be read (N2 of the re-check of #368).
+    undecodable: bool,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -239,7 +242,22 @@ impl StoreError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            undecodable: false,
         }
+    }
+
+    /// A row that was read and does not decode.
+    pub fn undecodable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            undecodable: true,
+        }
+    }
+
+    /// Whether a row was read and does not decode: retrying cannot help,
+    /// as it can when the store could not be read.
+    pub fn is_undecodable(&self) -> bool {
+        self.undecodable
     }
 }
 

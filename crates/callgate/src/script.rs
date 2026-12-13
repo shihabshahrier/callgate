@@ -320,7 +320,7 @@ impl Scripts {
         // A store that cannot be read answers `journal_error`, and nothing
         // runs (F2 of the review of #368): a run of this script may wait
         // already, and a second would send its calls again.
-        let unavailable = |error: &dyn std::fmt::Display| {
+        let unavailable = |error: &(dyn std::fmt::Display + Sync)| {
             tracing::warn!(error = %error, "the waiting runs of a conversation cannot be read; the script does not run");
             Some(error_result(&join_unavailable()))
         };
@@ -337,6 +337,12 @@ impl Scripts {
             let row = match suspensions.peek(&run_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => continue,
+                // A row read that does not decode can never be joined (N2 of
+                // the re-check of #368): the run ends, named, and the next
+                // resubmission starts a run.
+                Err(error) if error.is_undecodable() => {
+                    return Some(unjoinable(calls, suspensions, &run_id, &error).await);
+                }
                 Err(error) => return unavailable(&error),
             };
             if row.user != LOCAL_USER || row.answer.is_some() {
@@ -367,14 +373,25 @@ impl Scripts {
                 .refusal_kept(calls, suspensions, &conversation, &script_mac, code, from)
                 .await;
         };
-        // Its requests must be in the store (F3 of the review of #368): a
-        // run found between its storing and its request's is not treated
-        // as answered, and nothing runs.
+        // Its requests are stored with it, in one transaction (N1 of the
+        // re-check of #368): one missing means the store was changed, and
+        // the run can never be joined (N2). It ends, named; a request that
+        // cannot be read is "try again later".
         if let Some(approver) = calls.approver() {
             for wait in waits_of.get(&run_id).into_iter().flatten() {
                 match approver.engine().row(&wait.approval_id).await {
                     Ok(Some(_)) => {}
-                    Ok(None) => return unavailable(&"its request is not in the store yet"),
+                    Ok(None) => {
+                        return Some(
+                            unjoinable(
+                                calls,
+                                suspensions,
+                                &run_id,
+                                &"its request is not in the store",
+                            )
+                            .await,
+                        );
+                    }
                     Err(error) => return unavailable(&error),
                 }
             }
@@ -1530,6 +1547,28 @@ fn listing_text(count: usize) -> String {
              continue one or get its answer."
         ),
     }
+}
+
+/// Ends stored run `run_id`, which a resubmission found and can never join
+/// (its row does not decode, or its request is gone), as `resume_run`
+/// ends a stored run that does not open (N2 of the re-check of #368):
+/// `journal_error` naming the run, its end journaled and kept on its row,
+/// so the next resubmission does not find it and starts a run.
+async fn unjoinable(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    why: &(dyn std::fmt::Display + Sync),
+) -> CallToolResult {
+    tracing::warn!(run_id, error = %why, "a stored run a resubmission found can never be joined; it ends");
+    let answer = error_result(&state_unreadable(run_id));
+    let ended = calls
+        .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
+        .await;
+    suspensions
+        .keep_answer(run_id, LOCAL_USER, &ended.kept)
+        .await;
+    ended.answer
 }
 
 /// `journal_error`: a script sent again could not be matched against the
