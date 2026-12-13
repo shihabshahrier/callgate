@@ -3856,4 +3856,27 @@ mod tests {
         );
         assert_eq!(records[records.len() - 1]["capped"], json!(true));
     }
+
+    /// R8 (d) of the re-check of #289 at `ca1ab657`: a resumed run takes
+    /// its stored key as its own conversation only when the run had one,
+    /// so a run started with no conversation is offered no `conversation`
+    /// grant after a resume.
+    #[tokio::test]
+    async fn app_004_a_resumed_run_is_offered_its_conversation_only_if_it_had_one() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        calls
+            .resume_script(
+                "run_minted",
+                &CallContext::new(),
+                Some("conv_minted"),
+                false,
+                &[],
+            )
+            .await;
+        assert_eq!(calls.grant_scopes("run_minted"), ["run"]);
+        calls
+            .resume_script("run_named", &CallContext::new(), Some("chat-1"), true, &[])
+            .await;
+        assert_eq!(calls.grant_scopes("run_named"), ["run", "conversation"]);
+    }
 }

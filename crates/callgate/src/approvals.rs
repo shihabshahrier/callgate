@@ -1442,6 +1442,50 @@ mod tests {
                 Some(ApprovalState::Pending),
                 "{name}"
             );
+            // R8 (b) of the re-check at `ca1ab657`: a scope the item did not
+            // offer, an `expires` past the scope's cap, and an item that did
+            // not ask, each refused by the engine itself.
+            let mut run_only = asked();
+            run_only.scopes = vec!["run".to_owned()];
+            let mut allowed = asked();
+            allowed.verdict = "allow".to_owned();
+            let other = engine
+                .request("run_2", Kind::Call, vec![run_only, allowed], NOW_MS)
+                .await
+                .expect("requested");
+            let with = |item: u32, scope: AnswerScope, expires: Option<Duration>| AnswerGrant {
+                item,
+                scope,
+                constraints: [("owner".to_owned(), json!("any"))].into_iter().collect(),
+                expires,
+            };
+            for (what, grant) in [
+                ("a scope", with(1, AnswerScope::Conversation, None)),
+                (
+                    "an expiry",
+                    with(
+                        1,
+                        AnswerScope::Run,
+                        Some(answer::RUN_CAP + Duration::from_secs(1)),
+                    ),
+                ),
+                ("an item that did not ask", with(2, AnswerScope::Run, None)),
+            ] {
+                let answered = engine
+                    .answer_with_grants(
+                        &other.approval_id,
+                        Answer::Approve,
+                        &[grant],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: {what}: {answered:?}"
+                );
+            }
         }
     }
 
