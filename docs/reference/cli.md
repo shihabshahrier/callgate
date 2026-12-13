@@ -297,11 +297,11 @@ Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`)
 
 ### `callgate approvals approve <ID> [--config <FILE>] [--json]`
 
-Approves the pending request `ID` (`apr_…`), and prints the id. The call is then made once. A run id is refused, with a hint naming that run's pending approval id.
+Approves the pending request `ID` (`apr_…`), and prints the id. For a call's request, the call is then made once. For a plan's (APP-001), the script runs, and each site the plan binds allows one call with its tool and arguments until the plan's `timeout` from now; every other call is decided when it runs. A run id is refused, with a hint naming that run's pending approval id.
 
 ### `callgate approvals deny <ID> [--config <FILE>] [--json]`
 
-Denies the pending request `ID`, and prints the id. The call is never made, and the model gets `approval_denied`.
+Denies the pending request `ID`, and prints the id. For a call's request, the call is never made, and the model gets `approval_denied`. For a plan's, the script never runs and no call is made, and the model gets `approval_denied`.
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 

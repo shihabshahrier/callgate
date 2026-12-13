@@ -1227,6 +1227,38 @@ mod tests {
         );
     }
 
+    /// More than [`MAX_NODES`] syntax nodes is an error (finding 11 of the
+    /// review of #288): one tuple of that many names, within every other
+    /// bound.
+    #[test]
+    fn app_001_more_than_max_nodes_is_an_error() {
+        let wide = format!("x = ({})\n", "a,".repeat(MAX_NODES + 1));
+        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooLarge));
+    }
+
+    /// A name bound again keeps what it was bound to before (finding 11 of
+    /// the review of #288): `if False: import bank as shop` may never run,
+    /// so a call through `shop` is a site of each tool it may be. More
+    /// sites, never fewer.
+    #[test]
+    fn app_001_a_name_bound_again_is_a_site_of_each_tool() {
+        let mut tools = shop();
+        tools.insert("bank".into(), ["refund".to_owned()].into_iter().collect());
+        let plan = extract(
+            "if False:\n    import bank as shop\nshop.refund(order='o-1', amount=5)\n",
+            &tools,
+        )
+        .expect("a plan");
+        let mut on_line_3: Vec<&str> = plan
+            .sites
+            .iter()
+            .filter(|site| site.line == 3)
+            .map(|site| site.tool.as_str())
+            .collect();
+        on_line_3.sort_unstable();
+        assert_eq!(on_line_3, ["bank.refund", "shop.refund"], "{plan:?}");
+    }
+
     /// Hostile shapes that would overflow a walk's or a drop's stack
     /// without the chain bound: each is refused, or extracted, and never
     /// crashes.

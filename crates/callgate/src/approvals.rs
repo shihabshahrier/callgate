@@ -58,8 +58,9 @@ use std::time::Duration;
 use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
 use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
-    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, PlanSite, PlanSummary, PlanView, Request,
-    Spend, Taint, approve, check, check_seal, render, render_plan, seal, sign,
+    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
+    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
+    plan_binds_whole, render, render_plan, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
@@ -451,8 +452,11 @@ impl Approvals {
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
-    /// script (APP-001): `items`, the sites shown, and `summary`, the whole
-    /// script's counts. Approving it mints a token only for each site it
+    /// script (APP-001): `items`, every site by line, and `summary`, the
+    /// whole script's counts. Within the plan's bounds (ruling 9 of the
+    /// review of #288), at most 64 sites bind, each shown whole in at most
+    /// 2,048 bytes, and at most 256 others are listed on one line each; the
+    /// rest are counted. Approving it mints a token only for each site it
     /// binds ([`PlanSite::bound`]).
     ///
     /// The request also keeps `script`'s MAC under the approval key ring,
@@ -492,7 +496,7 @@ impl Approvals {
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
-        plan: Option<PlanParts>,
+        mut plan: Option<PlanParts>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
@@ -530,6 +534,38 @@ impl Approvals {
                 }
             }
         }
+        // A plan's bounds (ruling 9 of the review of #288), on the
+        // arguments as the request shows them: a site binds only if they
+        // are shown whole in at most 2,048 bytes, and only the first 64
+        // such bind, by line. The first 256 other sites are listed, one
+        // line each; the rest are counted. What is not shown whole is never
+        // bound.
+        let (items, bound) = match &mut plan {
+            Some(plan) => {
+                let mut binding = 0;
+                let mut listed = 0;
+                let mut kept = Vec::with_capacity(items.len().min(MAX_BOUND_SITES + MAX_LISTED_SITES));
+                let mut sites = Vec::with_capacity(kept.capacity());
+                for ((asked, shown), mut site) in items.into_iter().zip(bound).zip(plan.sites.drain(..)) {
+                    site.site.bound = site.site.bound
+                        && binding < MAX_BOUND_SITES
+                        && plan_binds_whole(&shown.0);
+                    if site.site.bound {
+                        binding += 1;
+                    } else if listed < MAX_LISTED_SITES {
+                        listed += 1;
+                    } else {
+                        continue;
+                    }
+                    kept.push((asked, shown));
+                    sites.push(site);
+                }
+                plan.sites = sites;
+                plan.summary.sites_shown = kept.len();
+                kept.into_iter().unzip()
+            }
+            None => (items, bound),
+        };
         let request = Request {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -2579,6 +2615,118 @@ mod tests {
                 "{name}: {shown}"
             );
             assert!(!pending.text.contains(&"q".repeat(300)), "{name}: {}", pending.text);
+        }
+    }
+
+    /// APP-001, ruling 9 of the review of #288: the largest plan the bounds
+    /// allow is a body the callback channel takes, under its 1 MiB. Each
+    /// site is made as large as the bounds let it be, in the body:
+    ///
+    /// - 64 sites that bind, each with arguments shown whole in just under
+    ///   2,048 bytes, all `"`, which the text escapes and JSON escapes
+    ///   again, the most a byte of them can take in the body;
+    /// - 256 listed sites, each with 50 arguments of 200 emoji, raw and
+    ///   four bytes each, so the line and its arguments are cut at their
+    ///   bounds;
+    /// - each with a long reason, four rules and three labels with their
+    ///   calls, which the config and the taint set, not the script;
+    /// - and more sites past both bounds, which are counted.
+    ///
+    /// Also: the first 64 bind and no more, and the listed ones are not
+    /// bound.
+    #[tokio::test]
+    async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
+        let mut whole = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = whole.clone();
+            more.insert(format!("k{key:02}"), json!(quotes));
+            if !plan_binds_whole(&Value::Object(more.clone())) {
+                break;
+            }
+            whole = more;
+        }
+        let whole = Value::Object(whole);
+        let emoji = "😀".repeat(MAX_VALUE_CHARS);
+        let wide: Value = (0..MAX_SHOWN_ARGUMENTS)
+            .map(|key| (format!("k{key:02}"), json!(emoji)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let why: Vec<Taint> = ["untrusted", "private", "egress"]
+            .iter()
+            .map(|label| Taint::call(*label, "shop.read_customer_message_thread", None))
+            .collect();
+        let site = |line: usize, arguments: &Value, bound: bool| PlanItem {
+            asked: Asked {
+                tool: "shop.refund_order_with_store_credit".to_owned(),
+                arguments: arguments.clone(),
+                labels: vec!["write".into(), "money".into(), "egress".into()],
+                verdict: "ask".to_owned(),
+                rules: ["refunds", "big-refunds", "tainted-replies", "no-trifecta/exfiltration"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                rule: Some("no-trifecta/exfiltration".to_owned()),
+                reason: Some("r".repeat(200)),
+                why: why.clone(),
+                sequence: None,
+            },
+            site: PlanSite {
+                line,
+                column: 1,
+                context: "conditional".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: true,
+                bound,
+                dynamic: Vec::new(),
+            },
+            literal: bound,
+            dynamic: Vec::new(),
+        };
+        let bindable = MAX_BOUND_SITES + 4;
+        let listed = MAX_LISTED_SITES + 10;
+        let mut items: Vec<PlanItem> = (1..=bindable).map(|line| site(line, &whole, true)).collect();
+        items.extend((bindable + 1..=bindable + listed).map(|line| site(line, &wide, false)));
+        let total = items.len();
+        let summary = PlanSummary {
+            sites_total: total,
+            sites_shown: total,
+            unresolved: 3,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row).to_string();
+            assert!(
+                body.len() <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest plan's body is {} bytes, its text {}",
+                body.len(),
+                pending.text.len()
+            );
+            let bound: Vec<u64> = pending
+                .row
+                .items
+                .iter()
+                .filter(|item| binds(&pending.row, item))
+                .filter_map(|item| item.detail["site"]["line"].as_u64())
+                .collect();
+            assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
+            assert_eq!(
+                pending.row.items.len(),
+                MAX_BOUND_SITES + MAX_LISTED_SITES,
+                "{name}"
+            );
+            assert!(
+                pending.text.contains(&format!(
+                    "  {} more sites not shown; each is decided when it runs",
+                    total - MAX_BOUND_SITES - MAX_LISTED_SITES
+                )),
+                "{name}"
+            );
+            println!("{name}: body {} bytes, text {} bytes", body.len(), pending.text.len());
         }
     }
 

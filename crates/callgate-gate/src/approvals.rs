@@ -49,6 +49,23 @@ pub const MAX_VALUE_CHARS: usize = 200;
 /// counted (R7.4 on #241).
 pub const MAX_SHOWN_ARGUMENTS: usize = 50;
 
+/// Most sites one plan binds, the first in source order (APP-001; ruling 9
+/// of the review of #288).
+pub const MAX_BOUND_SITES: usize = 64;
+
+/// Most bytes a plan site's arguments may render to, shown whole, for the
+/// site to bind (ruling 9 of the review of #288).
+pub const MAX_BOUND_ARGUMENT_BYTES: usize = 2_048;
+
+/// Most of a plan's other sites its request lists, one line each, the
+/// first in source order; the rest are counted (ruling 9 of the review of
+/// #288).
+pub const MAX_LISTED_SITES: usize = 256;
+
+/// Characters of one listed site's line, after escaping; the rest is cut
+/// with `…`.
+pub const MAX_LISTED_LINE_CHARS: usize = 256;
+
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -658,9 +675,15 @@ pub struct PlanSite {
     /// Whether a rule the preview could not decide could change it.
     pub depends: bool,
     /// Whether approving the plan approves this call, bound to its
-    /// arguments: a literal `ask` site outside a loop. Any other site is
-    /// decided when it runs.
+    /// arguments: a literal `ask` site outside a loop, whose arguments are
+    /// shown whole in at most [`MAX_BOUND_ARGUMENT_BYTES`], among the first
+    /// [`MAX_BOUND_SITES`] such. Any other site is decided when it runs, and
+    /// listed on one line.
     pub bound: bool,
+    /// Its arguments known only when it runs, each shown as
+    /// `dynamic(<expression text>)`, bare: every literal string is quoted,
+    /// so none reads as one (finding 10 of the review of #288).
+    pub dynamic: Vec<String>,
 }
 
 /// One call a request asks about.
@@ -816,7 +839,33 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
         expires_in(request.expires_at_ms, now_ms)
     );
     for (index, item) in request.items.iter().enumerate() {
-        let arguments = arguments_text(&item.arguments, &request.approval_id);
+        let site = plan.and_then(|plan| plan.sites.get(index));
+        let arguments = match site {
+            Some(site) => plan_arguments_text(&item.arguments, &site.dynamic),
+            None => arguments_text(&item.arguments),
+        };
+        // A plan's site it does not bind: one line, decided when it runs
+        // (ruling 9 of the review of #288).
+        if let Some(site) = site
+            && !site.bound
+        {
+            let depends = if site.depends {
+                " · depends on runtime value"
+            } else {
+                ""
+            };
+            let listed = format!(
+                "  {}  line {} · {} · {}{depends} · decided when it runs · {}  {}",
+                index + 1,
+                site.line,
+                line_text(&site.context),
+                line_text(&site.verdict),
+                line_text(&item.tool),
+                arguments
+            );
+            let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
+            continue;
+        }
         let _ = writeln!(
             out,
             "  {}  {}  {}",
@@ -844,7 +893,7 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
             None => why_text(&item.why, &request.run_id),
         };
         let _ = writeln!(out, "     why: {why}");
-        if let Some(site) = plan.and_then(|plan| plan.sites.get(index)) {
+        if let Some(site) = site {
             let depends = if site.depends {
                 " · depends on runtime value"
             } else {
@@ -857,14 +906,6 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
                 line_text(&site.context),
                 line_text(&site.verdict)
             );
-            if !site.bound {
-                // Nothing to bind: the call is decided when it runs.
-                let _ = writeln!(
-                    out,
-                    "     arguments: not approved here; decided when it runs"
-                );
-                continue;
-            }
         }
         match item.args {
             BoundArgs::Hash(_) => {
@@ -880,14 +921,14 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
         if hidden > 0 {
             let _ = writeln!(
                 out,
-                "  {hidden} more {} not shown; each will ask when it runs",
+                "  {hidden} more {} not shown; each is decided when it runs",
                 if hidden == 1 { "site" } else { "sites" }
             );
         }
         if plan.unresolved > 0 {
             let _ = writeln!(
                 out,
-                "  {} to tools could not be followed; each call through {} asks when it runs",
+                "  {} to tools could not be followed; each call through {} is decided when it runs",
                 plural(plan.unresolved, "reference", "references"),
                 if plan.unresolved == 1 { "it" } else { "them" }
             );
@@ -1008,9 +1049,9 @@ fn phrased(why: &[Taint], run_id: &str, plan: bool) -> String {
 /// [`MAX_SHOWN_ARGUMENTS`] of them, in sorted key order, then how many more
 /// there are. Each key and value is escaped and cut at
 /// [`MAX_VALUE_CHARS`], and quoted unless it is a plain word.
-fn arguments_text(arguments: &Value, approval_id: &str) -> String {
+fn arguments_text(arguments: &Value) -> String {
     let Value::Object(map) = arguments else {
-        return value_text(arguments, approval_id);
+        return value_text(arguments);
     };
     if map.is_empty() {
         return "(no arguments)".to_owned();
@@ -1023,8 +1064,8 @@ fn arguments_text(arguments: &Value, approval_id: &str) -> String {
         .map(|key| {
             format!(
                 "{}={}",
-                cut(key, !is_word(key), approval_id),
-                value_text(&map[key.as_str()], approval_id)
+                cut(key, !is_word(key)),
+                value_text(&map[key.as_str()])
             )
         })
         .collect();
@@ -1036,16 +1077,92 @@ fn arguments_text(arguments: &Value, approval_id: &str) -> String {
     parts.join(" ")
 }
 
+/// A plan site's arguments on one line, as [`arguments_text`] shows a
+/// call's, except that each literal string is quoted, and each argument
+/// in `dynamic` shows its `dynamic(<expression text>)` bare: no literal
+/// reads as a value known only when the site runs (finding 10 of the
+/// review of #288).
+fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
+    let Value::Object(map) = arguments else {
+        return plan_value_text(arguments, false);
+    };
+    if map.is_empty() {
+        return "(no arguments)".to_owned();
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut parts: Vec<String> = keys
+        .iter()
+        .take(MAX_SHOWN_ARGUMENTS)
+        .map(|key| {
+            format!(
+                "{}={}",
+                cut(key, !is_word(key)),
+                plan_value_text(&map[key.as_str()], dynamic.contains(key))
+            )
+        })
+        .collect();
+    match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
+        0 => {}
+        1 => parts.push("… 1 more argument not shown".to_owned()),
+        more => parts.push(format!("… {more} more arguments not shown")),
+    }
+    parts.join(" ")
+}
+
+/// One argument of a plan site: a string quoted, unless `dynamic` and in
+/// the `dynamic(…)` form, which is bare; anything else as [`value_text`]
+/// shows it.
+fn plan_value_text(value: &Value, dynamic: bool) -> String {
+    match value {
+        Value::String(text) if dynamic && text.starts_with("dynamic(") => {
+            cut(text, false)
+        }
+        Value::String(text) => cut(text, true),
+        other => value_text(other),
+    }
+}
+
+/// Whether a plan site with these arguments, all literal, may bind (ruling
+/// 9 of the review of #288): every key and value is shown whole, uncut,
+/// with at most [`MAX_SHOWN_ARGUMENTS`] of them, and the arguments render
+/// to at most [`MAX_BOUND_ARGUMENT_BYTES`]. What is not shown whole is
+/// never bound.
+pub fn plan_binds_whole(arguments: &Value) -> bool {
+    let whole = |text: &str| {
+        escape_units(text)
+            .iter()
+            .map(|unit| unit.chars().count())
+            .sum::<usize>()
+            <= MAX_VALUE_CHARS
+    };
+    let value_whole = |value: &Value| match value {
+        Value::String(text) => whole(text),
+        Value::Object(_) | Value::Array(_) => whole(&value.to_string()),
+        literal => whole(&literal.to_string()),
+    };
+    let shown_whole = match arguments {
+        Value::Object(map) => {
+            map.len() <= MAX_SHOWN_ARGUMENTS
+                && map
+                    .iter()
+                    .all(|(key, value)| whole(key) && value_whole(value))
+        }
+        other => value_whole(other),
+    };
+    shown_whole && plan_arguments_text(arguments, &[]).len() <= MAX_BOUND_ARGUMENT_BYTES
+}
+
 /// One argument value (R7.4 on #241). A string is bare only when it is a
 /// plain word that does not read as `true`, `false`, `null` or a number,
 /// so it never passes for the literal. An object or array is compact JSON,
 /// quoted like a string, so nothing in it passes for another argument. A
 /// number, `true`, `false` or `null` is itself, bare.
-fn value_text(value: &Value, approval_id: &str) -> String {
+fn value_text(value: &Value) -> String {
     match value {
-        Value::String(text) => cut(text, !is_word(text) || is_literal(text), approval_id),
-        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true, approval_id),
-        literal => cut(&literal.to_string(), false, approval_id),
+        Value::String(text) => cut(text, !is_word(text) || is_literal(text)),
+        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true),
+        literal => cut(&literal.to_string(), false),
     }
 }
 
@@ -1061,7 +1178,7 @@ fn is_literal(text: &str) -> bool {
 /// `text` escaped, cut at [`MAX_VALUE_CHARS`] escaped characters with a
 /// marker that says how many are left and where to read them all, and
 /// quoted when `quote` is set (ruling 6 on #215).
-fn cut(text: &str, quote: bool, approval_id: &str) -> String {
+fn cut(text: &str, quote: bool) -> String {
     let units = escape_units(text);
     let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
     let mut shown = String::new();
@@ -1078,11 +1195,19 @@ fn cut(text: &str, quote: bool, approval_id: &str) -> String {
     if used == total {
         return shown;
     }
-    format!(
-        "{shown}… ({} more characters; callgate approvals show {})",
-        total - used,
-        line_text(approval_id)
-    )
+    // No command shows the rest (finding 11 of the review of #288): what is
+    // cut is not shown, and a plan never binds it.
+    format!("{shown}… ({} more characters not shown)", total - used)
+}
+
+/// `line` cut at `max` characters, the last of them `…` when it is cut.
+fn cut_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 fn quoted(escaped: &str) -> String {
@@ -1137,6 +1262,37 @@ pub fn shown_arguments(arguments: &Value) -> Value {
             .map(|(key, value)| (shown_text(key), shown_value(value)))
             .collect(),
     )
+}
+
+/// [`shown_arguments`] of a plan site the plan does not bind, in at most
+/// `max_bytes` of compact JSON (ruling 9 of the review of #288): its keys
+/// in sorted order while they fit, and how many did not. The request lists
+/// such a site on one line, so its body stays bounded too.
+pub fn shown_arguments_within(arguments: &Value, max_bytes: usize) -> (Value, usize) {
+    let Value::Object(map) = arguments else {
+        let shown = shown_value(arguments);
+        return if shown.to_string().len() <= max_bytes {
+            (shown, 0)
+        } else {
+            (Value::Null, 1)
+        };
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut shown = Map::new();
+    // `{}`, then each `"key":value` and a comma.
+    let mut used = 2;
+    for (index, key) in keys.iter().enumerate() {
+        let name = shown_text(key);
+        let value = shown_value(&map[key.as_str()]);
+        let width = Value::String(name.clone()).to_string().len() + 1 + value.to_string().len() + 1;
+        if used + width > max_bytes {
+            return (Value::Object(shown), keys.len() - index);
+        }
+        used += width;
+        shown.insert(name, value);
+    }
+    (Value::Object(shown), 0)
 }
 
 fn shown_value(value: &Value) -> Value {

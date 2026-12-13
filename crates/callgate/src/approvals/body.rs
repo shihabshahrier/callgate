@@ -4,11 +4,15 @@
 //! already redacted, with every argument escaped and cut as the text's
 //! are (`callgate_gate::approvals::shown_arguments`).
 
-use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments};
+use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments, shown_arguments_within};
 use callgate_journal::ApprovalRow;
 use serde_json::{Map, Value, json};
 
 use super::answer::offer;
+
+/// Most bytes of compact JSON a listed plan site's `arguments`, and its
+/// `offer`, take in the body (ruling 9 of the review of #288).
+pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 
 /// `row`'s body: `id`, `kind`, `run_id`, `expires_at` (RFC 3339 UTC),
 /// `items` and `text`. Each item has `item`, `tool`, `arguments`, the
@@ -18,8 +22,12 @@ use super::answer::offer;
 ///
 /// A plan's (APP-001; data.md, the `approval` record) also has
 /// `sites_total`, `sites_shown` and `unresolved`, and each item its
-/// `verdict`, `rules`, `site` (`line`, `column`), `context` and `depends`.
-/// Only a site whose arguments are all literal has a binding.
+/// `verdict`, `rules`, `site` (`line`, `column`), `context`, `depends` and
+/// `bound`. Only a site the plan binds has a binding (finding 10 of the
+/// review of #288). A site it does not bind is listed on one line, so its
+/// `arguments` and `offer` are shown in at most [`LISTED_ARGUMENT_BYTES`]
+/// each, keys in sorted order, with `more_arguments` counting the keys
+/// left out (ruling 9): the body stays under the callback's 1 MiB.
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
     let plan = row.kind == "plan";
     let items: Vec<Value> = row
@@ -34,9 +42,19 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 fields.insert("seq".into(), json!(seq));
             }
             fields.insert("tool".into(), json!(item.tool));
-            fields.insert("arguments".into(), shown_arguments(arguments));
-            // A plan's site with a dynamic argument binds nothing.
-            let bound = if plan && detail["literal"] != json!(true) {
+            // A plan's site that it does not bind: a dynamic one, one in a
+            // loop, one not asked about, or one past the plan's bounds.
+            let listed = plan && detail["bound"] != json!(true);
+            if listed {
+                let (shown, more) = shown_arguments_within(arguments, LISTED_ARGUMENT_BYTES);
+                fields.insert("arguments".into(), shown);
+                if more > 0 {
+                    fields.insert("more_arguments".into(), json!(more));
+                }
+            } else {
+                fields.insert("arguments".into(), shown_arguments(arguments));
+            }
+            let bound = if listed {
                 Err(())
             } else {
                 item.args.parse::<BoundArgs>().map_err(|_| ())
@@ -56,12 +74,15 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("rule".into(), detail["rule"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
             fields.insert("why".into(), why_text(&detail["why"], &row.run_id, plan));
-            fields.insert(
-                "offer".into(),
-                shown_arguments(&Value::Object(offer(detail))),
-            );
+            let offered = Value::Object(offer(detail));
+            let offered = if listed {
+                shown_arguments_within(&offered, LISTED_ARGUMENT_BYTES).0
+            } else {
+                shown_arguments(&offered)
+            };
+            fields.insert("offer".into(), offered);
             if plan {
-                for key in ["verdict", "rules", "site", "context", "depends"] {
+                for key in ["verdict", "rules", "site", "context", "depends", "bound"] {
                     fields.insert(key.into(), detail[key].clone());
                 }
             }

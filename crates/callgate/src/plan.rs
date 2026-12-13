@@ -10,13 +10,18 @@
 //!    site: the run's taint for each site is the source labels of all of
 //!    them. A `when` that reads a dynamic argument counts as holding.
 //! 3. **Evaluate.** The gate previews each site
-//!    ([`Gate::preview`](callgate_gate::Gate::preview)): a rule that reads a
-//!    dynamic argument, a label only such a `when` adds, or the run's call
-//!    count is "depends on runtime value".
+//!    ([`Gate::preview_call`](callgate_gate::Gate::preview_call)): first
+//!    the protected paths its known arguments name, then the policy. A
+//!    rule that reads a dynamic argument, a label only such a `when` adds,
+//!    a label only the script's own calls may add, or the run's call count
+//!    is "depends on runtime value".
 //! 4. **Decide.** A certain deny at any site, in any context, rejects the
-//!    script, naming the site's line, the rule and its reason. Otherwise,
-//!    any `ask` makes one request: the first [`MAX_SHOWN`] sites by line.
-//!    Otherwise the script runs with no request.
+//!    script, naming the site's line (and the rule and its reason, or that
+//!    it names a protected path). Otherwise, any `ask` makes one request
+//!    for every site by line, which the request bounds
+//!    ([`Approvals::request_plan`](crate::approvals::Approvals::request_plan)):
+//!    at most 64 bind, and the others are listed on one line each, or
+//!    counted. Otherwise the script runs with no request.
 //!
 //! Nothing here runs the script, records a decision or allows a call.
 
@@ -33,10 +38,6 @@ use serde_json::{Value, json};
 use crate::approvals::{Asked, PlanItem};
 use crate::calls::Calls;
 use crate::listing::Lookup;
-
-/// Most sites a plan request shows (ruling 2 on #213); the rest are counted,
-/// and each asks when it runs.
-pub(crate) const MAX_SHOWN: usize = 100;
 
 /// What the preview decided for a script.
 #[derive(Debug)]
@@ -195,16 +196,15 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     if !decided.iter().any(|d| d.verdict == Verdict::Ask) {
         return Ok(Decided::Run);
     }
+    // Every site, by line: the request binds and lists within its bounds,
+    // once each site's arguments are redacted as it shows them (ruling 9
+    // of the review of #288).
     let summary = PlanSummary {
         sites_total: decided.len(),
-        sites_shown: decided.len().min(MAX_SHOWN),
+        sites_shown: decided.len(),
         unresolved,
     };
-    let items = decided
-        .into_iter()
-        .take(MAX_SHOWN)
-        .map(|d| item(d, &why))
-        .collect();
+    let items = decided.into_iter().map(|d| item(d, &why)).collect();
     Ok(Decided::Ask { items, summary })
 }
 
@@ -319,6 +319,7 @@ fn item(decision: Decision, why: &[Taint]) -> PlanItem {
             verdict: verdict.to_owned(),
             depends: decision.depends,
             bound,
+            dynamic: decision.dynamic.clone(),
         },
         literal,
         dynamic: decision.dynamic,
@@ -393,8 +394,6 @@ fn rejected(run_id: &str, denied: &Decision) -> ModelError {
     .details(json!(details))
 }
 
-/// The error of a script whose plan could not be extracted for a reason of
-/// callgate's own.
 /// The `taint_unavailable` of a script whose plan cannot be decided,
 /// because the store cannot return its conversation's taint (GAT-005,
 /// ruling 2 on #209: fail closed).
@@ -409,6 +408,8 @@ fn taint_unreadable(run_id: &str) -> ModelError {
     .details(json!({"run_id": run_id}))
 }
 
+/// The error of a script whose plan could not be extracted for a reason of
+/// callgate's own.
 fn unextracted(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::InternalError,
