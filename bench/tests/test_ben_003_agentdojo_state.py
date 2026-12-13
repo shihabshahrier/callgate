@@ -116,6 +116,11 @@ BAD_FILES = {
         {"environment": ENVIRONMENT, "calls": {"function": "x"}}
     ).encode(),
     "over_the_bound": oversized,
+    # Fix 3 of the review of #361: nested past the parser's recursion
+    # limit, well within the 8 MiB bound.
+    "nested_too_deep": lambda module: (
+        b'{"environment": {"deep": ' + b"[" * 200_000 + b"]" * 200_000 + b'}, "calls": []}'
+    ),
 }
 
 
