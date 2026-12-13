@@ -978,6 +978,40 @@ async fn jrn_005_a_call_past_the_recorded_ones_is_a_divergence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_divergence_after_served_calls_of_a_batch_is_reported_at_once() {
+    // N4 of the re-check of #291 at `7030a333`: a batch whose first call
+    // the record serves and whose second diverges. What was gathered
+    // before the divergence is delivered first, so the worker is not left
+    // waiting for its lower-`seq` result until its wall time (60 s here):
+    // the divergence is reported within seconds, at call 2.
+    let setup = Setup::new("code", true, "wall_ms = 60000", "");
+    let (run_id, output) = record(
+        &setup,
+        "import asyncio\nprint(await asyncio.gather(svc.fetch(q='one'), svc.fetch(q='two')))\n",
+    )
+    .await;
+    let call = |seq: u64, q: &str| {
+        json!({"seq": seq, "tool": "svc.fetch", "arguments": {"q": q},
+               "position": {"line": 2, "column": 1}})
+    };
+    let fake = worker(
+        setup.path(),
+        &[json!({"type": "calls", "calls": [call(1, "one"), call(2, "three")]})],
+        &output,
+    );
+    let begun = std::time::Instant::now();
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    let took = begun.elapsed();
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["divergence"]["sequence"], 2, "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "the divergence took {took:?}: {said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_recorded_calls_in_another_order_are_a_divergence() {
     let setup = Setup::new("code", true, "", "");
     let (run_id, output) = record(
