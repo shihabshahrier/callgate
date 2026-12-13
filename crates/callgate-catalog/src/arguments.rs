@@ -525,4 +525,30 @@ mod tests {
             );
         }
     }
+
+    /// F11 of the review of #372: the library's message carries the
+    /// server's schema text, so it is escaped as untrusted text is: a
+    /// bidirectional control and an invisible character are written as
+    /// escapes, not only control characters.
+    #[test]
+    fn gat_002_a_schema_workers_message_is_escaped_as_untrusted_text() {
+        let checker = fixed(SchemaOutcome::Invalid(Some(Problem {
+            pointer: "/name".to_owned(),
+            message: "expected \u{202e}gnirts\u{200b} here".to_owned(),
+        })));
+        let schemas = InputSchemas::new(checker);
+        let Err(ArgumentsError::Invalid { message, .. }) =
+            now(schemas.check(&find(), &json!({"name": 5})))
+        else {
+            panic!("not invalid");
+        };
+        assert!(
+            !message.contains('\u{202e}') && !message.contains('\u{200b}'),
+            "{message:?}"
+        );
+        assert!(
+            message.contains("\\u{202e}") && message.contains("\\u{200b}"),
+            "{message:?}"
+        );
+    }
 }
