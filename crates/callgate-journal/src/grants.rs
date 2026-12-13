@@ -118,12 +118,16 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS grants (
         grant_id      TEXT    NOT NULL PRIMARY KEY,
         tool          TEXT    NOT NULL,
+        run_id        TEXT    NOT NULL,
         expires_at_ms INTEGER,
         revoked_ms    INTEGER,
         data          TEXT    NOT NULL
     )",
     // Each call reads the live grants of its tool.
     "CREATE INDEX IF NOT EXISTS grants_tool ON grants (tool)",
+    // Each run's end removes its run grants (R6 of the re-check of #289),
+    // which in passthrough is every call's.
+    "CREATE INDEX IF NOT EXISTS grants_run ON grants (run_id)",
 ];
 
 /// A grant as the store keeps it.
@@ -302,6 +306,10 @@ pub trait GrantStore: Send + Sync {
     /// review of #289): it covers that run alone, so it covers nothing
     /// after. The ids of the grants it removed.
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError>;
+    /// Removes every grant that is not live at `now_ms` by its columns or
+    /// by its row: expired, revoked, or not readable (R6 of the re-check
+    /// of #289). How many it removed.
+    async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError>;
 }
 
 /// Whether `grant` is a run grant of `run_id`.
@@ -377,6 +385,13 @@ impl GrantStore for MemoryStore {
         }
         Ok(ended)
     }
+
+    async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
+        let mut grants = self.grants();
+        let before = grants.0.len();
+        grants.0.retain(|_, grant| grant.live(now_ms));
+        Ok(before - grants.0.len())
+    }
 }
 
 /// The rows of `rows` (each with its `data`) that are live at `now_ms` by
@@ -401,11 +416,12 @@ impl GrantStore for SqliteStore {
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError> {
         let expires = grant.expires_at_ms.map(millis).transpose()?;
         let done = sqlx::query(
-            "INSERT OR IGNORE INTO grants (grant_id, tool, expires_at_ms, revoked_ms, data)
-             VALUES (?1, ?2, ?3, NULL, ?4)",
+            "INSERT OR IGNORE INTO grants (grant_id, tool, run_id, expires_at_ms, revoked_ms, data)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         )
         .bind(&grant.grant_id)
         .bind(&grant.tool)
+        .bind(&grant.run_id)
         .bind(expires)
         .bind(grant.to_json())
         .execute(self.pool())
@@ -484,10 +500,12 @@ impl GrantStore for SqliteStore {
 
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError> {
         let mut tx = self.pool().begin().await.map_err(crate::store::sql)?;
-        let rows = sqlx::query("SELECT grant_id, data FROM grants ORDER BY grant_id")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(crate::store::sql)?;
+        let rows =
+            sqlx::query("SELECT grant_id, data FROM grants WHERE run_id = ?1 ORDER BY grant_id")
+                .bind(run_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(crate::store::sql)?;
         let mut ended = Vec::new();
         for row in rows {
             // A row that does not parse is left as it is: it grants nothing
@@ -508,6 +526,44 @@ impl GrantStore for SqliteStore {
         }
         tx.commit().await.map_err(crate::store::sql)?;
         Ok(ended)
+    }
+
+    async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(crate::store::sql)?;
+        // Dead by their columns, then by their rows: a writer may have
+        // cleared a column, and a row that does not parse grants nothing.
+        let by_column = sqlx::query(
+            "DELETE FROM grants WHERE revoked_ms IS NOT NULL
+             OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1)",
+        )
+        .bind(millis(now_ms)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::store::sql)?
+        .rows_affected();
+        let rows = sqlx::query("SELECT grant_id, data FROM grants")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(crate::store::sql)?;
+        let mut by_row = 0;
+        for row in rows {
+            let live = GrantRow::from_json(&row.get::<String, _>("data"))
+                .is_ok_and(|grant| grant.live(now_ms));
+            if !live {
+                sqlx::query("DELETE FROM grants WHERE grant_id = ?1")
+                    .bind(row.get::<String, _>("grant_id"))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(crate::store::sql)?;
+                by_row += 1;
+            }
+        }
+        tx.commit().await.map_err(crate::store::sql)?;
+        Ok(usize::try_from(by_column).unwrap_or(usize::MAX) + by_row)
     }
 }
 

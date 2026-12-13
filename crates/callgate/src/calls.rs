@@ -103,6 +103,10 @@ pub(crate) struct Calls {
     /// Scoped grants (APP-004), in the journal's store, so a conversation
     /// grant outlives a restart and applies on every replica.
     grants: Arc<dyn GrantStore>,
+    /// The most a run grant lasts from when it was given (R6 of the
+    /// re-check of #289): a run's wall time and one wait for a person, so
+    /// the row of a run whose `serve` was killed is not live for ever.
+    run_grant_ms: u64,
     /// `[taint] conversation_ttl`, in milliseconds.
     conversation_ttl_ms: i64,
     /// The key a client's conversation id that holds a loaded secret is
@@ -232,6 +236,9 @@ impl Calls {
             taints: Mutex::default(),
             conversations: Arc::new(MemoryStore::new()),
             grants: Arc::new(MemoryStore::new()),
+            run_grant_ms: callgate_journal::DEFAULT_WALL_MS
+                + u64::try_from(crate::config::DEFAULT_APPROVAL_TIMEOUT.as_millis())
+                    .unwrap_or(u64::MAX),
             conversation_ttl_ms: i64::try_from(crate::config::DEFAULT_CONVERSATION_TTL.as_millis())
                 .unwrap_or(i64::MAX),
             conversation_mac_key: random_key(),
@@ -352,8 +359,11 @@ impl Calls {
     }
 
     /// Calls whose scoped grants (APP-004) are kept in `store`.
-    pub(crate) fn grants(mut self, store: Arc<dyn GrantStore>) -> Self {
+    /// Scoped grants (APP-004) kept in `store`; a run grant lasts at most
+    /// `run_lasts` from when it was given (R6 of the re-check of #289).
+    pub(crate) fn grants(mut self, store: Arc<dyn GrantStore>, run_lasts: Duration) -> Self {
         self.grants = store;
+        self.run_grant_ms = u64::try_from(run_lasts.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -531,9 +541,13 @@ impl Calls {
             // The answer was held to each scope's cap.
             let lasts = granted["expires_ms"].as_u64();
             let (grant_keys, expires_at_ms) = match (scope, &own) {
+                // At most the run's own life (R6 of the re-check of #289):
+                // it also leaves the store when the run ends.
                 ("run", _) => (
                     vec![run_id.to_owned()],
-                    lasts.map(|ms| given.saturating_add(ms)),
+                    Some(given.saturating_add(
+                        lasts.map_or(self.run_grant_ms, |ms| ms.min(self.run_grant_ms)),
+                    )),
                 ),
                 ("conversation", Some(own)) => {
                     let ttl = u64::try_from(self.conversation_ttl_ms).unwrap_or(0);
