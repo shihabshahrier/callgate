@@ -2374,3 +2374,56 @@ async fn app_004_a_run_grant_covers_its_run_after_a_resume() {
     assert_ne!(resumed["isError"], json!(true), "{resumed}");
     assert_eq!(titles(&setup), [json!("a"), json!("c")]);
 }
+
+// R4 of the re-check of #289: a grant covers only calls whose labels its
+// approver saw.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_never_covers_a_label_its_approver_did_not_see() {
+    // A `when` label adds `egress` to a pull request for `evil`. A grant
+    // with any arguments, given for one to `acme` (no labels), covers the
+    // next `acme` call, and not the `evil` one, which asks under the same
+    // rule `prs` with a label its approver never saw.
+    let setup = Setup::new(
+        "passthrough",
+        "[[label]]\ntools = [\"gh.create_pull_request\"]\nwhen  = 'args.owner == \"evil\"'\n\
+         add   = [\"egress\"]",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let asked = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "asked"}),
+    );
+    let request = watch.next().await;
+    assert_eq!(request["items"][0]["labels"], json!([]), "{request}");
+    watch.grant(&request, "conversation", &[], None).await;
+    assert_ne!(asked.await.expect("task")["isError"], json!(true));
+    let covered = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "acme", "title": "covered"}),
+    )
+    .await
+    .expect("task");
+    let evil = direct(
+        &client,
+        "c-1",
+        "gh__create_pull_request",
+        json!({"owner": "evil", "title": "evil"}),
+    );
+    let again = watch.another(Duration::from_secs(8)).await;
+    if let Some(again) = &again {
+        watch.deny(again).await;
+    }
+    let evil = evil.await.expect("task");
+    stop(child, client).await;
+
+    assert_ne!(covered["isError"], json!(true), "{covered}");
+    let again = again.unwrap_or_else(|| panic!("the grant covered a new label: {evil}"));
+    assert_eq!(again["items"][0]["labels"], json!(["egress"]), "{again}");
+    assert_eq!(titles(&setup), [json!("asked"), json!("covered")]);
+}
