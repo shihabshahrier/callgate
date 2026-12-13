@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod confine;
+mod gather;
 #[cfg(unix)]
 mod probe;
 mod script;

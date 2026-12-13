@@ -310,6 +310,23 @@ impl Dispatcher {
         call: Call,
         progress: Option<&dyn ProgressSink>,
     ) -> Result<CallToolResult, DispatchError> {
+        self.call_sending(permit, call, progress, None).await
+    }
+
+    /// [`call_reporting`](Self::call_reporting), telling `sent` once the
+    /// request is handed to the server's connection: from then on it goes
+    /// out even if this future is dropped (and its drop then sends
+    /// `notifications/cancelled`). A call that ends before that, refused or
+    /// failed on the way, drops `sent` untold. A script's batch delivers
+    /// none of its refusals before each of its allowed calls is out (F1 of
+    /// the re-check of #285).
+    pub async fn call_sending(
+        &self,
+        permit: Permit,
+        call: Call,
+        progress: Option<&dyn ProgressSink>,
+        sent: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<CallToolResult, DispatchError> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one,
         // the same tool (#30) with the same arguments.
         let server = call.tool().split_once('.').map(|(server, _)| server);
@@ -411,7 +428,7 @@ impl Dispatcher {
             None => request(
                 server,
                 redactor.as_deref(),
-                call_once(&lease.peer, &lease.oversized, params),
+                call_once(&lease.peer, &lease.oversized, params, sent),
             )
             .await?
             .map_err(ended)?,
@@ -429,6 +446,7 @@ impl Dispatcher {
                     params,
                     sink,
                     redactor.as_deref(),
+                    sent,
                 );
                 let (response, dropped) = request(server, redactor.as_deref(), followed)
                     .await?
@@ -658,6 +676,7 @@ async fn call_followed(
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -665,6 +684,9 @@ async fn call_followed(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut route = routes.follow(handle.progress_token.clone());
     let mut abandoned = Abandoned {
         peer: peer.clone(),
@@ -712,6 +734,7 @@ async fn call_once(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: CallToolRequestParams,
+    sent: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
@@ -719,6 +742,10 @@ async fn call_once(
             PeerRequestOptions::no_options(),
         )
         .await?;
+    // Handed to the connection: it goes out (`call_sending`).
+    if let Some(sent) = sent {
+        let _ = sent.send(());
+    }
     let mut abandoned = Abandoned {
         peer: peer.clone(),
         id: Some(handle.id.clone()),
