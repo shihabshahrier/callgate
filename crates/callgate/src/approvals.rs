@@ -143,7 +143,12 @@ fn shown_plan_arguments(
                     .strip_prefix("dynamic(")
                     .and_then(|rest| rest.strip_suffix(')'))
             {
-                let cut = journal.shown_text(expression, MAX_DYNAMIC_CHARS);
+                // Cut by the extractor before it was redacted: its end is a
+                // cut too, whatever its length now (R2 of the re-check).
+                let cut = match callgate_catalog::plan::cut_text(expression) {
+                    Some(uncut) => journal.shown_cut_text(uncut, MAX_DYNAMIC_CHARS),
+                    None => journal.shown_text(expression, MAX_DYNAMIC_CHARS),
+                };
                 *text = format!("dynamic({cut})");
             }
         }

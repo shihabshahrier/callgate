@@ -1259,6 +1259,16 @@ impl Journal {
         shown(&self.config, text, max)
     }
 
+    /// `text`, which was cut before it was redacted, as the journal shows
+    /// it: redacted, then cut at `max` characters, and ending with `…`
+    /// whatever its length, the start of a secret at its end dropped (R2 of
+    /// the re-check of #288). Every cut of text not yet redacted is followed
+    /// by this drop, so a cut never leaves part of a secret, however short
+    /// the text is once redacted.
+    pub fn shown_cut_text(&self, text: &str, max: usize) -> String {
+        shown_cut(&self.config, text, max, true)
+    }
+
     /// A call's `arguments` as an approval request shows and binds them
     /// (R7.2 on #241), as the call's record stores them: redacted, and
     /// bound by their hash when nothing in them was redacted, else by their
@@ -2590,8 +2600,15 @@ fn redact_text(config: &JournalConfig, text: &str) -> String {
 /// `text` redacted, then cut at `max` characters ending with `…`, the
 /// start of a secret at the cut dropped (#146).
 fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
+    shown_cut(config, text, max, false)
+}
+
+/// As [`shown`]; when `cut`, `text` was cut before it was redacted, so it
+/// is treated as cut at its end whatever its length: the start of a secret
+/// there is dropped, and it ends with `…` (R2 of the re-check of #288).
+fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> String {
     let redacted = redact_text(config, text);
-    if redacted.chars().count() <= max {
+    if !cut && redacted.chars().count() <= max {
         return redacted;
     }
     let mut kept: String = redacted.chars().take(max - 1).collect();

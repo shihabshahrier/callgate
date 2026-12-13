@@ -908,7 +908,8 @@ impl Walker<'_> {
     }
 
     /// The source text of `range`, cut at [`MAX_DYNAMIC_SOURCE_CHARS`]
-    /// characters: not redacted yet, so not cut to what is shown.
+    /// characters: not redacted yet, so not cut to what is shown. A cut
+    /// text ends with [`CUT_MARK`] ([`cut_text`]).
     fn text(&self, range: TextRange) -> String {
         let text = self
             .source
@@ -917,10 +918,23 @@ impl Walker<'_> {
         let mut chars = text.chars();
         let mut shown: String = chars.by_ref().take(MAX_DYNAMIC_SOURCE_CHARS).collect();
         if chars.next().is_some() {
-            shown.push('…');
+            shown.push(CUT_MARK);
         }
         shown
     }
+}
+
+/// What ends an expression's text that [`MAX_DYNAMIC_SOURCE_CHARS`] cut:
+/// `…`, which no expression's own text ends with (it is no Python token
+/// outside a string, and a string ends with its quote).
+pub const CUT_MARK: char = '…';
+
+/// `text`, a dynamic argument's expression, without its [`CUT_MARK`] when
+/// the extractor cut it, else `None`. It was cut before anything was
+/// redacted, so whoever shows it drops the start of a secret at its end
+/// (R2 of the re-check of #288).
+pub fn cut_text(text: &str) -> Option<&str> {
+    text.strip_suffix(CUT_MARK)
 }
 
 /// `expr` as the JSON value the worker sends for it, when it is a literal:
