@@ -2681,6 +2681,88 @@ mod tests {
         }
     }
 
+    /// APP-001, R2 of the re-check of #288: the extractor cuts an
+    /// expression at `MAX_DYNAMIC_SOURCE_CHARS` before anything is redacted.
+    /// Nine whole copies of a 100-character secret, and a tenth that the cut
+    /// ends after 99 characters: redacted, the text is under
+    /// `MAX_DYNAMIC_CHARS`, and none of the secret may be left at its end,
+    /// which says it was cut.
+    #[tokio::test]
+    async fn app_001_a_secret_the_extractor_cut_is_dropped_however_short_the_text() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz\
+                              ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrst";
+        assert_eq!(SECRET.len(), 100);
+        struct Hundred;
+        impl callgate_journal::SecretValues for Hundred {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Hundred))
+            .mac_key([5; 32]);
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        // The expression's text: `note + '`, a pad, nine copies, then the
+        // tenth, which the cut at 1,024 characters ends after 99.
+        let lead = format!("note + '{}", "p".repeat(17));
+        assert_eq!(
+            lead.len() + 9 * SECRET.len() + 99,
+            callgate_catalog::plan::MAX_DYNAMIC_SOURCE_CHARS
+        );
+        let code = format!(
+            "shop.refund(order='o-1', note={lead}{}{SECRET}')\n",
+            SECRET.repeat(9)
+        );
+        let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+        let arguments = plan.sites[0].arguments_json();
+        for (name, fixture) in fixtures_with(config.clone()).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                    SUMMARY,
+                    &code,
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let stored = pending.row.items[0].detail.to_string();
+            for shown in [&stored, &pending.text] {
+                assert!(
+                    !shown.contains(&SECRET[..12]),
+                    "({name}): part of the secret is kept: {shown}"
+                );
+            }
+            let note = pending.row.items[0].detail["arguments"]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(note.ends_with("…)"), "({name}): not marked as cut: {note}");
+        }
+    }
+
     /// APP-001, finding 3 of the review of #288: a dynamic argument's text
     /// is cut to `MAX_DYNAMIC_CHARS` in the request, after it is redacted,
     /// in the stored detail and in the text every channel shows.
