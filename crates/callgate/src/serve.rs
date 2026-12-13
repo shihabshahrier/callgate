@@ -14,7 +14,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
+use callgate_journal::{
+    Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
+};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -241,6 +243,10 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
+        // Every schema is compiled and checked on these threads, with their
+        // fixed stack (R2 of the review of #338): `serve` does not start
+        // without them.
+        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
@@ -408,10 +414,12 @@ pub(crate) async fn open(
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
-    if let (Some(store), true) = (&secrets, redaction) {
-        config = config
-            .mac_key(journal_mac_key(store.as_ref()).await?)
-            .secret_values(secrets_loaded.clone());
+    let mac_key = match (&secrets, redaction) {
+        (Some(store), true) => Some(journal_mac_key(store.as_ref()).await?),
+        _ => None,
+    };
+    if let Some(key) = mac_key {
+        config = config.mac_key(key).secret_values(secrets_loaded.clone());
     }
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
@@ -539,7 +547,12 @@ pub(crate) async fn open(
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
-    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Conversation taint (GAT-005) is kept in the same store, so it outlives
+    // a restart and every replica on the store shares it.
+    let conversations: Arc<dyn Conversations> = store;
+    #[cfg(feature = "test-hooks")]
+    let conversations = crate::test_store::from_env(conversations);
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
@@ -571,6 +584,7 @@ pub(crate) async fn open(
     .listing_cache(clock.clone(), listing_ttl_max)
     .sizes(resolved.sizes)
     .excluding(excluded)
+    .conversations(conversations, loaded.conversation_ttl, mac_key)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());
@@ -717,7 +731,7 @@ pub(crate) fn dispatcher(
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub(crate) fn worker_path() -> PathBuf {
+pub fn worker_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
         return PathBuf::from(path);
     }

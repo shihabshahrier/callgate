@@ -178,3 +178,10 @@ path = "fuzz_targets/repeated_keys.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "schema_paths"
+path = "fuzz_targets/schema_paths.rs"
+test = false
+doc = false
+bench = false
