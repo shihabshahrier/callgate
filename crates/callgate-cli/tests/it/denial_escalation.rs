@@ -52,7 +52,7 @@ fn svc() -> Scenario {
                                                                  "note": {"type": "string"}}}})
     };
     let tools: Vec<Value> = [
-        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy",
+        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow",
     ]
     .map(tool)
     .to_vec();
@@ -60,6 +60,7 @@ fn svc() -> Scenario {
         &json!({"name": "svc", "tools": tools,
                 "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
                               "metered": {"text": "metered"}, "hang": "hang",
+                              "slow": {"delayed": {"delay_ms": 2000, "then": {"text": "slowed"}}},
                               // 0.7 MiB: two pass `run_results_mb = 1` (DAT-002).
                               "heavy": {"huge": 734_003}}})
         .to_string(),
@@ -67,12 +68,13 @@ fn svc() -> Scenario {
     .expect("a valid scenario")
 }
 
-/// `ping`, `metered`, `hang` (never answers) and `heavy` (0.7 MiB) allowed,
-/// `blocked` denied, `refund` asked about, `unlisted` matched by no rule.
+/// `ping`, `metered`, `hang` (never answers), `heavy` (0.7 MiB) and `slow`
+/// (answers after 2 s) allowed, `blocked` denied, `refund` asked about,
+/// `unlisted` matched by no rule.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
-tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy"]
+tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy", "svc.slow"]
 verdict = "allow"
 
 [[rule]]
@@ -1284,8 +1286,10 @@ async fn app_008_an_ask_before_the_nth_denial_is_not_asked_and_the_run_ends_at_o
     let took = begun.elapsed();
     stop(child, client).await;
     assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    // The failure this guards against takes the wall time, 30 s; the box
+    // runs at load 20 (N1 of the re-check of #291 at 7030a333).
     assert!(
-        took < Duration::from_secs(5),
+        took < Duration::from_secs(15),
         "the run took {took:?}: {answer}"
     );
     assert!(answer.to_string().contains("`svc.blocked`"), "{answer}");
@@ -1331,6 +1335,80 @@ async fn app_008_an_ask_before_the_nth_denial_replays_to_the_same_end() {
     );
     let (child, client) = setup.serve(&[]).await;
     let answer = script(&client, "c-1", ASK_BEFORE_THE_END).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let (exit, document) = replayed(&setup, &run_id_of(&answer));
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["matched"], json!(true), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+/// [ask, allow that answers after 2 s, deny] in one batch,
+/// `denials_per_run = 1` (N1 of the re-check of #291 at `7030a333`).
+const ASK_SLOW_DENY: &str = "import asyncio\n\
+                             await asyncio.gather(svc.refund(n=1), svc.slow(n=2), svc.blocked(n=3))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unasked_asks_end_waits_for_the_batchs_sent_calls() {
+    // N1: the deny ends the run, so the ask before it is not asked; the
+    // allowed call before it is sent. The ask's end reaches the script only
+    // once that call is back and the deny is recorded: `slow`'s result is
+    // in the journal, the deny is recorded once and never `not_sent`, and
+    // the run ends `too_many_denials`.
+    let setup = Setup::new(
+        "denials_per_run = 1",
+        "60s",
+        "[execute.limits]\nwall_ms = 30000",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", ASK_SLOW_DENY).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("slow"), 1);
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("blocked"), 0);
+    let run_id = run_id_of(&answer);
+    let slow = results_of(&setup, &run_id, 2).await;
+    assert_eq!(slow.len(), 1, "{slow:#?}");
+    assert_eq!(slow[0]["status"], "ok", "{slow:#?}");
+    let entries = journal_entries(setup.path()).await;
+    let denied = entries
+        .iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == EntryKind::Decision
+                && e.data["sequence"] == 3
+                && e.data["verdict"] == "deny"
+        })
+        .count();
+    assert_eq!(denied, 1, "the deny's decisions");
+    let third = results_of(&setup, &run_id, 3).await;
+    assert!(
+        !third.iter().any(|r| r["reason"] == "not_sent"),
+        "the deny was recorded not sent: {third:#?}"
+    );
+    let finished = entries
+        .iter()
+        .find(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .expect("run_finished");
+    assert_eq!(
+        finished.data["code"], "too_many_denials",
+        "{}",
+        finished.data
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unasked_asks_end_with_a_sent_call_replays_to_the_same_end() {
+    // N1: the replay of that run reaches the same end.
+    let setup = Setup::new(
+        "denials_per_run = 1",
+        "60s",
+        "[execute.limits]\nwall_ms = 30000",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", ASK_SLOW_DENY).await;
     stop(child, client).await;
     assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
     let (exit, document) = replayed(&setup, &run_id_of(&answer));
