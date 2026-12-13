@@ -557,7 +557,9 @@ pub async fn show(
         .suspended_joins(id)
         .await?
         .into_iter()
-        .map(|join| json!({"at_ms": join.at_ms, "conversation": join.conversation}))
+        .map(|join| {
+            json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
+        })
         .collect();
     Ok(Some(detail))
 }

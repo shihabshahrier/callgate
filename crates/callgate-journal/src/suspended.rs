@@ -81,7 +81,8 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS suspended_joins (
         run_id       TEXT    NOT NULL,
         at_ms        INTEGER NOT NULL,
-        conversation TEXT    NOT NULL
+        conversation TEXT    NOT NULL,
+        count        INTEGER NOT NULL DEFAULT 1
     )",
     "CREATE INDEX IF NOT EXISTS suspended_joins_by_run ON suspended_joins (run_id)",
 ];
@@ -119,6 +120,9 @@ pub struct SuspendedJoin {
     pub at_ms: u64,
     /// The conversation it came from, as the store keys it.
     pub conversation: String,
+    /// How many joins it stands for: 1, or more on a run's last row once
+    /// it has [`MAX_JOINS_SHOWN`] (F7 of the review of #368).
+    pub count: u64,
 }
 
 /// A stored run of a conversation, as `resume_run` with no run id lists it
@@ -476,7 +480,23 @@ impl SuspendedStore for MemoryStore {
     }
 
     async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
-        self.suspended_joins().push(join.clone());
+        let mut joins = self.suspended_joins();
+        let kept = joins
+            .iter()
+            .filter(|kept| kept.run_id == join.run_id)
+            .count();
+        if kept < usize::try_from(MAX_JOINS_SHOWN).unwrap_or(usize::MAX) {
+            joins.push(SuspendedJoin {
+                count: 1,
+                ..join.clone()
+            });
+        } else if let Some(last) = joins
+            .iter_mut()
+            .rev()
+            .find(|kept| kept.run_id == join.run_id)
+        {
+            last.count += 1;
+        }
         Ok(())
     }
 
@@ -807,15 +827,42 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO suspended_joins (run_id, at_ms, conversation) VALUES (?1, ?2, ?3)",
-        )
-        .bind(&join.run_id)
-        .bind(int(join.at_ms))
-        .bind(&join.conversation)
-        .execute(self.pool())
-        .await
-        .map_err(sql)?;
+        // At most `MAX_JOINS_SHOWN` rows a run, what `runs show` reads: past
+        // them a join is counted on the run's last row (F7 of the review of
+        // #368). `BEGIN IMMEDIATE`: the count and the write are one.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let kept: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM suspended_joins WHERE run_id = ?1")
+                .bind(&join.run_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        if kept < i64::from(MAX_JOINS_SHOWN) {
+            sqlx::query(
+                "INSERT INTO suspended_joins (run_id, at_ms, conversation, count)
+                 VALUES (?1, ?2, ?3, 1)",
+            )
+            .bind(&join.run_id)
+            .bind(int(join.at_ms))
+            .bind(&join.conversation)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        } else {
+            sqlx::query(
+                "UPDATE suspended_joins SET count = count + 1 WHERE rowid =
+                     (SELECT MAX(rowid) FROM suspended_joins WHERE run_id = ?1)",
+            )
+            .bind(&join.run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
         Ok(())
     }
 
@@ -831,7 +878,7 @@ pub(crate) async fn joins_in(
     run_id: &str,
 ) -> Result<Vec<SuspendedJoin>, StoreError> {
     let rows = sqlx::query(
-        "SELECT run_id, at_ms, conversation FROM suspended_joins
+        "SELECT run_id, at_ms, conversation, count FROM suspended_joins
          WHERE run_id = ?1 ORDER BY at_ms, rowid LIMIT ?2",
     )
     .bind(run_id)
@@ -845,6 +892,7 @@ pub(crate) async fn joins_in(
                 run_id: row.try_get("run_id").map_err(sql)?,
                 at_ms: u64::try_from(row.try_get::<i64, _>("at_ms").map_err(sql)?).unwrap_or(0),
                 conversation: row.try_get("conversation").map_err(sql)?,
+                count: u64::try_from(row.try_get::<i64, _>("count").map_err(sql)?).unwrap_or(1),
             })
         })
         .collect()
@@ -1132,6 +1180,7 @@ mod tests {
                     run_id: "run_1".to_owned(),
                     at_ms,
                     conversation: conversation.to_owned(),
+                    count: 1,
                 })
                 .await
                 .expect("join");

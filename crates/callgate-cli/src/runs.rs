@@ -660,11 +660,17 @@ states: {}",
                     .as_u64()
                     .and_then(callgate::runs::rfc3339)
                     .unwrap_or_else(|| "-".to_owned());
-                format!(
+                let mut line = format!(
                     "{} from {}",
                     escape::line(&at),
                     escape::line(join["conversation"].as_str().unwrap_or("-"))
-                )
+                );
+                // Past 100 rows a run's joins are counted on its last one
+                // (F7 of the review of #368).
+                if let Some(more) = join["count"].as_u64().filter(|count| *count > 1) {
+                    let _ = write!(line, " (and {} more)", more - 1);
+                }
+                line
             })
             .collect();
         let _ = writeln!(out, "\njoined: {}", joined.join(", "));

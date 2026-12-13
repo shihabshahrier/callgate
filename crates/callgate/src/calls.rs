@@ -1995,7 +1995,7 @@ fn random_key() -> [u8; 32] {
 }
 
 /// The model-facing code (DX-002) of `answer`, when it is an error.
-fn answer_code(answer: &CallToolResult) -> Option<&str> {
+pub(crate) fn answer_code(answer: &CallToolResult) -> Option<&str> {
     if answer.is_error != Some(true) {
         return None;
     }

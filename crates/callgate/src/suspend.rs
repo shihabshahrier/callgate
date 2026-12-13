@@ -306,6 +306,7 @@ impl Suspensions {
             run_id: run_id.to_owned(),
             at_ms: self.now_ms(),
             conversation: conversation.to_owned(),
+            count: 1,
         };
         if let Err(error) = self.store.put_join(&join).await {
             tracing::warn!(run_id, error = %error, "a resubmission that joined a run could not be recorded");

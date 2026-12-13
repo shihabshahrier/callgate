@@ -375,12 +375,20 @@ impl Scripts {
                 }
             }
         }
-        suspensions.joined(&run_id, &conversation).await;
         tracing::info!(
             run_id,
             "a script sent again in its conversation joined its waiting run"
         );
-        Some(self.resume(calls, &run_id, from).await)
+        let answer = self.resume(calls, &run_id, from).await;
+        // Recorded once it answered as the run (F7 of the review of #368):
+        // not when the run could not be read or another caller holds it.
+        if !matches!(
+            crate::calls::answer_code(&answer),
+            Some("journal_error" | "run_resuming" | "internal_error")
+        ) {
+            suspensions.joined(&run_id, &conversation).await;
+        }
+        Some(answer)
     }
 
     /// `resume_run` with no run id (#341, criterion 6): the stored runs of
