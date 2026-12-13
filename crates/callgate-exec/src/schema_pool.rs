@@ -689,4 +689,15 @@ mod version_tests {
             "{refused}"
         );
     }
+
+    /// A1 of the architect's note on #372: on Linux a request that passed
+    /// only its wall time was starved, so its failure is no limit and the
+    /// host never remembers the schema for it; CPU time and memory are.
+    #[test]
+    fn gat_002_a_wall_time_failure_on_linux_is_no_limit() {
+        let wall = SchemaFailure::WallTime(COMPILE_WALL).failure();
+        assert_eq!(wall.limit, !cfg!(target_os = "linux"), "{wall:?}");
+        assert!(SchemaFailure::CpuTime(COMPILE_CPU).failure().limit);
+        assert!(SchemaFailure::Memory.failure().limit);
+    }
 }
