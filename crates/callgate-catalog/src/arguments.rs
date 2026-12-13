@@ -48,6 +48,9 @@ pub enum ArgumentsError {
         /// What was wrong and what was expected, the value masked.
         message: String,
         /// The start of the value, as JSON, at most [`MAX_VALUE_CHARS`].
+        /// Empty when no value is quoted: the schema worker cut the pointer
+        /// (F12 of the review of #372), so the host cannot read the value
+        /// at it. A JSON text is never empty.
         value: String,
     },
     /// The tool's schema does not compile, is past a bound, or its compile
@@ -160,13 +163,17 @@ impl InputSchemas {
             SchemaOutcome::Invalid(Some(problem)) => {
                 // The value shown is read from the caller's own arguments,
                 // at the pointer: never the worker's text (#347).
-                let Some(at) = arguments.pointer(&problem.pointer) else {
-                    return Err(unchecked(CHECK_PROBLEM_ELSEWHERE));
+                let value = match arguments.pointer(&problem.pointer) {
+                    Some(at) => bounded(&at.to_string(), MAX_VALUE_CHARS, redact),
+                    // A pointer the worker cut starts a place in the
+                    // arguments: invalid, with no value quoted (F12).
+                    None if starts_a_place(arguments, &problem.pointer) => String::new(),
+                    None => return Err(unchecked(CHECK_PROBLEM_ELSEWHERE)),
                 };
                 Err(ArgumentsError::Invalid {
                     pointer: problem.pointer.clone(),
                     message: bounded(&problem.message, MAX_MESSAGE_CHARS, redact),
-                    value: bounded(&at.to_string(), MAX_VALUE_CHARS, redact),
+                    value,
                 })
             }
             SchemaOutcome::Invalid(None) => Err(unchecked(CHECK_NO_PROBLEM)),
@@ -183,6 +190,35 @@ impl InputSchemas {
             }
             SchemaOutcome::CheckFailed(failure) => Err(unchecked(&check_failed(&failure))),
         }
+    }
+}
+
+/// Whether `pointer` is a pointer the schema worker cut
+/// ([`cut_schema_text`](callgate_proto::schema::cut_schema_text): the most
+/// characters it sends, the last one `…`) whose text before the `…` starts
+/// a place in `arguments` (F12 of the review of #372). The segments before
+/// its last `/` must resolve whole, and the rest must start the escaped
+/// key, or the index, of a member there. So the pointer shown is made of
+/// the caller's own keys, as a whole one that resolves is.
+fn starts_a_place(arguments: &Value, pointer: &str) -> bool {
+    use callgate_proto::schema::MAX_SCHEMA_TEXT_CHARS;
+    let Some(stem) = pointer.strip_suffix('…') else {
+        return false;
+    };
+    if pointer.chars().count() != MAX_SCHEMA_TEXT_CHARS {
+        return false;
+    }
+    let Some((whole, part)) = stem.rsplit_once('/') else {
+        return false;
+    };
+    match arguments.pointer(whole) {
+        Some(Value::Object(members)) => members
+            .keys()
+            .any(|key| key.replace('~', "~0").replace('/', "~1").starts_with(part)),
+        Some(Value::Array(items)) => {
+            (0..items.len()).any(|index| index.to_string().starts_with(part))
+        }
+        _ => false,
     }
 }
 

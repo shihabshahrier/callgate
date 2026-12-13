@@ -1006,7 +1006,13 @@ impl Calls {
                     format!(
                         "`{name}` was not called: its arguments do not match its input schema at {place}."
                     ),
-                    &sentence(&format!("{message} (the value: {value})")),
+                    // No value is quoted at a pointer the worker cut (F12 of
+                    // the review of #372).
+                    &sentence(&if value.is_empty() {
+                        message
+                    } else {
+                        format!("{message} (the value: {value})")
+                    }),
                     "Fix the arguments to match the tool's schema (`get_tool` shows it) and call \
                      it again.",
                     Some(self.secrets.as_ref()),
