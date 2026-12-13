@@ -303,10 +303,11 @@ mod tests {
                 .is_empty()
         );
 
-        // Alive until a full TTL passes with no activity (the last at 1 s).
+        // Alive until a full TTL and the touch margin pass with no activity
+        // (the last at 1 s; the margin of a minute's TTL is 6 s, #373).
         assert_eq!(
             store
-                .conversation_taint("c", 60_999, ttl)
+                .conversation_taint("c", 66_999, ttl)
                 .await
                 .expect("read")
                 .len(),
@@ -314,7 +315,7 @@ mod tests {
         );
         assert!(
             store
-                .conversation_taint("c", 61_000, ttl)
+                .conversation_taint("c", 67_000, ttl)
                 .await
                 .expect("read")
                 .is_empty()
@@ -328,7 +329,7 @@ mod tests {
             .expect("touch");
         assert_eq!(
             store
-                .conversation_taint("c", 119_999, ttl)
+                .conversation_taint("c", 125_999, ttl)
                 .await
                 .expect("read")
                 .len(),
@@ -336,7 +337,7 @@ mod tests {
         );
         assert!(
             store
-                .conversation_taint("c", 120_000, ttl)
+                .conversation_taint("c", 126_000, ttl)
                 .await
                 .expect("read")
                 .is_empty()
@@ -386,6 +387,89 @@ mod tests {
     #[tokio::test]
     async fn gat_005_memory_conversations_keep_taint_as_ruled() {
         keeps_taint_as_ruled(&MemoryStore::new()).await;
+    }
+
+    /// Criterion 5 of #373: the read gives a conversation's stored activity
+    /// with its taint, and a conversation lives `conversation_ttl` after its
+    /// activity and at most the touch margin more, `min(60 s, ttl / 10)`.
+    /// So one whose activity was stored at most a margin before its last
+    /// call never ends before `conversation_ttl` after that call.
+    async fn lives_its_ttl_and_at_most_the_margin_more(store: &dyn Conversations) {
+        assert_eq!(touch_margin_ms(MINUTE), 6_000);
+        assert_eq!(touch_margin_ms(10 * MINUTE), MINUTE);
+        assert_eq!(touch_margin_ms(24 * 60 * MINUTE), MINUTE);
+        let ttl = 10 * MINUTE;
+        let margin = touch_margin_ms(ttl);
+        assert!(
+            store
+                .conversation("c", 0, ttl)
+                .await
+                .expect("read")
+                .is_none()
+        );
+        store
+            .add_conversation_taint("c", &labels(&["untrusted"]), 0, ttl)
+            .await
+            .expect("add");
+        let read = store
+            .conversation("c", 1_000, ttl)
+            .await
+            .expect("read")
+            .expect("alive");
+        assert_eq!(read.taint, ["untrusted"]);
+        assert_eq!(read.active_ms, 0, "reading is not activity");
+        // The last call came a margin after the stored activity, and
+        // touched nothing: the conversation lives `ttl` after it.
+        let last_call = margin;
+        for now in [ttl - 1_000, last_call + ttl - 1] {
+            assert!(
+                store
+                    .conversation("c", now, ttl)
+                    .await
+                    .expect("read")
+                    .is_some(),
+                "ended at {now} ms, before conversation_ttl"
+            );
+            assert_eq!(
+                store.conversation_taint("c", now, ttl).await.expect("read"),
+                ["untrusted"]
+            );
+        }
+        assert!(
+            store
+                .conversation("c", ttl + margin + 1_000, ttl)
+                .await
+                .expect("read")
+                .is_none(),
+            "alive past conversation_ttl and the margin"
+        );
+        // Taint added then starts from none, and a sweep removes the row.
+        store
+            .add_conversation_taint("d", &labels(&["finance"]), ttl + margin + 1_000, ttl)
+            .await
+            .expect("add");
+        assert!(
+            store
+                .conversation("c", 0, ttl)
+                .await
+                .expect("read")
+                .is_none(),
+            "the expired row was not swept"
+        );
+    }
+
+    #[tokio::test]
+    async fn gat_005_memory_conversations_live_their_ttl_and_at_most_the_margin_more() {
+        lives_its_ttl_and_at_most_the_margin_more(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_005_sqlite_conversations_live_their_ttl_and_at_most_the_margin_more() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        lives_its_ttl_and_at_most_the_margin_more(&store).await;
     }
 
     #[tokio::test]

@@ -2798,13 +2798,14 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.touch_conversation(key, now_ms, ttl_ms).await
         }
-        async fn conversation_taint(
+        async fn conversation(
             &self,
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<Vec<String>, callgate_journal::StoreError> {
-            self.0.conversation_taint(key, now_ms, ttl_ms).await
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
+            self.0.conversation(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_taint(
             &self,
@@ -2933,23 +2934,24 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner.touch_conversation(key, now_ms, ttl_ms).await
         }
-        async fn conversation_taint(
+        async fn conversation(
             &self,
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<Vec<String>, callgate_journal::StoreError> {
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
             if self.unreadable {
                 return Err(callgate_journal::StoreError::new("unreadable"));
             }
-            let read = self.inner.conversation_taint(key, now_ms, ttl_ms).await?;
+            let read = self.inner.conversation(key, now_ms, ttl_ms).await?;
             if self
                 .fading
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
                 return Ok(read);
             }
-            Ok(Vec::new())
+            Ok(None)
         }
         async fn add_conversation_taint(
             &self,
@@ -3277,12 +3279,13 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.touch_conversation(key, now_ms, ttl_ms).await
         }
-        async fn conversation_taint(
+        async fn conversation(
             &self,
             _key: &str,
             _now_ms: i64,
             _ttl_ms: i64,
-        ) -> Result<Vec<String>, callgate_journal::StoreError> {
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
             Err(callgate_journal::StoreError::new(
                 "the store cannot be read",
             ))
@@ -3297,6 +3300,242 @@ mod tests {
             self.0
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
                 .await
+        }
+    }
+
+    /// A store that counts the conversation reads and writes that reach it
+    /// (#373), and can lose a conversation's row before one read, as if it
+    /// expired and was swept while a run ran.
+    #[derive(Default)]
+    struct Counted {
+        inner: MemoryStore,
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+        gone_once: std::sync::atomic::AtomicBool,
+    }
+
+    impl Counted {
+        /// The reads and writes since the last call, as (reads, writes).
+        fn take(&self) -> (usize, usize) {
+            use std::sync::atomic::Ordering::Relaxed;
+            (self.reads.swap(0, Relaxed), self.writes.swap(0, Relaxed))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Conversations for Counted {
+        async fn touch_conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.touch_conversation(key, now_ms, ttl_ms).await
+        }
+        async fn conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self
+                .gone_once
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(None);
+            }
+            self.inner.conversation(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_taint(
+            &self,
+            key: &str,
+            labels: &[String],
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+    }
+
+    fn finance(tool: &str) -> Taint {
+        Taint::call("finance".to_owned(), tool.to_owned(), None)
+    }
+
+    /// `calls_over` keeps taint an hour: its touch margin is a minute.
+    const HOUR_MS: i64 = 3_600_000;
+
+    /// Criterion 1 of #373: a direct call in a conversation that has taint
+    /// and was active within the margin makes one read and no write before
+    /// its decision (the request's own activity included), and one read and
+    /// no write at delivery when it read nothing new.
+    #[tokio::test]
+    async fn gat_005_a_direct_call_in_a_fresh_conversation_reads_once_and_writes_nothing() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-c1").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        store.take();
+
+        calls.conversation_activity(&named).await;
+        let run_id = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&run_id, Caller::Direct).await,
+            Ok(vec!["untrusted".to_owned()])
+        );
+        assert_eq!(store.take(), (1, 0), "before the decision: (reads, writes)");
+
+        let answer = calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+    }
+
+    /// Criterion 2 of #373: the same call in a conversation whose stored
+    /// activity is past the margin makes exactly one write, the touch.
+    #[tokio::test]
+    async fn gat_005_a_direct_call_in_a_stale_conversation_writes_only_the_touch() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let now = calls.conversation_now();
+        let margin = callgate_journal::touch_margin_ms(HOUR_MS);
+        store
+            .inner
+            .add_conversation_taint(
+                "chat-c2",
+                &["untrusted".to_owned()],
+                now - margin - 1_000,
+                HOUR_MS,
+            )
+            .await
+            .expect("seeded");
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-c2").expect("an id"));
+
+        let run_id = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&run_id, Caller::Direct).await,
+            Ok(vec!["untrusted".to_owned()])
+        );
+        assert_eq!(store.take(), (1, 1), "before the decision: (reads, writes)");
+        let active = store
+            .inner
+            .conversation("chat-c2", now, HOUR_MS)
+            .await
+            .expect("read")
+            .expect("alive")
+            .active_ms;
+        assert!(
+            active >= now,
+            "the touch did not move the activity: {active} < {now}"
+        );
+
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+    }
+
+    /// Criterion 3 of #373: a direct call that reads something new writes
+    /// its labels to the conversation once, and the next call in that
+    /// conversation is decided with them.
+    #[tokio::test]
+    async fn gat_005_a_direct_call_that_reads_something_new_writes_it_once() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-c3").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        calls.taint(&run_id, [finance("svc.read")]);
+        store.take();
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+
+        let next = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&next, Caller::Direct).await,
+            Ok(vec!["finance".to_owned(), "untrusted".to_owned()])
+        );
+        assert_eq!(store.take(), (1, 0), "the next call: (reads, writes)");
+    }
+
+    /// Criterion 6 of #373: a run whose conversation row was removed while
+    /// it ran (expired and swept) writes its taint again at delivery, its
+    /// floor included, though it read nothing new.
+    #[tokio::test]
+    async fn gat_005_a_conversation_row_gone_while_the_run_ran_is_written_again() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-c6").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        store.take();
+        store
+            .gone_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+        assert_eq!(
+            store
+                .inner
+                .conversation_taint("chat-c6", calls.conversation_now(), HOUR_MS)
+                .await
+                .expect("read"),
+            ["untrusted"]
+        );
+    }
+
+    /// #373 leaves F1 of the review of #281 as it is: each call of a script
+    /// reads its conversations again; only a direct run's one call is
+    /// decided with the read at its start.
+    #[tokio::test]
+    async fn gat_005_each_call_of_a_script_reads_again() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-c4").expect("an id"));
+        let run_id = calls.start("code", &named, None).await;
+        store.take();
+        for _ in 0..3 {
+            calls
+                .decision_taint(&run_id, Caller::Code)
+                .await
+                .expect("taint");
+            assert_eq!(store.take().0, 1, "a script's call read nothing");
         }
     }
 
