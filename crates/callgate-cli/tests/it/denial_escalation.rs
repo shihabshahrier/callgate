@@ -1532,6 +1532,36 @@ async fn app_008_a_new_script_fails_closed_when_the_count_cannot_be_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_spent_conversation_refuses_a_script_before_the_pool_starts() {
+    // F7: the spent check comes before the pool is started and the tools
+    // are listed. With a worker that is not there (so the pool cannot
+    // start; `model_errors.rs` gets `executor_unavailable` this way), a new
+    // script in a spent conversation is refused `too_many_denials`, not
+    // `executor_unavailable`, and has a complete run record.
+    let setup = Setup::new("denials_per_conversation = 1", "60s", "");
+    let missing = setup.path().join("no-such-worker");
+    let (child, client) = setup
+        .serve(&[("CALLGATE_WORKER", &missing.display().to_string())])
+        .await;
+    let _ = direct(&client, "c-1", "blocked", json!({"n": 1})).await;
+    let answer = script(&client, "c-1", "print(svc.ping())\n").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let entries = journal_entries(setup.path()).await;
+    let started: Vec<_> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunStarted)
+        .collect();
+    assert_eq!(started.len(), 1, "one run record");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.run_id == started[0].run_id && e.kind == EntryKind::RunFinished),
+        "the run record is not complete"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_resumed_run_counts_the_denials_it_is_served() {
     // A8: two denials, then an ask that stores the run; once approved and
     // resumed, the replay is served the two denials, and the next one is
