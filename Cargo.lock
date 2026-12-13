@@ -844,6 +844,7 @@ dependencies = [
  "callgate-confine",
  "callgate-proto",
  "jsonschema",
+ "libc",
  "nix",
  "serde",
  "serde_json",

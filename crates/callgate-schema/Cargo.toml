@@ -30,6 +30,10 @@ jsonschema.workspace = true
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 serde.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `_exit` from the counting allocator, which may not allocate or unwind.
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The main thread's stack limit, raised before the worker re-execs itself.
 nix = { workspace = true, features = ["resource"] }

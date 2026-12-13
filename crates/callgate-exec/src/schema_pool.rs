@@ -11,7 +11,8 @@
 //! - ten times those in wall time ([`CHECK_WALL`], [`COMPILE_WALL`]), past
 //!   which the host kills the child: one that sleeps, or never runs on a
 //!   starved box, and elsewhere than Linux the only bound;
-//! - 512 MiB of address space, which the child sets itself.
+//! - 512 MiB of heap, which the child counts itself and ends past with
+//!   its own exit status (`SCHEMA_EXIT_MEMORY`), on every platform.
 //!
 //! **Fail closed:** a child that passes a limit, crashes, or answers out of
 //! turn, too much or nonsense is killed, its request fails with the reason
@@ -29,8 +30,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use callgate_proto::schema::{
-    CheckFuture, CheckPath, Failure, SchemaAnswer, SchemaCheck, SchemaOutcome, SchemaRequest,
-    check_schema_ready, decode_schema_answer,
+    CheckFuture, CheckPath, Failure, SCHEMA_EXIT_MEMORY, SchemaAnswer, SchemaCheck, SchemaOutcome,
+    SchemaRequest, check_schema_ready, decode_schema_answer,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -51,8 +52,8 @@ pub const CHECK_WALL: Duration = Duration::from_secs(10);
 /// The wall time one compile may take: ten times its CPU time.
 pub const COMPILE_WALL: Duration = Duration::from_secs(50);
 
-/// The address space of a schema worker, which it sets itself
-/// (`callgate_schema::worker::LIMITS`).
+/// The heap a schema worker may hold, which it counts itself
+/// (`callgate_schema::worker::MEMORY_BYTES`).
 pub const SCHEMA_MEMORY_MIB: u64 = 512;
 
 /// Most schema workers a pool keeps.
@@ -250,13 +251,14 @@ impl SchemaWorker {
     }
 
     /// Why a child whose pipe closed ended: its CPU limit (`SIGXCPU`), its
-    /// memory (the allocator's abort), or something else.
+    /// memory ([`SCHEMA_EXIT_MEMORY`]), or something else. Only the exit
+    /// status decides: what the child wrote is a hostile library's to
+    /// choose.
     async fn ended(&mut self, cpu: Duration) -> Exchange {
         let status = self.process.exit_status().await;
         if status.is_none() {
             self.process.kill().await;
         }
-        let tail = self.process.stderr().await;
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
@@ -264,7 +266,7 @@ impl SchemaWorker {
                 return Exchange::Failed(SchemaFailure::CpuTime(cpu));
             }
         }
-        if tail.contains("memory allocation of") {
+        if status.and_then(|status| status.code()) == Some(i32::from(SCHEMA_EXIT_MEMORY)) {
             return Exchange::Failed(SchemaFailure::Memory);
         }
         let how = status.map_or_else(|| "ended".to_owned(), |status| format!("ended ({status})"));

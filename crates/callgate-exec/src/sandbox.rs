@@ -199,9 +199,7 @@ impl Sandbox {
                 process: Process {
                     child,
                     _scratch: scratch,
-                    stderr,
-                    drain,
-                    redact: self.redact.clone(),
+                    _drain: drain,
                 },
                 channel,
             }),
@@ -511,9 +509,10 @@ struct Started {
 pub(crate) struct Process {
     child: Child,
     _scratch: TempDir,
-    stderr: Arc<Mutex<Tail>>,
-    drain: Option<JoinHandle<()>>,
-    redact: Option<Arc<dyn Redact>>,
+    /// The task reading its stderr, so a child that writes much never
+    /// blocks on the pipe; what it wrote is never used (a hostile library
+    /// chooses it).
+    _drain: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for Process {
@@ -536,11 +535,6 @@ impl Process {
     /// Ends the process now.
     pub(crate) async fn kill(&mut self) {
         let _ = self.child.kill().await;
-    }
-
-    /// The end of its stderr, redacted, once it has exited.
-    pub(crate) async fn stderr(&mut self) -> String {
-        drained_tail(&self.stderr, &mut self.drain, self.redact.as_deref()).await
     }
 
     /// Lets it use `budget` more CPU time, from now, as

@@ -20,7 +20,14 @@ use callgate_proto::schema::{
 };
 use serde_json::Value;
 
+pub mod held;
 pub mod worker;
+
+/// This crate's tests count what they hold, as the worker does, so the
+/// cache's bound is tested as it runs ([`held`]).
+#[cfg(test)]
+#[global_allocator]
+static COUNTED: held::Counted = held::Counted;
 
 /// Largest compiled `pattern` regex a schema may use.
 pub const MAX_PATTERN_BYTES: usize = 1024 * 1024;

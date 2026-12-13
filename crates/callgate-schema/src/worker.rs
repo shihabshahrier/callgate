@@ -13,7 +13,9 @@
 //!    overflow ends the worker, which the host reads as a failure and
 //!    replaces.
 //! 2. **Confinement** ([`callgate_confine`]), before it reads any input,
-//!    with [`LIMITS`]: 512 MiB of address space.
+//!    with [`LIMITS`], and its memory limit ([`MEMORY_BYTES`], counted by
+//!    [`crate::held`]): past it the worker ends with
+//!    [`crate::held::EXIT_MEMORY`].
 //! 3. **`ready`**, then one answer per request, in order, until stdin
 //!    closes. A request it cannot read ends it: the host fails that
 //!    request closed and starts another worker.
@@ -25,11 +27,17 @@ use callgate_proto::schema::{SCHEMA_PROTOCOL_VERSION, SchemaAnswer, decode_schem
 
 use crate::Schemas;
 
-/// The worker's limits (ADR-019, point 1): 512 MiB of address space; the
-/// CPU seconds over its life are a backstop, since the host bounds each
-/// request by the worker's CPU time.
+/// The heap a worker may hold (ADR-019, point 1), counted by its allocator
+/// on every platform ([`crate::held`]).
+pub const MEMORY_BYTES: usize = 512 * 1024 * 1024;
+
+/// The worker's limits: 1 GiB of address space, a backstop on Linux above
+/// [`MEMORY_BYTES`] for what the count does not see (the 256 MiB stack,
+/// the binary, the allocator's slack), and not enforced on macOS; the CPU
+/// seconds over its life, a backstop too, since the host bounds each
+/// request by the worker's CPU time and retires a worker before this.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
-    address_space_bytes: 512 * 1024 * 1024,
+    address_space_bytes: 1024 * 1024 * 1024,
     cpu_seconds: 3600,
 };
 
@@ -72,6 +80,7 @@ pub fn main() -> ExitCode {
         eprintln!("callgate-schema-worker: {error}");
         return ExitCode::from(EXIT_CONFINE);
     }
+    crate::held::set_limit(MEMORY_BYTES);
     match on_deep_stack(|| serve(&mut std::io::stdin().lock(), &mut std::io::stdout().lock())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fatal::Protocol(error)) => {

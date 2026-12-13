@@ -42,6 +42,11 @@ pub const MAX_SCHEMA_TEXT_CHARS: usize = 4000;
 /// Longest crate version a schema worker's `ready` may give.
 pub const MAX_WORKER_VERSION_CHARS: usize = 64;
 
+/// The exit status of a schema worker that ended because it would hold
+/// more than its memory limit (F2 of the review of #372): the host names
+/// that limit by this status, never by what the worker wrote.
+pub const SCHEMA_EXIT_MEMORY: u8 = 7;
+
 /// Which path a value is checked for: they read the schema the same way
 /// and answer differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
