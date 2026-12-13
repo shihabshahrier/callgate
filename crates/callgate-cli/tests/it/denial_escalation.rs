@@ -1737,6 +1737,94 @@ async fn app_008_each_stored_scripts_refused_ask_counts_once_and_five_spend_the_
     );
 }
 
+/// Run `run_id`'s `run_finished` code, once it is recorded within
+/// `within`.
+async fn finished_within(setup: &Setup, run_id: &str, within: Duration) -> Value {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let entries = journal_entries(setup.path()).await;
+        if let Some(finished) = entries
+            .iter()
+            .find(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        {
+            return finished.data["code"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{run_id} has no run_finished in {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Within a minute, and a little more for a loaded box (R6).
+const WITHIN_A_MINUTE: Duration = Duration::from_secs(70);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denied_stored_run_counts_without_a_resume() {
+    // R6 of the re-check of #291: five scripts whose asks a person denies
+    // after the short wait, none of them resumed, in one `serve`. A stored
+    // run is ended when its request is refused, not when someone next
+    // looks, so each counts in the conversation, and the sixth script is
+    // refused with `too_many_denials` (the default limit, 5). The denials
+    // come from `callgate approvals watch`, another process, which never
+    // writes a run's journal: `serve` ends each run at its sweep.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let mut runs = Vec::new();
+    for n in 0..5 {
+        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+        let request = watch.next().await;
+        watch.answer(&request, "deny").await;
+        runs.push(run_id_of(&pending));
+    }
+    let mut codes = Vec::new();
+    for run_id in &runs {
+        codes.push(finished_within(&setup, run_id, WITHIN_A_MINUTE).await);
+    }
+    let sixth = script(&client, "c-1", "print(svc.ping(n=1))\n").await;
+    stop(child, client).await;
+    assert_eq!(codes, vec![json!("approval_denied"); 5]);
+    assert_eq!(code_of(&sixth), "too_many_denials", "{sixth}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("ping"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_expired_stored_run_counts_without_a_resume() {
+    // R6: the same five scripts with each request left to expire, the
+    // clock moved past the expiry. `serve` ends each run within a minute
+    // of its expiry, by its sweep on a timer as well as at start, so the
+    // five count and the sixth script is refused.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", clock_env.as_str())])
+        .await;
+    let mut runs = Vec::new();
+    for n in 0..5 {
+        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+        runs.push(run_id_of(&pending));
+    }
+    set_clock(&clock, 61);
+    let mut codes = Vec::new();
+    for run_id in &runs {
+        codes.push(finished_within(&setup, run_id, WITHIN_A_MINUTE).await);
+    }
+    let sixth = script(&client, "c-1", "print(svc.ping(n=1))\n").await;
+    stop(child, client).await;
+    assert_eq!(codes, vec![json!("approval_expired"); 5]);
+    assert_eq!(code_of(&sixth), "too_many_denials", "{sixth}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_scripts_ask_that_expires_counts() {
     // F1: an ask left to expire after its run was stored counts too. Its
