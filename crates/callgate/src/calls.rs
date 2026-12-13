@@ -2317,6 +2317,12 @@ impl Begun<'_> {
         self.resume.is_some()
     }
 
+    /// The request a resumed run's call asked before the run was
+    /// suspended, if it is one.
+    pub(crate) fn resumed_from(&self) -> Option<&str> {
+        self.resume
+    }
+
     /// The code the caller gets when the gate denied the call at once;
     /// `None` for a call it allowed or asked about. A batch counts its
     /// denials from these before any call goes out (APP-008).

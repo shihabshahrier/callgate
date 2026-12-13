@@ -2093,6 +2093,7 @@ impl ToolHost for Host<'_> {
             held: Mutex::new(Vec::new()),
             halted: Mutex::new(Vec::new()),
             served: Mutex::new(Vec::new()),
+            early: Mutex::new(Vec::new()),
         };
         let mut sent = Vec::with_capacity(calls.len());
         let mut halted = false;
@@ -2112,17 +2113,20 @@ impl ToolHost for Host<'_> {
                             let end = ToolOutcome::End(self.redacted(&error));
                             ends.serve_later(call.seq, end);
                         }
-                        None => self.settled_served(call.seq, outcome, &done),
+                        None => ends.serve_early(call.seq, outcome),
                     }
                 }
                 Some(outcome) => {
                     halted |= matches!(outcome, ToolOutcome::Halt);
-                    self.settled_served(call.seq, outcome, &done);
+                    ends.serve_early(call.seq, outcome);
                 }
                 None => sent.push(call),
             }
         }
         if halted {
+            for (seq, outcome) in ends.take_early() {
+                self.settled_served(seq, outcome, &done);
+            }
             for call in sent {
                 self.settled_served(call.seq, ToolOutcome::Halt, &done);
             }
@@ -2195,6 +2199,7 @@ impl ToolHost for Host<'_> {
                     let _ = self.calls.resolve(started.begun, None).await;
                     self.denial_cut_off(call.seq).await;
                 } else {
+                    self.journal_unacted(&started.begun).await;
                     drop(started);
                     self.cut_off(call.seq, &call.tool).await;
                     // An ask before the call that ended the run gets that
@@ -2274,6 +2279,9 @@ impl ToolHost for Host<'_> {
         let deliver = async {
             for is_out in outs {
                 let _ = is_out.await;
+            }
+            for (seq, outcome) in ends.take_early() {
+                self.settled_served(seq, outcome, &done);
             }
             let held = std::mem::take(
                 &mut *ends
@@ -2496,6 +2504,15 @@ impl Host<'_> {
         let _ = done.send((seq, outcome));
     }
 
+    /// A resumed call the run ends before acting on it: the request it
+    /// asked, if a person approved it, gets its `approval` record, once,
+    /// though the call is not sent (R4 of the re-check of #291).
+    async fn journal_unacted(&self, begun: &Begun<'_>) {
+        if let (Some(approval_id), Some(approver)) = (begun.resumed_from(), self.calls.approver()) {
+            approver.journal_unacted(approval_id).await;
+        }
+    }
+
     /// The answers to `together`, two or more asking calls of one batch
     /// (EXE-006), in order: each asks its own request, and the run is
     /// suspended at its batch until every one is answered (K4 of the review
@@ -2653,6 +2670,7 @@ impl Host<'_> {
         } = started;
         let (seq, tool) = (call.seq, call.tool.as_str());
         if self.denials.ended_before(seq) {
+            self.journal_unacted(&begun).await;
             drop(begun);
             self.cut_off(seq, tool).await;
             drop(out);
@@ -2848,9 +2866,33 @@ struct BatchEnds<'d> {
     /// A served denial that ends the run (APP-008, A8 on #291): delivered,
     /// never recorded again, once the batch's calls before it are out.
     served: Mutex<Vec<(u64, ToolOutcome)>>,
+    /// Any other served outcome of a batch with calls to decide: held, as a
+    /// live run holds what sends nothing, until every call the batch sends
+    /// is out (F1), and never recorded again. A resumed script so gets
+    /// nothing before the batch's answers are acted on, and ends as the
+    /// live run did (R2 of the re-check of #291).
+    early: Mutex<Vec<(u64, ToolOutcome)>>,
 }
 
 impl BatchEnds<'_> {
+    /// Holds served call `seq`'s `outcome`, which does not end the run.
+    fn serve_early(&self, seq: u64, outcome: ToolOutcome) {
+        self.early
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((seq, outcome));
+    }
+
+    /// The served outcomes held by [`serve_early`](Self::serve_early).
+    fn take_early(&self) -> Vec<(u64, ToolOutcome)> {
+        std::mem::take(
+            &mut *self
+                .early
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     /// Holds served call `seq`'s `outcome`, which ends the run.
     fn serve_later(&self, seq: u64, outcome: ToolOutcome) {
         self.served

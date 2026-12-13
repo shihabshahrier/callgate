@@ -693,6 +693,25 @@ impl Approver {
         Some(refused)
     }
 
+    /// A resumed call its run ends before acting on it: its request, if a
+    /// person approved it, journaled as decided, once, and nothing spent
+    /// (R4 of the re-check of #291). A denied or expired one was journaled
+    /// when the call was decided ([`refused_before`](Self::refused_before));
+    /// a pending one is no answer, and stays as it is.
+    pub(crate) async fn journal_unacted(&self, approval_id: &str) {
+        match self.engine.row(approval_id).await {
+            Ok(Some(row)) if row.state == ApprovalState::Approved => {
+                self.engine
+                    .journal_decided(&row, self.engine.now_ms())
+                    .await;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "an approval request cannot be read");
+            }
+        }
+    }
+
     /// The approval of request `approval_id`, journaled as decided already,
     /// made the permit proof of `call`, its one item, and spent: called when
     /// the batch acts on the call, in `seq` order ([`Waited::Approved`]; R3
