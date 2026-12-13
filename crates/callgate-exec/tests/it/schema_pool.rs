@@ -346,3 +346,57 @@ async fn gat_002_a_request_past_the_frame_fails_closed_and_keeps_the_worker() {
     );
     assert_eq!(pool.compiles(), compiled, "the worker was replaced");
 }
+
+/// The pids of this test process's schema workers, from `/proc` (Linux).
+#[cfg(target_os = "linux")]
+fn schema_children() -> Vec<String> {
+    let mut pids = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task").expect("tasks") {
+        let children = task.expect("task").path().join("children");
+        let Ok(text) = std::fs::read_to_string(children) else {
+            continue;
+        };
+        for pid in text.split_whitespace() {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.starts_with("callgate-schem") {
+                pids.push(pid.to_owned());
+            }
+        }
+    }
+    pids
+}
+
+/// Sends `signal` to each of `pids` with `kill`.
+#[cfg(target_os = "linux")]
+fn signal(pids: &[String], signal: &str) {
+    for pid in pids {
+        let done = std::process::Command::new("kill")
+            .args([signal, pid])
+            .status()
+            .expect("kill");
+        assert!(done.success(), "kill {signal} {pid}");
+    }
+}
+
+/// F5 of the review of #372: an idle worker killed from outside is
+/// replaced at checkout, and the next check works.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gat_002_an_idle_worker_killed_from_outside_is_replaced() {
+    let pool = pool(1);
+    let schema = r#"{"type":"object"}"#;
+    assert_eq!(
+        pool.check(&hash(70), schema, false, "{}", CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    let workers = schema_children();
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    signal(&workers, "-KILL");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        pool.check(&hash(70), schema, false, "{}", CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+}
