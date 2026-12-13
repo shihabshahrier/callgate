@@ -710,3 +710,79 @@ async fn app_006_a_minted_conversations_run_is_found_by_the_person_after_a_resta
         "the first run is not listed: {runs:?}"
     );
 }
+
+// --- ruling 2 on criterion 2: the sealed state decides a join -----------------------------
+
+/// Runs `statement` on the store `serve` left in `dir`, with `binds`, and
+/// returns how many rows it changed.
+async fn edit_store(dir: &Path, statement: &'static str, binds: &[&str]) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let mut query = sqlx::query(statement);
+    for bind in binds {
+        query = query.bind((*bind).to_owned());
+    }
+    let changed = query.execute(&pool).await.expect(statement).rows_affected();
+    pool.close().await;
+    changed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_run_whose_conversation_was_edited_is_not_joined() {
+    // A writer to the store points c1's waiting run at c2 in
+    // `suspended_scripts`. The run's sealed state still names c1, so c2's
+    // identical script is not joined to it: it starts its own run.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET conversation = 'c2' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c2"), SCRIPT).await;
+    stop(child, client).await;
+    let (second, _) = pending_run(&again);
+    assert_ne!(second, run, "an edited row was joined: {again}");
+    assert_eq!(setup.called("ping"), 2, "the second script did not run");
+    assert_eq!(setup.runs().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_run_whose_script_mac_was_edited_is_not_joined() {
+    // A writer to the store copies the MAC of another script into c1's
+    // waiting run's `suspended_scripts` row. The run's sealed state still
+    // holds its own MAC and script, so that other script, sent in c1, is
+    // not joined to it: it starts its own run.
+    let other = format!("# other\n{SCRIPT}");
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (source, _) = pending_run(&submit(&client, Some("c3"), &other).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET script_mac =
+             (SELECT script_mac FROM suspended_scripts WHERE run_id = ?2)
+         WHERE run_id = ?1",
+        &[&run, &source],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = submit(&client, Some("c1"), &other).await;
+    stop(child, client).await;
+    let (third, _) = pending_run(&again);
+    assert_ne!(third, run, "an edited row was joined: {again}");
+    assert_ne!(third, source, "another conversation's run was joined");
+    assert_eq!(setup.called("ping"), 3, "the third script did not run");
+    assert_eq!(setup.runs().await.len(), 3);
+}
