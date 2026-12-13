@@ -68,7 +68,16 @@ pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     }
 }
 
-/// The outcome `value` records ([`outcome_value`]), if it is one.
+/// The recorded value of a call whose refusal ended a stored run (APP-006,
+/// APP-008; F4 of the design review of #291): its error, marked as the end,
+/// so a replay ([`outcome_of`]) ends the run at that call, as the resume
+/// that found it refused did, and its script never sees it.
+pub(crate) fn ending_value(error: &ModelError) -> Value {
+    json!({"error": error.structured(), "ends": true})
+}
+
+/// The outcome `value` records ([`outcome_value`], [`ending_value`]), if it
+/// is one.
 pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
@@ -81,8 +90,8 @@ pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
         shown = shown.details(details.clone());
     }
     // Only the host ends a run with `too_many_denials` (APP-008); no call
-    // returns it.
-    if code == ErrorCode::TooManyDenials {
+    // returns it. A stored run's refusal is marked as its end.
+    if code == ErrorCode::TooManyDenials || value["ends"] == json!(true) {
         return Some(ToolOutcome::End(shown));
     }
     Some(ToolOutcome::Error(shown))

@@ -53,8 +53,8 @@ use serde_json::{Map, Value, json};
 
 use crate::approvals::{Approver, EachWaited, PauseClock, Waited};
 use crate::calls::{
-    Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, OnRecord, Printed, Resolved, Started,
-    counts_as_denial, dispatch_error, quarantined_tool, too_many_denials, unknown_tool,
+    Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, OnRecord, Printed, Ready, Resolved,
+    Started, counts_as_denial, dispatch_error, quarantined_tool, too_many_denials, unknown_tool,
 };
 use crate::config::ExecuteLimits;
 use crate::listing::{Lookup, RunListing};
@@ -241,10 +241,6 @@ impl Scripts {
         code: &str,
         from: &CallContext,
     ) -> CallToolResult {
-        let pool = match self.pool().await {
-            Ok(pool) => pool,
-            Err(error) => return error_result(&error),
-        };
         let (stubs, names, listing) = calls.script_tools().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
@@ -256,10 +252,29 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, facts, from)
             .await;
         // APP-008: a conversation past `denials_per_conversation` starts no
-        // script; it is refused before any worker is used.
+        // script; it is refused before any worker is used, with its run
+        // record, before the pool is started (F7 of the design review of
+        // #291): a pool that cannot start does not hide the refusal.
         if let Some(refused) = calls.refused_script(&run_id).await {
             return refused;
         }
+        let pool = match self.pool().await {
+            Ok(pool) => pool,
+            Err(error) => {
+                let answer = error_result(&error);
+                return calls
+                    .finish_script(
+                        &run_id,
+                        RunEnd::Failed,
+                        &answer,
+                        None,
+                        None,
+                        Some(error.code().as_str()),
+                    )
+                    .await
+                    .answer;
+            }
+        };
         calls.record_stubs(&run_id, &stubs, &names).await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
@@ -496,15 +511,17 @@ impl Scripts {
             "approval_expired" => Refusal::Expired,
             _ => return None,
         };
-        // The calls it waited on: each asked, and has no result.
-        let of = |kind| {
-            entries
-                .iter()
-                .filter(move |entry| entry.kind == kind)
-                .filter_map(|entry| entry.data["sequence"].as_u64())
-        };
-        let answered: std::collections::BTreeSet<u64> =
-            of(callgate_journal::EntryKind::Result).collect();
+        // The calls it waited on: each asked, and has no result, or the
+        // `abandoned` one for `run_ended` that ending the run recorded for
+        // it (F4 of the design review of #291).
+        let answered: std::collections::BTreeSet<u64> = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == callgate_journal::EntryKind::Result
+                    && !(entry.data["status"] == "abandoned" && entry.data["reason"] == "run_ended")
+            })
+            .filter_map(|entry| entry.data["sequence"].as_u64())
+            .collect();
         let waited: std::collections::BTreeSet<u64> = entries
             .iter()
             .filter(|entry| {
@@ -1297,6 +1314,14 @@ async fn standing(
 /// `run_finished` with the refusal as its code and cause; and removes the
 /// row. The answer is what every later `resume_run` gets, from the journal.
 /// `None` when another process claimed it first.
+///
+/// Each request it ends that a person denied, or that expired with nobody
+/// answering, counts one denial in the conversation the run started in
+/// (APP-008; F1 of the design review of #291), exactly once: only once
+/// `run_finished` is recorded, and only by the call that records it first,
+/// so a retry after a failed flush, a resume and the sweep at `serve`'s
+/// start count it once between them. An approval nobody used in time is no
+/// denial.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -1313,6 +1338,12 @@ async fn end_refused(
             return None;
         }
     };
+    // The conversation the run started in, as its stored run names it (F2).
+    let conversation = suspensions
+        .open(row)
+        .ok()
+        .and_then(|stored| stored.snapshot.conversation);
+    let mut refused_tools = Vec::new();
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
@@ -1321,19 +1352,53 @@ async fn end_refused(
         } in waits
         {
             let id = id.as_str();
+            let tool = |request: &callgate_journal::ApprovalRow| {
+                request.items.first().map(|item| item.tool.clone())
+            };
             match engine.row(id).await {
                 Ok(Some(request)) if request.state == ApprovalState::Pending => {
                     if let Err(error) = engine.expire(id, now).await {
                         tracing::warn!(run_id, error = %error, "an approval request could not be expired");
                     }
+                    refused_tools.extend(tool(&request));
                 }
-                Ok(Some(request)) => engine.journal_decided(&request, now).await,
+                Ok(Some(request)) => {
+                    engine.journal_decided(&request, now).await;
+                    if matches!(
+                        request.state,
+                        ApprovalState::Denied | ApprovalState::Expired
+                    ) {
+                        refused_tools.extend(tool(&request));
+                    }
+                }
                 _ => {}
             }
         }
     }
-    let answer = error_result(&run_refused(run_id, approval_id, refusal, waits.len() > 1));
+    let error = run_refused(run_id, approval_id, refusal, waits.len() > 1);
+    let answer = error_result(&error);
     let code = refusal.code().as_str();
+    // Ended before, by a call whose flush went through: counted and
+    // recorded then.
+    let ended_before = calls.journal().entries(run_id).await.is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+    });
+    // What a replay serves (F4 of the design review of #291): the call
+    // whose refusal ends the run ends it there, and the batch's other
+    // waiting calls were never answered.
+    if !ended_before {
+        for wait in waits {
+            if wait.approval_id == approval_id {
+                calls
+                    .record_refused_end(run_id, wait.sequence, &error)
+                    .await;
+            } else {
+                calls.abandoned(run_id, wait.sequence, "run_ended").await;
+            }
+        }
+    }
     calls
         .journal()
         .run_finished(
@@ -1346,6 +1411,13 @@ async fn end_refused(
     if let Err(error) = calls.journal().flush().await {
         tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
         return Some(answer);
+    }
+    if !ended_before {
+        for tool in &refused_tools {
+            calls
+                .count_stored_denial(run_id, conversation.as_deref(), tool)
+                .await;
+        }
     }
     suspensions.remove(run_id).await;
     Some(answer)
@@ -1635,146 +1707,84 @@ impl Results {
     }
 }
 
-/// A run's denials (APP-008, `[limits] denials_per_run`), counted in `seq`
-/// order over each call's final outcome (ruling 3 on #291). A call the
-/// gate denied counts at its `seq`; an ask counts once it is denied,
-/// expires or finds no channel, never while it waits ([`counts_as_denial`]).
-/// The call that reaches the limit ends the run with `too_many_denials`:
-/// every call before it keeps its outcome, and no call after it is sent or
-/// answered, whatever was decided for it.
+/// A run's denials (APP-008, `[limits] denials_per_run`), as the design
+/// review of #291 rules them. Nothing waits for an ask:
 ///
-/// So while an ask of a batch waits, a later call of the batch that it
-/// could still cut off waits too: an allowed call is sent only once no
-/// denial before it can end the run, and a denial learns whether it is the
-/// one that does only once the asks before it are answered. An ask that
-/// suspends the run is no denial while it waits; on resume it is decided
-/// again, and counts then. With no limit, nothing waits.
+/// - When a batch is decided, its certain denials (the gate's denies) count
+///   in `seq` order, before anything is sent. An ask counts nothing yet.
+/// - An ask counts when it is refused (denied, expired, no channel),
+///   whenever that is; a batch's answers are acted on in `seq` order.
+/// - A served denial (APP-006) counts as it is served (A8 on #291).
+///
+/// The denial that reaches the limit is the run's end: its call returns
+/// `too_many_denials` and the run ends there. A call after it is not sent,
+/// and an answer after it is not acted on; the calls before it keep their
+/// outcomes.
 struct Denials {
     /// `denials_per_run`, at least 1 (`check`).
     limit: Option<u32>,
-    /// Each call counted as a denial, and each call of the batch being
-    /// decided whose count is not known yet, by `seq`. A call that is no
-    /// denial has no entry.
-    calls: Mutex<BTreeMap<u64, Counted>>,
-    /// Woken when an entry changes.
-    changed: tokio::sync::Notify,
+    counted: Mutex<Counted>,
 }
 
-/// A call's entry in [`Denials`].
-enum Counted {
-    /// Not known yet: an ask waiting for its answer, or a resumed run's call
-    /// not decided again yet.
-    Open,
-    /// A denial of this tool, as the script named it.
-    Denied(String),
-}
-
-/// Where a call stands against its run's `denials_per_run`.
-enum Place {
-    /// No denial before it can end the run: it goes on as it would with no
-    /// limit.
-    Clear,
-    /// A denial, the `denials_per_run`th: it ends the run with this error.
-    Ends(ModelError),
-    /// The run ends at a denial before it: it is not sent, and the script
-    /// never gets its outcome.
-    Cut,
-    /// It depends on an ask before it that is not answered yet.
-    Unsure,
+/// What [`Denials`] counted so far.
+#[derive(Default)]
+struct Counted {
+    /// Each denial, by `seq`: the tool, as the script named it.
+    denied: BTreeMap<u64, String>,
+    /// The denial that reached the limit, and its error.
+    end: Option<(u64, ModelError)>,
 }
 
 impl Denials {
     fn new(limit: Option<u32>) -> Self {
         Self {
             limit: limit.filter(|limit| *limit > 0),
-            calls: Mutex::new(BTreeMap::new()),
-            changed: tokio::sync::Notify::new(),
+            counted: Mutex::new(Counted::default()),
         }
     }
 
-    fn calls(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Counted>> {
-        self.calls
+    fn counted(&self) -> std::sync::MutexGuard<'_, Counted> {
+        self.counted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Call `seq`'s count is not known yet.
-    fn open(&self, seq: u64) {
-        if self.limit.is_some() {
-            self.calls().insert(seq, Counted::Open);
+    /// Counts call `seq`'s denial of `tool`: the run's `too_many_denials`
+    /// when it is the one that reaches the limit. Once the run has ended,
+    /// nothing more counts toward it.
+    fn count(&self, seq: u64, tool: &str) -> Option<ModelError> {
+        let limit = self.limit?;
+        let mut counted = self.counted();
+        if counted.end.is_some() {
+            return None;
+        }
+        counted.denied.insert(seq, tool.to_owned());
+        if counted.denied.len() < usize::try_from(limit).unwrap_or(usize::MAX) {
+            return None;
+        }
+        let refused: Vec<String> = counted.denied.values().cloned().collect();
+        let error = too_many_denials(&refused, limit);
+        counted.end = Some((seq, error.clone()));
+        Some(error)
+    }
+
+    /// The end, when call `seq`'s denial is the one that ended the run.
+    fn ends_at(&self, seq: u64) -> Option<ModelError> {
+        match &self.counted().end {
+            Some((at, error)) if *at == seq => Some(error.clone()),
+            _ => None,
         }
     }
 
-    /// Call `seq`'s count is known: a denial of `tool`, or none.
-    fn close(&self, seq: u64, denied: Option<&str>) {
-        if self.limit.is_none() {
-            return;
-        }
-        {
-            let mut calls = self.calls();
-            match denied {
-                Some(tool) => calls.insert(seq, Counted::Denied(tool.to_owned())),
-                None => calls.remove(&seq),
-            };
-        }
-        self.changed.notify_waiters();
+    /// Whether the run ended at a denial before call `seq`: the call is not
+    /// sent, and its answer is not acted on.
+    fn ended_before(&self, seq: u64) -> bool {
+        self.counted().end.as_ref().is_some_and(|(at, _)| *at < seq)
     }
 
-    /// Where call `seq` stands now: a denial (`denial`, closed as one
-    /// already), or a call that is not.
-    fn standing(&self, seq: u64, denial: bool) -> Place {
-        let Some(limit) = self.limit else {
-            return Place::Clear;
-        };
-        let reach = usize::try_from(limit).unwrap_or(usize::MAX);
-        let calls = self.calls();
-        let (mut denied, mut open) = (0_usize, 0_usize);
-        for counted in calls.range(..seq).map(|(_, counted)| counted) {
-            match counted {
-                Counted::Denied(_) => denied += 1,
-                Counted::Open => open += 1,
-            }
-        }
-        // Each open ask before it can only bring the end earlier.
-        if denied >= reach {
-            return Place::Cut;
-        }
-        let possible = denied.saturating_add(open);
-        if !denial {
-            return if possible < reach {
-                Place::Clear
-            } else {
-                Place::Unsure
-            };
-        }
-        if possible.saturating_add(1) < reach {
-            return Place::Clear;
-        }
-        if open > 0 {
-            return Place::Unsure;
-        }
-        // `denied + 1 == reach`: this one ends the run.
-        let refused: Vec<String> = calls
-            .range(..=seq)
-            .filter_map(|(_, counted)| match counted {
-                Counted::Denied(tool) => Some(tool.clone()),
-                Counted::Open => None,
-            })
-            .collect();
-        Place::Ends(too_many_denials(&refused, limit))
-    }
-
-    /// [`standing`](Self::standing), once it is known.
-    async fn settled(&self, seq: u64, denial: bool) -> Place {
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self.standing(seq, denial) {
-                Place::Unsure => notified.await,
-                known => return known,
-            }
-        }
+    /// Whether the run has ended at a denial.
+    fn ended(&self) -> bool {
+        self.counted().end.is_some()
     }
 }
 
@@ -1803,13 +1813,16 @@ impl Host<'_> {
             });
     }
 
-    /// A denial at `seq` that the run ended before: its decision is its
-    /// record, and the script never gets it.
-    fn denial_cut_off(&self, seq: u64) {
+    /// A denial at `seq` after the one that ended the run: its decision is
+    /// journaled and counted, and the script never gets it. Its result is
+    /// `abandoned` for `run_ended`, as a call cut off is, so a replay knows
+    /// the run never answered it (F4 of the design review of #291).
+    async fn denial_cut_off(&self, seq: u64) {
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&seq);
+        self.calls.abandoned(self.run_id, seq, "run_ended").await;
     }
 
     /// Whether `outcome`, served or live, is a denial toward the run's
@@ -1949,12 +1962,18 @@ impl Host<'_> {
             Value::String(text) => text,
             other => other.to_string(),
         };
-        ModelError::new(
+        let redacted = ModelError::new(
             error.code(),
             text(error.message()),
             text(error.reason()),
             text(error.next()),
-        )
+        );
+        // Its details too (F5 of the design review of #291): what
+        // `too_many_denials` says of its limit, `denials_per_run`.
+        match error.details_value() {
+            Some(details) => redacted.details(secrets.redact(details)),
+            None => redacted,
+        }
     }
 }
 
@@ -2032,49 +2051,45 @@ impl ToolHost for Host<'_> {
         // A replay stopped at one of them (diverged, or a result that does
         // not open) serves nothing after it, and decides and sends none of
         // the batch: each call with no answer ends the run, at the first.
-        // A served denial counts toward `denials_per_run` as it did live
-        // (A8 on #291), in `seq` order with the calls decided again: one
-        // after such a call waits for it (`deferred`). A call after the
-        // denial that ends the run was ended before the run was stored;
-        // nothing of it is served, decided or sent.
+        // A served denial counts toward `denials_per_run` as it is served
+        // (A8 on #291). The one that reaches the limit ends the run once the
+        // batch's calls before it are out; a call after it was ended before
+        // the run was stored, and nothing of it is served, decided or sent.
+        let ends = BatchEnds {
+            done: &done,
+            held: Mutex::new(Vec::new()),
+            halted: Mutex::new(Vec::new()),
+            served: Mutex::new(Vec::new()),
+        };
         let mut sent = Vec::with_capacity(calls.len());
-        let mut deferred = Vec::new();
         let mut halted = false;
         for call in calls {
+            if !halted && self.denials.ended_before(call.seq) {
+                continue;
+            }
             let served = if halted {
                 Some(ToolOutcome::Halt)
-            } else if matches!(self.denials.standing(call.seq, false), Place::Cut) {
-                continue;
             } else {
                 self.served(&call).await
             };
             match served {
                 Some(outcome) if !halted && Self::counts(&outcome) => {
-                    self.denials.close(call.seq, Some(&call.tool));
-                    match self.denials.standing(call.seq, true) {
-                        Place::Ends(error) => {
+                    match self.denials.count(call.seq, &call.tool) {
+                        Some(error) => {
                             let end = ToolOutcome::End(self.redacted(&error));
-                            self.settled_served(call.seq, end, &done);
+                            ends.serve_later(call.seq, end);
                         }
-                        Place::Cut => {}
-                        Place::Unsure => deferred.push((call.seq, outcome)),
-                        Place::Clear => self.settled_served(call.seq, outcome, &done),
+                        None => self.settled_served(call.seq, outcome, &done),
                     }
                 }
                 Some(outcome) => {
                     halted |= matches!(outcome, ToolOutcome::Halt);
                     self.settled_served(call.seq, outcome, &done);
                 }
-                None => {
-                    self.denials.open(call.seq);
-                    sent.push(call);
-                }
+                None => sent.push(call),
             }
         }
         if halted {
-            for (seq, _) in deferred {
-                self.settled_served(seq, ToolOutcome::Halt, &done);
-            }
             for call in sent {
                 self.settled_served(call.seq, ToolOutcome::Halt, &done);
             }
@@ -2088,11 +2103,6 @@ impl ToolHost for Host<'_> {
             let arguments = Value::Object(call.arguments.clone());
             looked.push(self.lookup(call.seq, &call.tool, &arguments).await);
         }
-        let ends = BatchEnds {
-            done: &done,
-            held: Mutex::new(Vec::new()),
-            halted: Mutex::new(Vec::new()),
-        };
         let mut begun = Vec::new();
         for (call, looked) in calls.iter().zip(&looked) {
             let prepared = match looked {
@@ -2100,20 +2110,16 @@ impl ToolHost for Host<'_> {
                 Err(outcome) => Prepared::Ended(outcome.clone()),
             };
             match prepared {
-                Prepared::Ended(outcome) => {
-                    // Refused before the gate: no denial (APP-008).
-                    self.denials.close(call.seq, None);
-                    ends.hold(call.seq, outcome);
-                }
+                // Refused before the gate: no denial (APP-008).
+                Prepared::Ended(outcome) => ends.hold(call.seq, outcome),
                 Prepared::Begun(started) => {
-                    // Counted as decided, before any call goes out: a denial
-                    // now, an ask once it is answered (ruling 3 on #291).
-                    if started.begun.ask().is_some() {
-                        self.denials.open(call.seq);
-                    } else {
-                        let denied = started.begun.refused().is_some_and(counts_as_denial);
-                        self.denials
-                            .close(call.seq, denied.then_some(call.tool.as_str()));
+                    // A certain denial counts now, in `seq` order, before any
+                    // call goes out; an ask counts nothing yet (rule 1 of the
+                    // design review of #291).
+                    if started.begun.ask().is_none()
+                        && started.begun.refused().is_some_and(counts_as_denial)
+                    {
+                        self.denials.count(call.seq, &call.tool);
                     }
                     begun.push((call, started));
                 }
@@ -2137,72 +2143,82 @@ impl ToolHost for Host<'_> {
         let mut allowed = Vec::new();
         let mut asking = Vec::new();
         for (call, started) in begun {
-            if started.begun.ask().is_some() {
-                // An ask after the denial that ends the run is never asked
-                // (APP-008): no person is asked about a call that is not
-                // sent whatever they answer.
-                if matches!(self.denials.standing(call.seq, false), Place::Cut) {
-                    self.denials.close(call.seq, None);
+            // A call after the denial that ended the run is not sent, and an
+            // ask after it is never asked (rule 1). A deny's decision still
+            // counts in the conversation (F9), and reaches no one. Nothing
+            // waits for an ask once the run's end is certain, so no ask of a
+            // batch whose decision ended the run is asked, even one before
+            // the end.
+            let asks = started.begun.ask().is_some();
+            if self.denials.ended_before(call.seq) || (asks && self.denials.ended()) {
+                if started.begun.refused().is_some() {
+                    let _ = self.calls.resolve(started.begun, None).await;
+                    self.denial_cut_off(call.seq).await;
+                } else {
                     drop(started);
                     self.cut_off(call.seq, &call.tool).await;
-                    continue;
                 }
-                let (out, is_out) = tokio::sync::oneshot::channel();
-                outs.push(is_out);
+                continue;
+            }
+            let (out, is_out) = tokio::sync::oneshot::channel();
+            outs.push(is_out);
+            if started.begun.ask().is_some() {
                 asking.push((call, started, out));
             } else {
-                let (out, is_out) = tokio::sync::oneshot::channel();
-                outs.push(is_out);
                 allowed.push((call, started, out));
             }
         }
         let ends = &ends;
+        // The allowed calls go out at once; no call waits for an ask (rule
+        // 2).
         let allowed = allowed
             .into_iter()
             .map(
                 |(call, started, out)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-                    Box::pin(self.finish(call, started, None, out, ends))
+                    Box::pin(self.finish(call, started, out, ends))
                 },
             )
             .collect::<Vec<_>>();
-        let asked = async {
-            // A resumed run's calls that waited answer from the requests they
-            // asked, each its own (APP-006), and one asking call alone asks
-            // as a single call does: its run can be stored and suspended
-            // while it waits. Two or more others ask together, each its own
-            // request (F6).
-            let (resumed, fresh): (Vec<_>, Vec<_>) = asking
-                .into_iter()
-                .partition(|(_, started, _)| started.begun.resumes());
-            let (alone, together) = if fresh.len() >= 2 {
-                (resumed, fresh)
-            } else {
-                (resumed.into_iter().chain(fresh).collect(), Vec::new())
-            };
-            let waited = {
-                let begun: Vec<&Begun<'_>> = together
-                    .iter()
-                    .map(|(_, started, _)| &started.begun)
-                    .collect();
-                self.ask_together(&begun).await
-            };
-            let finishing = alone
-                .into_iter()
-                .map(|(call, started, out)| (call, started, None, out))
-                .chain(
-                    together
+        let asked =
+            async {
+                // A resumed run's calls that waited answer from the requests they
+                // asked, each its own (APP-006), and one asking call alone asks
+                // as a single call does: its run can be stored and suspended
+                // while it waits. Two or more others ask together, each its own
+                // request (F6).
+                let (resumed, fresh): (Vec<_>, Vec<_>) = asking
+                    .into_iter()
+                    .partition(|(_, started, _)| started.begun.resumes());
+                let (alone, together) = if fresh.len() >= 2 {
+                    (resumed, fresh)
+                } else {
+                    (resumed.into_iter().chain(fresh).collect(), Vec::new())
+                };
+                let waited = {
+                    let begun: Vec<&Begun<'_>> = together
+                        .iter()
+                        .map(|(_, started, _)| &started.begun)
+                        .collect();
+                    self.ask_together(&begun).await
+                };
+                let mut answering: Vec<_> =
+                    alone
                         .into_iter()
-                        .zip(waited)
-                        .map(|((call, started, out), waited)| (call, started, Some(waited), out)),
-                )
-                .map(
-                    |(call, started, waited, out)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-                        Box::pin(self.finish(call, started, waited, out, ends))
-                    },
-                )
-                .collect::<Vec<_>>();
-            join_all(finishing).await;
-        };
+                        .map(|(call, started, out)| (call, started, None, out))
+                        .chain(together.into_iter().zip(waited).map(
+                            |((call, started, out), waited)| (call, started, Some(waited), out),
+                        ))
+                        .collect();
+                // A batch's answers are acted on in `seq` order (rule 4).
+                answering.sort_by_key(|(call, ..)| call.seq);
+                let mut sending: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
+                for (call, started, waited, out) in answering {
+                    if let Some(send) = self.answered(call, *started, waited, out, ends).await {
+                        sending.push(send);
+                    }
+                }
+                join_all(sending).await;
+            };
         // What sends nothing reaches the script once every call the batch
         // sends is out (F1).
         let deliver = async {
@@ -2219,21 +2235,7 @@ impl ToolHost for Host<'_> {
                 self.settled_outcome(seq, outcome, &done).await;
             }
         };
-        // A served denial that waited for a call decided again before it
-        // (A8): whether it ends the run, once that call is answered.
-        let served_late = async {
-            for (seq, outcome) in deferred {
-                match self.denials.settled(seq, true).await {
-                    Place::Ends(error) => {
-                        let end = ToolOutcome::End(self.redacted(&error));
-                        self.settled_served(seq, end, &done);
-                    }
-                    Place::Cut => {}
-                    Place::Clear | Place::Unsure => self.settled_served(seq, outcome, &done),
-                }
-            }
-        };
-        tokio::join!(join_all(allowed), asked, deliver, served_late);
+        tokio::join!(join_all(allowed), asked, deliver);
         // The run stops at a call only once the batch's other calls are
         // back and recorded: a resume serves each of them, and never finds
         // one sent with no result.
@@ -2245,6 +2247,17 @@ impl ToolHost for Host<'_> {
         );
         for (seq, outcome) in halted {
             self.settled_outcome(seq, outcome, &done).await;
+        }
+        // A served denial that ended the run, last too, and not recorded
+        // again.
+        let served = std::mem::take(
+            &mut *ends
+                .served
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (seq, outcome) in served {
+            self.settled_served(seq, outcome, &done);
         }
     }
 
@@ -2525,17 +2538,16 @@ impl Host<'_> {
         }
     }
 
-    /// One begun call of a batch, to its end ([`Calls::resolve`]). Allowed,
-    /// by the policy or by its approval in `answered`, it is sent, `out`
-    /// is told once it is out, and its outcome goes to the script as it
-    /// comes. Else nothing is sent: `out` is dropped, and its end is held
-    /// in `ends` until every call the batch sends is out (F1 of the
-    /// re-check of #285).
+    /// One begun call of a batch that asks nothing, to its end
+    /// ([`Calls::resolve`]). Allowed, it is sent, `out` is told once it is
+    /// out, and its outcome goes to the script as it comes. Else nothing is
+    /// sent: `out` is dropped, and its end is held in `ends` until every
+    /// call the batch sends is out (F1 of the re-check of #285). A deny that
+    /// is the run's `denials_per_run`th returns `too_many_denials`.
     async fn finish(
         &self,
         call: &BatchCall,
         started: Box<Begin<'_>>,
-        answered: Option<Waited>,
         out: tokio::sync::oneshot::Sender<()>,
         ends: &BatchEnds<'_>,
     ) {
@@ -2544,37 +2556,15 @@ impl Host<'_> {
             output_schema,
         } = *started;
         let (seq, tool) = (call.seq, call.tool.as_str());
-        match self.calls.resolve(begun, answered).await {
+        match self.calls.resolve(begun, None).await {
             Resolved::Ready(ready) => {
-                // An approved ask is no denial (APP-008). The call goes out
-                // only once no denial before it can end the run (ruling 3
-                // on #291).
-                self.denials.close(seq, None);
-                if matches!(self.denials.settled(seq, false).await, Place::Cut) {
-                    drop(ready);
-                    self.cut_off(seq, tool).await;
-                    drop(out);
-                    return;
-                }
-                let end = self.calls.send(*ready, out).await;
-                let outcome = self.outcome(seq, tool, end, output_schema.as_ref());
-                self.settled_outcome(seq, outcome, ends.done).await;
+                self.send_ready(seq, tool, ready, output_schema, out, ends)
+                    .await;
             }
             Resolved::Ended(end) => {
-                let denial =
-                    matches!(&end, CallEnd::Denied(error) if counts_as_denial(error.code()));
-                self.denials.close(seq, denial.then_some(tool));
                 let mut outcome = self.outcome(seq, tool, end, output_schema.as_ref());
-                if denial {
-                    match self.denials.settled(seq, true).await {
-                        Place::Ends(error) => outcome = ToolOutcome::End(self.redacted(&error)),
-                        Place::Cut => {
-                            self.denial_cut_off(seq);
-                            drop(out);
-                            return;
-                        }
-                        Place::Clear | Place::Unsure => {}
-                    }
+                if let Some(error) = self.denials.ends_at(seq) {
+                    outcome = ToolOutcome::End(self.redacted(&error));
                 }
                 ends.hold(seq, outcome);
                 // Held before `out` goes: once every `out` is in, so is
@@ -2582,6 +2572,72 @@ impl Host<'_> {
                 drop(out);
             }
         }
+    }
+
+    /// One asking call of a batch, its answer `waited` (asked together), or
+    /// asked now: acted on in `seq` order with the batch's other answers
+    /// (rule 4 of the design review of #291). After the denial that ended
+    /// the run, it is not acted on: its call is not sent, its approval is
+    /// not spent and resets no count, and its request stays journaled as it
+    /// was decided. A refusal counts now, whenever it comes (rule 3), and
+    /// the one that reaches the limit returns `too_many_denials`. Approved,
+    /// the call to send, which the batch sends with the others.
+    async fn answered<'s>(
+        &'s self,
+        call: &'s BatchCall,
+        started: Begin<'s>,
+        waited: Option<Waited>,
+        out: tokio::sync::oneshot::Sender<()>,
+        ends: &'s BatchEnds<'s>,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + Send + 's>>> {
+        let Begin {
+            begun,
+            output_schema,
+        } = started;
+        let (seq, tool) = (call.seq, call.tool.as_str());
+        if self.denials.ended_before(seq) {
+            drop(begun);
+            self.cut_off(seq, tool).await;
+            drop(out);
+            return None;
+        }
+        match self.calls.resolve(begun, waited).await {
+            Resolved::Ready(ready) => Some(Box::pin(self.send_ready(
+                seq,
+                tool,
+                ready,
+                output_schema,
+                out,
+                ends,
+            ))),
+            Resolved::Ended(end) => {
+                let denial =
+                    matches!(&end, CallEnd::Denied(error) if counts_as_denial(error.code()));
+                let mut outcome = self.outcome(seq, tool, end, output_schema.as_ref());
+                if denial && let Some(error) = self.denials.count(seq, tool) {
+                    outcome = ToolOutcome::End(self.redacted(&error));
+                }
+                ends.hold(seq, outcome);
+                drop(out);
+                None
+            }
+        }
+    }
+
+    /// A call ready to go out, sent; its outcome goes to the script as it
+    /// comes.
+    async fn send_ready(
+        &self,
+        seq: u64,
+        tool: &str,
+        ready: Box<Ready<'_>>,
+        output_schema: Option<Value>,
+        out: tokio::sync::oneshot::Sender<()>,
+        ends: &BatchEnds<'_>,
+    ) {
+        let end = self.calls.send(*ready, out).await;
+        let outcome = self.outcome(seq, tool, end, output_schema.as_ref());
+        self.settled_outcome(seq, outcome, ends.done).await;
     }
 
     /// The tool `tool` (`server.tool`), when a connected server offers it;
@@ -2726,12 +2782,25 @@ struct BatchEnds<'d> {
     /// Calls the run stops at (APP-006): delivered last, once the batch's
     /// other calls are back and recorded.
     halted: Mutex<Vec<(u64, ToolOutcome)>>,
+    /// A served denial that ends the run (APP-008, A8 on #291): delivered,
+    /// never recorded again, once the batch's calls before it are out.
+    served: Mutex<Vec<(u64, ToolOutcome)>>,
 }
 
 impl BatchEnds<'_> {
-    /// Holds call `seq`'s `outcome`, which sent nothing.
+    /// Holds served call `seq`'s `outcome`, which ends the run.
+    fn serve_later(&self, seq: u64, outcome: ToolOutcome) {
+        self.served
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((seq, outcome));
+    }
+
+    /// Holds call `seq`'s `outcome`, which sent nothing. One that stops the
+    /// run (APP-006) or ends it (APP-008) goes last, once the batch's other
+    /// calls are back and recorded: the calls sent keep their outcomes.
     fn hold(&self, seq: u64, outcome: ToolOutcome) {
-        let list = if matches!(outcome, ToolOutcome::Halt) {
+        let list = if matches!(outcome, ToolOutcome::Halt | ToolOutcome::End(_)) {
             &self.halted
         } else {
             &self.held
@@ -3486,70 +3555,39 @@ mod tests {
         );
     }
 
-    /// Ruling 3 on #291: a run's denials count in `seq` order over final
-    /// outcomes. An open ask before a call holds what the call learns
-    /// until the ask could no longer change it.
+    /// The design review of #291: a run's denials count in the order they
+    /// are known, and the one that reaches the limit is the run's end;
+    /// nothing counts after it.
     #[test]
-    fn app_008_denials_count_in_seq_order() {
-        let stands = |denials: &Denials, seq: u64, denial: bool| match denials.standing(seq, denial)
-        {
-            Place::Clear => "clear".to_owned(),
-            Place::Ends(error) => format!("ends: {}", error.reason()),
-            Place::Cut => "cut".to_owned(),
-            Place::Unsure => "unsure".to_owned(),
-        };
-        // No limit: nothing waits, nothing ends.
+    fn app_008_denials_end_the_run_at_the_limit_and_count_nothing_after() {
+        // No limit: nothing ends.
         let none = Denials::new(None);
-        none.close(1, Some("svc.a"));
-        assert_eq!(stands(&none, 1, true), "clear");
-        assert_eq!(stands(&none, 2, false), "clear");
+        assert!(none.count(1, "svc.a").is_none());
+        assert!(none.ends_at(1).is_none());
+        assert!(!none.ended_before(9));
 
-        // `denials_per_run = 2`: 1 denied, 2 asks, 3 allowed, 4 denied, 5
-        // allowed.
+        // `denials_per_run = 2`: a certain deny at 1 and at 4 (counted when
+        // the batch is decided), an ask at 2 refused later.
         let denials = Denials::new(Some(2));
-        denials.close(1, Some("svc.a"));
-        denials.open(2);
-        denials.close(4, Some("svc.b"));
-        assert_eq!(stands(&denials, 1, true), "clear", "the first of two");
-        // 3 goes out only once 2 is answered: 2 could be the second denial.
-        assert_eq!(stands(&denials, 3, false), "unsure");
-        assert_eq!(stands(&denials, 4, true), "unsure");
-        assert_eq!(stands(&denials, 5, false), "cut", "after two denials");
-
-        // Approved: 3 goes, and 4 is the second denial.
-        let approved = Denials::new(Some(2));
-        approved.close(1, Some("svc.a"));
-        approved.open(2);
-        approved.close(4, Some("svc.b"));
-        approved.close(2, None);
-        assert_eq!(stands(&approved, 3, false), "clear");
-        let ends = stands(&approved, 4, true);
+        assert!(denials.count(1, "svc.a").is_none(), "the first of two");
+        let end = denials.count(4, "svc.b").expect("the second ends the run");
+        assert_eq!(end.code(), ErrorCode::TooManyDenials);
         assert!(
-            ends.starts_with("ends: ") && ends.contains("`svc.a`, `svc.b`"),
-            "{ends}"
+            end.reason().contains("`svc.a`, `svc.b`"),
+            "{}",
+            end.reason()
         );
-        assert_eq!(stands(&approved, 5, false), "cut");
-
-        // Denied: 2 is the second denial, and 3 and 4 are cut off.
-        let denied = Denials::new(Some(2));
-        denied.close(1, Some("svc.a"));
-        denied.open(2);
-        denied.close(4, Some("svc.b"));
-        denied.close(2, Some("svc.c"));
-        assert!(stands(&denied, 2, true).starts_with("ends: "));
-        assert_eq!(stands(&denied, 3, false), "cut");
-        assert_eq!(stands(&denied, 4, true), "cut");
-
-        // An open ask that cannot reach the limit holds nothing up.
-        let room = Denials::new(Some(3));
-        room.open(1);
-        assert_eq!(stands(&room, 2, false), "clear");
-        room.close(2, Some("svc.a"));
-        assert_eq!(stands(&room, 2, true), "clear", "at most the second");
-        assert_eq!(stands(&room, 3, false), "clear", "at most two before it");
-        room.close(3, Some("svc.b"));
-        assert_eq!(stands(&room, 3, true), "unsure", "the second or third");
-        assert_eq!(stands(&room, 4, false), "unsure", "1 could be the third");
+        assert_eq!(
+            denials.ends_at(4).map(|e| e.code()),
+            Some(ErrorCode::TooManyDenials)
+        );
+        assert!(denials.ends_at(1).is_none());
+        assert!(!denials.ended_before(4), "the end itself is not after it");
+        assert!(denials.ended_before(5), "a call after the end is not sent");
+        assert!(!denials.ended_before(2), "a call before the end goes on");
+        // The ask at 2, refused after the end: it counts toward nothing.
+        assert!(denials.count(2, "svc.c").is_none());
+        assert!(denials.ends_at(2).is_none());
     }
 
     /// Tester's review of #271: results that add up to exactly

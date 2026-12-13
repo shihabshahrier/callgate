@@ -249,7 +249,11 @@ fn differences(replayed: &Replayed) -> Vec<String> {
             ));
         }
     }
-    let output_differs = replayed.recorded_output.as_deref() != Some(replayed.output.as_str())
+    // A stored run ended at its refusal kept no output to compare.
+    let output_differs = replayed
+        .recorded_output
+        .as_deref()
+        .is_some_and(|recorded| recorded != replayed.output)
         || replayed
             .recorded_bytes
             .is_some_and(|bytes| bytes != replayed.output_bytes);

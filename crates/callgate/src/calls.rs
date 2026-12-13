@@ -125,6 +125,10 @@ struct RunConversation {
     /// principal's too (F2 of the review of #281). Each call reads them
     /// all, and the run's taint joins each.
     keys: Vec<String>,
+    /// The conversation the run started in, for its whole life, whoever
+    /// resumes it (F2 of the design review of #291): what counts its
+    /// denials, reads its limit and resets it (APP-008).
+    own: String,
     /// The id minted for the stateless request that started the run, which
     /// the run's answer returns in its `_meta`; `None` otherwise.
     returned: Option<String>,
@@ -389,10 +393,14 @@ impl Calls {
         };
         let floor = union(floor, &read);
         let key = keys[0].clone();
+        // A resumed run's own is the one its stored run names; a fresh
+        // run's, the one its request belongs to.
+        let own = also.map_or_else(|| key.clone(), str::to_owned);
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
             RunConversation {
                 keys,
+                own,
                 returned,
                 floor,
             },
@@ -507,14 +515,17 @@ impl Calls {
 
     /// The one conversation that counts run `run_id`'s denials, reads its
     /// limit and resets it (APP-008; the ruling on the stateless client on
-    /// #291), while the run is live here: the run's own, the one its
-    /// request named or the id minted for it, which is the first of its
-    /// keys. Never a principal's: the taint a stateless request shares with
-    /// its principal's other requests (F2 of the review of #281) is not
-    /// shared for denials, so such a request that names none has no
+    /// #291), while the run is live here: the run's own, the one it started
+    /// in (the one its first request named, or the id minted for it), for
+    /// its whole life, whoever resumes it (F2 of the design review of
+    /// #291). Never a principal's: the taint a stateless request shares
+    /// with its principal's other requests (F2 of the review of #281) is
+    /// not shared for denials, so such a request that names none has no
     /// conversation denial limit until it sends the minted id back.
     fn denial_key(&self, run_id: &str) -> Option<String> {
-        self.run_conversation_key(run_id)
+        lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.own.clone())
             .filter(|key| !is_principal_conversation(key))
     }
 
@@ -533,22 +544,34 @@ impl Calls {
         let Some(key) = self.denial_key(run_id) else {
             return;
         };
+        self.add_denial(run_id, &key, tool).await;
+    }
+
+    /// One denial of `tool` in the conversation keyed `key`. A store that
+    /// cannot write it loses it: the call keeps its outcome, and the loss is
+    /// logged at error level (F8 of the design review of #291; gate.md).
+    async fn add_denial(&self, run_id: &str, key: &str, tool: &str) {
         if let Err(error) = self
             .conversations
-            .add_conversation_denial(
-                &key,
-                tool,
-                self.conversation_now(),
-                self.conversation_ttl_ms,
-            )
+            .add_conversation_denial(key, tool, self.conversation_now(), self.conversation_ttl_ms)
             .await
         {
-            tracing::warn!(
+            tracing::error!(
                 run_id = %run_id,
                 error = %error,
-                "a conversation's denial could not be counted",
+                "a conversation's denial could not be counted, so it is lost",
             );
         }
+    }
+
+    /// A refused request of a stored run that ended unreplayed (F1 of the
+    /// design review of #291): one denial of `tool` in `key`, the
+    /// conversation the run started in. Never in a principal's.
+    pub(crate) async fn count_stored_denial(&self, run_id: &str, key: Option<&str>, tool: &str) {
+        let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
+            return;
+        };
+        self.add_denial(run_id, key, tool).await;
     }
 
     /// A person approved a request of run `run_id` (APP-008; ruling 2 on
@@ -574,12 +597,20 @@ impl Calls {
     /// The answer to a new script, run `run_id`, in a conversation whose
     /// denials reached `denials_per_conversation` (APP-008): refused with
     /// `too_many_denials` before any worker is used, and the run ends
-    /// `denied`. `None` for a script to run; also when the store cannot say,
-    /// since each of the script's calls then fails closed on its own
-    /// (`taint_unavailable`).
+    /// `denied`. When the store cannot say, refused with `taint_unavailable`
+    /// the same way (F3 of the design review of #291): a script's calls do
+    /// not read the count, so it fails closed here. `None` for a script to
+    /// run.
     pub(crate) async fn refused_script(&self, run_id: &str) -> Option<CallToolResult> {
-        let reason = self.conversation_spent(run_id).await.ok()??;
-        let error = conversation_spent_error(None, reason).details(json!({"run_id": run_id}));
+        let (error, code) = match self.conversation_spent(run_id).await {
+            Ok(None) => return None,
+            Ok(Some(reason)) => (
+                conversation_spent_error(None, reason),
+                ErrorCode::TooManyDenials,
+            ),
+            Err(()) => (script_taint_unavailable(), ErrorCode::TaintUnavailable),
+        };
+        let error = error.details(json!({"run_id": run_id}));
         let answer = error_result(&error);
         let ended = self
             .finish_script(
@@ -588,7 +619,7 @@ impl Calls {
                 &answer,
                 None,
                 None,
-                Some(ErrorCode::TooManyDenials.as_str()),
+                Some(code.as_str()),
             )
             .await;
         Some(ended.answer)
@@ -911,6 +942,18 @@ impl Calls {
             return;
         };
         self.journal.record_outcome(run_id, seq, recorded).await;
+    }
+
+    /// Records call `seq` of stored run `run_id` as the one whose refusal,
+    /// `error`, ended the run ([`crate::recorded::ending_value`]): a replay
+    /// ends there (F4 of the design review of #291).
+    pub(crate) async fn record_refused_end(&self, run_id: &str, seq: u64, error: &ModelError) {
+        if !self.recording {
+            return;
+        }
+        self.journal
+            .record_outcome(run_id, seq, crate::recorded::ending_value(error))
+            .await;
     }
 
     /// Tool listings kept until they expire by `clock`, each at most `cap`
@@ -1554,7 +1597,9 @@ impl Calls {
         // one whose count the store cannot return fails closed, as for its
         // taint, which the same row holds. A script's calls are not: only
         // a new script is refused (`refused_script`).
-        let state = if caller == Caller::Direct {
+        // Every call but a script's: one kind added later does not pass the
+        // check (F6 of the design review of #291).
+        let state = if caller != Caller::Code {
             match self.conversation_spent(run_id).await {
                 Ok(None) => state,
                 Ok(Some(reason)) => state.conversation_spent(reason),
@@ -2124,6 +2169,18 @@ pub(crate) fn taint_unavailable_answer() -> ModelError {
         "Everything that reaches the model is added to its conversation first, and the store \
          could not take it. The calls were made.",
         "Do not repeat the calls; tell the user the store is unavailable.",
+    )
+}
+
+/// A new script refused because its conversation's denials could not be
+/// read (APP-008; F3 of the design review of #291).
+fn script_taint_unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        "callgate could not read what this conversation has seen, so it did not run the script.",
+        "A script runs only once callgate knows its conversation may still make calls, and the \
+         store could not say.",
+        "Try again later; if it keeps failing, tell the user the store is unavailable.",
     )
 }
 

@@ -5,10 +5,13 @@
   stopped, so the script cannot catch it, and no further call is made. A denial is a deny by
   rule or by no matching rule, `budget_exceeded`, `approval_denied`, `approval_expired` or
   `approval_unavailable`; a refusal before the gate, a server's failure, an unreadable gate
-  input and a pending ask do not count. Denials count in `seq` order: in a gathered batch,
-  the calls before the one that ends the run keep their outcomes, and the calls after it are
-  not sent (an allowed one ends `abandoned`, `run_ended`, reported as not sent). A resumed run
-  counts the denials it is served, with the limit it started with. The answer names each
+  input and a pending ask do not count. In a gathered batch, the certain denials count in `seq`
+  order when the batch is decided, and an asking call counts when it is refused; no call waits
+  for an ask. The calls before the one that ends the run keep their outcomes, and the calls
+  after it are not sent (an allowed one ends `abandoned`, `run_ended`, reported as not sent; an
+  asking one is never asked, and an approval found after the end is not acted on). A resumed
+  run counts the denials it is served, with the limit it started with. `callgate replay`
+  replays such a run to the same end. The answer names each
   refused tool once, never its arguments, and the run ends `denied` (`run_finished` has the
   code and no `limit`). Without the key, runs have no denial limit, as before.
 - `[limits] denials_per_conversation` is in effect (APP-008, #219), default 5: every gate
@@ -20,4 +23,10 @@
   request in the conversation sets it back to 0. The conversation is the one the request
   named, or the one minted for a stateless request that named none, so a stateless client that
   never sends a conversation id has no conversation denial limit (`serve` logs this once).
-  `callgate check` no longer warns about the key.
+  `callgate check` no longer warns about the key. A run counts in the conversation it started
+  in, whoever resumes it. A stored run that a resume or `serve`'s start ends at its refusal
+  counts each denied or expired request once. If the count cannot be read, a new script is
+  refused with `taint_unavailable`.
+- A stored run's sealed state now holds `denials_per_run`. The state is read strictly
+  (`deny_unknown_fields`), so a callgate from before this change cannot open a run stored by
+  this one, and ends it with `journal_error` rather than run it.

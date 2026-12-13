@@ -5,7 +5,9 @@
 //! (`fail:conversation_taint,fail:add_conversation_taint`).
 //!
 //! The conversation store's methods can fail this way (GAT-005):
-//! `touch_conversation`, `conversation_taint` and `add_conversation_taint`.
+//! `touch_conversation`, `conversation_taint` and `add_conversation_taint`,
+//! and its denial count's (APP-008): `conversation_denials`,
+//! `add_conversation_denial` and `reset_conversation_denials`.
 
 use std::sync::Arc;
 
@@ -20,6 +22,9 @@ const OPERATIONS: &[&str] = &[
     "touch_conversation",
     "conversation_taint",
     "add_conversation_taint",
+    "conversation_denials",
+    "add_conversation_denial",
+    "reset_conversation_denials",
 ];
 
 /// `store`, with the operations `CALLGATE_TEST_STORE` names failing. An

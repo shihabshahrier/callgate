@@ -32,12 +32,13 @@
 //!   recorded (`results_missing`), and one whose rows do not open
 //!   (`results_unreadable`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
 use callgate_exec::{
-    Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool,
+    BatchCall, Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
+    WorkerPool,
 };
 use callgate_journal::{
     Entry, EntryKind, JournalConfig, JournalReader, ResultKey, STUBS_SEQUENCE, records_call,
@@ -247,13 +248,15 @@ pub async fn replay(
     // compare is refused before any worker starts.
     let ended = ended(reader, run_id, &entries).await?;
     // The calls first, so `results_missing` names the first call with none.
-    let (served, outcomes) = recorded(reader, run_id, key, &entries).await?;
+    let unsent = ended_unanswered(&entries);
+    let (served, outcomes) = recorded(reader, run_id, key, &entries, &unsent).await?;
     let stubs = stubs(reader, run_id, key, &facts).await?;
 
     let host = ReplayHost {
         run_id,
         served: &served,
         outcomes: &outcomes,
+        unsent: &unsent,
         config: JournalConfig::default(),
         divergence: Mutex::new(None),
         made: Mutex::new(std::collections::BTreeSet::new()),
@@ -378,14 +381,17 @@ pub async fn replay(
     let matched = divergence.is_none()
         && missed.is_none()
         && end.agrees(&ended.end)
-        && ended.output == shown.text
+        && ended
+            .output
+            .as_ref()
+            .is_none_or(|output| *output == shown.text)
         && ended.bytes.is_none_or(|bytes| bytes == output_bytes);
     Ok(Replayed {
         run_id: run_id.to_owned(),
         matched,
         output: shown.text,
         output_bytes,
-        recorded_output: Some(ended.output),
+        recorded_output: ended.output,
         recorded_bytes: ended.bytes,
         divergence,
         missed,
@@ -396,8 +402,10 @@ pub async fn replay(
 
 /// How a recorded run ended, which a replay compares with its own end.
 struct Ended {
-    /// The output as the client was shown it.
-    output: String,
+    /// The output as the client was shown it. `None` for a stored run that
+    /// a resume ended at its refusal: no one was shown any output, so only
+    /// its end is compared (F4 of the design review of #291).
+    output: Option<String>,
     /// What the script printed in all, when recorded.
     bytes: Option<u64>,
     /// How it ended.
@@ -442,6 +450,15 @@ async fn ended(reader: &JournalReader, run_id: &str, entries: &[Entry]) -> Resul
         ));
     };
     let data = &finished.data;
+    // A stored run ended at its refusal (APP-006): its `run_finished` names
+    // the request, and keeps no output, since no one was shown any.
+    if data["output"].is_null() && data["approval_id"].is_string() && data["state"] == "denied" {
+        return Ok(Ended {
+            output: None,
+            bytes: None,
+            end: End::of(data),
+        });
+    }
     let Some(output) = data["output"].as_str() else {
         return Err(Refusal::new(
             "output_missing",
@@ -462,7 +479,7 @@ async fn ended(reader: &JournalReader, run_id: &str, entries: &[Entry]) -> Resul
         ));
     }
     Ok(Ended {
-        output: output.to_owned(),
+        output: Some(output.to_owned()),
         bytes: data["printed_bytes"].as_u64(),
         end: End::of(data),
     })
@@ -675,14 +692,33 @@ async fn stubs(
     Ok(Stubs { stubs, names })
 }
 
+/// The calls the run ended before it answered (APP-008; F4 of the design
+/// review of #291): each one's result is `abandoned` for `run_ended`, since
+/// a denial before it ended the run. The script never got them, so there
+/// is no outcome to serve: a replay that ends at that denial ends where the
+/// run did.
+fn ended_unanswered(entries: &[Entry]) -> BTreeSet<u64> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == EntryKind::Result
+                && entry.data["status"] == "abandoned"
+                && entry.data["reason"] == "run_ended"
+        })
+        .filter_map(|entry| entry.data["sequence"].as_u64())
+        .collect()
+}
+
 /// Run `run_id`'s calls and reads by sequence, and the outcome recorded for
 /// each, opened with `key`: `results_missing` names the first sequence
 /// with none, and `results_unreadable` one that does not open (item 4).
+/// A call in `unsent` was never answered, and has none.
 async fn recorded<'e>(
     reader: &JournalReader,
     run_id: &str,
     key: &ResultKey,
     entries: &'e [Entry],
+    unsent: &BTreeSet<u64>,
 ) -> Result<(BTreeMap<u64, &'e Entry>, BTreeMap<u64, Value>), Refusal> {
     let served: BTreeMap<u64, &Entry> = entries
         .iter()
@@ -690,7 +726,7 @@ async fn recorded<'e>(
         .filter_map(|entry| entry.data["sequence"].as_u64().map(|seq| (seq, entry)))
         .collect();
     let mut outcomes = BTreeMap::new();
-    for &seq in served.keys() {
+    for &seq in served.keys().filter(|seq| !unsent.contains(seq)) {
         let row = reader
             .sealed_result(run_id, seq)
             .await
@@ -740,6 +776,8 @@ struct ReplayHost<'a> {
     run_id: &'a str,
     served: &'a BTreeMap<u64, &'a Entry>,
     outcomes: &'a BTreeMap<u64, Value>,
+    /// The calls the run ended before it answered ([`ended_unanswered`]).
+    unsent: &'a BTreeSet<u64>,
     /// How the journal is read: with no secret and no MAC key, as `replay`
     /// loads none (item 3).
     config: JournalConfig,
@@ -793,6 +831,69 @@ impl ReplayHost<'_> {
 }
 
 impl ToolHost for ReplayHost<'_> {
+    /// Each call of a batch, in sequence, as a live run delivers them
+    /// (F4 of the design review of #291): every outcome but the end first,
+    /// and the end, the call that ended the run, last, since a run ends once
+    /// it is delivered. A call the run ended before answering (`unsent`)
+    /// gets nothing, and counts as made when the record shows it so, if the
+    /// batch holds that end; else it is one the record cannot serve, and the
+    /// replay stops there. A divergence stops the batch.
+    async fn calls(
+        &self,
+        calls: Vec<BatchCall>,
+        done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    ) {
+        let mut end = None;
+        let mut outcomes = Vec::new();
+        let mut unsent = Vec::new();
+        for call in calls {
+            if self.unsent.contains(&call.seq) {
+                unsent.push(call);
+                continue;
+            }
+            let outcome = self
+                .call(call.seq, &call.tool, call.arguments, call.position)
+                .await;
+            match outcome {
+                ToolOutcome::Halt => {
+                    let _ = done.send((call.seq, outcome));
+                    return;
+                }
+                ToolOutcome::End(_) if end.is_none() => end = Some((call.seq, outcome)),
+                outcome => outcomes.push((call.seq, outcome)),
+            }
+        }
+        for call in unsent {
+            let arguments = Value::Object(call.arguments);
+            if end.is_none() {
+                // Nothing in the batch ended the run: the record has no
+                // answer for this call, and the replay stops at it.
+                let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
+                let _ = done.send((call.seq, outcome));
+                return;
+            }
+            let recorded = self.served.get(&call.seq).is_some_and(|entry| {
+                records_call(
+                    &self.config,
+                    entry,
+                    self.run_id,
+                    call.seq,
+                    &call.tool,
+                    &arguments,
+                )
+            });
+            if recorded {
+                self.made
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(call.seq);
+            }
+        }
+        for outcome in outcomes.into_iter().chain(end) {
+            let _ = done.send(outcome);
+        }
+    }
+
     async fn call(
         &self,
         seq: u64,
@@ -869,10 +970,12 @@ mod tests {
         for (entry, tool, redacted) in cases {
             let served = BTreeMap::from([(1, &entry)]);
             let outcomes = BTreeMap::new();
+            let unsent = BTreeSet::new();
             let host = ReplayHost {
                 run_id: "run_1",
                 served: &served,
                 outcomes: &outcomes,
+                unsent: &unsent,
                 config: JournalConfig::default(),
                 divergence: Mutex::new(None),
                 made: Mutex::new(std::collections::BTreeSet::new()),
