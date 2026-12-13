@@ -427,6 +427,28 @@ impl Suspensions {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Stores `snapshot`'s script key (#341), by which the same script sent
+    /// again in its conversation finds the run: written once the run's
+    /// requests are in the store (F3 of the review of #368), so no run is
+    /// found before its request exists. A run with no conversation of its
+    /// own, or no script key, has none.
+    async fn put_script_of(&self, snapshot: &Snapshot) -> Result<(), String> {
+        let (Some(conversation), Some(script_mac)) = (&snapshot.conversation, &snapshot.script_mac)
+        else {
+            return Ok(());
+        };
+        let script = SuspendedScript {
+            run_id: snapshot.run_id.clone(),
+            user: snapshot.user.clone(),
+            conversation: conversation.clone(),
+            script_mac: script_mac.clone(),
+        };
+        self.store
+            .put_script(&script)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     /// Stores `snapshot`'s run, waiting on `waits`, by sequence (the first
     /// is the row's own), once its results so far are stored.
     async fn put(&self, snapshot: &Snapshot, waits: &[Waits]) -> Result<(), String> {
@@ -474,21 +496,6 @@ impl Suspensions {
             .put_suspended(&row)
             .await
             .map_err(|error| error.to_string())?;
-        // Its script key (#341), once the row is stored. One that cannot
-        // be stored leaves a run found only by its id, as before #341.
-        if let (Some(conversation), Some(script_mac)) =
-            (&snapshot.conversation, &snapshot.script_mac)
-        {
-            let script = SuspendedScript {
-                run_id: snapshot.run_id.clone(),
-                user: snapshot.user.clone(),
-                conversation: conversation.clone(),
-                script_mac: script_mac.clone(),
-            };
-            if let Err(error) = self.store.put_script(&script).await {
-                tracing::warn!(run_id = %snapshot.run_id, error = %error, "a stored run's script key could not be stored");
-            }
-        }
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 run_id = %snapshot.run_id,
@@ -592,6 +599,21 @@ impl<'a> Suspend<'a> {
             })?;
         self.stored.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Stores the run's script key, once its requests are in the store (F2
+    /// and F3 of the review of #368). One that cannot be stored stops the
+    /// run with `journal_error`, as a run that cannot be stored does: the
+    /// caller claims the stored run and withdraws its requests, so no run is
+    /// left stored that the same script sent again could not find.
+    pub(crate) async fn index(&self) -> Result<(), ModelError> {
+        self.suspensions
+            .put_script_of(self.snapshot)
+            .await
+            .map_err(|error| {
+                tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a stored run's script key could not be stored; the run stops");
+                not_stored(&self.snapshot.run_id)
+            })
     }
 
     /// Keeps the run's final answer and the taint it carries for every
@@ -1038,7 +1060,8 @@ mod tests {
     }
 
     /// #341: a stored run keeps its script key with its row, from its
-    /// snapshot; one with no conversation or no MAC keeps none.
+    /// snapshot, once it is indexed after its request is stored; one with
+    /// no conversation or no MAC keeps none.
     #[tokio::test]
     async fn app_006_a_stored_run_keeps_its_script_key() {
         let (store, suspensions) = keyed([3; 32]);
@@ -1054,6 +1077,17 @@ mod tests {
             floor: &[],
         };
         suspend.store("apr_1", 2).await.expect("stored");
+        // Its key is written once its request is in the store (F3 of the
+        // review of #368).
+        assert_eq!(
+            suspensions
+                .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
+                .await
+                .expect("read"),
+            Vec::<String>::new(),
+            "found before its request exists"
+        );
+        suspend.index().await.expect("indexed");
         let found = suspensions
             .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
             .await
@@ -1076,6 +1110,7 @@ mod tests {
             floor: &[],
         };
         suspend.store("apr_1", 2).await.expect("stored");
+        suspend.index().await.expect("nothing to index");
         let none = plain
             .conversation_runs("local", "conv-1", 16)
             .await

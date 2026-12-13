@@ -285,6 +285,18 @@ impl Approver {
             }
             return Waited::Answered(Answered::Unavailable);
         }
+        // Its script key once its request exists (F2 and F3 of the review of
+        // #368). One that cannot be stored stops the run as a failed store
+        // does: the stored run is claimed and its request withdrawn.
+        if let Some(suspend) = &ask.suspend
+            && let Err(error) = suspend.index().await
+        {
+            suspend.claim(&approval_id).await;
+            if let Err(error) = self.engine.withdraw(&pending, self.engine.now_ms()).await {
+                tracing::warn!(run_id = %ask.run_id, approval_id = %approval_id, error = %error, "an approval request could not be withdrawn");
+            }
+            return Waited::Failed(error);
+        }
         if ask.suspend.is_some() {
             self.journal
                 .run_state(ask.run_id, RunStateKind::AwaitingCallApproval)
@@ -420,6 +432,23 @@ impl Approver {
                 }
                 return unavailable();
             }
+        }
+        // Its script key once its requests exist (F2 and F3 of the review
+        // of #368); one that cannot be stored stops the run.
+        if let Err(error) = suspend.index().await {
+            suspend.claim(&waits[0].approval_id).await;
+            let now = self.engine.now_ms();
+            for pending in &pendings {
+                if let Err(error) = self.engine.withdraw(pending, now).await {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        approval_id = %pending.approval_id,
+                        error = %error,
+                        "an approval request could not be withdrawn"
+                    );
+                }
+            }
+            return EachWaited::Failed(error);
         }
         self.journal
             .run_state(run_id, RunStateKind::AwaitingCallApproval)

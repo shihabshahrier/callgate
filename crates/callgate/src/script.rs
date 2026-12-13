@@ -317,17 +317,27 @@ impl Scripts {
         let suspensions = self.suspensions.as_deref()?;
         let conversation = calls.own_conversation_key(from)?;
         let script_mac = suspensions.script_mac(code)?;
-        let found = suspensions
+        // A store that cannot be read answers `journal_error`, and nothing
+        // runs (F2 of the review of #368): a run of this script may wait
+        // already, and a second would send its calls again.
+        let unavailable = |error: &dyn std::fmt::Display| {
+            tracing::warn!(error = %error, "the waiting runs of a conversation cannot be read; the script does not run");
+            Some(error_result(&join_unavailable()))
+        };
+        let found = match suspensions
             .waiting_scripts(LOCAL_USER, &conversation, &script_mac)
             .await
-            .map_err(|error| {
-                tracing::warn!(error = %error, "the waiting runs of a conversation cannot be read; the script starts a run");
-            })
-            .ok()?;
+        {
+            Ok(found) => found,
+            Err(error) => return unavailable(&error),
+        };
         let mut joinable = Vec::with_capacity(found.len());
+        let mut waits_of = std::collections::HashMap::new();
         for run_id in found {
-            let Ok(Some(row)) = suspensions.peek(&run_id).await else {
-                continue;
+            let row = match suspensions.peek(&run_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => return unavailable(&error),
             };
             if row.user != LOCAL_USER || row.answer.is_some() {
                 continue;
@@ -338,6 +348,7 @@ impl Scripts {
                         && stored.snapshot.script_mac.as_deref() == Some(script_mac.as_str())
                         && stored.snapshot.code == code =>
                 {
+                    waits_of.insert(run_id.clone(), stored.waits());
                     joinable.push(run_id);
                 }
                 Ok(_) => {
@@ -352,6 +363,18 @@ impl Scripts {
             }
         }
         let run_id = earliest(calls, joinable).await?;
+        // Its requests must be in the store (F3 of the review of #368): a
+        // run found between its storing and its request's is not treated
+        // as answered, and nothing runs.
+        if let Some(approver) = calls.approver() {
+            for wait in waits_of.get(&run_id).into_iter().flatten() {
+                match approver.engine().row(&wait.approval_id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return unavailable(&"its request is not in the store yet"),
+                    Err(error) => return unavailable(&error),
+                }
+            }
+        }
         suspensions.joined(&run_id, &conversation).await;
         tracing::info!(
             run_id,
@@ -1376,6 +1399,19 @@ fn listing_text(count: usize) -> String {
              continue one or get its answer."
         ),
     }
+}
+
+/// `journal_error`: a script sent again could not be matched against the
+/// runs of it that wait (F2 of the review of #368), so it did not run.
+fn join_unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not read the stored runs of this conversation, so this script did not \
+         run: a run of it may be waiting already, and running it again could repeat what it did.",
+        "A script sent again joins its waiting run once the store can be read.",
+        "Try again later; `resume_run` with no `run_id` lists the stored runs. If it keeps \
+         failing, tell the user the journal is unavailable.",
+    )
 }
 
 /// `journal_error`: the store of suspended runs could not be read, so
