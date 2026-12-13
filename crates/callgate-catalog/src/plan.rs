@@ -1187,17 +1187,34 @@ mod tests {
 
     /// APP-001, finding 5 of the review of #288: Monty runs `eval` and
     /// `exec`, so a tool call inside their text is one the analysis cannot
-    /// name. Each such call is unresolved, as any call the analysis cannot
-    /// follow, and the plan says so.
+    /// name. The rule is by name (the architect's answer of 13 Dec): any
+    /// use of `eval` or `exec` as an identifier, called, assigned, passed or
+    /// returned, is one unresolved reference; the extractor does not follow
+    /// where an alias goes.
     #[test]
     fn app_001_eval_and_exec_are_unresolved() {
         for code in [
             "eval(\"shop.refund(order='o-1', amount=5)\")\n",
             "exec(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Assigned, then called through the alias.
             "e = eval\ne(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Passed.
+            "list(map(exec, [\"shop.refund(order='o-1', amount=5)\"]))\n",
+            // Returned.
+            "def g():\n    return eval\ng()(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Kept in a value.
+            "fs = [exec]\nfs[0](\"shop.refund(order='o-1', amount=5)\")\n",
         ] {
             let plan = plan(code);
             assert!(plan.unresolved >= 1, "{code}: {plan:?}");
+        }
+        // One unresolved reference for each use.
+        let two = plan("eval('1')\nexec('2')\n");
+        assert_eq!(two.unresolved, 2, "{two:?}");
+        // A name that only contains them, or a string naming them, is no use.
+        for code in ["evaluate = 1\nprint(evaluate)\n", "print('eval exec')\n"] {
+            let none = plan(code);
+            assert_eq!(none.unresolved, 0, "{code}: {none:?}");
         }
     }
 }

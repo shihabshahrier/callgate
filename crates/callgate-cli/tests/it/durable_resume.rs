@@ -3172,3 +3172,73 @@ async fn app_001_a_retry_runs_nothing_when_the_policy_changed_its_plan() {
         setup.calls()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_answers_only_the_run_it_was_asked_for() {
+    // The review's sixth mutant (`run_planned` without
+    // `row.run_id == run_id`), and the architect's answer of 13 Dec: that
+    // check is the second lock behind the state's MAC, so it is held here
+    // with the MAC passed. The test holds the approval key, as an operator
+    // does, and seals a plan state that names another run with run A's
+    // request: the retry runs nothing (`invalid_answer`). The plan's own
+    // state, for run A, then runs the script.
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+    let plan = input_required(once(&client_a, execute(code)).await);
+    let (_, state) = the_request(&plan);
+    kill(child_a, client_a).await;
+    let other = plan_state_for(&state, "run_01JBX7Q2W9ABCDEFGHJKMNPQRS");
+    assert_ne!(other, state);
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let refused = complete(once(&client_b, retry(execute(code), &other, approve())).await);
+    let calls_refused = setup.calls();
+    let ran = complete(once(&client_b, retry(execute(code), &state, approve())).await);
+    stop(child_b, client_b).await;
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert!(
+        calls_refused.is_empty(),
+        "the plan answered another run: {calls_refused:?}"
+    );
+    assert_ne!(ran.is_error, Some(true), "the plan's own run: {ran:?}");
+    assert!(!setup.calls().is_empty(), "the plan's own run made no call");
+}
+
+/// `state`, a plan's `requestState`, with its run changed to `run_id` and
+/// sealed again as `callgate serve` seals one (`mcp_plan_state` under the
+/// approval key ring): a state that passes the MAC and names a run its
+/// request was not made for.
+fn plan_state_for(state: &str, run_id: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use callgate_gate::approvals::{KeyLine, KeyRing, sign_for};
+
+    let (claims, _) = state.split_once('.').expect("claims.token");
+    let claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).expect("base64")).expect("JSON");
+    assert_eq!(claims["plan"], json!(true), "{claims}");
+    let claims = json!({
+        "approval_id": claims["approval_id"],
+        "expires_at_ms": claims["expires_at_ms"],
+        "run_id": run_id,
+        "user": claims["user"],
+        "plan": true,
+    })
+    .to_string();
+    let secret: [u8; 32] = STANDARD
+        .decode(APPROVAL_KEY)
+        .expect("base64")
+        .try_into()
+        .expect("32 bytes");
+    let ring = KeyRing::new(vec![KeyLine {
+        secret,
+        expires_at_ms: None,
+    }])
+    .expect("a key ring");
+    let token = sign_for(&ring, "mcp_plan_state", &claims);
+    format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+}
