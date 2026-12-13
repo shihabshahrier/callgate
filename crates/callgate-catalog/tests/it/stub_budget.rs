@@ -326,3 +326,31 @@ fn typ_001_every_fixture_and_recursive_schema_is_within_the_budget() {
         name = largest.1
     );
 }
+
+#[test]
+fn typ_001_the_names_a_stopped_walk_reserved_are_free_for_the_next_tool() {
+    // Tester's review of #353: nothing the stopped walk made is kept, its
+    // classes and also the names it reserved. A tool after it, with the
+    // same definitions at fan 1, gets the stub it gets alone: its classes
+    // keep their own names, with no `_2`.
+    let with = vec![tool("fanned", fan(5)), tool("after", fan(1))];
+    let alone = vec![tool("after", fan(1))];
+    let (stubs, _) = on_worker(Duration::from_secs(30), move || {
+        (python_stub("svc", &with), python_stub("svc", &alone))
+    })
+    .expect("the stubs within 30 s");
+    let (with, alone) = stubs;
+    assert!(alone.contains("deep_field"), "fan 1 is typed:\n{alone}");
+    assert_eq!(
+        function(&with, "after"),
+        function(&alone, "after"),
+        "the next tool's stub changed:\n{with}"
+    );
+    let classes = |stub: &str| -> Vec<String> {
+        stub.lines()
+            .filter(|line| line.starts_with("class "))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(classes(&with), classes(&alone), "{with}");
+}

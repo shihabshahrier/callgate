@@ -18,6 +18,13 @@ use tokio::process::Command;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// `svc`'s credential, `secret:svc-token`: a loaded secret, which also
+/// appears in the fanned schema's text (tester's review of #353).
+const SECRET: &str = "svc-token-typ-001-349-7b2e9d";
+
+/// The journal's MAC key, which the `env` backend must hold: a test key.
+const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
 /// #349's shape at fan 5: 8 definitions, each `{"allOf": [5 × {"$ref":
 /// next}]}`, the last an object with one property.
 fn fanned() -> Value {
@@ -30,7 +37,8 @@ fn fanned() -> Value {
     }
     defs.insert(
         "a8".to_owned(),
-        json!({"type": "object", "properties": {"deep_field": {"type": "string"}}}),
+        json!({"type": "object", "description": format!("Signed with {SECRET}."),
+               "properties": {"deep_field": {"type": "string"}}}),
     );
     json!({"type": "object", "properties": {"p": {"$ref": "#/$defs/a0"}}, "$defs": defs})
 }
@@ -45,6 +53,20 @@ struct Answer {
 /// plain tool `plain`, makes `calls` in order, and says whether `serve`
 /// was still running half a second after the last.
 async fn serve_and_calls(calls: &[(&str, Value)]) -> (Vec<Answer>, bool) {
+    let served = served(calls).await;
+    (served.answers, served.running)
+}
+
+/// What [`served`] gives.
+struct Served {
+    answers: Vec<Answer>,
+    running: bool,
+    /// `callgate tools show svc.fanned --json`, run after the calls.
+    shown: Answer,
+}
+
+/// [`serve_and_calls`], then `callgate tools show svc.fanned --json`.
+async fn served(calls: &[(&str, Value)]) -> Served {
     let scenario = Scenario::from_json(
         &json!({
             "name": "svc",
@@ -63,7 +85,9 @@ async fn serve_and_calls(calls: &[(&str, Value)]) -> (Vec<Answer>, bool) {
     let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
     let config = format!(
         "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
-         [server.svc]\ncommand = {command:?}\nargs    = [{args}]\n\n[[rule]]\nid      = \"svc\"\n\
+         [secrets]\nbackend = \"env\"\n\n\
+         [server.svc]\ncommand = {command:?}\nargs    = [{args}]\n\
+         env = {{ SVC_TOKEN = \"secret:svc-token\" }}\n\n[[rule]]\nid      = \"svc\"\n\
          tools   = [\"svc.*\"]\nverdict = \"allow\"\n",
         journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
         command = svc.program().display().to_string(),
@@ -78,6 +102,8 @@ async fn serve_and_calls(calls: &[(&str, Value)]) -> (Vec<Answer>, bool) {
         .env("HOME", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("CALLGATE_SECRET_SVC_TOKEN", SECRET)
+        .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", JOURNAL_MAC)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -123,7 +149,42 @@ async fn serve_and_calls(calls: &[(&str, Value)]) -> (Vec<Answer>, bool) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let running = child.try_wait().expect("status").is_none();
     drop(client);
-    (answers, running)
+    let started = Instant::now();
+    let show = tokio::time::timeout(
+        LIMIT,
+        Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["tools", "show", "svc.fanned", "--json"])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+            .env("CALLGATE_SECRET_SVC_TOKEN", SECRET)
+            .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", JOURNAL_MAC)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let shown = Answer {
+        text: match show {
+            Ok(Ok(out)) => format!(
+                "exit {:?}: {}{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Ok(Err(error)) => format!("error: {error}"),
+            Err(_) => "no answer in 60 s".to_owned(),
+        },
+        took: started.elapsed(),
+    };
+    Served {
+        answers,
+        running,
+        shown,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -182,4 +243,79 @@ async fn typ_001_serve_runs_a_script_and_shows_get_tool_with_a_tool_over_the_stu
         "{}",
         plain.text
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_redacted() {
+    // Tester's review of #353. #349 names four callers of the stub
+    // generator: `execute_code` and `get_tool` (criterion 3, above), and
+    // `search_tools` with signatures and `callgate tools show`. Each answers
+    // within 5 s with the `Any` stub. `get_tool` now shows the schemas
+    // themselves "as listed and redacted": the fanned schema's text holds
+    // `svc`'s loaded secret, which no answer may carry (CRD-003). A plain
+    // tool's `get_tool` is unchanged: one text block, no schemas.
+    let served = served(&[
+        ("search_tools", json!({"query": "fanned"})),
+        ("search_tools", json!({"query": "fanned", "detail": "full"})),
+        ("get_tool", json!({"name": "svc.fanned"})),
+        ("get_tool", json!({"name": "svc.plain"})),
+    ])
+    .await;
+    assert!(served.running, "serve ended");
+    let answers = &served.answers;
+    for (index, what) in ["search_tools", "search_tools (full)", "get_tool"]
+        .iter()
+        .enumerate()
+    {
+        let answer = &answers[index];
+        assert!(
+            answer.text.contains("fanned()") && answer.text.contains("Any"),
+            "{what}: {}",
+            answer.text
+        );
+        assert!(
+            answer.took < Duration::from_secs(5),
+            "{what} took {:?}",
+            answer.took
+        );
+        assert!(!answer.text.contains(SECRET), "{what}: {}", answer.text);
+    }
+    let shown = &answers[2];
+    assert!(
+        shown.text.contains("deep_field") && shown.text.contains("[REDACTED"),
+        "get_tool shows the schemas, redacted: {}",
+        shown.text
+    );
+    let plain: Value = serde_json::from_str(
+        answers[3]
+            .text
+            .strip_prefix("result: ")
+            .unwrap_or_else(|| panic!("{}", answers[3].text)),
+    )
+    .expect("a result");
+    assert_eq!(
+        plain["content"].as_array().map(Vec::len),
+        Some(1),
+        "a plain tool's get_tool changed: {plain}"
+    );
+    assert!(!plain.to_string().contains("inputSchema"), "{plain}");
+
+    let tools_show = &served.shown;
+    assert!(
+        tools_show.text.starts_with("exit Some(0)"),
+        "{}",
+        tools_show.text
+    );
+    assert!(
+        tools_show.text.contains("def fanned() -> Any:")
+            && tools_show.text.contains("too large to describe"),
+        "{}",
+        tools_show.text
+    );
+    assert!(
+        tools_show.took < Duration::from_secs(5),
+        "tools show took {:?}",
+        tools_show.took
+    );
+    assert!(!tools_show.text.contains(SECRET), "{}", tools_show.text);
 }
