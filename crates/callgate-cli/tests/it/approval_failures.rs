@@ -48,6 +48,7 @@ use crate::approval_mcp::{
     answering_client, approve, can_elicit, complete, input_required, object, once, refund, retry,
     texts, the_request,
 };
+use crate::repeated_key_paths::RawResponse;
 
 /// Put in a client's error and in a refused answer's key name, so the test
 /// can check that none of it reaches the journal or the store.
@@ -573,4 +574,311 @@ fn app_005_data_md_names_the_mcp_failures_and_delivery_failures() {
         approval.contains("`delivery_failures`"),
         "the `approval` row lacks `delivery_failures`"
     );
+}
+
+// --- the client going away (criterion 1, the architect's ruling of 05:20) -------------------
+
+/// `serve --http` for `setup`: the child, and its `host:port`.
+async fn serve_http(setup: &Setup) -> (tokio::process::Child, String) {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--http", "127.0.0.1:0"])
+        .current_dir(setup.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", setup.path())
+        .envs(Setup::env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve --http");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let line = tokio::time::timeout(Duration::from_secs(60), lines.next_line())
+        .await
+        .expect("the listening line in time")
+        .expect("read")
+        .expect("a listening line");
+    let authority = line
+        .strip_prefix("listening http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("listening http://host:port")
+        .to_owned();
+    (child, authority)
+}
+
+/// A 2025-11-25 session that can elicit, on `authority`: it calls
+/// `svc.refund` and reads callgate's elicitation on its event stream.
+/// Gives the session's id, and the call's response, still open.
+async fn elicited_over_http(authority: &str) -> (String, RawResponse) {
+    let mut initialized = RawResponse::post(
+        authority,
+        None,
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}},"clientInfo":{"name":"raw","version":"1"}}}"#,
+    )
+    .await;
+    assert_eq!(initialized.status, 200, "initialize");
+    let session = initialized
+        .header("mcp-session-id")
+        .map(str::to_owned)
+        .expect("a session");
+    initialized.message().await.expect("initialize's answer");
+    let notified = RawResponse::post(
+        authority,
+        Some(&session),
+        br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    assert!(notified.status < 300, "initialized: {}", notified.status);
+    let mut events = RawResponse::events(authority, Some(&session)).await;
+    assert_eq!(events.status, 200, "the session's event stream");
+    let call = RawResponse::post(
+        authority,
+        Some(&session),
+        br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_tool","arguments":{"tool":"svc.refund","arguments":{"order":"o-1"}}}}"#,
+    )
+    .await;
+    assert_eq!(call.status, 200, "tools/call");
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(30), events.message())
+            .await
+            .expect("an elicitation within 30 s")
+            .expect("callgate asked the client");
+        if message["method"] == "elicitation/create" {
+            return (session, call);
+        }
+    }
+}
+
+/// SIGTERM to `child`, then a kill if it does not exit in 20 s.
+async fn terminate(mut child: tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// Each `approval` record of `dir`'s journal, and the `mcp` failure records
+/// of its request, with the chain verified.
+async fn approvals_and_failures(dir: &Path) -> Vec<(Value, Vec<Value>)> {
+    let mut approvals = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
+    for entry in verified_entries(dir).await {
+        if entry.kind == EntryKind::ApprovalDeliveryFailed && entry.data["channel"] == "mcp" {
+            failures.push(entry.data);
+        } else if entry.kind == EntryKind::Approval {
+            approvals.push(entry.data);
+        }
+    }
+    approvals
+        .into_iter()
+        .map(|approval| {
+            let own = failures
+                .iter()
+                .filter(|f| f["approval_id"] == approval["approval_id"])
+                .cloned()
+                .collect();
+            (approval, own)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_http_session_that_ends_before_it_answers_is_one_went_away_each_time() {
+    // The ruling of 05:20 on #350. 20 rounds: a 2025-11-25 session over
+    // `serve --http` gets the elicitation, then ends with DELETE while its
+    // call waits. Each request records `the client went away` exactly once
+    // (never 0, never 2: the session ending and the call ending are one
+    // event), stays pending, and expires with `delivery_failures:
+    // {"mcp": 1}`. No refund is made, and `serve` serves on. rmcp ends a
+    // closed session's calls after a 5 s drain, so the requests last 10 s.
+    const ROUNDS: usize = 20;
+    let setup = with_svc_secret(Setup::new("channels = [\"mcp\"]\ntimeout = \"10s\"", ""));
+    let (mut child, authority) = serve_http(&setup).await;
+    for _ in 0..ROUNDS {
+        let (session, mut call) = elicited_over_http(&authority).await;
+        let ended = RawResponse::request(&authority, "DELETE", Some(&session), None).await;
+        assert!(ended.status < 300, "DELETE: {}", ended.status);
+        let answered = tokio::time::timeout(Duration::from_secs(10), call.message()).await;
+        assert!(
+            matches!(answered, Ok(None)),
+            "the call was answered in an ended session: {answered:?}"
+        );
+    }
+    // Past the last request's expiry, with time for its `approval` record.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && approvals_and_failures(setup.path()).await.len() < ROUNDS {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        child.try_wait().expect("wait").is_none(),
+        "`serve` ended with a session"
+    );
+    terminate(child).await;
+    assert_eq!(setup.received("refund"), 0, "a refund was made");
+    let closed = approvals_and_failures(setup.path()).await;
+    assert_eq!(closed.len(), ROUNDS, "{closed:#?}");
+    for (approval, failures) in &closed {
+        assert_eq!(failures.len(), 1, "{approval}: {failures:?}");
+        assert_eq!(failures[0]["error"], "the client went away", "{failures:?}");
+        assert_eq!(approval["response"], "expired", "{approval}");
+        assert_eq!(
+            approval["delivery_failures"],
+            json!({"mcp": 1}),
+            "{approval}"
+        );
+    }
+}
+
+/// `svc.refund` through `call_tool`, sent so that it can be cancelled.
+async fn cancellable_refund(
+    peer: &rmcp::Peer<RoleClient>,
+) -> rmcp::service::RequestHandle<RoleClient> {
+    peer.send_cancellable_request(
+        rmcp::model::ClientRequest::CallToolRequest(rmcp::model::Request::new(refund())),
+        rmcp::service::PeerRequestOptions::no_options(),
+    )
+    .await
+    .expect("sent")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_client_that_cancels_its_call_is_the_client_going_away() {
+    // The ruling of 05:20: a 2025 client that cancels its call
+    // (`notifications/cancelled`) while the dialog is up has gone away for
+    // that request: one `the client went away`, and the request expires
+    // with `delivery_failures: {"mcp": 1}`.
+    let setup = with_svc_secret(Setup::new("channels = [\"mcp\"]\ntimeout = \"4s\"", ""));
+    let (child, client) = setup.serve_with(Silent, Revision::V2025_11_25).await;
+    let handle = cancellable_refund(client.peer()).await;
+    setup.one_pending().await;
+    // The elicitation is out before the call is cancelled.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    handle
+        .cancel(Some("the client gave up".to_owned()))
+        .await
+        .expect("cancelled");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && approvals_and_failures(setup.path()).await.is_empty() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    stop(child, client).await;
+    assert_eq!(setup.received("refund"), 0, "the refund was made");
+    let closed = approvals_and_failures(setup.path()).await;
+    assert_eq!(closed.len(), 1, "{closed:#?}");
+    let (approval, failures) = &closed[0];
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["error"], "the client went away", "{failures:?}");
+    assert_eq!(approval["response"], "expired", "{approval}");
+    assert_eq!(
+        approval["delivery_failures"],
+        json!({"mcp": 1}),
+        "{approval}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_the_callback_approving_while_the_dialog_is_up_is_no_failure() {
+    // The ruling of 05:20, criterion 1 unchanged: the callback approves
+    // while the client's dialog is open, and the call's wait ends with the
+    // decision. No failure record; no `delivery_failures`.
+    let receiver = receiver(0).await;
+    let listen = format!("127.0.0.1:{}", free_port());
+    let setup = with_svc_secret(callback_setup(
+        &receiver,
+        &listen,
+        "[\"mcp\", \"callback\"]",
+        "60s",
+    ));
+    let (child, client) = setup.serve_with(Silent, Revision::V2025_11_25).await;
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move { peer.call_tool(refund()).await });
+    let request: Value =
+        serde_json::from_slice(&receiver.delivery(1).await.body).expect("a JSON request");
+    let id = request["id"].as_str().expect("id").to_owned();
+    // The elicitation is out before the callback answers.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, body) = answer(&listen, &id, &json!({"id": id, "answer": "approve"})).await;
+    assert_eq!(status, 204, "{body}");
+    let result = tokio::time::timeout(Duration::from_secs(30), call)
+        .await
+        .expect("the call ended")
+        .expect("task")
+        .expect("a result");
+    assert_eq!(texts(&result), "refunded", "{result:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop(child, client).await;
+    let (failures, approval) = failures_then_approval(setup.path()).await;
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(approval["response"], "approved", "{approval}");
+    assert!(approval.get("delivery_failures").is_none(), "{approval}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_request_that_expires_while_its_call_waits_is_no_failure() {
+    // The ruling of 05:20: the request expires while the 2025 client's
+    // call is still open and its dialog up. The wait ends on its own, so
+    // nothing went away: no failure record, no `delivery_failures`.
+    let setup = with_svc_secret(Setup::new("channels = [\"mcp\"]\ntimeout = \"2s\"", ""));
+    let (child, client) = setup.serve_with(Silent, Revision::V2025_11_25).await;
+    let result = tokio::time::timeout(Duration::from_secs(30), client.peer().call_tool(refund()))
+        .await
+        .expect("the call ended")
+        .expect("a result");
+    assert!(texts(&result).starts_with("approval_expired"), "{result:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop(child, client).await;
+    let (failures, approval) = failures_then_approval(setup.path()).await;
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(approval["response"], "expired", "{approval}");
+    assert!(approval.get("delivery_failures").is_none(), "{approval}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_call_that_serve_stops_records_nothing_across_a_restart() {
+    // The ruling of 05:20, addition 3: `serve --http` gets SIGTERM while a
+    // 2025 call waits on its dialog. Its shutdown cancels the call and ends
+    // the session, which is callgate going away, not the client: after a
+    // restart the journal has no failure record for the request, and the
+    // store has no count for it.
+    let setup = with_svc_secret(Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", ""));
+    let (child, authority) = serve_http(&setup).await;
+    let (_session, _call) = elicited_over_http(&authority).await;
+    let id = setup.one_pending().await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    terminate(child).await;
+    let (child, _authority) = serve_http(&setup).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    terminate(child).await;
+    let failures: Vec<Value> = verified_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::ApprovalDeliveryFailed)
+        .map(|e| e.data)
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}",
+        setup.path().join("journal.db").display()
+    ))
+    .await
+    .expect("the store");
+    let counted: Vec<(String, i64)> =
+        sqlx::query_as("SELECT channel, count FROM approval_failures WHERE approval_id = ?1")
+            .bind(&id)
+            .fetch_all(&pool)
+            .await
+            .expect("read");
+    pool.close().await;
+    assert!(counted.is_empty(), "{id}: {counted:?}");
 }
