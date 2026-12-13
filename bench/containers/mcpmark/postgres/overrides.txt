@@ -1,0 +1,4 @@
+# postgres-mcp 0.3.0 pins pglast==7.2.0, which is no longer on PyPI: pglast's
+# author removed every 7.x release before 7.20. 7.23, the last 7.x before the
+# cutoff, parses the same PostgreSQL 17 grammar (libpg_query 17).
+pglast==7.23

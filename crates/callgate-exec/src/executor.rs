@@ -44,6 +44,29 @@ pub trait ToolHost: Send + Sync {
         position: Position,
     ) -> impl Future<Output = ToolOutcome> + Send;
 
+    /// Makes every call of one batch: an `asyncio.gather`'s (EXE-006), or a
+    /// single call. The host decides all of them before it dispatches any
+    /// (ruling 1 on #229), and sends each call's outcome on `done` as
+    /// `(seq, outcome)` when it has one, in any order: the executor gives
+    /// them to the worker in `seq` order. The returned future drives the
+    /// batch, and the executor polls it beside the worker; dropping it (the
+    /// run ended) abandons the calls still out. The default makes each call
+    /// with [`call`](Self::call), one after another.
+    fn calls(
+        &self,
+        calls: Vec<BatchCall>,
+        done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            for call in calls {
+                let outcome = self
+                    .call(call.seq, &call.tool, call.arguments, call.position)
+                    .await;
+                let _ = done.send((call.seq, outcome));
+            }
+        }
+    }
+
     /// A chunk the script printed. The worker bounds the run's output.
     fn output(&self, stream: Stream, chunk: &str);
 
@@ -80,6 +103,33 @@ pub trait ToolHost: Send + Sync {
     /// default.
     fn paused(&self) -> Duration {
         Duration::ZERO
+    }
+}
+
+/// One tool call of a batch (EXE-006), its name mapped back to
+/// `server.tool`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BatchCall {
+    /// Its sequence number in the run.
+    pub seq: u64,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// Its arguments.
+    pub arguments: Map<String, Value>,
+    /// Where in the script it is.
+    pub position: Position,
+}
+
+impl BatchCall {
+    /// Call `seq` of `tool` with `arguments`, at `position`.
+    pub fn new(seq: u64, tool: String, arguments: Map<String, Value>, position: Position) -> Self {
+        Self {
+            seq,
+            tool,
+            arguments,
+            position,
+        }
     }
 }
 
@@ -256,6 +306,12 @@ pub enum ToolOutcome {
     /// the run fails with kind `limit`, this message and no [`LimitKind`]:
     /// the host knows which of its own limits it was.
     Stop(String),
+    /// No answer at all: the run halts at this call, before the worker gets
+    /// anything, and ends [`RunOutcome::Stopped`]. The worker is killed,
+    /// since its interpreter waits mid-call, and the pool starts another.
+    /// The host keeps why: a run suspended for approval (APP-006), or a
+    /// resume that may not go on (a replay that diverged).
+    Halt,
 }
 
 /// How a run ended.
@@ -289,6 +345,14 @@ pub enum RunOutcome {
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
         limit: Option<LimitKind>,
+    },
+    /// The host halted the run at a call ([`ToolOutcome::Halt`]); its
+    /// worker was killed.
+    Stopped {
+        /// The call it stopped at.
+        seq: u64,
+        /// What the run used.
+        stats: RunStats,
     },
 }
 

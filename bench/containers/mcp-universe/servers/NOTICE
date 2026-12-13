@@ -1,0 +1,5 @@
+The files under src/mcpuniverse/ are from MCP-Universe
+(https://github.com/SalesforceAIResearch/MCP-Universe) at commit
+0df6c42717f2a618d34f5b271efd05be462b9e4d, unchanged, under the Apache
+License 2.0 (../../../suites/mcp-universe/LICENSE). They are the modules its
+yfinance server imports; PIN.toml holds each file's SHA-256.

@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC, RESULT_KEY};
+use crate::serve::{HostKey, JOURNAL_MAC, RESULT_KEY, RESUME_KEY, host_keys};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -134,7 +134,6 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 enum Config {
     Loaded {
         loaded: Box<Loaded>,
-        bytes: Vec<u8>,
     },
     /// Why the checks that need it are skipped.
     Missing(String),
@@ -156,7 +155,16 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     };
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
-        Config::Loaded { loaded, bytes } => {
+        Config::Loaded { loaded } => {
+            // Runs left suspended with nothing to resume them (Q4 on #280).
+            if let Some(stranded) = stranded_runs(&loaded).await {
+                warn_stranded(&mut checks[0], stranded);
+            }
+            // Runs whose replay stopped mid-way (A2 of the review of #280).
+            let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+            if let Some(interrupted) = interrupted_runs(&loaded, now).await {
+                warn_interrupted(&mut checks[0], interrupted);
+            }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -173,7 +181,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
             checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
             checks.push(secrets_check(&loaded, &opened, &read));
-            checks.push(policy_check(&loaded, &bytes));
+            checks.push(policy_check(&loaded));
         }
         Config::Missing(why) => {
             for name in ["servers", "secrets", "policy"] {
@@ -230,6 +238,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // Every command that opens the store refuses it when its files
+            // are wider than 600, or others can reach callgate's own journal
+            // directory (#299, ruling (B)).
+            if let Some(problem) = loaded.journal.path.as_deref().and_then(|journal| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::protected::journal_access(journal, Some(&loaded.path), &cwd).err()
+            }) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {problem}"));
+                check.status = Status::Fail;
+                check = check.fix(
+                    "make the journal's directory (`chmod 700`) and files (`chmod 600`) the \
+                     user's alone, as named; every command that opens the store refuses it \
+                     until they are",
+                );
+            }
             // `serve` refuses to start on a lock that does not parse (CON-004).
             if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
@@ -248,7 +271,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check,
                 Config::Loaded {
                     loaded: Box::new(loaded),
-                    bytes,
                 },
             )
         }
@@ -276,6 +298,95 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 )),
             )
         }
+    }
+}
+
+/// Runs suspended for approval that the config leaves no way to resume
+/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
+/// `serve` would not offer `resume_run`, because `[approvals] channels`
+/// names no channel or `[expose] mode` is passthrough. Their count and
+/// why; `None` when there are none, or when the journal does not exist yet
+/// or cannot be read, which `serve` reports itself.
+async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
+    if loaded.keeps_suspended_runs() {
+        return None;
+    }
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+    let count = reader.suspended_runs(now).await.ok()?;
+    let why = if loaded.approvals.channels.is_empty() {
+        "no approval channel configured"
+    } else {
+        "`[expose] mode` is passthrough, which offers no `resume_run`"
+    };
+    (count > 0).then_some((count, why))
+}
+
+/// How many stored runs went on after their approval and stopped mid-way,
+/// past their claim's lease at `now_ms` (A2 of the review of #280): a
+/// `resume_run` continues each. `None` when there are none, or when the
+/// journal does not exist yet or cannot be read.
+async fn interrupted_runs(loaded: &Loaded, now_ms: u64) -> Option<u64> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let count = reader.interrupted_runs(now_ms).await.ok()?;
+    (count > 0).then_some(count)
+}
+
+/// `check`, the config check, with `count` interrupted runs: a warning (a
+/// failure stays one), the fix, and their count in
+/// `details.interrupted_runs`.
+fn warn_interrupted(check: &mut Check, count: u64) {
+    let runs = if count == 1 {
+        "1 interrupted run".to_owned()
+    } else {
+        format!("{count} interrupted runs")
+    };
+    let _ = write!(
+        check.message,
+        "; {runs}: callgate stopped while they went on after their approval"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "call `resume_run` with each run's id to continue it; `callgate runs list --status \
+               interrupted` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("interrupted_runs".into(), json!(count));
+    }
+}
+
+/// `check`, the config check, with `stranded` runs: a warning (a failure
+/// stays one), the fix, and their count in `details.suspended_runs`.
+fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
+    let runs = if count == 1 {
+        "1 suspended run".to_owned()
+    } else {
+        format!("{count} suspended runs")
+    };
+    let _ = write!(check.message, "; {runs}, and {why}");
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "configure an approval channel in `[approvals] channels`, in code mode, to \
+               resume them with `resume_run`; `callgate runs list --status waiting` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("suspended_runs".into(), json!(count));
     }
 }
 
@@ -1072,23 +1183,6 @@ fn short_note(names: &[&String]) -> Option<String> {
     ))
 }
 
-/// The keys `serve` needs for `loaded`: the journal MAC key when
-/// redaction can apply, the approval key when approvals are in use, the
-/// result key when results are recorded.
-fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
-    let mut keys = Vec::new();
-    if loaded.needs_journal_mac() {
-        keys.push(JOURNAL_MAC);
-    }
-    if loaded.needs_approval_key() {
-        keys.push(APPROVAL_KEY);
-    }
-    if loaded.needs_result_key() {
-        keys.push(RESULT_KEY);
-    }
-    keys
-}
-
 /// What the `secrets` check found for one of `serve`'s own keys.
 struct KeyFinding {
     /// Its entry in the check's `details`.
@@ -1115,6 +1209,8 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
         "not_a_journal_mac_key"
     } else if key == RESULT_KEY {
         "not_a_result_key"
+    } else if key == RESUME_KEY {
+        "not_a_resume_key_ring"
     } else {
         "not_an_approval_key_ring"
     };
@@ -1153,15 +1249,21 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
 }
 
 /// The policy compiled and each preset is one callgate has (the config
-/// check would have failed otherwise, #149); lint: an `allow` rule that
-/// matches every tool without a `when`, and presets, which have no effect
-/// yet.
-fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+/// check would have failed otherwise, #149); lint: an operator's `allow`
+/// rule that matches every tool without a `when`. A preset's rules are
+/// gate.md's on purpose (`no-trifecta/base` is such a rule, with the
+/// preset's asks beside it), so they are not linted (GAT-006).
+fn policy_check(loaded: &Loaded) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
-    let presets = config::presets(bytes);
+    let presets = &loaded.presets;
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            !rule["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(callgate_policy::presets::ID_SEPARATOR))
+        })
         .filter(|rule| {
             let tools: Vec<&str> = rule["tools"]
                 .as_array()
@@ -1184,23 +1286,93 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     if !broad.is_empty() {
         fixes.push("narrow its `tools`, or give it a `when`".to_owned());
     }
-    if !presets.is_empty() {
+    // #297 criterion 5: a stdio server whose command, arguments or working
+    // directory (callgate's own, which it inherits) lie inside a protected
+    // directory would have every call naming its own files refused, and can
+    // reach callgate's files besides.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected = crate::protected::Protected::of(loaded, &cwd, home.as_deref());
+    let protected_dirs = protected.dirs_both();
+    let works_inside = crate::protected::inside(&cwd, &protected_dirs);
+    let inside: Vec<&str> = loaded
+        .servers
+        .iter()
+        .filter(|server| {
+            let Some(command) = server.command() else {
+                return false;
+            };
+            works_inside
+                || std::iter::once(command.to_path_buf())
+                    .chain(
+                        server
+                            .configured()
+                            .args
+                            .iter()
+                            .map(std::path::PathBuf::from),
+                    )
+                    .filter(|path| path.is_absolute() || path.components().count() > 1)
+                    .any(|path| crate::protected::inside(&cwd.join(path), &protected_dirs))
+        })
+        .map(|server| server.name())
+        .collect();
+    for name in &inside {
         warnings.push(format!(
-            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
-            presets.join(", ")
+            "server `{name}` runs from inside a protected directory (callgate's journal, \
+             secrets or state directory): every call that names a path there is refused"
         ));
-        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
+    }
+    if !inside.is_empty() {
+        fixes.push("move the server's program out of callgate's own directories".to_owned());
+    }
+    // Ruling (B) on #297 and the ruling on #309: a config, journal or
+    // secrets file kept in a shared directory (the project's, the home, an
+    // ancestor) has only callgate's own files protected there, not the
+    // directory; a server with file access can move them about (#313).
+    for shared in protected
+        .shared
+        .iter()
+        .filter(|shared| shared.what != "state")
+    {
+        warnings.push(format!(
+            "the {} is kept in `{}`, a directory shared with the project: callgate protects \
+             only its own files there, not the directory",
+            shared.what,
+            shown(&shared.dir, &cwd)
+        ));
+        fixes.push(match shared.what {
+            "config" => "keep the config in callgate's own config directory \
+                         (`callgate/callgate.toml` in the user config directory), which is \
+                         protected whole"
+                .to_owned(),
+            "secrets file" => "give the secrets file a directory of its own, such as the \
+                               default in the user config directory (`callgate/secrets.toml`)"
+                .to_owned(),
+            what => format!(
+                "give the {what} a directory of its own, such as the default in the user \
+                 data directory (`callgate/callgate-journal.db`)"
+            ),
+        });
     }
     if warnings.is_empty() {
-        return Check::new(
-            "policy",
-            Status::Ok,
+        let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
                 count(rules.len(), "rule")
-            ),
-        )
-        .details(details);
+            )
+        } else {
+            format!(
+                "{} compiled, with the {} {}, and no `[[rule]]` that allows everything",
+                count(rules.len(), "rule"),
+                if presets.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                presets.join(", ")
+            )
+        };
+        return Check::new("policy", Status::Ok, message).details(details);
     }
     Check::new("policy", Status::Warn, warnings.join("; "))
         .fix(fixes.join("; "))
@@ -1209,7 +1381,147 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
 
 #[cfg(test)]
 mod tests {
+    use callgate_journal::{SqliteStore, SuspendedRow, SuspendedStore};
+
     use super::*;
+
+    /// A config at `dir` whose journal is `dir/journal.db`, with `more`
+    /// appended.
+    fn stranded_config(dir: &Path, more: &str) -> Loaded {
+        let text = format!(
+            "version = 1\n\n[journal]\nstore = {store:?}\n\n[[rule]]\nid      = \"all\"\n\
+             verdict = \"allow\"\n\n{more}",
+            store = format!("sqlite:{}", dir.join("journal.db").display()),
+        );
+        let path = dir.join("callgate.toml");
+        std::fs::write(&path, &text).expect("config");
+        config::load(&path, text.as_bytes()).unwrap_or_else(|problems| panic!("{problems:?}"))
+    }
+
+    async fn suspend(dir: &Path, run_id: &str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let row = SuspendedRow {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 1,
+            taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
+            sealed: vec![1],
+            answer: None,
+            also: Vec::new(),
+        };
+        store.put_suspended(&row).await.expect("stored");
+    }
+
+    /// A2 of the review of #280: a stored run claimed to go on, with no
+    /// answer kept past its lease, is an interrupted run, which the config
+    /// check names, with `resume_run` as the fix.
+    #[tokio::test]
+    async fn app_006_doctor_names_interrupted_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease - 1).await, None);
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_interrupted(&mut check, 1);
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check.message.ends_with(
+                "; 1 interrupted run: callgate stopped while they went on after their approval"
+            ),
+            "{}",
+            check.message
+        );
+        assert!(check.fix.as_deref().expect("fix").contains("resume_run"));
+        assert_eq!(check.details["interrupted_runs"], 1);
+    }
+
+    /// Q4 on #280: runs suspended while a channel was configured, and a
+    /// config that no longer has one, are named by the config check, with
+    /// the fix; a config that keeps them resumable is not warned.
+    #[tokio::test]
+    async fn app_006_doctor_warns_of_suspended_runs_nothing_can_resume() {
+        let dir = tempfile::tempdir().expect("dir");
+        // No journal yet: nothing to say.
+        let none = stranded_config(dir.path(), "");
+        assert_eq!(stranded_runs(&none).await, None);
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+
+        let stranded = stranded_runs(&none).await;
+        assert_eq!(stranded, Some((2, "no approval channel configured")));
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 2 suspended runs, and no approval channel \
+             configured"
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        for part in [
+            "[approvals] channels",
+            "callgate runs list --status waiting",
+        ] {
+            assert!(fix.contains(part), "{part}: {fix}");
+        }
+        assert_eq!(check.details["suspended_runs"], 2);
+
+        // A failure stays one, and keeps its fix.
+        let mut failed = Check::new("config", Status::Fail, "lock").fix("restore the lock");
+        warn_stranded(&mut failed, (1, "no approval channel configured"));
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .message
+                .ends_with("; 1 suspended run, and no approval channel configured")
+        );
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("restore the lock; ")
+        );
+
+        // A channel in code mode resumes them: no warning.
+        let channel = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        assert_eq!(stranded_runs(&channel).await, None);
+        // Passthrough offers no `resume_run`, channel or not.
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        assert_eq!(
+            stranded_runs(&passthrough).await,
+            Some((
+                2,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+    }
 
     /// R2 of the architect's review of #293: a short all-digit secret is
     /// named, never shown.

@@ -19,8 +19,12 @@ regex-syntax.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+# GAT-006: each preset's rules are pinned by a snapshot.
+insta.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+# GAT-006: the presets are compared with gate.md's TOML block.
+toml.workspace = true
 
 [lints]
 workspace = true

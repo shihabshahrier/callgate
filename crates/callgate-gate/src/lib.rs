@@ -10,6 +10,7 @@
 pub mod approvals;
 mod budgets;
 mod canonical;
+pub mod protected;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -19,13 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use callgate_policy::{CallFacts, Caller, DenyCode, Evaluation, Policy, Verdict};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
+pub use protected::ProtectedPaths;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,12 +146,34 @@ pub fn args_hash(args: &Value) -> ArgsHash {
     ArgsHash(Digest32::of(canonical_json(args).as_bytes()))
 }
 
-/// Identifies one decision.
-///
-/// Unique among the decisions of one [`Gate`]: a per-gate counter. Ids that
-/// stay unique across restarts and replicas come with the journal (JRN-001).
+/// Identifies one decision: `dec_<instance>_<n>`, `n` counting the
+/// gate's decisions from 1 (#298). The host gives each gate an instance
+/// unique within its journal ([`Gate::instance`]), so ids stay unique
+/// across restarts, processes sharing a store, and a run resumed in another
+/// process. A gate given none numbers `dec_<n>`, unique within itself only,
+/// as every gate did before #298; journals hold both forms.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecisionId(String);
+
+/// The most characters a gate's instance has ([`Gate::instance`]).
+pub const MAX_INSTANCE_CHARS: usize = 32;
+
+/// What tells one gate's decision ids from another's ([`Gate::instance`]):
+/// 1 to [`MAX_INSTANCE_CHARS`] ASCII letters and digits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance(String);
+
+impl Instance {
+    /// `text` as an instance, or `None` when it is empty, longer than
+    /// [`MAX_INSTANCE_CHARS`], or holds anything but ASCII letters and
+    /// digits.
+    pub fn new(text: &str) -> Option<Instance> {
+        let valid = !text.is_empty()
+            && text.len() <= MAX_INSTANCE_CHARS
+            && text.bytes().all(|b| b.is_ascii_alphanumeric());
+        valid.then(|| Instance(text.to_owned()))
+    }
+}
 
 impl fmt::Display for DecisionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -169,6 +193,47 @@ pub struct Call {
     /// (JRN-006); none with telemetry off.
     traceparent: Option<String>,
     labels: Option<Vec<LabelUse>>,
+    /// The server's listing epoch the call's tool was checked at: the
+    /// dispatcher sends it only while it is still the epoch (C2 of the
+    /// review of #275). It plays no part in the decision.
+    listed_at: Option<u64>,
+    /// A person's refusal of this same call, before its run was suspended:
+    /// final whatever the policy says now (APP-006).
+    refused: Option<Refused>,
+}
+
+/// A person's final answer against a call, made before the call's run was
+/// suspended (APP-006; A3 of the review of #280): the current policy can
+/// make a resumed call stricter, never looser than this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The person denied request `approval_id`.
+    Denied {
+        /// The approval request.
+        approval_id: String,
+    },
+    /// Request `approval_id` expired before anyone answered it.
+    Expired {
+        /// The approval request.
+        approval_id: String,
+    },
+}
+
+impl Refused {
+    /// The deny code a decision carries for it.
+    fn code(&self) -> &'static str {
+        match self {
+            Refused::Denied { .. } => "approval_denied",
+            Refused::Expired { .. } => "approval_expired",
+        }
+    }
+
+    /// The request it answered.
+    fn approval_id(&self) -> &str {
+        match self {
+            Refused::Denied { approval_id } | Refused::Expired { approval_id } => approval_id,
+        }
+    }
 }
 
 impl Call {
@@ -182,7 +247,31 @@ impl Call {
             idempotency_key: None,
             traceparent: None,
             labels: None,
+            listed_at: None,
+            refused: None,
         }
+    }
+
+    /// The call, sent only while its server's listing epoch is `epoch`, the
+    /// one its tool was checked at (C2 of the review of #275). It plays no
+    /// part in the decision.
+    pub fn listed_at(mut self, epoch: u64) -> Self {
+        self.listed_at = Some(epoch);
+        self
+    }
+
+    /// The listing epoch [`listed_at`](Self::listed_at) set, if any.
+    pub fn listing_epoch(&self) -> Option<u64> {
+        self.listed_at
+    }
+
+    /// The call, which a person refused before its run was suspended: its
+    /// decision is a deny with `refused`'s code, whatever the policy says
+    /// now, and a stricter one keeps its own (APP-006; A3 of the review of
+    /// #280).
+    pub fn refused_before(mut self, refused: Refused) -> Self {
+        self.refused = Some(refused);
+        self
     }
 
     /// The call's sequence in its run, which its decision carries, so the
@@ -252,6 +341,9 @@ pub struct RunState {
     calls: u64,
     /// The run's taint, sorted and without repeats.
     taint: Vec<String>,
+    /// The conversation's taint, sorted and without repeats; `None` when
+    /// the host could not read it (GAT-005).
+    conversation_taint: Option<Vec<String>>,
 }
 
 impl RunState {
@@ -261,6 +353,7 @@ impl RunState {
             run_id: run_id.into(),
             calls: 0,
             taint: Vec::new(),
+            conversation_taint: Some(Vec::new()),
         }
     }
 
@@ -277,6 +370,28 @@ impl RunState {
     pub fn taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
         self.taint = labels.into_iter().collect();
+        self
+    }
+
+    /// The conversation's taint (GAT-005): the source labels of everything
+    /// that reached the model in the call's conversation, which the host
+    /// reads from the store with its expiry worked out by its own clock
+    /// (`conv.seen` in conditions). The gate decides with it and records
+    /// it, sorted, in the decision; it reads no clock and no store.
+    pub fn conversation_taint(
+        mut self,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
+        self.conversation_taint = Some(labels.into_iter().collect());
+        self
+    }
+
+    /// The host could not read the conversation's taint (GAT-005, ruling 2
+    /// on #209): the call is denied with `taint_unavailable`, fail-closed,
+    /// before any rule is evaluated.
+    pub fn conversation_taint_unavailable(mut self) -> Self {
+        self.conversation_taint = None;
         self
     }
 
@@ -302,7 +417,8 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable`, `budget_exceeded` or `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable` or
+    /// `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -315,6 +431,10 @@ pub struct Decision {
     /// The run taint it decided with, sorted (GAT-004; data.md, "Phase 2
     /// records").
     pub run_taint: Vec<String>,
+    /// The conversation taint it decided with, sorted, labels only
+    /// (GAT-005; ruling 6 on the testability review of #209). Empty for a
+    /// call denied with `taint_unavailable`, which read none.
+    pub conversation_taint: Vec<String>,
     /// The call's sequence in its run, as the host gave it
     /// ([`Call::sequence`]): the call record the journal writes this
     /// decision at.
@@ -502,8 +622,27 @@ pub struct Gate {
     log: Arc<dyn DecisionLog>,
     ledger: Option<Arc<dyn BudgetLedger>>,
     next_id: AtomicU64,
+    /// What every decision id of this gate carries after `dec_`, with `_`
+    /// ([`Gate::instance`]); empty for `dec_<n>`.
+    instance: String,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
+    /// The paths no call may name (#297; I4); none by default.
+    protected: Arc<ProtectedPaths>,
+    /// Where a large call's protected-path check runs (#297, rule 7 in
+    /// [`protected`]); on the caller's thread without one.
+    offload: Option<Arc<dyn Offload>>,
+}
+
+/// Runs CPU-bound work on a thread that may block: the host's
+/// `spawn_blocking` (#297, rule 7 in [`protected`]). The gate has no
+/// runtime of its own, as it has no clock or I/O.
+#[async_trait]
+pub trait Offload: Send + Sync {
+    /// The answer of `work`, or `None` when it could not run or did not
+    /// finish. The gate then refuses the call: an unchecked call is never
+    /// let through.
+    async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool>;
 }
 
 impl fmt::Debug for Gate {
@@ -524,8 +663,27 @@ impl Gate {
             log,
             ledger: None,
             next_id: AtomicU64::new(1),
+            instance: String::new(),
             approvals: false,
+            protected: Arc::new(ProtectedPaths::default()),
+            offload: None,
         }
+    }
+
+    /// The gate, its decision ids `dec_<instance>_<n>` (#298). The host
+    /// gives each gate that writes to a journal an instance no other gate
+    /// on that journal has, such as random bits it reads from the
+    /// operating system: the gate reads none itself, so it stays
+    /// deterministic.
+    pub fn instance(mut self, instance: &Instance) -> Gate {
+        self.instance = format!("{}_", instance.0);
+        self
+    }
+
+    /// The next decision's id.
+    fn next_decision(&self) -> DecisionId {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        DecisionId(format!("dec_{}{n}", self.instance))
     }
 
     /// A gate whose asks wait for a person's answer when `in_use` (approvals
@@ -549,7 +707,7 @@ impl Gate {
     /// returns, and a permit is issued only when it was.
     pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome {
         let asked = ticket.decision;
-        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_decision();
         let (verdict, code, allowed_by, approval_id) = match answered {
             // A proof of another call allows nothing.
             Answered::Approved(approval)
@@ -589,7 +747,7 @@ impl Gate {
         };
         let answers = Some(asked.id.clone());
         let mut decision = Decision {
-            id: DecisionId(format!("dec_{sequence}")),
+            id,
             verdict,
             code,
             allowed_by,
@@ -625,6 +783,48 @@ impl Gate {
         }
     }
 
+    /// The gate, refusing with `protected_path`, before its policy, every
+    /// call whose arguments name one of `paths` (#297; invariant I4).
+    pub fn protecting(mut self, paths: ProtectedPaths) -> Gate {
+        self.protected = Arc::new(paths);
+        self
+    }
+
+    /// The gate, checking a call whose strings and keys hold over
+    /// [`protected::OFFLOAD_BYTES`] for protected paths through `offload`,
+    /// so a large argument cannot stall the async threads (#297, rule 7 in
+    /// [`protected`]).
+    pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
+        self.offload = Some(offload);
+        self
+    }
+
+    /// Whether `args` name a protected path (#297; I4). A large call is
+    /// read through the [`Offload`], when there is one; if that fails, the
+    /// call counts as naming one.
+    async fn names_protected(&self, args: &Value) -> bool {
+        if self.protected.is_empty() {
+            return false;
+        }
+        match &self.offload {
+            Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
+                let paths = Arc::clone(&self.protected);
+                let args = args.clone();
+                offload
+                    .run(Box::new(move || paths.named_in(&args).is_some()))
+                    .await
+                    .unwrap_or(true)
+            }
+            _ => self.protected.named_in(args).is_some(),
+        }
+    }
+
+    /// The hash of the policy this gate decides with, as each of its
+    /// decisions records it (`callgate policy explain`, GAT-008).
+    pub fn policy_hash(&self) -> PolicyHash {
+        self.policy_hash
+    }
+
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
     /// budgets and no ledger refuses every call they apply to: they cannot
     /// be counted, and an uncounted budget must not let calls through.
@@ -643,9 +843,36 @@ impl Gate {
             .sources(sources)
             .sinks(sinks)
             .run_calls(run.calls)
-            .run_taint(run.taint.iter().cloned());
-        let evaluation = self.policy.evaluate(&facts);
+            .run_taint(run.taint.iter().cloned())
+            .conversation_taint(run.conversation_taint.iter().flatten().cloned());
+        // #297 (I4): a call that names a protected path is refused before
+        // the policy runs, so no rule, preset, grant or approval lifts it.
+        let refused = self.names_protected(&call.args).await;
+        // GAT-005, ruling 2 on #209: a conversation whose taint the host
+        // could not read is decided by no rule. The call is denied, and
+        // the denial is recorded like any other.
+        let evaluation = if refused {
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: Some(PROTECTED_REASON.to_owned()),
+                rule: None,
+            }
+        } else if run.conversation_taint.is_none() {
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: None,
+                rule: None,
+            }
+        } else {
+            self.policy.evaluate(&facts)
+        };
         let code = match (evaluation.verdict, evaluation.code) {
+            _ if refused => Some("protected_path"),
+            (_, None) if run.conversation_taint.is_none() => Some("taint_unavailable"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
@@ -654,9 +881,8 @@ impl Gate {
             (Verdict::Ask, None) => Some("approval_unavailable"),
             (Verdict::Allow | Verdict::Deny, None) => None,
         };
-        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut decision = Decision {
-            id: DecisionId(format!("dec_{sequence}")),
+            id: self.next_decision(),
             run_id: run.run_id.clone(),
             tool: call.tool.clone(),
             caller: call.caller,
@@ -666,6 +892,7 @@ impl Gate {
             reason: evaluation.reason,
             labels: used,
             run_taint: run.taint.clone(),
+            conversation_taint: run.conversation_taint.clone().unwrap_or_default(),
             sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
@@ -675,6 +902,16 @@ impl Gate {
             approval_id: None,
             answers: None,
         };
+        // A person's refusal before the run was suspended stands: the
+        // policy now can make the call stricter, never looser (A3 of the
+        // review of #280). A deny keeps its own code.
+        if let Some(refused) = &call.refused
+            && decision.verdict != Verdict::Deny
+        {
+            decision.verdict = Verdict::Deny;
+            decision.code = Some(refused.code().to_owned());
+            decision.approval_id = Some(refused.approval_id().to_owned());
+        }
         // Step 5: an allowed call, or an ask before anyone is asked (ruling
         // 7 on #211), is checked against its budgets; only an allowed call
         // takes from them (ruling 6). A deny takes nothing and names none.
@@ -702,6 +939,12 @@ impl Gate {
         }
     }
 }
+
+/// The model's reason for a `protected_path` refusal. It names no path: an
+/// error never shows a host path (errors.md).
+const PROTECTED_REASON: &str = "Its arguments name a path callgate keeps for itself: its \
+     config, policy, lock, journal, keys or state. No call may name one, whatever the policy \
+     says.";
 
 impl Gate {
     /// Step 5 on `decision`: records every budget that applies, and turns
@@ -771,6 +1014,159 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// #298: two gates with their own instances, as two `serve`s on one
+    /// store, never share a decision id, an answer's included; a gate
+    /// without one keeps `dec_<n>`.
+    #[tokio::test]
+    async fn gat_001_gates_with_instances_share_no_decision_id() {
+        let policy = || Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let call = Call::new("svc.t", json!({}));
+        let run = RunState::new("run_1");
+        let mut ids = std::collections::HashSet::new();
+        for instance in ["A1", "B2"] {
+            let gate = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()))
+                .approvals(true)
+                .instance(&Instance::new(instance).expect("an instance"));
+            let Outcome::NeedsApproval(ticket) = gate.check(&call, &run).await else {
+                panic!("an ask");
+            };
+            let asked = ticket.decision().id.to_string();
+            assert_eq!(asked, format!("dec_{instance}_1"));
+            let Outcome::Denied(answer) = gate.answer(ticket, Answered::Unavailable).await else {
+                panic!("a denial");
+            };
+            assert!(ids.insert(asked));
+            assert!(ids.insert(answer.id.to_string()));
+        }
+        let plain = Gate::new(policy(), Arc::new(MemoryDecisionLog::new()));
+        let Outcome::Denied(decision) = plain.check(&call, &run).await else {
+            panic!("refused: no approvals");
+        };
+        assert_eq!(decision.id.to_string(), "dec_1");
+        for refused in ["", "a-b", "é", &"x".repeat(MAX_INSTANCE_CHARS + 1)] {
+            assert!(Instance::new(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
+    /// is checked for protected paths through the host's offload, a small
+    /// one is not, and a large call whose check could not run is refused.
+    #[tokio::test]
+    async fn gat_002_a_large_call_is_checked_through_the_offload() {
+        struct Counting {
+            runs: AtomicU64,
+            fails: bool,
+        }
+
+        #[async_trait]
+        impl Offload for Counting {
+            async fn run(&self, work: Box<dyn FnOnce() -> bool + Send>) -> Option<bool> {
+                self.runs.fetch_add(1, Ordering::Relaxed);
+                (!self.fails).then(work)
+            }
+        }
+
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow)
+                .tools(["svc.write"])
+                .reason("writing is allowed"),
+        ])
+        .expect("policy");
+        let paths = || {
+            ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                ["/p/state".to_owned()],
+                "/p".to_owned(),
+                None,
+            )
+        };
+        let large = "x".repeat(protected::OFFLOAD_BYTES);
+        let calls = [
+            (json!({"path": "/p/notes.txt"}), false, false),
+            (json!({"path": "/p/callgate.toml"}), false, true),
+            (json!({"path": "/p/notes.txt", "body": large}), true, false),
+            (
+                json!({"path": "/p/callgate.toml", "body": large}),
+                true,
+                true,
+            ),
+        ];
+        for fails in [false, true] {
+            let offload = Arc::new(Counting {
+                runs: AtomicU64::new(0),
+                fails,
+            });
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(policy.clone(), log.clone())
+                .protecting(paths())
+                .offloading(offload.clone());
+            for (args, offloaded, named) in &calls {
+                let before = offload.runs.load(Ordering::Relaxed);
+                let outcome = gate
+                    .check(
+                        &Call::new("svc.write", args.clone()),
+                        &RunState::new("run_1"),
+                    )
+                    .await;
+                let ran = offload.runs.load(Ordering::Relaxed) - before;
+                assert_eq!(ran, u64::from(*offloaded), "offloaded: {offloaded}");
+                let refused = *named || (*offloaded && fails);
+                assert_eq!(
+                    matches!(outcome, Outcome::Denied(_)),
+                    refused,
+                    "named {named}, offloaded {offloaded}, failing offload {fails}"
+                );
+                let code = log.records().last().and_then(|record| record.code.clone());
+                assert_eq!(code.as_deref(), refused.then_some("protected_path"));
+            }
+        }
+    }
+
+    /// APP-006, A3 of the review of #280: a call a person refused before
+    /// its run was suspended is denied with that refusal's code, whatever
+    /// the policy says now, and its decision names the request. A deny the
+    /// policy makes itself keeps its own code: the policy can make the call
+    /// stricter, never looser.
+    #[tokio::test]
+    async fn app_006_a_persons_refusal_stands_against_a_looser_policy() {
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow).tools(["svc.refund"]),
+            Rule::new("asks", Verdict::Ask).tools(["svc.ask"]),
+            Rule::new("no", Verdict::Deny).tools(["svc.never"]),
+        ])
+        .expect("policy");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone()).approvals(true);
+        let run = RunState::new("run_1");
+        let denied = Refused::Denied {
+            approval_id: "apr_1".to_owned(),
+        };
+        let expired = Refused::Expired {
+            approval_id: "apr_2".to_owned(),
+        };
+        for (tool, refused, code) in [
+            ("svc.refund", &denied, "approval_denied"),
+            ("svc.ask", &denied, "approval_denied"),
+            ("svc.refund", &expired, "approval_expired"),
+            ("svc.never", &denied, "denied_by_rule"),
+        ] {
+            let call = Call::new(tool, json!({}))
+                .sequence(2)
+                .refused_before(refused.clone());
+            let Outcome::Denied(decision) = gate.check(&call, &run).await else {
+                panic!("{tool}: not denied");
+            };
+            assert_eq!(decision.verdict, Verdict::Deny, "{tool}");
+            assert_eq!(decision.code.as_deref(), Some(code), "{tool}");
+        }
+        let records = log.records();
+        assert_eq!(records[0].approval_id.as_deref(), Some("apr_1"));
+        assert_eq!(records[2].approval_id.as_deref(), Some("apr_2"));
+        // With no refusal, the same call is allowed.
+        let call = Call::new("svc.refund", json!({})).sequence(2);
+        assert!(matches!(gate.check(&call, &run).await, Outcome::Allowed(_)));
+    }
 
     /// GAT-007 (#260, the tester's Low finding): when the budget counters
     /// cannot be read, the deny says so. It keeps neither the matching

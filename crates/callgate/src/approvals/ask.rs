@@ -18,22 +18,31 @@
 //!   [`Approvals::permit`], which verifies the item's token against the
 //!   call and spends it once (invariant I3). A token that does not verify
 //!   refuses the call.
+//! - **A script's run** (APP-006) is stored before its request goes out,
+//!   and keeps its worker only for `[approvals] short_wait`
+//!   ([`Suspend`]): past it, [`Waited::Suspended`] stops the run, and the
+//!   client resumes it once the request is answered. A live answer first
+//!   claims the stored run, so it continues in one place only. A resumed
+//!   run's call answers from the request it asked the first time
+//!   ([`Ask::resume`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_gate::approvals::Taint;
-use callgate_gate::{Answered, Decision};
-use callgate_journal::{ApprovalState, Journal};
+use callgate_gate::approvals::{KeyRing, Taint};
+use callgate_gate::{Answered, Decision, Refused};
+use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind};
 use callgate_mcp::{CallContext, ClientAsk};
+use callgate_proto::errors::ModelError;
 use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, PermitError};
+use super::{Approvals, Asked, Called, Kind, Pending, PermitError};
+use crate::suspend::{Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
 /// process stored.
@@ -97,6 +106,60 @@ pub(crate) struct Ask<'a> {
     /// The call that brought it, and so its client, when one is to be
     /// asked: a direct or passthrough call's, or a script's run's.
     pub(crate) client: Option<&'a CallContext>,
+    /// A script's run, stored before its request goes out and suspended
+    /// past the short wait (APP-006); `None` for a call that waits live.
+    pub(crate) suspend: Option<Suspend<'a>>,
+    /// The request this call asked before the run was suspended: a resumed
+    /// run's pending call answers from it, and asks nothing new.
+    pub(crate) resume: Option<&'a str>,
+}
+
+/// How an ask ended.
+#[derive(Debug)]
+pub(crate) enum Waited {
+    /// The answer, which the gate decides with.
+    Answered(Answered),
+    /// The run is stored and waits on without its worker: it stops at
+    /// this call, and resumes once request `approval_id` is answered.
+    Suspended {
+        /// The request the run waits for.
+        approval_id: String,
+        /// When that request expires, in ms since the Unix epoch.
+        expires_at_ms: u64,
+    },
+    /// The run could not be stored before its request, so no request went
+    /// out: the run stops with this error (`journal_error`).
+    Failed(ModelError),
+}
+
+/// How the asks of [`Approver::ask_each`] ended.
+#[derive(Debug)]
+pub(crate) enum EachWaited {
+    /// Every request was answered within the short wait, and the live run
+    /// claimed itself: one answer per ask, in order.
+    Answered(Vec<Answered>),
+    /// The run is stored and stops at its batch: each ask's request and
+    /// its expiry, in order, and the requests still open, by sequence.
+    Suspended {
+        each: Vec<(String, u64)>,
+        open: Vec<Open>,
+    },
+    /// The run could not be stored before its requests, so none went out:
+    /// the run stops with this error (`journal_error`).
+    Failed(ModelError),
+}
+
+/// How a wait for a request ended.
+enum WaitEnd {
+    /// It was decided (approved, denied, or expired elsewhere): the row as
+    /// read.
+    Decided(Box<ApprovalRow>),
+    /// It expired here, and was journaled with it.
+    ExpiredHere,
+    /// The short wait passed with the request still pending.
+    ShortWaitOver,
+    /// It could not be read.
+    Unavailable,
 }
 
 /// Asks people, through the channels in use, and waits for their answer.
@@ -109,6 +172,9 @@ pub(crate) struct Approver {
     callback: Option<Arc<Callback>>,
     /// The MCP channel's waiting calls, when `channels` lists `mcp`.
     mcp: Option<McpChannel>,
+    /// The resume key ring, `callgate.resume-key`, which signs the
+    /// `requestState` that resumes a suspended run (Q3 on #280).
+    resume_keys: Option<Arc<KeyRing>>,
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
@@ -122,6 +188,7 @@ impl Approver {
             journal,
             callback: None,
             mcp: None,
+            resume_keys: None,
             waiting: Mutex::new(HashMap::new()),
         }
     }
@@ -140,6 +207,18 @@ impl Approver {
     /// The MCP channel, when it is in use.
     pub(crate) fn mcp(&self) -> Option<&McpChannel> {
         self.mcp.as_ref()
+    }
+
+    /// Signs the `requestState` of a run that is stored while it asks
+    /// under `keys`, so a retry resumes it (Q3 on #280).
+    pub(crate) fn resuming(mut self, keys: Arc<KeyRing>) -> Self {
+        self.resume_keys = Some(keys);
+        self
+    }
+
+    /// The resume key ring, when runs can be resumed by a retry.
+    pub(crate) fn resume_keys(&self) -> Option<&KeyRing> {
+        self.resume_keys.as_deref()
     }
 
     /// Asks through the local callback too: each request is delivered to it.
@@ -164,57 +243,300 @@ impl Approver {
     /// The answer to `ask`: a request is made, the run waits for it, and
     /// the answer is what [`Gate::answer`](callgate_gate::Gate::answer)
     /// decides with. A request that cannot be made or read is
-    /// [`Answered::Unavailable`].
-    pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Answered {
-        let mut labels: Vec<String> = ask
-            .decision
-            .labels
-            .iter()
-            .map(|used| used.label.clone())
-            .collect();
-        labels.sort();
-        labels.dedup();
-        let asked = Asked {
-            tool: ask.tool.to_owned(),
-            arguments: ask.arguments.clone(),
-            labels,
-            verdict: "ask".to_owned(),
-            rules: ask.decision.rules.clone(),
-            rule: ask.decision.rule.clone(),
-            reason: ask.decision.reason.clone(),
-            why: ask.why,
-            sequence: Some(ask.seq),
+    /// [`Answered::Unavailable`]. A script's run is stored before the
+    /// request goes out, and stops ([`Waited::Suspended`]) once the short
+    /// wait passes.
+    pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Waited {
+        let call = Called {
+            run_id: ask.run_id,
+            tool: ask.tool,
+            arguments: ask.arguments,
         };
-        let pending = match self
-            .engine
-            .request(ask.run_id, Kind::Call, vec![asked], self.engine.now_ms())
-            .await
-        {
+        if let Some(approval_id) = ask.resume {
+            return self.resumed(approval_id, &call, ask.seq, ask.suspend).await;
+        }
+        let pending = match self.engine.prepare(
+            ask.run_id,
+            Kind::Call,
+            vec![asked(&ask)],
+            self.engine.now_ms(),
+        ) {
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
-                return Answered::Unavailable;
+                return Waited::Answered(Answered::Unavailable);
             }
         };
-        let approval_id = pending.approval_id;
+        let approval_id = pending.approval_id.clone();
+        // The run is in the store before its request exists (ruling 4 on
+        // #218): a run that cannot be stored asks nothing.
+        if let Some(suspend) = &ask.suspend
+            && let Err(error) = suspend.store(&approval_id, ask.seq).await
+        {
+            return Waited::Failed(error);
+        }
+        if let Err(error) = self.engine.insert(&pending).await {
+            tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be stored");
+            // The stored run waits for a request that does not exist: claim
+            // it, so no resume ever starts from it.
+            if let Some(suspend) = &ask.suspend {
+                suspend.claim(&approval_id).await;
+            }
+            return Waited::Answered(Answered::Unavailable);
+        }
+        if ask.suspend.is_some() {
+            self.journal
+                .run_state(ask.run_id, RunStateKind::AwaitingCallApproval)
+                .await;
+        }
         let _paused = ask.pause.map(PauseClock::start);
+        let expires_at_ms = pending.row.expires_at_ms;
+        // A stored run's `requestState` resumes it (Q3 on #280), on any
+        // `serve` of the store.
+        let (delivery, elicitation) =
+            self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
+        let short_wait = ask
+            .suspend
+            .as_ref()
+            .map(|suspend| Instant::now() + suspend.short_wait());
+        let end = self.waited(&approval_id, short_wait).await;
+        let waited = match end {
+            WaitEnd::ShortWaitOver => {
+                // The callback keeps delivering the request while it is
+                // pending, after the run gives its worker back.
+                if let Some(delivery) = delivery {
+                    delivery.detach();
+                }
+                drop(elicitation);
+                return Waited::Suspended {
+                    approval_id,
+                    expires_at_ms,
+                };
+            }
+            WaitEnd::Unavailable => return Waited::Answered(Answered::Unavailable),
+            WaitEnd::ExpiredHere => Answered::Expired {
+                approval_id: approval_id.clone(),
+            },
+            WaitEnd::Decided(row) => {
+                // The live run continues only if it claims the stored run:
+                // a resume on another replica may have claimed it first.
+                if let Some(suspend) = &ask.suspend
+                    && !suspend.claim(&approval_id).await
+                {
+                    return Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    };
+                }
+                self.act(&row, &call).await
+            }
+        };
+        if let Some(suspend) = &ask.suspend
+            && matches!(waited, Answered::Expired { .. })
+            && !suspend.claim(&approval_id).await
+        {
+            return Waited::Suspended {
+                approval_id,
+                expires_at_ms,
+            };
+        }
+        if ask.suspend.is_some() {
+            self.journal
+                .run_state(ask.run_id, RunStateKind::Running)
+                .await;
+        }
+        drop(delivery);
+        drop(elicitation);
+        Waited::Answered(waited)
+    }
+
+    /// The answers to `asks`, the asking calls of one batch of a run that
+    /// can be stored, when there are two or more (EXE-006, K4 of the review
+    /// of #285): each call asks its own request, so each is answered on its
+    /// own. The run is stored once, waiting on them all, before any goes
+    /// out (ruling 4 on #218), and waits for every answer within one short
+    /// wait. If all come, the run claims itself and each call is decided
+    /// with its own answer; else it is suspended, waiting on those still
+    /// open, and `resume_run` replays it once none is. A request that
+    /// cannot be made or stored makes every ask [`Answered::Unavailable`]:
+    /// no call is asked about with a request missing, and the requests
+    /// stored before it are withdrawn (F7 of the re-check of #285).
+    pub(crate) async fn ask_each(
+        self: &Arc<Self>,
+        asks: Vec<Ask<'_>>,
+        suspend: Suspend<'_>,
+    ) -> EachWaited {
+        let unavailable =
+            || EachWaited::Answered(asks.iter().map(|_| Answered::Unavailable).collect());
+        let Some(first) = asks.first() else {
+            return EachWaited::Answered(Vec::new());
+        };
+        let (run_id, pause, client) = (first.run_id, first.pause, first.client);
+        let now = self.engine.now_ms();
+        let mut pendings = Vec::with_capacity(asks.len());
+        for ask in &asks {
+            match self
+                .engine
+                .prepare(ask.run_id, Kind::Call, vec![asked(ask)], now)
+            {
+                Ok(pending) => pendings.push(pending),
+                Err(error) => {
+                    tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
+                    return unavailable();
+                }
+            }
+        }
+        let waits: Vec<Waits> = asks
+            .iter()
+            .zip(&pendings)
+            .map(|(ask, pending)| Waits {
+                approval_id: pending.approval_id.clone(),
+                sequence: ask.seq,
+            })
+            .collect();
+        // The run is in the store before any of its requests exists.
+        if let Err(error) = suspend.store_all(&waits).await {
+            return EachWaited::Failed(error);
+        }
+        for (index, pending) in pendings.iter().enumerate() {
+            if let Err(error) = self.engine.insert(pending).await {
+                tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be stored");
+                // The stored run waits on a request that does not exist:
+                // claim it, so no resume ever starts from it.
+                suspend.claim(&waits[0].approval_id).await;
+                // Those stored already are withdrawn: every call of the
+                // batch is `approval_unavailable`, so none may be asked.
+                let now = self.engine.now_ms();
+                for stored in &pendings[..index] {
+                    if let Err(error) = self.engine.withdraw(stored, now).await {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            approval_id = %stored.approval_id,
+                            error = %error,
+                            "an approval request could not be withdrawn"
+                        );
+                    }
+                }
+                return unavailable();
+            }
+        }
+        self.journal
+            .run_state(run_id, RunStateKind::AwaitingCallApproval)
+            .await;
+        let _paused = pause.map(PauseClock::start);
+        // Sent in `seq` order. A client that holds one request at a time (a
+        // 2026-07-28 client's `input_required`) is handed only the first now,
+        // and each next one once the one before is answered (below, or by a
+        // `requestState` retry): handing it every request, the last first,
+        // let it read a later one before the first replaced it (the
+        // tester's re-check of #285).
+        let sent: Vec<_> = pendings
+            .iter()
+            .enumerate()
+            .map(|(index, pending)| self.send_out(pending, client, true, index == 0))
+            .collect();
+        let short_wait = Instant::now() + suspend.short_wait();
+        let mut ends = Vec::with_capacity(pendings.len());
+        for (index, pending) in pendings.iter().enumerate() {
+            // A client that holds one request at a time is handed the next
+            // once the one before is answered.
+            if index > 0
+                && matches!(ends.last(), Some(WaitEnd::Decided(_)))
+                && let (Some(_), Some(client)) = (&self.mcp, client)
+                && matches!(client.ask(), Some(ClientAsk::InputRequired))
+            {
+                self.ask_input(pending, client, true);
+            }
+            ends.push(self.waited(&pending.approval_id, Some(short_wait)).await);
+        }
+        let each: Vec<(String, u64)> = pendings
+            .iter()
+            .map(|pending| (pending.approval_id.clone(), pending.row.expires_at_ms))
+            .collect();
+        let open: Vec<Open> = ends
+            .iter()
+            .zip(&waits)
+            .zip(&pendings)
+            .filter(|((end, _), _)| matches!(end, WaitEnd::ShortWaitOver))
+            .map(|((_, waits), pending)| Open {
+                approval_id: waits.approval_id.clone(),
+                sequence: waits.sequence,
+                expires_at_ms: pending.row.expires_at_ms,
+            })
+            .collect();
+        if !open.is_empty() {
+            // The callback keeps delivering each request while it is
+            // pending, after the run gives its worker back.
+            for (delivery, elicitation) in sent {
+                if let Some(delivery) = delivery {
+                    delivery.detach();
+                }
+                drop(elicitation);
+            }
+            return EachWaited::Suspended { each, open };
+        }
+        // Every request is answered: the live run goes on only if it claims
+        // the stored run, which a resume elsewhere may have claimed first.
+        if !suspend.claim(&waits[0].approval_id).await {
+            let open = waits
+                .iter()
+                .zip(&each)
+                .map(|(waits, (_, expires_at_ms))| Open {
+                    approval_id: waits.approval_id.clone(),
+                    sequence: waits.sequence,
+                    expires_at_ms: *expires_at_ms,
+                })
+                .collect();
+            return EachWaited::Suspended { each, open };
+        }
+        let mut answers = Vec::with_capacity(asks.len());
+        for ((ask, end), (approval_id, _)) in asks.iter().zip(ends).zip(&each) {
+            let call = Called {
+                run_id,
+                tool: ask.tool,
+                arguments: ask.arguments,
+            };
+            answers.push(match end {
+                WaitEnd::Decided(row) => self.act(&row, &call).await,
+                WaitEnd::ExpiredHere => Answered::Expired {
+                    approval_id: approval_id.clone(),
+                },
+                WaitEnd::Unavailable | WaitEnd::ShortWaitOver => Answered::Unavailable,
+            });
+        }
+        self.journal.run_state(run_id, RunStateKind::Running).await;
+        drop(sent);
+        EachWaited::Answered(answers)
+    }
+
+    /// Sends request `pending` out through the channels that push it, each
+    /// until its guard drops; a 2026-07-28 client's `requestState` resumes
+    /// the run when it is `resumable`. Such a client, which holds one
+    /// request at a time, is handed this one now only when `hand` is set.
+    fn send_out(
+        self: &Arc<Self>,
+        pending: &Pending,
+        client: Option<&CallContext>,
+        resumable: bool,
+        hand: bool,
+    ) -> (Option<AbortOnDrop>, Option<NotifyOnDrop>) {
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
-        let row = pending.row;
+        let row = &pending.row;
         // The callback gets the request until it is answered or expires.
         let delivery = self.callback.as_ref().map(|callback| {
-            AbortOnDrop(tokio::spawn(callback.clone().deliver(
+            AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
                 self.clone(),
                 self.journal.clone(),
-                ask.run_id.to_owned(),
-                approval_id.clone(),
-                request_body(&row),
-            )))
+                row.run_id.clone(),
+                pending.approval_id.clone(),
+                request_body(row),
+            ))))
         });
         // The client, when it can answer (the MCP channel): a 2025-era one
         // is sent an elicitation; a 2026-07-28 one gets `input_required`.
         let mut elicitation = None;
-        if let (Some(_), Some(client)) = (&self.mcp, ask.client) {
+        if let (Some(_), Some(client)) = (&self.mcp, client) {
             match client.ask() {
                 Some(ClientAsk::Elicit(peer)) => {
                     // The elicitation runs on its own, and is cancelled at
@@ -226,44 +548,196 @@ impl Approver {
                     );
                     elicitation = Some(NotifyOnDrop(decided));
                 }
-                Some(ClientAsk::InputRequired) => {
-                    // Never waits on the client: a request no retry took is
-                    // replaced (finding 1 of the review of #273).
-                    if let (Some(input), Some(asked)) = (client.input(), self.input_required(&row))
-                    {
-                        input.send_replace(Some(asked));
-                    }
+                Some(ClientAsk::InputRequired) if hand => {
+                    self.ask_input(pending, client, resumable);
                 }
+                Some(ClientAsk::InputRequired) => {}
                 None => {}
             }
         }
-        let woken = Arc::new(Notify::new());
-        lock(&self.waiting).insert(approval_id.clone(), woken.clone());
-        let call = Called {
-            run_id: ask.run_id,
-            tool: ask.tool,
-            arguments: ask.arguments,
-        };
-        let answered = self.wait(&approval_id, &call, &woken).await;
-        lock(&self.waiting).remove(&approval_id);
-        drop(delivery);
-        drop(elicitation);
-        answered
+        (delivery, elicitation)
     }
 
-    /// Waits for request `approval_id`'s answer, or its expiry.
-    async fn wait(&self, approval_id: &str, call: &Called<'_>, woken: &Notify) -> Answered {
+    /// Hands request `pending` to `client`'s call, a 2026-07-28 client's,
+    /// to return as `input_required`. Never waits on the client: a request
+    /// no retry took is replaced (finding 1 of the review of #273).
+    fn ask_input(&self, pending: &Pending, client: &CallContext, resumable: bool) {
+        if let (Some(input), Some(asked)) =
+            (client.input(), self.input_required(&pending.row, resumable))
+        {
+            input.send_replace(Some(asked));
+        }
+    }
+
+    /// [`wait`](Self::wait), where an answer taken in this process wakes it
+    /// at once.
+    async fn waited(&self, approval_id: &str, short_wait: Option<Instant>) -> WaitEnd {
+        let woken = Arc::new(Notify::new());
+        lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
+        let end = self.wait(approval_id, &woken, short_wait).await;
+        lock(&self.waiting).remove(approval_id);
+        end
+    }
+
+    /// The answer to a resumed run's pending call, from the request it
+    /// asked before it was suspended (ruling 6 on #218): its approval
+    /// applies only if the gate still asks, which it does by asking again.
+    /// The resume claimed the stored run already. A request still pending
+    /// stores the run again, waiting on every request it waited on
+    /// ([`Suspend::store_again`]).
+    async fn resumed(
+        &self,
+        approval_id: &str,
+        call: &Called<'_>,
+        seq: u64,
+        suspend: Option<Suspend<'_>>,
+    ) -> Waited {
+        let now = self.engine.now_ms();
+        let row = match self.engine.row(approval_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Waited::Answered(Answered::Unavailable),
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "an approval request cannot be read");
+                return Waited::Answered(Answered::Unavailable);
+            }
+        };
+        if row.state == ApprovalState::Pending && now < row.expires_at_ms {
+            if let Some(suspend) = &suspend {
+                if let Err(error) = suspend.store_again(approval_id, seq).await {
+                    return Waited::Failed(error);
+                }
+                return Waited::Suspended {
+                    approval_id: approval_id.to_owned(),
+                    expires_at_ms: row.expires_at_ms,
+                };
+            }
+            return Waited::Answered(Answered::Unavailable);
+        }
+        if row.state == ApprovalState::Pending {
+            return match self.engine.expire(approval_id, now).await {
+                Ok(true) => Waited::Answered(Answered::Expired {
+                    approval_id: approval_id.to_owned(),
+                }),
+                // Answered meanwhile: read as it was decided.
+                Ok(false) => match self.engine.row(approval_id).await {
+                    Ok(Some(row)) => Waited::Answered(self.act(&row, call).await),
+                    _ => Waited::Answered(Answered::Unavailable),
+                },
+                Err(error) => {
+                    tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
+                    Waited::Answered(Answered::Unavailable)
+                }
+            };
+        }
+        Waited::Answered(self.act(&row, call).await)
+    }
+
+    /// The person's refusal of a resumed call, from the request it asked
+    /// before its run was suspended: denied, or expired (an unexpired one
+    /// past its expiry is expired now). It is final for the call, whatever
+    /// the policy says now (A3 of the review of #280), and journaled here,
+    /// once, as [`act`](Self::act) journals a decided request. `None` while
+    /// the request is pending and unexpired, or approved, or cannot be
+    /// read: the gate's own verdict then decides, and an ask answers from
+    /// the request as before.
+    pub(crate) async fn refused_before(&self, approval_id: &str) -> Option<Refused> {
+        let now = self.engine.now_ms();
+        let mut row = self.engine.row(approval_id).await.ok()??;
+        if row.state == ApprovalState::Pending && now >= row.expires_at_ms {
+            if self.engine.expire(approval_id, now).await.ok()? {
+                // Expired now, and journaled by the expiry.
+                return Some(Refused::Expired {
+                    approval_id: approval_id.to_owned(),
+                });
+            }
+            // Answered meanwhile: read as it was decided.
+            row = self.engine.row(approval_id).await.ok()??;
+        }
+        let refused = match row.state {
+            ApprovalState::Denied => Refused::Denied {
+                approval_id: approval_id.to_owned(),
+            },
+            ApprovalState::Expired => Refused::Expired {
+                approval_id: approval_id.to_owned(),
+            },
+            ApprovalState::Pending | ApprovalState::Approved => return None,
+        };
+        self.engine.journal_decided(&row, now).await;
+        Some(refused)
+    }
+
+    /// What a decided request means for `call`, its one item: see
+    /// [`act_each`](Self::act_each).
+    async fn act(&self, row: &ApprovalRow, call: &Called<'_>) -> Answered {
+        self.act_each(row, std::slice::from_ref(call))
+            .await
+            .pop()
+            .unwrap_or(Answered::Unavailable)
+    }
+
+    /// What a decided request means for `calls`, its items in order:
+    /// journaled once, here, and an approval made each call's permit proof
+    /// only through the engine, which verifies and spends each item on its
+    /// own. A denial or an expiry answers every call alike.
+    async fn act_each(&self, row: &ApprovalRow, calls: &[Called<'_>]) -> Vec<Answered> {
+        let now = self.engine.now_ms();
+        let id = &row.approval_id;
+        let all = |answered: &dyn Fn() -> Answered| calls.iter().map(|_| answered()).collect();
+        match row.state {
+            ApprovalState::Approved => {
+                self.engine.journal_decided(row, now).await;
+                let mut answers = Vec::with_capacity(calls.len());
+                for (index, call) in calls.iter().enumerate() {
+                    let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                    answers.push(match self.engine.permit(id, item, call, now).await {
+                        Ok(approval) => Answered::Approved(approval),
+                        Err(PermitError::Expired) => Answered::Expired {
+                            approval_id: id.clone(),
+                        },
+                        Err(error) => {
+                            // Journaled as `approval_invalid` where the
+                            // token was refused; the call is not made.
+                            tracing::warn!(approval_id = %id, item, error = ?error, "an approval permits nothing");
+                            Answered::Unavailable
+                        }
+                    });
+                }
+                answers
+            }
+            ApprovalState::Denied => {
+                self.engine.journal_decided(row, now).await;
+                all(&|| Answered::Denied {
+                    approval_id: id.clone(),
+                })
+            }
+            ApprovalState::Expired => {
+                self.engine.journal_decided(row, now).await;
+                all(&|| Answered::Expired {
+                    approval_id: id.clone(),
+                })
+            }
+            ApprovalState::Pending => all(&|| Answered::Unavailable),
+        }
+    }
+
+    /// Waits for request `approval_id`'s answer, or its expiry, or until
+    /// `short_wait` when one is given.
+    async fn wait(
+        &self,
+        approval_id: &str,
+        woken: &Notify,
+        short_wait: Option<Instant>,
+    ) -> WaitEnd {
         loop {
             let now = self.engine.now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return Answered::Unavailable,
+                Ok(None) => return WaitEnd::Unavailable,
                 Err(error) => {
                     tracing::warn!(approval_id, error = %error, "an approval request cannot be read");
-                    return Answered::Unavailable;
+                    return WaitEnd::Unavailable;
                 }
             };
-            let id = approval_id.to_owned();
             match row.state {
                 ApprovalState::Pending if now >= row.expires_at_ms => {
                     // Calls no longer kept for a retry go.
@@ -272,39 +746,26 @@ impl Approver {
                     }
                     match self.engine.expire(approval_id, now).await {
                         // Expired here, and journaled with it.
-                        Ok(true) => return Answered::Expired { approval_id: id },
+                        Ok(true) => return WaitEnd::ExpiredHere,
                         // Answered meanwhile: read it again.
                         Ok(false) => continue,
                         Err(error) => {
                             tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
-                            return Answered::Unavailable;
+                            return WaitEnd::Unavailable;
                         }
                     }
                 }
                 ApprovalState::Pending => {}
-                ApprovalState::Approved => {
-                    self.engine.journal_decided(&row, now).await;
-                    return match self.engine.permit(approval_id, 1, call, now).await {
-                        Ok(approval) => Answered::Approved(approval),
-                        Err(PermitError::Expired) => Answered::Expired { approval_id: id },
-                        Err(error) => {
-                            // Journaled as `approval_invalid` where the token
-                            // was refused; the call is not made.
-                            tracing::warn!(approval_id, error = ?error, "an approval permits nothing");
-                            Answered::Unavailable
-                        }
-                    };
-                }
-                ApprovalState::Denied => {
-                    self.engine.journal_decided(&row, now).await;
-                    return Answered::Denied { approval_id: id };
-                }
-                ApprovalState::Expired => {
-                    self.engine.journal_decided(&row, now).await;
-                    return Answered::Expired { approval_id: id };
-                }
+                _ => return WaitEnd::Decided(Box::new(row)),
             }
-            let left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));
+            let mut left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));
+            if let Some(until) = short_wait {
+                let short = until.saturating_duration_since(Instant::now());
+                if short.is_zero() {
+                    return WaitEnd::ShortWaitOver;
+                }
+                left = left.min(short);
+            }
             tokio::select! {
                 () = woken.notified() => {}
                 () = tokio::time::sleep(POLL.min(left)) => {}
@@ -313,13 +774,47 @@ impl Approver {
     }
 }
 
+/// The request's item for `ask`: the call, the labels it was decided
+/// with, and why the run has them.
+fn asked(ask: &Ask<'_>) -> Asked {
+    let mut labels: Vec<String> = ask
+        .decision
+        .labels
+        .iter()
+        .map(|used| used.label.clone())
+        .collect();
+    labels.sort();
+    labels.dedup();
+    Asked {
+        tool: ask.tool.to_owned(),
+        arguments: ask.arguments.clone(),
+        labels,
+        verdict: "ask".to_owned(),
+        rules: ask.decision.rules.clone(),
+        rule: ask.decision.rule.clone(),
+        reason: ask.decision.reason.clone(),
+        why: ask.why.clone(),
+        sequence: Some(ask.seq),
+    }
+}
+
 /// A task that stops when this drops: a delivery, once its request is
 /// answered.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    /// Lets the task run on after this drops: a delivery of a request whose
+    /// run was suspended, which still waits for its answer.
+    fn detach(mut self) {
+        self.0.take();
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 

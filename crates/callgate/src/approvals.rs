@@ -40,9 +40,11 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
-pub(crate) use ask::{Approver, Ask, PauseClock};
+pub(crate) use answer::NoRepeatedKey;
+pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
+pub(crate) use mcp::{Joins, Replay, Resume};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -346,8 +348,33 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
-    /// it pending.
+    /// it pending: [`prepare`](Self::prepare), then [`insert`](Self::insert),
+    /// as an ask does with nothing to store between them.
+    #[cfg(test)]
     pub(crate) async fn request(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let pending = self.prepare(run_id, kind, items, now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// now on it can be answered.
+    pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
+        self.store.insert_approval(&pending.row).await?;
+        Ok(())
+    }
+
+    /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
+    /// pending, without storing it: a suspendable run is stored first, under
+    /// the request's id (APP-006, ruling 4 on #218), and only then the
+    /// request ([`insert`](Self::insert)).
+    pub(crate) fn prepare(
         &self,
         run_id: &str,
         kind: Kind,
@@ -421,7 +448,6 @@ impl Approvals {
             );
             row.items.push(stored);
         }
-        self.store.insert_approval(&row).await?;
         Ok(Pending {
             approval_id,
             text,
@@ -570,6 +596,30 @@ impl Approvals {
         }
     }
 
+    /// Withdraws request `pending`, stored and still pending: it is made
+    /// expired now, by compare-and-set, and journaled so, as a request
+    /// nobody can answer any more. A batch whose requests could not all be
+    /// stored withdraws those that were, so nobody is asked about a run
+    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
+    /// `false` when it was answered first.
+    pub(crate) async fn withdraw(
+        &self,
+        pending: &Pending,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let journal = self.journal()?;
+        let mut row = pending.row.clone();
+        row.state = ApprovalState::Expired;
+        row.decided_ms = Some(now_ms);
+        if !self.store.decide_approval(&row, now_ms).await? {
+            return Ok(false);
+        }
+        if let Ok(bindings) = self.sealed(&row, now_ms).await {
+            journal.approval(record(&row, &bindings, now_ms)).await;
+        }
+        Ok(true)
+    }
+
     /// Expires request `approval_id` if it is still pending at its expiry,
     /// `now_ms` or before, by compare-and-set, and journals it with response
     /// `expired`: the wait of the call that asked does, in its own process
@@ -634,6 +684,16 @@ impl Approvals {
 /// at `now_ms`: "it expired" for an expired request, and for a pending one
 /// past its expiry that no process has marked yet (finding 8 of the
 /// architect's review of #273); otherwise how, and through which channel.
+/// The `why` an item's `detail` holds: each label of the asking run's
+/// taint with the call that first added it, in the order the run read them
+/// (ruling 5 on #215).
+pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
+    detail["why"]
+        .as_array()
+        .map(|why| why.iter().filter_map(Taint::from_json).collect())
+        .unwrap_or_default()
+}
+
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
@@ -691,7 +751,7 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
         "rules": asked.rules,
         "rule": asked.rule,
         "reason": asked.reason,
-        "why": asked.why.iter().map(|taint| json!({"label": taint.label, "tool": taint.tool, "run_id": taint.run_id})).collect::<Vec<_>>(),
+        "why": asked.why.iter().map(Taint::json).collect::<Vec<_>>(),
         "sequence": asked.sequence,
     })
 }
@@ -726,20 +786,7 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
                 args: bound.args,
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
-                why: item.detail["why"]
-                    .as_array()
-                    .map(|why| {
-                        why.iter()
-                            .filter_map(|taint| {
-                                Some(Taint {
-                                    label: taint["label"].as_str()?.to_owned(),
-                                    tool: taint["tool"].as_str()?.to_owned(),
-                                    run_id: taint["run_id"].as_str().map(str::to_owned),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
             })
             .collect(),
@@ -918,11 +965,11 @@ mod tests {
             rules: vec!["needs-a-person".to_owned()],
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
-            why: vec![Taint {
-                label: "untrusted".to_owned(),
-                tool: "github.get_issue".to_owned(),
-                run_id: None,
-            }],
+            why: vec![Taint::call(
+                "untrusted".to_owned(),
+                "github.get_issue".to_owned(),
+                None,
+            )],
             sequence: Some(3),
         }
     }
@@ -1246,6 +1293,74 @@ mod tests {
         }
     }
 
+    /// `withdraw` expires a pending request at once, journaled as expired,
+    /// and an answer after it is refused; a request answered first stays
+    /// as it was answered (F7 of the re-check of #285).
+    #[tokio::test]
+    async fn exe_006_withdraw_expires_a_pending_request_at_once() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = requested(&fixture).await;
+            let answered = requested(&fixture).await;
+            engine
+                .answer(
+                    &answered.approval_id,
+                    Answer::Approve,
+                    "local",
+                    "terminal",
+                    NOW_MS,
+                )
+                .await
+                .expect("approved");
+            assert_eq!(engine.withdraw(&pending, NOW_MS).await, Ok(true), "{name}");
+            assert_eq!(
+                engine.withdraw(&pending, NOW_MS).await,
+                Ok(false),
+                "{name}: once"
+            );
+            assert_eq!(
+                engine.withdraw(&answered, NOW_MS).await,
+                Ok(false),
+                "{name}: an answered request stays answered"
+            );
+            for (id, state) in [
+                (&pending.approval_id, ApprovalState::Expired),
+                (&answered.approval_id, ApprovalState::Approved),
+            ] {
+                let row = fixture
+                    .store
+                    .approval(id)
+                    .await
+                    .expect("read")
+                    .expect("stored");
+                assert_eq!(row.state, state, "{name}: {id}");
+            }
+            assert_eq!(
+                engine
+                    .answer(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        "local",
+                        "terminal",
+                        NOW_MS
+                    )
+                    .await,
+                Err(AnswerError::Decided(ApprovalState::Expired)),
+                "{name}"
+            );
+            let expired: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, data)| {
+                    *kind == EntryKind::Approval && data["response"] == "expired"
+                })
+                .map(|(_, data)| data["approval_id"].clone())
+                .collect();
+            assert_eq!(expired, [json!(pending.approval_id)], "{name}");
+        }
+    }
+
     /// `expire` expires a pending request past its expiry, journaled, and
     /// leaves decided ones alone; an answer after the expiry is refused.
     /// The wait of the call that asked expires its own request only
@@ -1327,11 +1442,11 @@ mod tests {
     async fn app_003_the_record_names_the_run_that_read_a_label() {
         for (name, fixture) in fixtures().await {
             let mut asked = asked();
-            asked.why.push(Taint {
-                label: "private".to_owned(),
-                tool: "github.get_file".to_owned(),
-                run_id: Some("run_0".to_owned()),
-            });
+            asked.why.push(Taint::call(
+                "private".to_owned(),
+                "github.get_file".to_owned(),
+                Some("run_0".to_owned()),
+            ));
             let pending = fixture
                 .engine
                 .request("run_1", Kind::Call, vec![asked], NOW_MS)

@@ -115,6 +115,9 @@ impl Terminal {
         let conversation_ttl = super::answer::CONVERSATION_TTL;
         let clock = crate::clock::from_env();
         let path: Option<PathBuf> = loaded.journal.path.clone();
+        if let Some(path) = &path {
+            crate::journal_store::migrate(path).map_err(|error| Refusal::new("io_error", error))?;
+        }
         let Some(path) = path.filter(|path| path.exists()) else {
             return Ok(Terminal {
                 engine: None,
@@ -122,6 +125,10 @@ impl Terminal {
                 clock,
             });
         };
+        // #299: refused as every opener refuses it.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        crate::protected::journal_access(&path, Some(&loaded.path), &cwd)
+            .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
             Refusal::new(
                 "io_error",

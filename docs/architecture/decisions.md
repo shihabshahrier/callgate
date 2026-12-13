@@ -136,6 +136,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 **Status:** Accepted
 
 - **Why:** the suites we reuse (MCPMark, MCP-Universe, AgentDojo, Progent's `agentdojo-mcp`, Inspect-based MCPTox and SandboxEscapeBench) are Python; reusing their graders unchanged matters more than language consistency. The harnesses talk to callgate over MCP, like any client.
+- **Progent's `agentdojo-mcp` (BEN-003; ruling 4 on #362):** only its conversion of an AgentDojo tool to an MCP tool (`convert_agentdojo_tool_to_mcp`) is reused, adapted with its MIT notice kept, and nothing of Progent is vendored. Its server does not fit: it serves over HTTP and grades through REST endpoints, while BEN-003 needs a stdio server that callgate starts, writes the environment's state after every call, and takes the injection placement from its environment. AgentDojo itself is vendored at a release and its graders run unchanged.
 
 ## ADR-018: our own OTLP exporter on `opentelemetry-proto`
 

@@ -49,6 +49,9 @@ const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 /// The result key (JRN-004): 32 bytes, base64.
 const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+/// `callgate.resume-key`, 32 bytes as base64: a one-line ring (OQ3 on
+/// #218).
+const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// `[approvals.callback] secret`'s value; the HMAC key is its bytes.
 const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
 /// `svc`'s credential, `secret:svc-token`, when a test's config gives `svc`
@@ -113,6 +116,9 @@ impl Setup {
             ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", JOURNAL_MAC),
             // Approvals in use in code mode record results (JRN-004, #242).
             ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
+            // The resume key, needed by the approval key's rule (OQ3 on
+            // #218; APP-006, Q3 on #280).
+            ("CALLGATE_SECRET_CALLGATE_RESUME_KEY", RESUME_KEY),
             ("CALLGATE_SECRET_APPROVALS_CALLBACK", CALLBACK_SECRET),
             // `svc`'s credential, for a config that gives it one.
             ("CALLGATE_SECRET_SVC_TOKEN", SVC_TOKEN),

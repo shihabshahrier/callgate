@@ -108,6 +108,7 @@ A pull request is done when:
 - Run untrusted code (sandbox-escape tests, benchmark scripts written by models) only through callgate's sandbox or inside a container, never directly on the box.
 - Do not touch other repositories or other tmux sessions on the box.
 - Keep the disk healthy: follow the build hygiene rules in [testing.md](testing.md#build-hygiene-on-the-box).
+- A new advisory or yanked crate is no pull request's fault: it fails only a pull request that changes dependencies, and a push to `main`, and the fix is a lock-only pull request of its own ([testing.md](testing.md#ci-pipelines), "Advisories"). Do not fold a lock fix into an unrelated pull request.
 - When blocked on a decision, write it on the issue and stop; do not pick a product direction alone.
 
 ## Communication
