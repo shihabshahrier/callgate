@@ -118,7 +118,8 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                     RevokeSeal::Forged => (
                         "forged",
                         Some(
-                            "its row fails its seal (a writer to the store made or changed it), \
+                            "its row fails its seal (a writer to the store made or changed it, \
+                             or it was sealed under a key no longer in the approval key ring), \
                              so it was revoked in the store's index and not sealed again; it \
                              grants nothing",
                         ),
@@ -142,9 +143,9 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 } else if !output.quiet {
                     outln!("revoked {}", escape::line(&revoked.grant.grant_id));
                 }
-                if let Some(note) = note
-                    && !output.quiet
-                {
+                // A warning about what was not done: said under `--quiet`
+                // too (the re-check of #289 at `ca1ab657`).
+                if let Some(note) = note {
                     errln!("callgate grants revoke: {note}");
                 }
                 Ok(())
@@ -185,7 +186,8 @@ fn print_list(listing: &grants::Listing, output: Output) {
     }
     for id in &listing.invalid {
         outln!(
-            "{}  fails its seal (a writer to the store made or changed it): grants nothing",
+            "{}  fails its seal (a writer to the store made or changed it, or it was sealed \
+             under a key no longer in the approval key ring): grants nothing",
             escape::line(id)
         );
     }

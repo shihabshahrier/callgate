@@ -438,7 +438,7 @@ impl Calls {
             noted.insert(shown.clone());
             noted.len() == MAX_NOTED_INVALID_GRANTS
         };
-        tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal; it grants nothing");
+        tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal (changed in the store, or sealed under a key no longer in the ring); it grants nothing");
         self.journal
             .grant_invalid(GrantInvalid {
                 run_id: run_id.to_owned(),
