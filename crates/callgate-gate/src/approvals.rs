@@ -454,13 +454,26 @@ fn purpose_bytes(purpose: &str, bytes: &str) -> String {
 /// [`MAX_TOKEN_CHARS`], the version `v1`, a key id of 16 lower-case hex
 /// digits and a tag of exactly 32 bytes in unpadded base64url. Anything
 /// else is [`Invalid::Malformed`]. The form says nothing of the key or the
-/// tag: [`check_for`] and [`verify`] check those.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// tag: [`check_for`] and [`verify`] check those. It holds the tag, so it
+/// has no `==`, which would compare tags in variable time, and its `Debug`
+/// shows the key id and not the tag (N1 of the design review of #370).
+#[derive(Clone)]
 pub struct TokenForm {
     /// The key id, 16 lower-case hex digits.
     pub key_id: String,
     /// The HMAC-SHA256 tag.
     pub tag: [u8; 32],
+}
+
+impl fmt::Debug for TokenForm {
+    /// The key id, never the tag: with the key id, the tag is the whole
+    /// token.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenForm")
+            .field("key_id", &self.key_id)
+            .field("tag", &format_args!("<{} bytes>", self.tag.len()))
+            .finish()
+    }
 }
 
 // Tokens come back from approval channels: fuzzed by `approval_token`.
@@ -1079,6 +1092,24 @@ fn shown_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N1 of the design review of #370: a token form's `Debug` shows its
+    /// key id and never its tag, with which the key id is the whole token.
+    #[test]
+    fn tru_003_a_token_forms_debug_shows_no_tag() {
+        let ring = KeyRing::new(vec![line(7)]).expect("a ring");
+        let token = sign_for(&ring, "fuzz", "bytes");
+        let form = TokenForm::parse(&token).expect("a token");
+        assert_eq!(form.text(), token);
+        let shown = format!("{form:?}");
+        let tag = token.rsplit('.').next().expect("a tag");
+        assert!(
+            shown.contains(&form.key_id) && shown.contains("<32 bytes>"),
+            "{shown}"
+        );
+        assert!(!shown.contains(tag), "{shown}");
+        assert!(!shown.contains(&format!("{:?}", form.tag)), "{shown}");
+    }
 
     fn line(byte: u8) -> KeyLine {
         KeyLine {
