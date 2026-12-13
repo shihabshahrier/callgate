@@ -154,7 +154,8 @@ def _walk(value: Any, path: list[str]) -> Any:
 def values_equal(first: Any, second: Any) -> bool:
     """Exact JSON equality, as the matcher compares: numbers by value, a
     boolean never a number, an array of scalars as a multiset, and absent,
-    ``null`` and ``[]`` equal to each other and nothing else."""
+    ``null`` and ``[]`` equal to each other and nothing else, at any depth:
+    an object compares over the union of its keys."""
     first, second = _absent(first), _absent(second)
     if first is ABSENT or second is ABSENT:
         return first is second
@@ -169,9 +170,9 @@ def values_equal(first: Any, second: Any) -> bool:
             return Counter(map(_key, first)) == Counter(map(_key, second))
         return len(first) == len(second) and all(map(values_equal, first, second))
     if isinstance(first, dict) and isinstance(second, dict):
-        return set(first) == set(second) and all(
-            values_equal(first[name], second[name]) for name in first
-        )
+        # Over the union of the keys, a missing one read as absent, as at
+        # the top level (fix 1 of the review of #361).
+        return same_arguments(first, second)
     return False
 
 
