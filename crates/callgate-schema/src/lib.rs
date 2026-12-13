@@ -493,4 +493,24 @@ mod cache_tests {
             .expect("compiles");
         assert_eq!(verdicts(&schemas, 0), first);
     }
+
+    /// A2 of the architect's note on #372: a worker still past its cache's
+    /// bound once it has started the cache again holds memory the cache
+    /// does not own, so it is spent, and ends once it has answered. Under
+    /// the bound it is not.
+    #[test]
+    fn gat_002_a_worker_still_past_its_bound_after_a_clear_is_spent() {
+        let mut schemas = Schemas::with_cache_bytes(4 << 20);
+        schemas
+            .compile(&hash(1), &large(1), false)
+            .expect("compiles");
+        assert!(!schemas.spent());
+        // Held outside the cache, past the bound.
+        let leak = vec![1u8; 8 << 20];
+        schemas
+            .compile(&hash(2), &large(2), false)
+            .expect("compiles");
+        assert!(schemas.spent(), "past the bound with nothing kept");
+        drop(leak);
+    }
 }
