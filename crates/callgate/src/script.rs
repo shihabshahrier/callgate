@@ -430,7 +430,7 @@ impl Scripts {
                 continue;
             }
             let (tools, expires_at_ms) = match calls.approver() {
-                Some(approver) => open_tools(approver, &stored.waits(), now).await,
+                Some(approver) => open_tools(approver, &row.run_id, &stored.waits(), now).await,
                 None => (Vec::new(), None),
             };
             runs.push(json!({
@@ -1355,8 +1355,14 @@ async fn earliest(calls: &Calls, mut joinable: Vec<String>) -> Option<String> {
 /// The tools a stored run's open requests ask about, sorted, each once,
 /// and when the first of those requests expires (#341, criterion 6). A
 /// request answered, refused, expired or missing is not open.
+///
+/// Only from requests of run `run_id` whose seals verify (F4 of the review
+/// of #368): a row a writer to the store changed is left out, and the
+/// engine journals it as `approval_invalid`. At most [`MAX_LISTED_TOOLS`]
+/// names, each a tool's full name as a listing allows it.
 async fn open_tools(
     approver: &Approver,
+    run_id: &str,
     waits: &[Waits],
     now_ms: u64,
 ) -> (Vec<String>, Option<u64>) {
@@ -1366,13 +1372,37 @@ async fn open_tools(
         let Ok(Some(request)) = approver.engine().row(&wait.approval_id).await else {
             continue;
         };
-        if request.state != ApprovalState::Pending || request.expires_at_ms <= now_ms {
+        if request.run_id != run_id
+            || request.state != ApprovalState::Pending
+            || request.expires_at_ms <= now_ms
+            || !approver.engine().verified(&request, now_ms).await
+        {
             continue;
         }
-        tools.extend(request.items.iter().map(|item| item.tool.clone()));
+        tools.extend(
+            request
+                .items
+                .iter()
+                .map(|item| item.tool.clone())
+                .filter(|tool| listed_tool(tool)),
+        );
         expires = Some(expires.map_or(request.expires_at_ms, |e| e.min(request.expires_at_ms)));
     }
-    (tools.into_iter().collect(), expires)
+    (tools.into_iter().take(MAX_LISTED_TOOLS).collect(), expires)
+}
+
+/// The most tool names one listed run shows (F4 of the review of #368).
+const MAX_LISTED_TOOLS: usize = 16;
+
+/// Whether `tool` is a tool's full name as a listing allows one:
+/// `server.tool`, at most 256 characters of letters, digits, `_`, `-` and
+/// `.`.
+fn listed_tool(tool: &str) -> bool {
+    (3..=256).contains(&tool.len())
+        && tool.contains('.')
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// `resume_run`'s answer with no run id: `runs`, and one line saying how

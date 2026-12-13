@@ -674,6 +674,13 @@ impl Approvals {
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
     /// `approval_invalid`.
+    /// Whether every item of `row` is sealed as callgate made it; one that
+    /// is not is journaled as `approval_invalid`, as wherever a request is
+    /// checked.
+    pub(crate) async fn verified(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.sealed(row, now_ms).await.is_ok()
+    }
+
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
         let checked = row
             .items
