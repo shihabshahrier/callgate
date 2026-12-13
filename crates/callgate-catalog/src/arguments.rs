@@ -221,24 +221,17 @@ fn check_failed(failure: &Failure) -> String {
     }
 }
 
-/// `text` redacted with `redact`, its control characters escaped, then cut
-/// at `max` characters with `…`, the start of a secret at the cut dropped.
+/// `text` redacted with `redact`, escaped as untrusted text is (F11 of the
+/// review of #372: the library's message carries the server's schema, so
+/// bidirectional controls, invisible characters and the like are escaped,
+/// not only control characters), then cut at `max` characters with `…`,
+/// the start of a secret at the cut dropped.
 fn bounded(text: &str, max: usize, redact: Option<&dyn Redact>) -> String {
     let text = match redact {
         Some(redact) => redact.redact(text),
         None => text.to_owned(),
     };
-    let escaped: String = text
-        .chars()
-        .flat_map(|c| {
-            let shown: Vec<char> = if c.is_control() {
-                c.escape_default().collect()
-            } else {
-                vec![c]
-            };
-            shown
-        })
-        .collect();
+    let escaped = callgate_proto::text::escape_untrusted(&text, false);
     redact_and_cut_chars(&escaped, max, "…", redact)
 }
 
