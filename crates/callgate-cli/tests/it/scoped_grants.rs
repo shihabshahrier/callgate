@@ -2185,3 +2185,73 @@ async fn app_004_revoking_a_forged_row_never_seals_it() {
     assert!(request.is_some(), "the forged row allowed: {answer}");
     assert_eq!(titles(&setup), [json!("asked")]);
 }
+
+// R2 of the re-check of #289: a grant is given under the policy its request
+// was made under.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_resumed_run_makes_no_grant_under_a_policy_its_approver_never_saw() {
+    // A script in c-1 asks under rule `prs` and is stored. The operator
+    // rewrites `prs` (still `ask`) and restarts `serve`. The old request is
+    // approved with a conversation grant, and the run resumes: its call is
+    // made, the approval answering it, and no grant is made, since no
+    // approver saw the rule text it would answer.
+    let setup = Setup::new("code", "");
+    // A run that asks is stored at once (APP-006).
+    rewrite(
+        &setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"0s\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = direct(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "gh.create_pull_request(owner='acme', title='asked')\n"}),
+    )
+    .await
+    .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let run_id = waiting["structuredContent"]["run_id"]
+        .as_str()
+        .or_else(|| waiting["structuredContent"]["error"]["run_id"].as_str())
+        .map(str::to_owned);
+
+    rewrite(
+        &setup,
+        "reason  = \"Pull requests need a person.\"",
+        "reason  = \"Pull requests need a person who read this.\"",
+    );
+    let mut watch = setup.watch();
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    let run_id = run_id.unwrap_or_else(|| {
+        request["run_id"]
+            .as_str()
+            .expect("the request names its run")
+            .to_owned()
+    });
+
+    let (child, client) = setup.serve(&[]).await;
+    let mut resumed = Value::Null;
+    for _ in 0..300 {
+        resumed = direct(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        if code_of(&resumed) != "run_resuming" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop(child, client).await;
+
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(titles(&setup), [json!("asked")], "the approved call");
+    let entries = journal_entries(setup.path()).await;
+    assert_eq!(grant_records(&entries), Vec::<Value>::new());
+    assert!(rows(&setup).await.is_empty(), "{:?}", rows(&setup).await);
+}
