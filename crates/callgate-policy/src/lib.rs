@@ -2501,6 +2501,7 @@ mod tests {
                 arguments: vec!["to".into()],
                 labels: vec!["public".into()],
                 run_calls: false,
+                ..Unknowns::default()
             },
         );
         assert_eq!(reply.evaluation.verdict, Verdict::Allow);
@@ -3720,6 +3721,7 @@ mod tests {
                 arguments: vec![unknown.to_owned()],
                 labels: Vec::new(),
                 run_calls: true,
+                ..Unknowns::default()
             };
             let preview = policy.preview(&call, &unknowns);
             assert!(

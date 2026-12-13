@@ -1177,7 +1177,10 @@ mod tests {
         );
     }
 
-    /// A long dynamic expression is cut.
+    /// A long dynamic expression is cut. The extractor keeps up to
+    /// [`MAX_DYNAMIC_SOURCE_CHARS`]: the request cuts it to
+    /// [`MAX_DYNAMIC_CHARS`] once it is redacted (finding 3 of the review of
+    /// #288; the request's cut is tested in `callgate`'s approvals).
     #[test]
     fn app_001_a_dynamic_argument_is_cut() {
         let long = format!("x + {}", "1 + ".repeat(300));
@@ -1187,7 +1190,8 @@ mod tests {
             .expect("text")
             .to_owned();
         assert!(shown.ends_with("…)"), "{shown}");
-        assert!(shown.chars().count() <= MAX_DYNAMIC_CHARS + "dynamic(…)".len());
+        assert!(shown.chars().count() <= MAX_DYNAMIC_SOURCE_CHARS + "dynamic(…)".len());
+        assert!(shown.chars().count() > MAX_DYNAMIC_CHARS + "dynamic(…)".len());
     }
 
     /// Ruling 8: the parser's refusals and every bound are errors.

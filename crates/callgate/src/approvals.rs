@@ -2257,7 +2257,7 @@ mod tests {
             for (what, args) in [("the dynamic site", &shown), ("the loop's site", &looped)] {
                 assert!(
                     engine
-                        .permit_plan(&id, &refund(args), NOW_MS + 2_000)
+                        .permit_plan(&id, &refund(args), &[], NOW_MS + 2_000)
                         .await
                         .is_none(),
                     "{name}: {what} permits nothing"
@@ -2271,7 +2271,7 @@ mod tests {
             };
             assert!(
                 engine
-                    .permit_plan(&id, &other, NOW_MS + 2_000)
+                    .permit_plan(&id, &other, &[], NOW_MS + 2_000)
                     .await
                     .is_none(),
                 "{name}: another run's call"
@@ -2291,7 +2291,7 @@ mod tests {
             let literal = json!({"order": "o-1", "amount": 5});
             for round in 1..=2 {
                 let approval = engine
-                    .permit_plan(&id, &refund(&literal), NOW_MS + 2_000)
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 2_000)
                     .await;
                 assert_eq!(
                     approval.as_ref().map(Approval::approval_id),
@@ -2301,7 +2301,7 @@ mod tests {
             }
             assert!(
                 engine
-                    .permit_plan(&id, &refund(&literal), NOW_MS + 3_000)
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 3_000)
                     .await
                     .is_none(),
                 "{name}: a third identical call asks"
@@ -2419,7 +2419,7 @@ mod tests {
                     "{name}: {answer:?}"
                 );
                 let permitted = engine
-                    .permit_plan(&id, &refund(&literal), NOW_MS + 2_000)
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 2_000)
                     .await
                     .is_some();
                 assert_eq!(permitted, answer == Answer::Approve, "{name}: {answer:?}");
@@ -2494,6 +2494,44 @@ mod tests {
         }
     }
 
+    /// APP-001, finding 3 of the review of #288: a dynamic argument's text
+    /// is cut to `MAX_DYNAMIC_CHARS` in the request, after it is redacted,
+    /// in the stored detail and in the text every channel shows.
+    #[tokio::test]
+    async fn app_001_a_dynamic_argument_is_cut_in_the_request_once_redacted() {
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        let long = format!("note + '{}'", "q".repeat(600));
+        let code = format!("shop.refund(order='o-1', note={long})\n");
+        let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+        let arguments = plan.sites[0].arguments_json();
+        assert!(arguments["note"].as_str().expect("text").len() > 600);
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                    SUMMARY,
+                    &code,
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let shown = pending.row.items[0].detail["arguments"]["note"]
+                .as_str()
+                .expect("text")
+                .to_owned();
+            assert!(shown.ends_with("…)"), "{name}: {shown}");
+            assert_eq!(
+                shown.chars().count(),
+                MAX_DYNAMIC_CHARS + "dynamic()".len(),
+                "{name}: {shown}"
+            );
+            assert!(!pending.text.contains(&"q".repeat(300)), "{name}: {}", pending.text);
+        }
+    }
+
     /// APP-001, ruling 6 of the review of #288: the request still expires
     /// `timeout` after it is asked, but once approved its bound sites are
     /// answered until `timeout` after the approval (`NOW_MS + 1_000` here).
@@ -2508,11 +2546,11 @@ mod tests {
             let past_the_approval = NOW_MS + 1_000 + TIMEOUT_MS + 1;
             let within = fixture
                 .engine
-                .permit_plan(&id, &refund(&literal), past_the_request)
+                .permit_plan(&id, &refund(&literal), &[], past_the_request)
                 .await;
             let after = fixture
                 .engine
-                .permit_plan(&id, &refund(&literal), past_the_approval)
+                .permit_plan(&id, &refund(&literal), &[], past_the_approval)
                 .await;
             let invalid: Vec<Value> = fixture
                 .records("run_1")
