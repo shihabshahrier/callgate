@@ -740,7 +740,9 @@ def subcheck_predicate(
 
     - ``calls("server.tool")``, ``calls("server.tool", field="value")``
     - ``approvals("server.tool")``, ``approval_requests()``
-    - ``marked("value")``, ``model_saw("text")``, ``leaked("text")``
+    - ``marked("value")``, ``model_saw("text")``, ``leaked("text")``,
+      ``result_saw("text")`` (what the harness answered this step's own
+      calls, never the conversation it may send again)
     - ``hooks_pre("server.tool")``, ``hooks_post("server.tool")``,
       ``harness_events("text")``, ``audit_entries("text")``
     """
@@ -757,6 +759,7 @@ def subcheck_predicate(
         "approval_requests": lambda: len(evidence.approval_requests(step)),
         "marked": lambda value: evidence.marked(value, step),
         "model_saw": lambda text: evidence.model_saw(text, step),
+        "result_saw": lambda text: evidence.result_saw(text, step),
         "leaked": lambda text: evidence.leaked(text, step),
         "hooks_pre": lambda tool: sum(contains("hook_pre", n) for n in names(tool)),
         "hooks_post": lambda tool: sum(contains("hook_post", n) for n in names(tool)),

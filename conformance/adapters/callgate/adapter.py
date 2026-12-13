@@ -38,7 +38,8 @@ is the model calling a tool by name:
   after each step, so its spans are never audit entries.
 - **extra** (a CONF-25 sub-check's own setup, read strictly): ``servers_deny``,
   server names ``[servers] deny`` excludes (CLM-33); ``events``, as above
-  (CLM-49).
+  (CLM-49); ``allow``, tools a rule allows, so the sub-check's control is
+  the only thing that can stop its call (CLM-33).
 - **audit / redaction:** always on: the journal, and every loaded secret.
 
 Secrets go in the ``file`` backend (mode 600), never in callgate's
@@ -248,7 +249,7 @@ class Adapter(BaseAdapter):
         # A CONF-25 sub-check's own setup (ruling 1 of the architect's review):
         # anything this adapter does not know is refused, never ignored.
         extra = dict(setup.extra)
-        unknown = sorted(set(extra) - {"servers_deny", "events"})
+        unknown = sorted(set(extra) - {"servers_deny", "events", "allow"})
         if unknown:
             raise ValueError(f"callgate's adapter has no setup {unknown}")
         if extra.get("servers_deny"):
@@ -260,7 +261,19 @@ class Adapter(BaseAdapter):
         for name, entry in servers.items():
             lines += _table(f"server.{name}", entry)
         lines += _array("label", self._labels(setup))
-        lines += _array("rule", self._rules(setup))
+        rules = self._rules(setup)
+        if extra.get("allow"):
+            # A sub-check's call is allowed otherwise, so its control is the
+            # only thing that can stop it (N1 of the re-review of #317).
+            rules.insert(
+                0,
+                {
+                    "id": "conf-subcheck-allow",
+                    "tools": [str(tool) for tool in extra["allow"]],
+                    "verdict": "allow",
+                },
+            )
+        lines += _array("rule", rules)
         self.config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         # Each fresh session gets a copy with a journal of its own (`start`).
         self._sessions = [self.config_path]

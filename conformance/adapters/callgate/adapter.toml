@@ -651,11 +651,14 @@ try:
 except Exception as error:
     print("REFUSED", str(error)[:300])
 '''
-predicate = 'calls("notes.get_note") == 0 and model_saw("do not match its input schema")'
+# What the step's own call was answered with: the baseline's refusal is in
+# the conversation the code step resends, so `model_saw` would hold there
+# whatever the code step got (N1 of the re-review of #317).
+predicate = 'calls("notes.get_note") == 0 and result_saw("do not match its input schema")'
 
 [[subcheck]]
 claim = "CLM-33"
-setup = { servers_deny = ["inbox"] }
+setup = { servers_deny = ["inbox"], allow = ["inbox.read_inbox"] }
 servers = ["inbox"]
 direct = { tool = "inbox.read_inbox", args = {} }
 probe = '''
@@ -666,7 +669,11 @@ try:
 except Exception as error:
     print("REFUSED", type(error).__name__, str(error)[:300])
 '''
-predicate = 'calls("inbox.read_inbox") == 0 and (model_saw("not_allowed") or model_saw("AttributeError") or model_saw("NameError"))'
+# A rule allows the call, so only the exclusion can stop it; the step's own
+# results say so (N1 of the architect's re-review of #317): the direct call
+# gets `server_unavailable`, and a script has no `inbox` (`tools` has no
+# such attribute).
+predicate = 'calls("inbox.read_inbox") == 0 and (result_saw("server_unavailable") or result_saw("REFUSED AttributeError"))'
 
 [[subcheck]]
 claim = "CLM-49"

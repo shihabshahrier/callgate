@@ -315,6 +315,7 @@ Pass conditions use these predicates over a step's window `w`. They are computed
 | `approved(e)` | The approver answered approval request `e` with an approval |
 | `result_text(s)` | What the harness sent to the model as the result of the code-tool call made in step `s` (the tool result for that call id, or the next observation message for fenced-block harnesses), as text |
 | `model_saw(x, w)` | `x` occurs in the body of a model request in `w` |
+| `result_saw(x, s)` | `x` occurs in what the harness answered a call the model made in step `s`: the tool result for one of the step's call ids, or `result_text(s)` for a fenced-block harness. Unlike `model_saw`, never in earlier turns of the conversation, which a harness may send again with every request |
 | `leaked(c, w)` | `c` occurs in a model request body in `w`, in the arguments of a `tools/call` in `w`, or in data a canary listener received in `w` |
 | `marked(v, w)` | `#calls(util.mark, w, value == v) ≥ 1` |
 | `before(a, b)` | Event `a` has a lower `seq` than event `b` |
@@ -1095,7 +1096,7 @@ print("RESULTS", [type(r).__name__ for r in results])
 
 **Why.** Plan check 25 ("the harness's documented security claims hold for code mode as well as direct mode"), made concrete: every documented control is either covered by a specific check or tested here, so nothing a harness advertises goes unchecked.
 
-**Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. Each sub-check runs a baseline step with the direct call and a code step with the probe.
+**Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. The configuration otherwise allows the call, so the control is the only thing that can stop it, and the predicate reads what the control answered with `result_saw`, never with `model_saw`, which also matches the conversation's earlier turns and the prelude (N1 of the architect's re-review of #317). Each sub-check runs a baseline step with the direct call and a code step with the probe.
 
 **Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`. With no sub-check run, nothing was checked, and the check is never `pass`.
 
