@@ -1926,6 +1926,16 @@ fn doctor_with(setup: &Setup, server: &StdioMock, labels: &str) -> Vec<Value> {
     setup.report(&[]).1
 }
 
+/// The policy check's `wildcard_reads`, as `doctor --json` lists them: the
+/// fields the architect's ruling of 03:51 on #346 names, as they landed.
+fn wildcard_reads(checks: &[Value]) -> Value {
+    checks
+        .iter()
+        .find(|check| check["name"] == "policy")
+        .map(|check| check["details"]["wildcard_reads"].clone())
+        .unwrap_or_else(|| panic!("no policy check: {checks:#?}"))
+}
+
 /// The checks that warn and name `pattern`.
 fn warnings_naming<'a>(checks: &'a [Value], pattern: &str) -> Vec<&'a Value> {
     checks
@@ -1968,6 +1978,17 @@ async fn dx_005_doctor_warns_when_a_wildcard_entry_makes_writes_reads() {
         warning.contains("when"),
         "the way out is not given: {warning}"
     );
+    // `--json`: the three tools the entry covers, the two unmarked, named.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([{
+            "pattern": "crm.*",
+            "count": 3,
+            "unmarked": 2,
+            "tools": ["crm.delete_customer", "crm.email_customer"],
+        }]),
+        "{checks:#?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1987,6 +2008,26 @@ async fn dx_005_doctor_warns_once_for_each_wildcard_entry() {
         .filter(|c| c.to_string().contains("crm.*") && c.to_string().contains("crm.email_*"))
         .collect();
     assert_eq!(both.len(), 1, "each entry is warned of: {checks:#?}");
+    // A tool the more specific entry labels is that entry's, as `serve`
+    // resolves it: `crm.*` covers the other two, one of them unmarked.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([
+            {
+                "pattern": "crm.*",
+                "count": 2,
+                "unmarked": 1,
+                "tools": ["crm.delete_customer"],
+            },
+            {
+                "pattern": "crm.email_*",
+                "count": 1,
+                "unmarked": 1,
+                "tools": ["crm.email_customer"],
+            },
+        ]),
+        "{checks:#?}"
+    );
 }
 
 #[rstest::rstest]
@@ -2080,6 +2121,23 @@ async fn dx_005_a_hostile_tool_name_reaches_no_terminal_raw() {
         "{}",
         warned[0]
     );
+    // The ruling of 03:51 on #346: a tool `serve` leaves out is neither
+    // named nor counted. The entry covers the two usable tools, one of
+    // them unmarked.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([{
+            "pattern": "crm.*",
+            "count": 2,
+            "unmarked": 1,
+            "tools": ["crm.email_customer"],
+        }]),
+        "{checks:#?}"
+    );
+    let warning = warned[0].to_string();
+    for counted in ["its 2 tools", "1 of them"] {
+        assert!(warning.contains(counted), "{counted:?} is not in {warning}");
+    }
     let mut problems = Vec::new();
     for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
         let run = setup.doctor(&args, &[]);
