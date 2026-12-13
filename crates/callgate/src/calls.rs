@@ -584,9 +584,12 @@ impl Calls {
     }
 
     /// Removes run `run_id`'s run grants from the store as it ends (F7 of
-    /// the review of #289). A store that cannot take it leaves them: they
-    /// cover only that run's id, which no later run has.
-    async fn end_run_grants(&self, run_id: &str) {
+    /// the review of #289): wherever its `run_finished` is written, never
+    /// when it is only stored to wait for a person, so a run grant covers
+    /// the run after its resume (R3 of the re-check). A store that cannot
+    /// take it leaves them: they cover only that run's id, which no later
+    /// run has.
+    pub(crate) async fn end_run_grants(&self, run_id: &str) {
         if let Err(error) = self.grants.end_run_grants(run_id).await {
             tracing::warn!(run_id = %run_id, error = %error, "the run's grants could not be ended in the store");
         }
@@ -752,8 +755,6 @@ impl Calls {
         let conversation = lock(&self.run_conversations)
             .remove(run_id)
             .unwrap_or_default();
-        // APP-004: a run grant ends with its run (F7 of the review of #289).
-        self.end_run_grants(run_id).await;
         let taint = union(&self.run_taint(run_id), &conversation.floor);
         let delivered = self
             .deliver(
@@ -2156,6 +2157,7 @@ impl Calls {
     ) -> CallToolResult {
         let answer = self.conclude(run_id, answer).await.answer;
         self.forget_taint(run_id);
+        self.end_run_grants(run_id).await;
         self.journal
             .run_finished(finished(run_id, end, &answer))
             .await;
@@ -2207,6 +2209,7 @@ impl Calls {
         let ended = self.conclude(run_id, answer).await;
         let answer = &ended.answer;
         self.forget_taint(run_id);
+        self.end_run_grants(run_id).await;
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
         if let Some((seq, cause)) = at {
             record = record.sequence(seq);
@@ -2252,6 +2255,7 @@ impl Calls {
         let ended = self.conclude(run_id, answer).await;
         let answer = &ended.answer;
         self.forget_taint(run_id);
+        self.end_run_grants(run_id).await;
         let mut record = finished(run_id, end, answer);
         if let Some(printed) = printed {
             record = record

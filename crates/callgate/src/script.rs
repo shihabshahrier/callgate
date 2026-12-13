@@ -682,6 +682,8 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // The run ended (`journal_error`), and its run grants with it.
+                calls.end_run_grants(run_id).await;
                 // Nothing ran: the answer carries no output, and no taint.
                 let kept = Kept {
                     answer: error_result(&error),
@@ -1289,6 +1291,9 @@ async fn end_refused(
     }
     let answer = error_result(&run_refused(run_id, approval_id, refusal, waits.len() > 1));
     let code = refusal.code().as_str();
+    // APP-004: the run ends, and its run grants with it (R3 of the re-check
+    // of #289).
+    calls.end_run_grants(run_id).await;
     calls
         .journal()
         .run_finished(
