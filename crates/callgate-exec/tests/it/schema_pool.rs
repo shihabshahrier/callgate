@@ -116,3 +116,45 @@ async fn gat_002_a_check_that_grows_fails_closed_on_a_limit_and_the_next_one_wor
         SchemaOutcome::Valid
     );
 }
+
+/// The ruling on #347 (criterion 10): the pool's idle workers are last in,
+/// first out, so checks in a row of one schema go to the worker that has
+/// compiled it, and it is compiled once. Two workers are idle first (two
+/// checks at once of other schemas), so a pool that took the oldest would
+/// compile it on both.
+#[tokio::test]
+async fn gat_002_checks_in_a_row_of_one_schema_compile_it_once() {
+    let pool = pool(2);
+    let (x, y) = (hash(20), hash(21));
+    let (a, b) = tokio::join!(
+        pool.check(
+            &x,
+            r#"{"type":"object"}"#,
+            false,
+            "{}",
+            CheckPath::Arguments
+        ),
+        pool.check(&y, r#"{"type":"array"}"#, false, "[]", CheckPath::Arguments),
+    );
+    assert_eq!((a, b), (SchemaOutcome::Valid, SchemaOutcome::Valid));
+    let before = pool.compiles();
+    let schema = json!({"type": "object", "required": ["n"]}).to_string();
+    for _ in 0..3 {
+        assert_eq!(
+            pool.check(
+                &hash(22),
+                &schema,
+                false,
+                r#"{"n":1}"#,
+                CheckPath::Arguments
+            )
+            .await,
+            SchemaOutcome::Valid
+        );
+    }
+    assert_eq!(
+        pool.compiles() - before,
+        1,
+        "compiled on more than one worker"
+    );
+}
