@@ -411,6 +411,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 - A call waiting in another `serve` process: an unexpired retry's answer is stored, and that process takes it from the store; the retry gets a text result saying so.
 - A call never waits on its client to take an input request: a newer request replaces one no retry has taken, and an input request whose request was decided or expired meanwhile is never sent.
 - Nothing is sent downstream again either way.
+- **When the channel fails** (#350): the elicitation cannot be sent, the client goes away, answers with an error, with another result, or with an answer callgate refuses (read or unread). That is journaled as `approval_delivery_failed` with a constant `error` (data.md), at most 16 times a request, and the request stays pending for the other channels and the same channel's other clients, its expiry unchanged. So an operator tells "nobody answered" from "a channel failed" by the closing `approval` record: `response: "expired"` without `delivery_failures` means nobody answered, and with it that a channel failed, and which, how often.
 
 **Signature.** Both directions carry `Callgate-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`. The HMAC is computed under `[approvals.callback] secret` (a `secret:<name>` reference, never logged) over `"<direction>.<t>.<raw body>"`, where `<direction>` is `request` or `answer`, so a signed request cannot be replayed as an answer. A missing or bad signature, or a `t` more than 5 minutes from callgate's clock, gets `invalid_answer`.
 

@@ -527,7 +527,6 @@ impl Approver {
         let delivery = self.callback.as_ref().map(|callback| {
             AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
                 self.clone(),
-                self.journal.clone(),
                 row.run_id.clone(),
                 pending.approval_id.clone(),
                 request_body(row),

@@ -57,7 +57,7 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, Journal, NoMacKey, StoreError,
+    ApprovalStore, DeliveryFailed, Journal, NoMacKey, StoreError,
 };
 use serde_json::{Value, json};
 
@@ -333,6 +333,56 @@ impl Approvals {
         self.store.pending_approvals(now_ms).await
     }
 
+    /// A failure of `channel` to answer request `approval_id` of run
+    /// `run_id` (APP-005, #350): counted in the store, only while the
+    /// request is pending and under `cap` records for the channel, and then
+    /// journaled as `approval_delivery_failed` with `error`, callgate's own
+    /// words, never anything the channel sent. The record that reaches the
+    /// cap says so (`capped`); past it, nothing is journaled. A failure
+    /// changes nothing else about the request.
+    pub(crate) async fn delivery_failed(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        channel: &str,
+        error: &str,
+        cap: u32,
+    ) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        match self
+            .store
+            .note_delivery_failure(approval_id, channel, cap)
+            .await
+        {
+            Ok(Some(count)) => {
+                journal
+                    .approval_delivery_failed(DeliveryFailed {
+                        run_id: run_id.to_owned(),
+                        approval_id: approval_id.to_owned(),
+                        channel: channel.to_owned(),
+                        error: error.to_owned(),
+                        capped: count == cap,
+                    })
+                    .await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a channel's failure could not be counted");
+            }
+        }
+    }
+
+    /// Request `approval_id`'s counted channel failures, for its closing
+    /// `approval` record; none when the store cannot say.
+    async fn failures(&self, approval_id: &str) -> BTreeMap<String, u32> {
+        self.store
+            .delivery_failures(approval_id)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Journals the `approval` record of `row`, decided: the wait of the
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
@@ -343,7 +393,8 @@ impl Approvals {
         };
         if let Ok(bindings) = self.sealed(row, now_ms).await {
             let at = row.decided_ms.unwrap_or(now_ms);
-            journal.approval(record(row, &bindings, at)).await;
+            let failures = self.failures(&row.approval_id).await;
+            journal.approval(record(row, &bindings, at, failures)).await;
         }
     }
 
@@ -615,7 +666,10 @@ impl Approvals {
             return Ok(false);
         }
         if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            journal.approval(record(&row, &bindings, now_ms)).await;
+            let failures = self.failures(&row.approval_id).await;
+            journal
+                .approval(record(&row, &bindings, now_ms, failures))
+                .await;
         }
         Ok(true)
     }
@@ -632,7 +686,10 @@ impl Approvals {
         // A request changed in the store is journaled as
         // `approval_invalid`, never with its changed text.
         if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            journal.approval(record(&row, &bindings, now_ms)).await;
+            let failures = self.failures(&row.approval_id).await;
+            journal
+                .approval(record(&row, &bindings, now_ms, failures))
+                .await;
         }
         Ok(true)
     }
@@ -758,7 +815,12 @@ fn detail(asked: &Asked, arguments: &Value) -> Value {
 
 /// The `approval` record of a request decided or expired at `now_ms`,
 /// with `bindings`, its items' checked bindings, in order.
-fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecord {
+fn record(
+    row: &ApprovalRow,
+    bindings: &[Binding],
+    now_ms: u64,
+    delivery_failures: BTreeMap<String, u32>,
+) -> ApprovalRecord {
     let strings = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -795,6 +857,7 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
         approver: row.approver.clone(),
         response: row.state.as_str().to_owned(),
         latency_ms: now_ms.saturating_sub(row.created_ms),
+        delivery_failures,
     }
 }
 
@@ -882,6 +945,24 @@ mod tests {
                 self.show_harmless(row);
             }
             Ok(rows)
+        }
+
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<BTreeMap<String, u32>, StoreError> {
+            self.inner.delivery_failures(approval_id).await
         }
     }
 
@@ -1433,6 +1514,79 @@ mod tests {
                 .map(|(_, data)| data["approval_id"].clone())
                 .collect();
             assert_eq!(expired, [json!(pending)], "{name}");
+        }
+    }
+
+    /// #350, criteria 3, 4 and 6: a channel's failures are counted in the
+    /// store, only while the request is pending, the `mcp` channel's at
+    /// most 16 records (the 16th `capped`), and the closing `approval`
+    /// record counts them, after every one of them.
+    #[tokio::test]
+    async fn app_005_a_channels_failures_are_counted_capped_and_closed_over() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let id = requested(&fixture).await.approval_id;
+            for _ in 0..20 {
+                engine
+                    .delivery_failed("run_1", &id, "mcp", "the client went away", 16)
+                    .await;
+            }
+            engine
+                .delivery_failed("run_1", &id, "callback", "status 500", u32::MAX)
+                .await;
+            assert_eq!(
+                engine.expire(&id, NOW_MS + TIMEOUT_MS).await,
+                Ok(true),
+                "{name}"
+            );
+            // Decided: a later failure is not counted or journaled.
+            engine
+                .delivery_failed("run_1", &id, "mcp", "the client went away", 16)
+                .await;
+            let records = fixture.records("run_1").await;
+            let failed: Vec<&Value> = records
+                .iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalDeliveryFailed)
+                .map(|(_, data)| data)
+                .collect();
+            let mcp: Vec<&&Value> = failed.iter().filter(|d| d["channel"] == "mcp").collect();
+            assert_eq!(mcp.len(), 16, "{name}");
+            assert!(
+                mcp[..15].iter().all(|d| d.get("capped").is_none()),
+                "{name}"
+            );
+            assert_eq!(mcp[15]["capped"], json!(true), "{name}");
+            assert_eq!(
+                failed.iter().filter(|d| d["channel"] == "callback").count(),
+                1,
+                "{name}"
+            );
+            let closing = records
+                .iter()
+                .position(|(kind, _)| *kind == EntryKind::Approval)
+                .expect("an approval record");
+            assert_eq!(
+                records[closing].1["delivery_failures"],
+                json!({"callback": 1, "mcp": 16}),
+                "{name}"
+            );
+            assert!(
+                records[closing + 1..]
+                    .iter()
+                    .all(|(kind, _)| *kind != EntryKind::ApprovalDeliveryFailed),
+                "{name}: a failure after the approval record"
+            );
+            // A request with no failure closes without the key.
+            let quiet = requested(&fixture).await.approval_id;
+            assert_eq!(engine.expire(&quiet, NOW_MS + TIMEOUT_MS).await, Ok(true));
+            let records = fixture.records("run_1").await;
+            let closed = records
+                .iter()
+                .find(|(kind, data)| {
+                    *kind == EntryKind::Approval && data["approval_id"] == json!(quiet)
+                })
+                .expect("its approval record");
+            assert!(closed.1.get("delivery_failures").is_none(), "{name}");
         }
     }
 
