@@ -131,6 +131,7 @@ fn through_the_worker(cases: &[(String, Value, Value, CheckPath)]) -> Vec<Schema
         requests.push(SchemaRequest::Check {
             id: id + 2,
             hash,
+            formats: *path == CheckPath::Result,
             value: value.to_string(),
             path: *path,
         });

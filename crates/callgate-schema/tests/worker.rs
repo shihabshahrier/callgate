@@ -70,12 +70,14 @@ fn gat_002_the_worker_compiles_and_checks_with_an_empty_environment() {
         SchemaRequest::Check {
             id: 2,
             hash: HASH.into(),
+            formats: false,
             value: "{}".into(),
             path: CheckPath::Arguments,
         },
         SchemaRequest::Check {
             id: 3,
             hash: HASH.into(),
+            formats: false,
             value: r#"{"a":1}"#.into(),
             path: CheckPath::Result,
         },
@@ -102,6 +104,7 @@ fn gat_002_the_worker_runs_on_a_deep_stack() {
         SchemaRequest::Check {
             id: 2,
             hash: HASH.into(),
+            formats: false,
             value: r#"{"x":1}"#.into(),
             path: CheckPath::Arguments,
         },

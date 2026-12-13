@@ -70,12 +70,16 @@ pub enum SchemaRequest {
         /// Whether `format` is validated (output schemas) or not (input).
         formats: bool,
     },
-    /// Check `value` against the schema kept under `hash`.
+    /// Check `value` against the schema kept under `hash` and `formats`.
     Check {
         /// Echoed by the answer.
         id: u64,
         /// The schema's key, as in `compile`.
         hash: String,
+        /// As in `compile`: the worker keeps a schema by its hash and
+        /// whether `format` asserts, since one schema can be a tool's input
+        /// schema and another's output schema (F1 of the review of #372).
+        formats: bool,
         /// The value, as compact JSON text.
         value: String,
         /// Which path asks.
@@ -376,6 +380,7 @@ mod tests {
             SchemaRequest::Check {
                 id: 2,
                 hash: HASH.into(),
+                formats: false,
                 value: r#"{"a":1}"#.into(),
                 path: CheckPath::Arguments,
             },

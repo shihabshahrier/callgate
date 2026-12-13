@@ -221,6 +221,7 @@ mod tests {
             SchemaRequest::Check {
                 id: 1,
                 hash: HASH.into(),
+                formats: false,
                 value: "{}".into(),
                 path: CheckPath::Arguments,
             },
@@ -233,6 +234,7 @@ mod tests {
             SchemaRequest::Check {
                 id: 3,
                 hash: HASH.into(),
+                formats: false,
                 value: "{}".into(),
                 path: CheckPath::Arguments,
             },
@@ -283,6 +285,7 @@ mod tests {
         let mut cut = SchemaRequest::Check {
             id: 1,
             hash: HASH.into(),
+            formats: false,
             value: "{}".into(),
             path: CheckPath::Result,
         }

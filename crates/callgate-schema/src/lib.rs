@@ -45,7 +45,8 @@ struct Kept {
 /// `compile`, to the same verdict.
 #[derive(Default)]
 pub struct Schemas {
-    kept: HashMap<String, Kept>,
+    /// By hash and whether `format` asserts (F1 of the review of #372).
+    kept: HashMap<(String, bool), Kept>,
     containers: usize,
 }
 
@@ -74,9 +75,10 @@ impl Schemas {
             SchemaRequest::Check {
                 id,
                 hash,
+                formats,
                 value,
                 path,
-            } => match self.check(&hash, &value, path) {
+            } => match self.check(&hash, formats, &value, path) {
                 Checked::Valid => SchemaAnswer::Valid { id },
                 Checked::Invalid(problem) => SchemaAnswer::Invalid { id, problem },
                 Checked::Unknown => SchemaAnswer::Unknown { id, hash },
@@ -107,7 +109,7 @@ impl Schemas {
         if self
             .kept
             .insert(
-                hash.to_owned(),
+                (hash.to_owned(), formats),
                 Kept {
                     validator: Arc::new(validator),
                 },
@@ -123,8 +125,8 @@ impl Schemas {
     /// `path`: on the arguments path the first problem, where it is and the
     /// library's message with the value masked; on the result path whether
     /// it is valid, nothing more.
-    pub fn check(&self, hash: &str, value: &str, path: CheckPath) -> Checked {
-        let Some(kept) = self.kept.get(hash) else {
+    pub fn check(&self, hash: &str, formats: bool, value: &str, path: CheckPath) -> Checked {
+        let Some(kept) = self.kept.get(&(hash.to_owned(), formats)) else {
             return Checked::Unknown;
         };
         let value = match parse(value) {
@@ -226,12 +228,12 @@ impl InProcess {
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut checked = schemas.check(hash, value, path);
+        let mut checked = schemas.check(hash, formats, value, path);
         if checked == Checked::Unknown {
             if let Err(reason) = schemas.compile(hash, schema, formats) {
                 return SchemaOutcome::Refused(cut_schema_text(&reason));
             }
-            checked = schemas.check(hash, value, path);
+            checked = schemas.check(hash, formats, value, path);
         }
         match checked {
             Checked::Valid => SchemaOutcome::Valid,
@@ -327,11 +329,11 @@ mod tests {
             false,
         );
         assert_eq!(
-            schemas.check(HASH, r#"{"n":1}"#, CheckPath::Arguments),
+            schemas.check(HASH, false, r#"{"n":1}"#, CheckPath::Arguments),
             Checked::Valid
         );
         let Checked::Invalid(Some(problem)) =
-            schemas.check(HASH, r#"{"n":"x"}"#, CheckPath::Arguments)
+            schemas.check(HASH, false, r#"{"n":"x"}"#, CheckPath::Arguments)
         else {
             panic!("not invalid with a problem");
         };
@@ -342,7 +344,7 @@ mod tests {
             "the value was not masked"
         );
         assert_eq!(
-            schemas.check(HASH, r#"{"n":"x"}"#, CheckPath::Result),
+            schemas.check(HASH, false, r#"{"n":"x"}"#, CheckPath::Result),
             Checked::Invalid(None)
         );
     }
@@ -351,7 +353,7 @@ mod tests {
     fn gat_002_a_schema_not_kept_is_unknown_and_one_that_does_not_compile_is_refused() {
         let mut schemas = Schemas::new();
         assert_eq!(
-            schemas.check(HASH, "{}", CheckPath::Arguments),
+            schemas.check(HASH, false, "{}", CheckPath::Arguments),
             Checked::Unknown
         );
         let refused = schemas.answer(SchemaRequest::Compile {
@@ -368,6 +370,7 @@ mod tests {
         let answer = schemas.answer(SchemaRequest::Check {
             id: 8,
             hash: HASH.into(),
+            formats: false,
             value: "{}".into(),
             path: CheckPath::Arguments,
         });
@@ -388,9 +391,12 @@ mod tests {
                             "type": "string", "format": "email"});
         let off = schemas_with(&schema, false);
         let on = schemas_with(&schema, true);
-        assert_eq!(off.check(HASH, r#""x""#, CheckPath::Result), Checked::Valid);
         assert_eq!(
-            on.check(HASH, r#""x""#, CheckPath::Result),
+            off.check(HASH, false, r#""x""#, CheckPath::Result),
+            Checked::Valid
+        );
+        assert_eq!(
+            on.check(HASH, true, r#""x""#, CheckPath::Result),
             Checked::Invalid(None)
         );
     }

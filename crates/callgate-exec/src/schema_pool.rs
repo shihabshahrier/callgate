@@ -348,6 +348,7 @@ impl SchemaPool {
         let check = |id| SchemaRequest::Check {
             id,
             hash: hash.to_owned(),
+            formats,
             value: value.to_owned(),
             path,
         };
