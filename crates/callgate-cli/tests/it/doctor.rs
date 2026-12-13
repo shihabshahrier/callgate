@@ -1902,6 +1902,14 @@ fn doctor_with(setup: &Setup, server: &StdioMock, labels: &str) -> Vec<Value> {
     let args: Vec<String> = server.args().iter().map(|a| format!("{a:?}")).collect();
     let state = setup.project.path().join("state");
     std::fs::create_dir_all(&state).expect("the journal's directory");
+    // callgate's own journal directory is the user's alone, or every
+    // command that opens the store refuses it (#299), as in `config_at`.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &state,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .expect("chmod 700");
     let config = format!(
         "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n\
          [server.crm]\ncommand = {:?}\nargs    = [{}]\n\n{labels}\n\
