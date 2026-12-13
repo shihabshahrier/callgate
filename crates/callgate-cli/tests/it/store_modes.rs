@@ -405,9 +405,10 @@ async fn jrn_001_serve_refuses_a_store_file_wider_than_600() {
 }
 
 /// Commands other than `serve` that open the store, with what they need.
-const STORE_COMMANDS: [&[&str]; 6] = [
+const STORE_COMMANDS: [&[&str]; 7] = [
     &["runs", "list"],
     &["runs", "show", "run_01JBX7Q2W9ABCDEFGHJKMNPQRS"],
+    &["replay", "run_01JBX7Q2W9ABCDEFGHJKMNPQRS"],
     &["tools", "list"],
     &["tools", "diff"],
     &["approvals", "list"],
