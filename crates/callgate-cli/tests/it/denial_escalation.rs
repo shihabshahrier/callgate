@@ -279,6 +279,9 @@ fn code_of(answer: &Value) -> &Value {
     &answer["structuredContent"]["code"]
 }
 
+/// `set_clock`'s time 0, 2031-05-06T07:08:09Z, in seconds since 1970.
+const CLOCK_START_S: u64 = 1_935_817_689;
+
 fn set_clock(file: &Path, seconds: u64) {
     let total = 7 * 3600 + 8 * 60 + 9 + seconds;
     let at = format!(
@@ -2076,8 +2079,11 @@ const LAG_THEN_ASK: &str = "import asyncio\n\
                             except Exception:\n\
                             \x20   pass\n";
 
+#[rstest::rstest]
+#[case::on_one_clock(None)]
+#[case::the_clock_moved_past_its_live_until(Some(600))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs() {
+async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs(#[case] jump: Option<u64>) {
     // N2: with `short_wait = "0s"` the run is stored and its short wait
     // has passed while it still waits for `lag`. A person denies through
     // `serve`'s own channel 6 s after the request, which wakes the sweep
@@ -2085,11 +2091,21 @@ async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs() {
     // that runs it: the run suspends once `lag` is back, and is ended
     // then, once, `approval_denied`, its `run_finished` after `lag`'s
     // result.
+    //
+    // In the second case the clock moves ten minutes on once the request
+    // is out, past the row's `live_until_ms` (its store, plus the wall
+    // time, plus the short wait), while `lag` is still out: only the
+    // process's own set of the runs it runs keeps the sweep off the run.
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
-    let setup = Setup::new("", "60s", "");
+    let setup = Setup::new("", "1h", "");
     with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
-    let (child, client) = setup.serve(&[]).await;
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", clock_env.as_str())])
+        .await;
     let pending = send(
         &client,
         "c-1",
@@ -2097,9 +2113,22 @@ async fn app_008_a_sweep_never_ends_a_run_its_process_still_runs() {
         json!({"code": LAG_THEN_ASK}),
     );
     let (id, run_id) = delivered_request(&receiver, 1).await;
+    if let Some(seconds) = jump {
+        set_clock(&clock, seconds);
+    }
     tokio::time::sleep(Duration::from_secs(6)).await;
-    let (status, body) =
-        crate::approval_flows::answer(&listen, &id, &json!({"id": id, "answer": "deny"})).await;
+    // Signed at `serve`'s time, the test clock's.
+    let deny = json!({"id": id, "answer": "deny"}).to_string().into_bytes();
+    let signed =
+        crate::approval_flows::signature("answer", CLOCK_START_S + jump.unwrap_or(0), &deny);
+    let (status, body) = crate::approval_flows::post(
+        &listen,
+        &format!("/approvals/{id}"),
+        None,
+        &[("Callgate-Signature", signed)],
+        &deny,
+    )
+    .await;
     assert_eq!(status, 204, "{body}");
     let pending = pending.await.expect("task");
     let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
