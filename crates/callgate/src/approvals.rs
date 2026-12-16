@@ -2859,6 +2859,12 @@ mod tests {
         }
     }
 
+    /// Whether a cut in `shown` (its `…`) comes right after the start of
+    /// `secret`, however short: one character of it is one too many.
+    fn cut_after_part_of(shown: &str, secret: &str) -> bool {
+        (1..secret.len()).any(|n| shown.contains(&format!("{}…", &secret[..n])))
+    }
+
     /// APP-001, R2 of the re-check of #288: the extractor cuts an
     /// expression at `MAX_DYNAMIC_SOURCE_CHARS` before anything is redacted.
     /// Nine whole copies of a 100-character secret, and a tenth that the cut
@@ -2929,7 +2935,7 @@ mod tests {
             let stored = pending.row.items[0].detail.to_string();
             for shown in [&stored, &pending.text] {
                 assert!(
-                    !shown.contains(&SECRET[..12]),
+                    !shown.contains(&SECRET[..12]) && !cut_after_part_of(shown, SECRET),
                     "({name}): part of the secret is kept: {shown}"
                 );
             }
