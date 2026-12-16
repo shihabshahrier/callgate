@@ -329,7 +329,9 @@ impl Suspensions {
     /// tester's read of #368). The sealed end decides. A run whose sealed
     /// refusal is past its end goes; a clear end that disagrees with the
     /// sealed one is set back to it; one whose run keeps no refusal (gone,
-    /// answered, or not opening) is dropped. So each sweep removes or
+    /// answered, not opening, or a row that does not decode) is dropped. A
+    /// row that cannot be read for another reason (a busy store) is left
+    /// for the next sweep. So each sweep removes or
     /// corrects every row it reads, and the next reads others.
     pub(crate) async fn sweep_kept_refusals(&self, limit: u32) {
         let now = self.now_ms();
@@ -344,6 +346,11 @@ impl Suspensions {
             let sealed_end = match self.peek(&run_id).await {
                 Ok(Some(row)) => self.answer_of(&row).and_then(|kept| kept.refused_until_ms),
                 Ok(None) => None,
+                // A row that does not decode shows no sealed refusal, so its
+                // end is dropped as for a run that keeps none: else rows
+                // like it would stay due and hide later refusals (N1 of the
+                // tester's read of #368 at `00e4d9d1`).
+                Err(error) if error.is_undecodable() => None,
                 Err(error) => {
                     tracing::warn!(run_id, error = %error, "a kept refusal's run cannot be read");
                     continue;
