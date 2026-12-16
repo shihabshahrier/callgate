@@ -8,7 +8,7 @@ use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments};
 use callgate_journal::ApprovalRow;
 use serde_json::{Map, Value, json};
 
-use super::answer::{Scope, offer, scopes};
+use super::answer::{Scope, offer, offered_scopes};
 
 /// `row`'s body: `id`, `kind`, `run_id`, `expires_at` (RFC 3339 UTC),
 /// `items` and `text`. Each item has `item`, `tool`, `arguments`, the
@@ -47,12 +47,13 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("reason".into(), detail["reason"].clone());
             fields.insert("why".into(), why_text(&detail["why"], &row.run_id));
             // APP-004: the scopes a grant may take, and the equalities it
-            // may keep; no `offer` when the item offers no grant (F5 to F7
-            // of the review of #289).
+            // may keep; no scopes and no `offer` when the item offers no
+            // grant (F5 to F7 of the review of #289, and the tester's
+            // finding at `27bc922d`).
             fields.insert(
                 "scopes".into(),
                 json!(
-                    scopes(detail)
+                    offered_scopes(detail)
                         .into_iter()
                         .map(|scope| match scope {
                             Scope::Run => "run",

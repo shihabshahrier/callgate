@@ -348,6 +348,19 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
     callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)
 }
 
+/// The scopes a grant of a request item is offered in: its [`scopes`] when
+/// it [`offer`]s a grant at all, else none. Every form of the request (the
+/// callback's body, the MCP form, the terminal's text) shows these, so no
+/// form offers a grant the engine would refuse (the tester's finding at
+/// `27bc922d` on #289: two keys that read the same offer no grant, and the
+/// body still gave their scopes).
+pub fn offered_scopes(detail: &Value) -> Vec<Scope> {
+    if offer(detail).is_none() {
+        return Vec::new();
+    }
+    scopes(detail)
+}
+
 /// The scopes a request item's grant may take (`detail.scopes`, F1 and F7
 /// of the review of #289): `run` for a script's call, `conversation` for a
 /// call whose run has a conversation of its own. An item kept with none

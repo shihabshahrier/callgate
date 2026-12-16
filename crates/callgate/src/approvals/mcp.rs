@@ -50,7 +50,7 @@ use tokio::task::JoinHandle;
 
 #[cfg(test)]
 use super::answer::CONVERSATION_TTL;
-use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, offer, scopes};
+use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, offer, offered_scopes};
 use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 
@@ -887,10 +887,7 @@ fn form_scopes(row: &ApprovalRow) -> Vec<&'static str> {
     let Some(item) = row.items.first() else {
         return Vec::new();
     };
-    if offer(&item.detail).is_none() {
-        return Vec::new();
-    }
-    scopes(&item.detail)
+    offered_scopes(&item.detail)
         .into_iter()
         .map(|scope| match scope {
             Scope::Run => "run",
@@ -925,6 +922,10 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
 /// was offered and shown (finding 2 of the review of #273).
 fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, String> {
     let offered = form_offer(row);
+    // The scopes the form offers a grant in: none when it has no `grant`,
+    // `scope` or `expires` (the tester's nit at `98d76660` on #289: the
+    // answer is refused where the form is, not only by the engine after).
+    let scopes = form_scopes(row);
     let mut constraints = row
         .items
         .first()
@@ -932,7 +933,8 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
         .unwrap_or_default();
     for (key, value) in content {
         match key.as_str() {
-            "answer" | "scope" | "expires" if value.is_string() => {}
+            "answer" if value.is_string() => {}
+            "scope" | "expires" if value.is_string() && !scopes.is_empty() => {}
             name => match name.strip_prefix("keep.") {
                 Some(kept) if offered.iter().any(|(key, _)| key == kept) => {
                     let Value::Bool(keep) = value else {
@@ -950,12 +952,24 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
     let mut value = match answer {
         Some("approve") => json!({"id": row.approval_id, "answer": "approve"}),
         Some("deny") => json!({"id": row.approval_id, "answer": "deny"}),
-        Some("grant") => json!({"id": row.approval_id, "answer": "grant", "item": 1,
-                                // The first scope offered, when the answer
-                                // names none.
-                                "scope": content.get("scope").cloned().unwrap_or_else(
-                                    || json!(form_scopes(row).first().copied().unwrap_or("run"))),
-                                "constraints": constraints}),
+        Some("grant") if scopes.is_empty() => {
+            return Err("this request offers no grant: answer approve or deny".to_owned());
+        }
+        Some("grant") => {
+            // The first scope offered, when the answer names none; else one
+            // the form offers.
+            let scope = match content.get("scope").and_then(Value::as_str) {
+                None => scopes[0],
+                Some(named) => *scopes
+                    .iter()
+                    .find(|offered| **offered == named)
+                    .ok_or_else(|| {
+                        format!("`scope` is not one the form offers: {}", scopes.join(", "))
+                    })?,
+            };
+            json!({"id": row.approval_id, "answer": "grant", "item": 1,
+                   "scope": scope, "constraints": constraints})
+        }
         _ => return Err("`answer` is not one of approve, deny and grant".to_owned()),
     };
     if answer == Some("grant") {
