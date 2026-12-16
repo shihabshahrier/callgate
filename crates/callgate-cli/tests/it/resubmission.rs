@@ -1163,6 +1163,47 @@ async fn app_006_a_stored_run_without_its_request_ends_and_the_next_resubmission
 
 // N4, N5 and F7 of the re-check of #368.
 
+/// N1 of the tester's read of #368 at `00e4d9d1`: a stored row that does
+/// not decode shows no sealed refusal, so the sweep as `serve` starts drops
+/// its due end in clear, as for a run that keeps none; rows like it cannot
+/// stay due and hide a later refusal. The row itself is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_due_end_whose_row_does_not_decode_is_dropped() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    edit_store(
+        setup.path(),
+        "UPDATE suspended SET sequence = 'not a number' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let due = edit_store(
+        setup.path(),
+        "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, 0)",
+        &[&run],
+    )
+    .await;
+    assert_eq!(due, 1, "the end was not written");
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    let ends = edit_store(
+        setup.path(),
+        "UPDATE suspended_refusals SET until_ms = until_ms WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(ends, 0, "the due end of a row that does not decode stayed");
+    let rows = edit_store(
+        setup.path(),
+        "UPDATE suspended SET wall_ms = wall_ms WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(rows, 1, "the row was removed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_listing_that_cannot_read_a_stored_run_answers_journal_error() {
     // c1's run waits and its row then does not decode: `resume_run {}`
