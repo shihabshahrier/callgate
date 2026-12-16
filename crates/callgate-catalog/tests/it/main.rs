@@ -6,4 +6,5 @@ mod normalize;
 mod schema_bounds;
 mod schema_counts;
 mod search;
+mod stub_budget;
 mod stubs;
