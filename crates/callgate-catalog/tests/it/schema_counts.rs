@@ -253,6 +253,52 @@ fn gat_002_the_worst_schema_of_patterns_compiles_within_the_limits() {
     );
 }
 
+#[test]
+fn gat_002_the_match_cache_of_256_patterns_stays_within_the_limits() {
+    // Point 3 of the ruling: each pattern's lazy DFA caches at most 256 KiB
+    // (`dfa_size_limit`), as it compiles within 256 KiB. `a[ab]{14}c` never
+    // matches a string of `a`s and `b`s, and each new mix of the last 15
+    // letters is a new DFA state, so a long random string fills the cache.
+    // 256 of them, each checked against 8,000 letters, held 114 MiB with
+    // the limit and 290 MiB without it (the regex crate's default of 2 MiB a
+    // pattern; 681 MiB at 20,000 letters). Run it under the memory rule.
+    let properties: Map<String, Value> = (0..256)
+        .map(|i| {
+            (
+                format!("p{i}"),
+                json!({"type": "string", "pattern": format!("a[ab]{{14}}c{i}")}),
+            )
+        })
+        .collect();
+    let schema = json!({"type": "object", "properties": properties});
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let value: Map<String, Value> = (0..256)
+        .map(|i| {
+            let letters: String = (0..8_000)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    if state & 1 == 0 { 'a' } else { 'b' }
+                })
+                .collect();
+            (format!("p{i}"), json!(letters))
+        })
+        .collect();
+    let before = reset_peak();
+    let checked = check(&schema, &Value::Object(value));
+    let grew = peak().saturating_sub(before);
+    assert!(
+        matches!(checked, Err(ArgumentsError::Invalid { .. })),
+        "no string matches its pattern: {checked:?}"
+    );
+    assert!(
+        grew < 200 * 1024 * 1024,
+        "held {} MiB",
+        grew / (1024 * 1024)
+    );
+}
+
 // --- real schemas ------------------------------------------------------------------------
 
 /// The two counts as the ruling defines them.
