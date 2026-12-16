@@ -1740,4 +1740,84 @@ mod tests {
         let reader = crate::JournalReader::open(&path).await.expect("reader");
         assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
     }
+
+    /// S1 of the tester's read of #368: a kept refusal's end is kept in
+    /// clear with it, for the sweep, and goes with its row or its answer.
+    async fn keeps_refusal_ends(store: &dyn SuspendedStore) {
+        for run_id in ["run_1", "run_2", "run_3", "run_4"] {
+            store
+                .put_suspended(&row(run_id, "apr_1"))
+                .await
+                .expect("row");
+        }
+        store
+            .put_refusal("run_1", b"no", 300)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_2", b"no", 100)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_3", b"no", 200)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_4", b"no", 900)
+            .await
+            .expect("refusal");
+        // A run with no row keeps neither.
+        store
+            .put_refusal("run_none", b"no", 1)
+            .await
+            .expect("refusal");
+        assert_eq!(
+            store
+                .suspended("run_1")
+                .await
+                .expect("read")
+                .expect("row")
+                .answer,
+            Some(b"no".to_vec())
+        );
+        // Due by their end, earliest first, at most `limit`.
+        assert_eq!(
+            store.refusals_due(300, 10).await.expect("due"),
+            ["run_2", "run_3", "run_1"]
+        );
+        assert_eq!(
+            store.refusals_due(300, 2).await.expect("due"),
+            ["run_2", "run_3"]
+        );
+        assert!(store.refusals_due(99, 10).await.expect("due").is_empty());
+        // A final answer, a removal and a take each drop the end.
+        store.put_answer("run_2", b"done").await.expect("answer");
+        store.delete_suspended("run_3").await.expect("delete");
+        assert!(store.take_kept("run_1", b"no").await.expect("take"));
+        assert_eq!(
+            store.refusals_due(u64::MAX, 10).await.expect("due"),
+            ["run_4"]
+        );
+        // Set and removed by the sweep.
+        store.set_refusal_end("run_4", Some(50)).await.expect("set");
+        assert_eq!(store.refusals_due(50, 10).await.expect("due"), ["run_4"]);
+        store.set_refusal_end("run_4", None).await.expect("set");
+        assert!(
+            store
+                .refusals_due(u64::MAX, 10)
+                .await
+                .expect("due")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_a_kept_refusals_end_is_kept_in_clear_for_the_sweep() {
+        keeps_refusal_ends(&MemoryStore::new()).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        keeps_refusal_ends(&store).await;
+    }
 }

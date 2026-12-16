@@ -1537,4 +1537,145 @@ mod tests {
             .count();
         assert_eq!(states, 1, "only the waiting stop's");
     }
+
+    /// A clock a test sets, in milliseconds since 1970.
+    #[derive(Debug, Default)]
+    struct SetClock(std::sync::atomic::AtomicU64);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::UNIX_EPOCH
+                + Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst)))
+        }
+    }
+
+    impl SetClock {
+        fn at(&self, ms: u64) {
+            self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A stored run's row of `local`, whose state the sweep does not open.
+    fn bare_row(run_id: &str) -> SuspendedRow {
+        SuspendedRow {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 1,
+            taken: true,
+            wall_ms: 0,
+            claimer: None,
+            lease_until_ms: 0,
+            sealed: b"state".to_vec(),
+            answer: None,
+            also: Vec::new(),
+        }
+    }
+
+    fn done() -> Kept {
+        Kept {
+            answer: CallToolResult::success(vec![ContentBlock::text("done")]),
+            taint: Vec::new(),
+            refused_until_ms: None,
+        }
+    }
+
+    /// S1 of the tester's read of #368, its repro: 1,000 runs keep their
+    /// final answer (never removed), then a refusal is kept under a later
+    /// run id. Before its end the sweep keeps it; past it, the sweep
+    /// removes it, and every run's own answer stays.
+    #[tokio::test]
+    async fn app_006_a_due_kept_refusal_is_swept_however_many_answers_are_kept() {
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let (store, suspensions) = keyed([5; 32]);
+        let suspensions = suspensions.clocked(clock.clone());
+        for n in 0..1_000 {
+            let run_id = format!("run_{n:05}");
+            store.put_suspended(&bare_row(&run_id)).await.expect("row");
+            suspensions.keep_answer(&run_id, "local", &done()).await;
+        }
+        store
+            .put_suspended(&bare_row("run_99999"))
+            .await
+            .expect("row");
+        let refused = Kept {
+            refused_until_ms: Some(1_060_000),
+            ..done()
+        };
+        suspensions
+            .keep_answer("run_99999", "local", &refused)
+            .await;
+
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_99999").await.expect("read").is_some());
+        clock.at(1_060_000);
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(
+            suspensions.peek("run_99999").await.expect("read").is_none(),
+            "the refusal past its end stayed"
+        );
+        for kept in ["run_00000", "run_00500", "run_00999"] {
+            let row = suspensions.peek(kept).await.expect("read").expect(kept);
+            assert_eq!(suspensions.answer_of(&row), Some(done()));
+        }
+    }
+
+    /// S1: the clear end is only what the sweep reads first; the sealed end
+    /// decides. A clear end moved into the past keeps the run and is set
+    /// back to the sealed one; a clear end whose run is gone, or keeps a
+    /// final answer instead, is dropped.
+    #[tokio::test]
+    async fn app_006_a_kept_refusals_clear_end_does_not_decide() {
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let (store, suspensions) = keyed([6; 32]);
+        let suspensions = suspensions.clocked(clock.clone());
+        for run_id in ["run_a", "run_b"] {
+            store.put_suspended(&bare_row(run_id)).await.expect("row");
+            let refused = Kept {
+                refused_until_ms: Some(1_060_000),
+                ..done()
+            };
+            suspensions.keep_answer(run_id, "local", &refused).await;
+        }
+        // run_a's clear end is moved into the past, run_b's answer is
+        // replaced by a final one with its clear end kept, and a clear end
+        // is left for a run that is gone.
+        store.set_refusal_end("run_a", Some(0)).await.expect("set");
+        let sealed = ResultKey::new([6; 32])
+            .seal_answer(
+                "run_b",
+                "local",
+                &serde_json::to_vec(&done()).expect("json"),
+            )
+            .expect("seals");
+        store
+            .put_refusal("run_b", &sealed, 0)
+            .await
+            .expect("answer with a clear end");
+        store
+            .set_refusal_end("run_gone", Some(0))
+            .await
+            .expect("set");
+
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_a").await.expect("read").is_some());
+        assert!(suspensions.peek("run_b").await.expect("read").is_some());
+        assert_eq!(
+            store.refusals_due(u64::MAX, 10).await.expect("due"),
+            ["run_a"],
+            "run_a's end is set back, the others are dropped"
+        );
+        assert!(
+            store
+                .refusals_due(1_059_999, 10)
+                .await
+                .expect("due")
+                .is_empty()
+        );
+        clock.at(1_060_000);
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_a").await.expect("read").is_none());
+    }
 }
