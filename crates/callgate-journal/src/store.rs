@@ -1511,7 +1511,8 @@ mod tests {
                 "suspended",
                 "suspended_requests",
                 "suspended_scripts",
-                "suspended_joins"
+                "suspended_joins",
+                "suspended_refusals"
             ]
         );
         store.pool.close().await;
