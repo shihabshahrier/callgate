@@ -322,9 +322,42 @@ impl Suspensions {
         self.store.take_kept(run_id, answer).await
     }
 
-    /// The rows that keep an answer, at most `limit`.
-    pub(crate) async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.store.answered_rows(limit).await
+    /// Removes the refusals kept for a resubmission that never came, past
+    /// their end (point 3 of the re-check of #368), at most `limit` of them
+    /// by their end in clear, earliest first: however many other kept
+    /// answers the store holds, none hides a refusal that is due (S1 of the
+    /// tester's read of #368). The sealed end decides. A run whose sealed
+    /// refusal is past its end goes; a clear end that disagrees with the
+    /// sealed one is set back to it; one whose run keeps no refusal (gone,
+    /// answered, or not opening) is dropped. So each sweep removes or
+    /// corrects every row it reads, and the next reads others.
+    pub(crate) async fn sweep_kept_refusals(&self, limit: u32) {
+        let now = self.now_ms();
+        let due = match self.store.refusals_due(now, limit).await {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(error = %error, "the kept refusals cannot be read");
+                return;
+            }
+        };
+        for run_id in due {
+            let sealed_end = match self.peek(&run_id).await {
+                Ok(Some(row)) => self.answer_of(&row).and_then(|kept| kept.refused_until_ms),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a kept refusal's run cannot be read");
+                    continue;
+                }
+            };
+            match sealed_end {
+                Some(until) if until <= now => self.remove(&run_id).await,
+                end => {
+                    if let Err(error) = self.store.set_refusal_end(&run_id, end).await {
+                        tracing::warn!(run_id, error = %error, "a kept refusal's end could not be set");
+                    }
+                }
+            }
+        }
     }
 
     /// The stored runs of `user` in `conversation`, at most `limit`:
@@ -464,6 +497,7 @@ impl Suspensions {
     /// it carries, in its row: what every later `resume_run` of the run
     /// gets (ruling 8).
     pub(crate) async fn keep_answer(&self, run_id: &str, user: &str, kept: &Kept) {
+        let refused_until_ms = kept.refused_until_ms;
         let kept = serde_json::to_vec(kept)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
@@ -471,13 +505,20 @@ impl Suspensions {
                     .seal_answer(run_id, user, &bytes)
                     .map_err(|error| error.to_string())
             });
-        let result = match kept {
-            Ok(sealed) => self
+        // A refusal kept for a resubmission keeps its end in clear too, for
+        // the sweep (S1 of the tester's read of #368).
+        let result = match (kept, refused_until_ms) {
+            (Ok(sealed), Some(until)) => self
+                .store
+                .put_refusal(run_id, &sealed, until)
+                .await
+                .map_err(|error| error.to_string()),
+            (Ok(sealed), None) => self
                 .store
                 .put_answer(run_id, &sealed)
                 .await
                 .map_err(|error| error.to_string()),
-            Err(error) => Err(error),
+            (Err(error), _) => Err(error),
         };
         if let Err(error) = result {
             tracing::warn!(run_id, error = %error, "a resumed run's answer could not be kept");
@@ -1007,8 +1048,21 @@ impl SuspendedStore for FailingPut {
         self.0.take_kept(run_id, answer).await
     }
 
-    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.0.answered_rows(limit).await
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.0.put_refusal(run_id, sealed, until_ms).await
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        self.0.refusals_due(now_ms, limit).await
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        self.0.set_refusal_end(run_id, until_ms).await
     }
 
     async fn conversation_runs(

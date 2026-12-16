@@ -713,19 +713,10 @@ impl Scripts {
             }
         }
         // The refusals kept for a resubmission that never came, past their
-        // end (point 3 of the re-check of #368). A run's own kept answer
-        // stays.
-        if let Ok(rows) = suspensions.answered_rows(EXPIRY_SWEEP).await {
-            for row in rows {
-                if suspensions
-                    .answer_of(&row)
-                    .and_then(|kept| kept.refused_until_ms)
-                    .is_some_and(|until| until <= now)
-                {
-                    suspensions.remove(&row.run_id).await;
-                }
-            }
-        }
+        // end (point 3 of the re-check of #368), read by their end so that
+        // no number of other kept answers hides them (S1 of the tester's
+        // read). A run's own kept answer stays.
+        suspensions.sweep_kept_refusals(EXPIRY_SWEEP).await;
     }
 
     /// The answer of run `run_id` of the caller that ended on its request's

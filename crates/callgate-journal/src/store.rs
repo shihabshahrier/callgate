@@ -282,6 +282,7 @@ pub struct MemoryStore {
     suspended: Mutex<crate::suspended::MemorySuspended>,
     suspended_scripts: Mutex<crate::suspended::MemoryScripts>,
     suspended_joins: Mutex<Vec<crate::suspended::SuspendedJoin>>,
+    suspended_refusals: Mutex<HashMap<String, u64>>,
 }
 
 #[async_trait]
@@ -345,6 +346,12 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, Vec<crate::suspended::SuspendedJoin>> {
         self.suspended_joins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_refusals(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.suspended_refusals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }

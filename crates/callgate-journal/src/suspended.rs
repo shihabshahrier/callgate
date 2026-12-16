@@ -48,9 +48,12 @@ pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// The `suspended` table: one row per run that asked a person;
 /// `suspended_requests`: the other requests of a run whose batch asked
 /// about several calls, one row each (EXE-006, K4 of the review of #285);
-/// `suspended_scripts`: a stored run's conversation and script MAC, and
-/// `suspended_joins`: the resubmissions that joined it (#341). Each is a
-/// table of its own, so a store made before it gets it.
+/// `suspended_scripts`: a stored run's conversation and script MAC,
+/// `suspended_joins`: the resubmissions that joined it (#341), and
+/// `suspended_refusals`: when each refusal kept for a resubmission ends, in
+/// clear, so a sweep reads only those that are due (S1 of the tester's read
+/// of #368); the sealed answer decides. Each is a table of its own, so a
+/// store made before it gets it.
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS suspended (
         run_id      TEXT    NOT NULL PRIMARY KEY,
@@ -85,6 +88,11 @@ pub(crate) const SCHEMA: &[&str] = &[
         count        INTEGER NOT NULL DEFAULT 1
     )",
     "CREATE INDEX IF NOT EXISTS suspended_joins_by_run ON suspended_joins (run_id)",
+    "CREATE TABLE IF NOT EXISTS suspended_refusals (
+        run_id   TEXT    NOT NULL PRIMARY KEY,
+        until_ms INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_refusals_by_end ON suspended_refusals (until_ms)",
 ];
 
 /// The most waiting runs a resubmission chooses among (#341): two runs of
@@ -220,8 +228,31 @@ pub trait SuspendedStore: Send + Sync {
     ) -> Result<Option<SuspendedRow>, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
-    /// later `resume_run` of the run gets. A run with no row keeps none.
+    /// later `resume_run` of the run gets. A run with no row keeps none. A
+    /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
+
+    /// Keeps run `run_id`'s refusal, `sealed`, in its row for the first
+    /// resubmission of its script until `until_ms`, and that end in clear,
+    /// in one transaction (point 3 of the re-check of #368, and S1 of the
+    /// tester's read). A run with no row keeps neither.
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// The runs whose kept refusal ends at or before `now_ms` by its end in
+    /// clear, earliest end first, at most `limit` (S1 of the tester's read
+    /// of #368): however many other kept answers the store holds, a sweep
+    /// reads only these. The clear end is a hint; the sealed answer decides.
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError>;
+
+    /// Sets run `run_id`'s refusal end in clear to `until_ms`, or removes
+    /// it (`None`): a sweep puts back the sealed end over one that was
+    /// changed, and drops one whose run keeps no refusal.
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError>;
 
     /// Removes run `run_id`'s row: a run that ended on its request's
     /// refusal, which the journal records (A8 of the review of #280). Its
@@ -268,10 +299,6 @@ pub trait SuspendedStore: Send + Sync {
     /// keeps `answer`, by compare-and-set: `true` for the one caller that
     /// removed it (point 3 of the re-check of #368).
     async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError>;
-
-    /// The rows with a kept answer, at most `limit`, by run id: for a sweep
-    /// of the kept refusals past their end.
-    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// The stored runs of `user` in `conversation`, at most `limit`: those
     /// that wait, oldest run id first, then those whose final answer is
@@ -429,7 +456,43 @@ impl SuspendedStore for MemoryStore {
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
         if let Some(row) = self.suspended_rows().get_mut(run_id) {
             row.answer = Some(sealed.to_vec());
+            self.suspended_refusals().remove(run_id);
         }
+        Ok(())
+    }
+
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+            row.answer = Some(sealed.to_vec());
+            self.suspended_refusals()
+                .insert(run_id.to_owned(), until_ms);
+        }
+        Ok(())
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        let mut due: Vec<(u64, String)> = self
+            .suspended_refusals()
+            .iter()
+            .filter(|(_, until)| **until <= now_ms)
+            .map(|(run_id, until)| (*until, run_id.clone()))
+            .collect();
+        due.sort();
+        due.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(due.into_iter().map(|(_, run_id)| run_id).collect())
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        let mut refusals = self.suspended_refusals();
+        match until_ms {
+            Some(until) => refusals.insert(run_id.to_owned(), until),
+            None => refusals.remove(run_id),
+        };
         Ok(())
     }
 
@@ -440,6 +503,7 @@ impl SuspendedStore for MemoryStore {
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
         self.suspended_rows().remove(run_id);
         self.suspended_scripts().remove(run_id);
+        self.suspended_refusals().remove(run_id);
         Ok(())
     }
 
@@ -544,19 +608,8 @@ impl SuspendedStore for MemoryStore {
         }
         rows.remove(run_id);
         scripts.remove(run_id);
+        self.suspended_refusals().remove(run_id);
         Ok(true)
-    }
-
-    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        let mut rows: Vec<SuspendedRow> = self
-            .suspended_rows()
-            .values()
-            .filter(|row| row.answer.is_some())
-            .cloned()
-            .collect();
-        rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
-        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(rows)
     }
 
     async fn conversation_runs(
@@ -829,6 +882,7 @@ impl SuspendedStore for SqliteStore {
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
             "DELETE FROM suspended_scripts WHERE run_id = ?1",
+            "DELETE FROM suspended_refusals WHERE run_id = ?1",
             "DELETE FROM suspended WHERE run_id = ?1",
         ] {
             sqlx::query(statement)
@@ -842,12 +896,75 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
         sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
             .bind(run_id)
-            .execute(self.pool())
+            .execute(&mut *transaction)
             .await
             .map_err(sql)?;
+        sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        let kept = sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
+            .bind(sealed)
+            .bind(run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        if kept {
+            sqlx::query(
+                "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, ?2)
+                 ON CONFLICT (run_id) DO UPDATE SET until_ms = excluded.until_ms",
+            )
+            .bind(run_id)
+            .bind(i64::try_from(until_ms).unwrap_or(i64::MAX))
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT run_id FROM suspended_refusals WHERE until_ms <= ?1
+             ORDER BY until_ms, run_id LIMIT ?2",
+        )
+        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .bind(i64::from(limit))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        let query = match until_ms {
+            Some(until) => sqlx::query(
+                "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, ?2)
+                 ON CONFLICT (run_id) DO UPDATE SET until_ms = excluded.until_ms",
+            )
+            .bind(run_id)
+            .bind(i64::try_from(until).unwrap_or(i64::MAX)),
+            None => sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1").bind(run_id),
+        };
+        query.execute(self.pool()).await.map_err(sql)?;
         Ok(())
     }
 
@@ -940,6 +1057,7 @@ impl SuspendedStore for SqliteStore {
             for statement in [
                 "DELETE FROM suspended_requests WHERE run_id = ?1",
                 "DELETE FROM suspended_scripts WHERE run_id = ?1",
+                "DELETE FROM suspended_refusals WHERE run_id = ?1",
             ] {
                 sqlx::query(statement)
                     .bind(run_id)
@@ -950,27 +1068,6 @@ impl SuspendedStore for SqliteStore {
         }
         transaction.commit().await.map_err(sql)?;
         Ok(taken)
-    }
-
-    async fn answered_rows(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms
-             FROM suspended WHERE answer IS NOT NULL ORDER BY run_id LIMIT ?1",
-        )
-        .bind(i64::from(limit))
-        .fetch_all(self.pool())
-        .await
-        .map_err(sql)?;
-        let mut answered = Vec::with_capacity(rows.len());
-        for row in &rows {
-            // A row that does not decode is skipped (N2 of the re-check of
-            // #368): it fails no sweep.
-            if let Ok(row) = row_of(row) {
-                answered.push(self.with_also(row).await?);
-            }
-        }
-        Ok(answered)
     }
 
     async fn conversation_runs(
