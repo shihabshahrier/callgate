@@ -1170,6 +1170,42 @@ mod tests {
         );
     }
 
+    /// The tester's nit at `98d76660` on #289: the flat form refuses, where
+    /// the form is, a grant it did not offer and a scope it does not list;
+    /// the engine is not the first to refuse them.
+    #[test]
+    fn app_004_the_flat_form_refuses_a_grant_it_did_not_offer() {
+        let mut none = row();
+        none.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
+            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
+        for answer in [
+            json!({"answer": "grant"}),
+            json!({"answer": "grant", "scope": "conversation", "expires": "1h"}),
+        ] {
+            let refused = form(&none, &content(answer.clone())).expect_err("no grant offered");
+            assert!(!refused.is_empty(), "{answer}");
+        }
+        let refused = form(&none, &content(json!({"answer": "grant"}))).expect_err("refused");
+        assert!(refused.contains("offers no grant"), "{refused}");
+        assert!(form(&none, &content(json!({"answer": "approve"}))).is_ok());
+
+        let mut run_only = row();
+        run_only.items[0].detail["scopes"] = json!(["run"]);
+        let refused = form(
+            &run_only,
+            &content(json!({"answer": "grant", "scope": "conversation"})),
+        )
+        .expect_err("a scope not offered");
+        assert!(refused.contains("not one the form offers"), "{refused}");
+        assert!(
+            form(
+                &run_only,
+                &content(json!({"answer": "grant", "scope": "run"}))
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn app_005_the_flat_answer_maps_onto_the_answer_form() {
         let row = row();
