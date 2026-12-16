@@ -8,7 +8,10 @@
 //! What verifies is exactly what `RequestState::sign` writes for it, under
 //! the approval key ring for a request's state and the resume key ring for
 //! a stored run's, so one state has one text. A stored run's state verifies
-//! only for its own user, and never without the resume key ring.
+//! only for its own user, and never without the resume key ring. Expiry is
+//! the callers' check (`mcp.rs` refuses a state past its `expires_at_ms`),
+//! not `verify`'s: a state past its expiry verifies here, as the seed
+//! `valid_past_its_expiry` does.
 #![no_main]
 
 use std::sync::LazyLock;
