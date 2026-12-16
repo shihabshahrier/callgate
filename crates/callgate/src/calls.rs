@@ -3408,13 +3408,17 @@ mod tests {
 
     /// A store that counts the conversation reads and writes that reach it
     /// (#373), and can lose a conversation's row before one read, as if it
-    /// expired and was swept while a run ran.
+    /// expired and was swept while a run ran. It keeps the labels of each
+    /// taint write, and can show one read's activity two margins old, as
+    /// if the run had outlasted the margin.
     #[derive(Default)]
     struct Counted {
         inner: MemoryStore,
         reads: std::sync::atomic::AtomicUsize,
         writes: std::sync::atomic::AtomicUsize,
         gone_once: std::sync::atomic::AtomicBool,
+        stale_once: std::sync::atomic::AtomicBool,
+        written: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl Counted {
@@ -3422,6 +3426,11 @@ mod tests {
         fn take(&self) -> (usize, usize) {
             use std::sync::atomic::Ordering::Relaxed;
             (self.reads.swap(0, Relaxed), self.writes.swap(0, Relaxed))
+        }
+
+        /// The labels of each taint write since the last call.
+        fn written(&self) -> Vec<Vec<String>> {
+            std::mem::take(&mut *self.written.lock().expect("lock"))
         }
     }
 
@@ -3452,7 +3461,18 @@ mod tests {
             {
                 return Ok(None);
             }
-            self.inner.conversation(key, now_ms, ttl_ms).await
+            let read = self.inner.conversation(key, now_ms, ttl_ms).await?;
+            if self
+                .stale_once
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                let margin = callgate_journal::touch_margin_ms(ttl_ms);
+                return Ok(read.map(|mut read| {
+                    read.active_ms = now_ms - 2 * margin;
+                    read
+                }));
+            }
+            Ok(read)
         }
         async fn add_conversation_taint(
             &self,
@@ -3463,6 +3483,7 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.written.lock().expect("lock").push(labels.to_vec());
             self.inner
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
                 .await
@@ -3605,6 +3626,7 @@ mod tests {
             .await
             .expect("taint");
         store.take();
+        store.written();
         store
             .gone_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3612,6 +3634,14 @@ mod tests {
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+        // The write is the run's taint, its floor included, not a bare
+        // touch: the inner store still has the row, so reading it back
+        // alone would not tell (the tester's review of #376).
+        assert_eq!(
+            store.written(),
+            [vec!["untrusted".to_owned()]],
+            "the row was written again without the run's taint"
+        );
         assert_eq!(
             store
                 .inner
@@ -3620,6 +3650,48 @@ mod tests {
                 .expect("read"),
             ["untrusted"]
         );
+    }
+
+    /// #373, point 3 of the PR: delivery writes when the conversation's
+    /// stored activity is past the margin, though the run read nothing new,
+    /// so a run that outlasted the margin leaves its conversation alive
+    /// `conversation_ttl` after its answer. The read at delivery shows the
+    /// activity two margins old; the write is the run's taint and moves the
+    /// activity to the delivery.
+    #[tokio::test]
+    async fn gat_005_a_conversation_gone_stale_while_the_run_ran_is_touched_at_delivery() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-c7").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        store.take();
+        store.written();
+        store
+            .stale_once
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let before = calls.conversation_now();
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+        assert_eq!(store.written(), [vec!["untrusted".to_owned()]]);
+        let active = store
+            .inner
+            .conversation("chat-c7", before, HOUR_MS)
+            .await
+            .expect("read")
+            .expect("alive")
+            .active_ms;
+        assert!(active >= before, "{active} < {before}");
     }
 
     /// #373 leaves F1 of the review of #281 as it is: each call of a script
