@@ -521,3 +521,220 @@ async fn gat_002_a_slow_compile_delays_only_the_calls_that_need_its_schema() {
         "the compiled schema compiled again"
     );
 }
+
+// --- the tester's tests for criteria 4 and 6 of #347 (Linux) ---------------------------------
+
+/// The first `python3` on this test's `PATH`, which the fake child of
+/// criterion 6 is written for.
+#[cfg(target_os = "linux")]
+fn python3() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("python3"))
+        .find(|p| p.is_file())
+        .expect("python3 on PATH, for the fake schema worker")
+}
+
+/// Writes an executable `name` holding `text` in `dir`, and returns its path.
+#[cfg(target_os = "linux")]
+fn executable(dir: &std::path::Path, name: &str, text: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("write the program");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
+/// A schema worker that answers its first request or two wrongly, as
+/// `mode` says, then waits until it is killed or its stdin closes. Only
+/// the first one started does: it writes its pid into `marker`, and every
+/// later one finds the marker and execs the real worker in its place.
+#[cfg(target_os = "linux")]
+fn wrong_child(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
+    let text = format!(
+        r#"#!{python}
+import json, os, struct, sys
+REAL, MARKER, MODE, VERSION = {real:?}, {marker:?}, {mode:?}, {version:?}
+try:
+    fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+except FileExistsError:
+    os.execv(REAL, [REAL])
+os.write(fd, str(os.getpid()).encode())
+os.close(fd)
+out, inp = sys.stdout.buffer, sys.stdin.buffer
+def send(body, length=None):
+    out.write(struct.pack(">I", len(body) if length is None else length) + body)
+    out.flush()
+def answer(**fields):
+    send(json.dumps(fields).encode())
+def read():
+    head = inp.read(4)
+    if len(head) < 4:
+        sys.exit(0)
+    return json.loads(inp.read(struct.unpack(">I", head)[0]))
+answer(type="ready", protocol=1, version=VERSION)
+request = read()
+if MODE == "check_for_another_id":
+    answer(type="valid", id=request["id"] + 1)
+elif MODE == "compile_for_another_id":
+    answer(type="unknown", id=request["id"], hash=request["hash"])
+    request = read()
+    answer(type="compiled", id=request["id"] + 1)
+elif MODE == "another_kind":
+    answer(type="compiled", id=request["id"])
+elif MODE == "over_the_bound":
+    out.write(struct.pack(">I", 64 * 1024 + 1))
+    out.flush()
+elif MODE == "cut_json":
+    send(b'{{"type":"valid","id":')
+elif MODE == "cut_frame":
+    send(b'{{"type":"val', 100)
+    sys.exit(0)
+inp.read()
+"#,
+        python = python3().display(),
+        real = schema_worker_path().display().to_string(),
+        marker = dir.join("first").display().to_string(),
+        mode = mode,
+        version = callgate_exec::SCHEMA_WORKER_VERSION,
+    );
+    executable(dir, "wrong-schema-worker", &text)
+}
+
+/// Whether process `pid` is gone or a zombie, within `limit`.
+#[cfg(target_os = "linux")]
+async fn ends_within(pid: &str, limit: std::time::Duration) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next())
+            });
+        if matches!(state, None | Some('Z')) {
+            return true;
+        }
+        if started.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Criterion 6 of #347, at the pool: a child that answers for another
+/// request, with another kind of answer, over the answer bound (from its
+/// header alone), with cut JSON, or with a cut frame then exits, is killed
+/// and the request fails closed, not as a limit, well before its wall
+/// time. The next check gets a fresh child and works.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::a_check_answered_for_another_request("check_for_another_id", false)]
+#[case::a_compile_answered_for_another_request("compile_for_another_id", true)]
+#[case::a_check_answered_with_another_kind("another_kind", false)]
+#[case::an_answer_over_the_bound("over_the_bound", false)]
+#[case::cut_json("cut_json", false)]
+#[case::a_cut_frame_then_exit("cut_frame", false)]
+#[tokio::test]
+async fn gat_002_a_child_that_answers_wrongly_is_killed_and_fails_closed(
+    #[case] mode: &str,
+    #[case] at_compile: bool,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    let pool = SchemaPool::new(Sandbox::new(wrong_child(dir.path(), mode)), 1);
+    pool.start().await.expect("the fake child says ready");
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}}).to_string();
+    let started = std::time::Instant::now();
+    let outcome = pool
+        .check(&hash(1), &schema, false, r#"{"n":1}"#, CheckPath::Arguments)
+        .await;
+    let took = started.elapsed();
+    let failure = match (&outcome, at_compile) {
+        (SchemaOutcome::CompileFailed(failure), true)
+        | (SchemaOutcome::CheckFailed(failure), false) => failure,
+        _ => panic!("{mode}: not failed closed: {outcome:?}"),
+    };
+    assert!(!failure.limit, "{mode}: named a limit: {failure:?}");
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "{mode}: took {took:?}, as if it waited for the wall time"
+    );
+    let pid = std::fs::read_to_string(dir.path().join("first")).expect("the fake's pid");
+    assert!(
+        ends_within(&pid, std::time::Duration::from_secs(2)).await,
+        "{mode}: the child {pid} was not killed"
+    );
+    assert_eq!(
+        pool.check(&hash(1), &schema, false, r#"{"n":1}"#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid,
+        "{mode}: the next check"
+    );
+}
+
+/// `levels` of `not`, each holding the next, around `{}`.
+#[cfg(target_os = "linux")]
+fn nested_not(levels: usize) -> String {
+    let mut schema = String::from("{}");
+    for _ in 0..levels {
+        schema = format!(r#"{{"not":{schema}}}"#);
+    }
+    schema
+}
+
+/// Criterion 4 of #347: a compile that overflows the child's stack. The
+/// child's hard stack limit is made small (`ulimit -H -s`, which the
+/// worker raises its stack to at most) so `not` nested 200 deep, which a
+/// worker on its own stack compiles in milliseconds, overflows it (256 KiB
+/// holds about 20 levels in a debug build). The schema fails closed, not
+/// as a limit, with the worker's end as the reason; the child is replaced,
+/// and a check of another schema works in the next one, on the same small
+/// stack.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gat_002_a_compile_that_overflows_the_childs_stack_fails_closed_and_others_work() {
+    const STACK_KIB: u32 = 256;
+    let dir = tempfile::tempdir().expect("dir");
+    let small = executable(
+        dir.path(),
+        "small-stack-schema-worker",
+        &format!(
+            "#!/bin/sh\nulimit -S -s {STACK_KIB} && ulimit -H -s {STACK_KIB} || exit 9\nexec {}\n",
+            schema_worker_path().display()
+        ),
+    );
+    let pool = SchemaPool::new(Sandbox::new(small), 1);
+    pool.start()
+        .await
+        .expect("the worker starts on a small stack");
+    let deep = nested_not(200);
+    let normal = SchemaPool::new(Sandbox::new(schema_worker_path()), 1);
+    assert_eq!(
+        normal
+            .check(&hash(1), &deep, false, "{}", CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid,
+        "the schema does not compile on a worker's own stack"
+    );
+    let started = std::time::Instant::now();
+    let outcome = pool
+        .check(&hash(1), &deep, false, "{}", CheckPath::Arguments)
+        .await;
+    let SchemaOutcome::CompileFailed(failure) = &outcome else {
+        panic!("not failed closed: {outcome:?}");
+    };
+    assert!(!failure.limit, "named a limit: {failure:?}");
+    assert!(failure.what.contains("ended"), "{failure:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}}).to_string();
+    assert_eq!(
+        pool.check(&hash(2), &schema, false, r#"{"n":1}"#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid,
+        "another schema after the overflow"
+    );
+}

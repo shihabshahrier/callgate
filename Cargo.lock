@@ -732,6 +732,7 @@ dependencies = [
  "callgate-proto",
  "landlock",
  "libc",
+ "rstest",
  "rustix",
  "serde_json",
  "tempfile",

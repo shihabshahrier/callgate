@@ -712,3 +712,101 @@ async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_
         "no failing check names the schema worker: {report}"
     );
 }
+
+// --- the version check (the packaging ruling on #347), end to end ---------------------------
+
+/// The first `python3` on this test's `PATH`, which the stand-in worker is
+/// written for.
+#[cfg(target_os = "linux")]
+fn python3() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("python3"))
+        .find(|p| p.is_file())
+        .expect("python3 on PATH, for the stand-in schema worker")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_serve_refuses_a_schema_worker_of_another_version_and_doctor_says_why() {
+    // A schema worker that speaks the protocol but is of another release
+    // (`ready` with version `0.0.0-other`) can give another verdict or
+    // another first-error text, so `serve` refuses to start, naming both
+    // versions and the fix, and `doctor` fails a check that says the same.
+    use std::os::unix::fs::PermissionsExt as _;
+    const OTHER: &str = "0.0.0-other";
+    let setup = Setup::new(
+        "passthrough",
+        &json!({"type": "object"}),
+        &json!({"type": "object"}),
+    );
+    let other = setup.path().join("callgate-schema-worker-other");
+    std::fs::write(
+        &other,
+        format!(
+            "#!{}\nimport json, struct, sys\n\
+             ready = json.dumps({{\"type\": \"ready\", \"protocol\": 1, \"version\": {OTHER:?}}}).encode()\n\
+             sys.stdout.buffer.write(struct.pack(\">I\", len(ready)) + ready)\n\
+             sys.stdout.buffer.flush()\n\
+             sys.stdin.buffer.read()\n",
+            python3().display()
+        ),
+    )
+    .expect("write the stand-in worker");
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let ours = env!("CARGO_PKG_VERSION");
+    let worker = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-worker");
+    let run = |args: &[&str]| {
+        let dir = setup.path();
+        std::process::Command::new("timeout")
+            .arg("20")
+            .arg(env!("CARGO_BIN_EXE_callgate"))
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_WORKER", &worker)
+            .env("CALLGATE_SCHEMA_WORKER", &other)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run callgate")
+    };
+    let served = run(&["serve", "--stdio"]);
+    let said = String::from_utf8_lossy(&served.stderr);
+    assert!(
+        !served.status.success() && served.status.code() != Some(124),
+        "serve did not refuse to start: {:?}\n{said}",
+        served.status
+    );
+    for words in [
+        OTHER.to_owned(),
+        ours.to_owned(),
+        format!("cargo install callgate-schema --version {ours}"),
+    ] {
+        assert!(
+            said.contains(&words),
+            "serve's refusal lacks {words:?}: {said}"
+        );
+    }
+    let doctor = run(&["doctor", "--json", "--timeout", "10s"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap_or(Value::Null);
+    let failing: Vec<String> = report["checks"]
+        .as_array()
+        .map(|checks| {
+            checks
+                .iter()
+                .filter(|check| check["status"] == "fail")
+                .map(Value::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        failing
+            .iter()
+            .any(|check| check.contains(OTHER) && check.contains(ours)),
+        "no failing check names both versions: {report}"
+    );
+}
