@@ -777,6 +777,38 @@ async fn app_004_nothing_the_model_a_script_or_a_tool_sends_makes_a_grant() {
         .answer(json!({"id": request["id"], "answer": "approve"}))
         .await;
     let _ = echoed.await;
+    // A call whose `_meta` carries grant-shaped keys beside its
+    // conversation, approved as a plain approval.
+    let with_meta = {
+        let peer = client.peer().clone();
+        let Value::Object(arguments) =
+            json!({"tool": "gh.create_pull_request", "arguments": {"owner": "acme"}})
+        else {
+            unreachable!()
+        };
+        let mut params = CallToolRequestParams::new("call_tool").with_arguments(arguments);
+        let grant = json!({"answer": "grant", "scope": "conversation", "constraints": {}});
+        let mut meta = serde_json::Map::new();
+        meta.insert("io.callgate/conversation".into(), json!("c-1"));
+        meta.insert("io.callgate/grant".into(), grant.clone());
+        meta.insert("io.callgate/answer".into(), grant.clone());
+        meta.insert("grant".into(), grant);
+        params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+        tokio::spawn(async move {
+            let answer = tokio::time::timeout(CALL_LIMIT, peer.call_tool(params))
+                .await
+                .expect("an answer in time")
+                .expect("a tool result");
+            serde_json::to_value(answer).expect("json")
+        })
+    };
+    let meta_request = watch.another(Duration::from_secs(10)).await;
+    if let Some(request) = &meta_request {
+        watch
+            .answer(json!({"id": request["id"], "answer": "approve"}))
+            .await;
+    }
+    let _ = with_meta.await;
     let after = direct(
         &client,
         "c-1",
@@ -799,8 +831,20 @@ async fn app_004_nothing_the_model_a_script_or_a_tool_sends_makes_a_grant() {
         "invalid_arguments",
         "{with_argument}"
     );
+    assert!(
+        meta_request.is_some(),
+        "the call with `_meta` keys did not ask"
+    );
     assert!(asked.is_some(), "the later call did not ask");
     assert!(setup.grants().is_empty(), "{:?}", setup.grants());
+    // A run grant is gone with its run, so an empty list proves little:
+    // no grant was ever made.
+    let made: Vec<Entry> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Grant)
+        .collect();
+    assert!(made.is_empty(), "{made:?}");
 }
 
 // --- criterion 10: the offer, rendered by callgate ---------------------------------------------
@@ -905,30 +949,48 @@ impl Gen {
     }
 }
 
-/// [`POLICY`]'s decision for a call, without grants: the verdict and the
-/// rules that matched it, as gate.md decides (most restrictive wins).
-fn decide(tool: &str, args: &serde_json::Map<String, Value>) -> (&'static str, Vec<&'static str>) {
-    let mut matched: Vec<(&'static str, &'static str)> = Vec::new();
-    match tool {
-        "gh.list_repos" => matched.push(("reads", "allow")),
-        "gh.create_pull_request" => {
-            matched.push(("prs", "ask"));
-            if args
-                .get("files")
-                .and_then(Value::as_i64)
-                .is_some_and(|f| f > 10)
-            {
-                matched.push(("big-prs", "ask"));
-            }
-        }
-        "gh.update_repo" => {
-            matched.push(("updates", "ask"));
-            if args.get("force") == Some(&json!(true)) {
-                matched.push(("forced-updates", "deny"));
-            }
-        }
-        _ => {}
+/// A rule of a generated policy: its id, its one tool pattern, its
+/// verdict, and the condition of its `when`, if it has one.
+struct GenRule {
+    id: String,
+    tools: &'static str,
+    verdict: &'static str,
+    when: Option<usize>,
+}
+
+/// The conditions a generated rule's `when` may take, as CEL, each one
+/// that holds only when its argument is there.
+const WHENS: [&str; 3] = [
+    "has(args.files) && args.files > 10",
+    "has(args.force) && args.force == true",
+    "has(args.owner) && args.owner == \"evil\"",
+];
+
+/// Whether [`WHENS`]`[when]` holds for `args`.
+fn holds(when: usize, args: &serde_json::Map<String, Value>) -> bool {
+    match when {
+        0 => args
+            .get("files")
+            .and_then(Value::as_i64)
+            .is_some_and(|f| f > 10),
+        1 => args.get("force") == Some(&json!(true)),
+        _ => args.get("owner") == Some(&json!("evil")),
     }
+}
+
+/// A generated policy's decision for a call, without grants: the verdict
+/// and the rules that matched it, as gate.md decides (most restrictive
+/// wins; no rule, deny).
+fn decide(
+    rules: &[GenRule],
+    tool: &str,
+    args: &serde_json::Map<String, Value>,
+) -> (&'static str, Vec<String>) {
+    let matched: Vec<&GenRule> = rules
+        .iter()
+        .filter(|r| r.tools == "gh.*" || r.tools == tool)
+        .filter(|r| r.when.is_none_or(|w| holds(w, args)))
+        .collect();
     let rank = |v: &str| match v {
         "allow" => 0,
         "ask" => 1,
@@ -936,20 +998,22 @@ fn decide(tool: &str, args: &serde_json::Map<String, Value>) -> (&'static str, V
     };
     let verdict = matched
         .iter()
-        .map(|(_, v)| *v)
+        .map(|r| r.verdict)
         .max_by_key(|v| rank(v))
         .unwrap_or("deny");
     let asking = matched
         .iter()
-        .filter(|(_, v)| *v == verdict)
-        .map(|(id, _)| *id)
+        .filter(|r| r.verdict == verdict)
+        .map(|r| r.id.clone())
         .collect();
     (verdict, asking)
 }
 
 #[test]
 fn app_004_a_grant_never_loosens_a_deny_or_another_tools_verdict() {
-    // 200 calls, each with 0 to 2 grants, through `callgate policy test`
+    // Criterion 3, over generated policies: 20 policies of 3 to 6 rules
+    // (one tool or `gh.*`, any verdict, a `when` or none), 30 calls each,
+    // each call with 0 to 2 grants, through `callgate policy test`
     // (GAT-008's fixtures take `grants`, ruling 4 on #212). The expectation
     // is this test's own model of gate.md step 4: an ask becomes allow only
     // when a grant names the tool, every constraint equals the call's
@@ -957,108 +1021,139 @@ fn app_004_a_grant_never_loosens_a_deny_or_another_tools_verdict() {
     // else changes. So a grant never changes a deny, nor a verdict for a
     // tool it does not name.
     let tools = ["gh.create_pull_request", "gh.update_repo", "gh.list_repos"];
-    let rules = ["prs", "big-prs", "updates", "forced-updates"];
+    let patterns = [
+        "gh.create_pull_request",
+        "gh.update_repo",
+        "gh.list_repos",
+        "gh.*",
+    ];
     let mut rng = Gen(0x9E37_79B9_7F4A_7C15);
-    let mut fixtures = String::from("policy = \"callgate.toml\"\n\n");
     let mut kinds = [0_usize; 3];
-    for n in 0..200 {
-        let tool = rng.pick(&tools);
-        let mut args = serde_json::Map::new();
-        if rng.coin() {
-            args.insert("owner".into(), json!(rng.pick(&["acme", "evil"])));
-        }
-        if rng.coin() {
-            args.insert("files".into(), json!(rng.pick(&[1, 20])));
-        }
-        if rng.coin() {
-            args.insert("force".into(), json!(rng.coin()));
-        }
-        let (base, asking) = decide(tool, &args);
-        let mut grants = Vec::new();
-        let mut granted = false;
-        for _ in 0..rng.next() % 3 {
-            // Half the grants are aimed at the call: its tool, constraints
-            // taken from its arguments, and its asking rules, each of which
-            // may still be dropped. The rest are random.
-            let aimed = rng.coin();
-            let g_tool = if aimed { tool } else { rng.pick(&tools) };
-            let mut constraints = serde_json::Map::new();
-            if aimed {
-                for (key, value) in &args {
-                    if key != "force" && !rng.next().is_multiple_of(3) {
-                        constraints.insert(key.clone(), value.clone());
-                    }
-                }
-            } else {
-                if rng.coin() {
-                    constraints.insert("owner".into(), json!(rng.pick(&["acme", "evil"])));
-                }
-                if rng.coin() {
-                    constraints.insert("files".into(), json!(rng.pick(&[1, 20])));
-                }
-            }
-            let g_rules: Vec<&str> = rules
-                .iter()
-                .copied()
-                .filter(|r| {
-                    if aimed && asking.contains(r) {
-                        !rng.next().is_multiple_of(4)
-                    } else {
-                        rng.coin()
-                    }
-                })
-                .collect();
-            let matches = g_tool == tool
-                && constraints.iter().all(|(k, v)| args.get(k) == Some(v))
-                && asking.iter().all(|r| g_rules.contains(r));
-            granted |= base == "ask" && matches;
-            grants.push(json!({"tool": g_tool, "constraints": constraints, "rules": g_rules}));
-        }
-        let expected = if granted { "allow" } else { base };
-        kinds[match (base, expected) {
-            ("deny", _) => 0,
-            ("ask", "allow") => 1,
-            _ => 2,
-        }] += 1;
-        let toml_value = |v: &Value| v.to_string();
-        let inline = |m: &serde_json::Map<String, Value>| {
-            let parts: Vec<String> = m
-                .iter()
-                .map(|(k, v)| format!("{k} = {}", toml_value(v)))
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
-        };
-        let grants_toml: Vec<String> = grants
-            .iter()
-            .map(|g| {
-                format!(
-                    "{{ tool = {}, constraints = {}, rules = {} }}",
-                    toml_value(&g["tool"]),
-                    inline(g["constraints"].as_object().expect("constraints")),
-                    toml_value(&g["rules"]),
-                )
+    for policy in 0..20 {
+        let rules: Vec<GenRule> = (0..3 + rng.next() % 4)
+            .map(|n| GenRule {
+                id: format!("r{n}"),
+                tools: rng.pick(&patterns),
+                verdict: rng.pick(&["allow", "ask", "ask", "deny"]),
+                when: rng
+                    .coin()
+                    .then(|| usize::try_from(rng.next() % 3).expect("small")),
             })
             .collect();
-        fixtures.push_str(&format!(
-            "[[fixture]]\nname      = \"call {n}\"\ntool      = {tool:?}\narguments = {}\n\
-             labels    = []\ngrants    = [{}]\n[fixture.expect]\nverdict   = {expected:?}\n\n",
-            inline(&args),
-            grants_toml.join(", "),
-        ));
+        let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+        let mut text = String::from("version = 1\n\n[[label]]\ntools = [\"gh.*\"]\nadd   = []\n");
+        for rule in &rules {
+            text.push_str(&format!(
+                "\n[[rule]]\nid      = {:?}\ntools   = [{:?}]\nverdict = {:?}\n",
+                rule.id, rule.tools, rule.verdict
+            ));
+            if let Some(when) = rule.when {
+                text.push_str(&format!("when    = '{}'\n", WHENS[when]));
+            }
+        }
+        let mut fixtures = String::from("policy = \"callgate.toml\"\n\n");
+        for n in 0..30 {
+            let tool = rng.pick(&tools);
+            let mut args = serde_json::Map::new();
+            if rng.coin() {
+                args.insert("owner".into(), json!(rng.pick(&["acme", "evil"])));
+            }
+            if rng.coin() {
+                args.insert("files".into(), json!(rng.pick(&[1, 20])));
+            }
+            if rng.coin() {
+                args.insert("force".into(), json!(rng.coin()));
+            }
+            let (base, asking) = decide(&rules, tool, &args);
+            let mut grants = Vec::new();
+            let mut granted = false;
+            for _ in 0..rng.next() % 3 {
+                // Half the grants are aimed at the call: its tool,
+                // constraints taken from its arguments, and its asking
+                // rules, each of which may still be dropped. The rest are
+                // random.
+                let aimed = rng.coin();
+                let g_tool = if aimed { tool } else { rng.pick(&tools) };
+                let mut constraints = serde_json::Map::new();
+                if aimed {
+                    for (key, value) in &args {
+                        if key != "force" && !rng.next().is_multiple_of(3) {
+                            constraints.insert(key.clone(), value.clone());
+                        }
+                    }
+                } else {
+                    if rng.coin() {
+                        constraints.insert("owner".into(), json!(rng.pick(&["acme", "evil"])));
+                    }
+                    if rng.coin() {
+                        constraints.insert("files".into(), json!(rng.pick(&[1, 20])));
+                    }
+                }
+                let g_rules: Vec<&String> = ids
+                    .iter()
+                    .filter(|r| {
+                        if aimed && asking.contains(r) {
+                            !rng.next().is_multiple_of(4)
+                        } else {
+                            rng.coin()
+                        }
+                    })
+                    .collect();
+                let matches = g_tool == tool
+                    && constraints.iter().all(|(k, v)| args.get(k) == Some(v))
+                    && asking.iter().all(|r| g_rules.contains(&r));
+                granted |= base == "ask" && matches;
+                grants.push(json!({"tool": g_tool, "constraints": constraints, "rules": g_rules}));
+            }
+            let expected = if granted { "allow" } else { base };
+            kinds[match (base, expected) {
+                ("deny", _) => 0,
+                ("ask", "allow") => 1,
+                _ => 2,
+            }] += 1;
+            let toml_value = |v: &Value| v.to_string();
+            let inline = |m: &serde_json::Map<String, Value>| {
+                let parts: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {}", toml_value(v)))
+                    .collect();
+                format!("{{ {} }}", parts.join(", "))
+            };
+            let grants_toml: Vec<String> = grants
+                .iter()
+                .map(|g| {
+                    format!(
+                        "{{ tool = {}, constraints = {}, rules = {} }}",
+                        toml_value(&g["tool"]),
+                        inline(g["constraints"].as_object().expect("constraints")),
+                        toml_value(&g["rules"]),
+                    )
+                })
+                .collect();
+            fixtures.push_str(&format!(
+                "[[fixture]]\nname      = \"policy {policy} call {n}\"\ntool      = {tool:?}\n\
+                 arguments = {}\nlabels    = []\ngrants    = [{}]\n[fixture.expect]\n\
+                 verdict   = {expected:?}\n\n",
+                inline(&args),
+                grants_toml.join(", "),
+            ));
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("callgate.toml"), &text).expect("policy");
+        std::fs::write(dir.path().join("grants.toml"), &fixtures).expect("fixtures");
+        let run = callgate(dir.path(), &["policy", "test", "grants.toml", "--json"]);
+        assert_eq!(
+            run.code,
+            Some(0),
+            "policy {policy}:\n{text}\n{}\n{}",
+            run.stdout,
+            run.stderr
+        );
     }
     assert!(
-        kinds.iter().all(|k| *k >= 10),
+        kinds.iter().all(|k| *k >= 30),
         "the generator covers denies, granted asks and the rest: {kinds:?}"
     );
-    let dir = tempfile::tempdir().expect("dir");
-    std::fs::write(
-        dir.path().join("callgate.toml"),
-        format!("version = 1\n{POLICY}"),
-    )
-    .expect("policy");
-    std::fs::write(dir.path().join("grants.toml"), &fixtures).expect("fixtures");
-    let run = callgate(dir.path(), &["policy", "test", "grants.toml", "--json"]);
-    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1909,6 +2004,13 @@ async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
         json!({"k\u{1b}": "a", "k\\u{1b}": "b"}),
     );
     let request = watch.next().await;
+    // The body `watch` prints, which the callback gets too, offers nothing
+    // either: no scope and no `offer` (the MCP form is
+    // `app_004_the_flat_form_offers_no_grant_when_two_keys_show_the_same`).
+    let offered = (
+        request["items"][0]["scopes"].clone(),
+        request["items"][0].get("offer").cloned(),
+    );
     watch
         .answer(
             json!({"id": request["id"], "answer": "grant", "item": 1, "scope": "conversation",
@@ -1931,6 +2033,7 @@ async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
         .collect();
     let text = request["text"].as_str().unwrap_or_default();
     assert!(!text.contains("[grant"), "a grant is offered: {text:?}");
+    assert_eq!(offered, (json!([]), None), "a grant is offered: {request}");
     assert!(kept.is_empty(), "a grant was made: {kept:?}");
     assert_eq!(code_of(&asked), "approval_denied", "{asked}");
 }
@@ -2825,6 +2928,40 @@ async fn app_004_a_row_copied_under_another_key_grants_nothing_once_the_real_one
         .map(|e| e.data["grant_id"].clone())
         .collect();
     assert_eq!(named, [json!("grt_copy_1")]);
+    assert_eq!(titles(&setup), [json!("asked")]);
+}
+
+#[rstest::rstest]
+#[case::its_tool("UPDATE grants SET tool = 'gh.other_tool'")]
+#[case::its_run("UPDATE grants SET run_id = 'run_other'")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_row_whose_tool_or_run_column_was_edited_grants_nothing(
+    #[case] edit: &'static str,
+) {
+    // N2: a row whose `tool` or `run_id` column is not its sealed `data`'s
+    // fails as a forged row does. A copy under another key fails on its
+    // `grant_id` first, so only an edit in place pins the other two
+    // columns. The real row is edited; it is listed apart, and the call it
+    // granted asks again.
+    let setup = Setup::new("passthrough", "");
+    let mut watch = granted_in_c1(&setup).await;
+    let real = setup.grants()[0]["grant_id"]
+        .as_str()
+        .expect("a grant id")
+        .to_owned();
+    edit_store(&setup, &[edit]).await;
+    let listed = setup.callgate(&["grants", "list", "--json"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let listed: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+    assert_eq!(listed["invalid"], json!([real]), "{listed}");
+    assert_eq!(listed["grants"], json!([]), "{listed}");
+    let (request, answer) = asks_in_c1(
+        &setup,
+        &mut watch,
+        json!({"owner": "acme", "title": "after"}),
+    )
+    .await;
+    assert!(request.is_some(), "the edited row allowed: {answer}");
     assert_eq!(titles(&setup), [json!("asked")]);
 }
 

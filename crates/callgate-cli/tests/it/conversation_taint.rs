@@ -2046,6 +2046,19 @@ fn named(tool: &str, arguments: Value, conversation: &str) -> CallToolRequestPar
     params
 }
 
+/// `tool` called in `conversation`, or naming none (no `_meta` key).
+fn maybe_named(tool: &str, arguments: Value, conversation: Option<&str>) -> CallToolRequestParams {
+    match conversation {
+        Some(conversation) => named(tool, arguments, conversation),
+        None => {
+            let Value::Object(arguments) = arguments else {
+                panic!("arguments must be an object")
+            };
+            CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)
+        }
+    }
+}
+
 /// Ends `serve` after its client goes.
 async fn stop_asking(mut child: Child, client: Asker) {
     drop(client);
@@ -2374,29 +2387,36 @@ fn asked(response: &rmcp::model::CallToolResponse) -> bool {
     matches!(response, rmcp::model::CallToolResponse::InputRequired(_))
 }
 
+#[rstest::rstest]
+#[case::naming_another(Some("gk-c"))]
+#[case::naming_none(None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_004_a_retried_calls_grant_is_keyed_by_its_own_conversation_alone() {
+async fn app_004_a_retried_calls_grant_is_keyed_by_its_own_conversation_alone(
+    #[case] other: Option<&str>,
+) {
     // `join_retry`: in passthrough `svc.probe` asks. Asked in `gk-a` with
     // `input_required`, the client retries naming `gk-c`, answering with a
     // conversation grant. The retry joins `gk-c` to the live run, so the
     // run's taint reaches it, but the grant is keyed by `gk-a` alone. So
-    // `gk-a`'s next probe is covered, and `gk-c`'s asks.
+    // `gk-a`'s next probe is covered, and `gk-c`'s asks. The second case
+    // is the ruling of 13 Dec: the retry names no conversation, and a
+    // later request that names none is not covered either.
     use crate::approval_mcp::{complete, input_required, once, retry, the_request};
     let setup = Setup::new("passthrough", &mcp_channel("5m", ""));
     let (child, client) = serve_asking(&setup).await;
-    let probe = |conversation: &str| named("svc__probe", json!({}), conversation);
-    let first = input_required(once(&client, probe("gk-a")).await);
+    let probe = |conversation: Option<&str>| maybe_named("svc__probe", json!({}), conversation);
+    let first = input_required(once(&client, probe(Some("gk-a"))).await);
     let (_, state) = the_request(&first);
     let granted = complete(
         once(
             &client,
-            retry(probe("gk-c"), &state, grant_the_conversation()),
+            retry(probe(other), &state, grant_the_conversation()),
         )
         .await,
     );
     let kept = grant_keys(&setup).await;
-    let in_a = once(&client, probe("gk-a")).await;
-    let in_c = once(&client, probe("gk-c")).await;
+    let in_a = once(&client, probe(Some("gk-a"))).await;
+    let in_c = once(&client, probe(other)).await;
     stop_asking(child, client).await;
     assert_ne!(
         granted.is_error,
@@ -2412,33 +2432,41 @@ async fn app_004_a_retried_calls_grant_is_keyed_by_its_own_conversation_alone() 
     assert!(asked(&in_c), "gk-a's grant covered gk-c: {in_c:?}");
 }
 
+#[rstest::rstest]
+#[case::naming_another(Some("gr-c"))]
+#[case::naming_none(None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_004_a_resumed_runs_grant_is_keyed_by_its_own_conversation_alone() {
+async fn app_004_a_resumed_runs_grant_is_keyed_by_its_own_conversation_alone(
+    #[case] other: Option<&str>,
+) {
     // A resumed run: a script in `gr-a` asks for `svc.probe` and is stored
     // (`short_wait = "0s"`). After a restart, the client retries naming
     // `gr-c`, answering with a conversation grant: the stored run resumes,
     // joined to both conversations. The grant is keyed by `gr-a`, where the
     // run started, alone. So a script in `gr-a` probes without asking, and
-    // one in `gr-c` asks.
+    // one in `gr-c` asks. The second case is the ruling of 13 Dec: the
+    // retry names no conversation, and a later script that names none asks.
     use crate::approval_mcp::{complete, input_required, once, retry, the_request};
     const PROBE: &str = "svc.probe()\nprint('probed')\n";
     let setup = Setup::new("code", &mcp_channel("0s", ""));
-    let execute = |conversation: &str| named("execute_code", json!({"code": PROBE}), conversation);
+    let execute = |conversation: Option<&str>| {
+        maybe_named("execute_code", json!({"code": PROBE}), conversation)
+    };
     let (child, client) = serve_asking(&setup).await;
-    let first = input_required(once(&client, execute("gr-a")).await);
+    let first = input_required(once(&client, execute(Some("gr-a"))).await);
     let (_, state) = the_request(&first);
     stop_asking(child, client).await;
     let (child, client) = serve_asking(&setup).await;
     let resumed = complete(
         once(
             &client,
-            retry(execute("gr-c"), &state, grant_the_conversation()),
+            retry(execute(other), &state, grant_the_conversation()),
         )
         .await,
     );
     let kept = grant_keys(&setup).await;
-    let in_a = once(&client, execute("gr-a")).await;
-    let in_c = once(&client, execute("gr-c")).await;
+    let in_a = once(&client, execute(Some("gr-a"))).await;
+    let in_c = once(&client, execute(other)).await;
     stop_asking(child, client).await;
     let resumed = serde_json::to_value(resumed).expect("json");
     assert_eq!(

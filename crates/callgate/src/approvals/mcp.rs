@@ -1137,6 +1137,25 @@ mod tests {
         }
     }
 
+    /// APP-004, F6 of the review of #289: two keys that show as the same
+    /// text offer no grant, so the flat form has no `grant`, `scope`,
+    /// `expires` or `keep.`.
+    #[test]
+    fn app_004_the_flat_form_offers_no_grant_when_two_keys_show_the_same() {
+        let mut row = row();
+        row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
+            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
+        let schema = requested_schema(&row);
+        let properties = schema["properties"].as_object().expect("properties");
+        let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        assert_eq!(names, ["answer"], "{schema}");
+        assert_eq!(
+            properties["answer"]["enum"],
+            json!(["approve", "deny"]),
+            "{schema}"
+        );
+    }
+
     #[test]
     fn app_005_the_flat_answer_maps_onto_the_answer_form() {
         let row = row();
