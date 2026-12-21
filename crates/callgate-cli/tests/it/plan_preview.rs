@@ -1882,6 +1882,260 @@ async fn app_001_a_call_past_the_plans_time_records_expired() {
     assert_plan_state(&refunds[0], &plan_id, "expired");
 }
 
+/// A server whose `set` writes its `content` to its `path`: a script moves
+/// the test clock between two of its calls, so no wait races the move.
+fn clock_server() -> StdioMock {
+    StdioMock::new(
+        &Scenario::from_json(
+            &json!({
+                "name": "clock",
+                "tools": [{"name": "set", "description": "Sets the clock.",
+                           "inputSchema": {"type": "object"}}],
+                "responses": {"set": "write_file"}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario"),
+    )
+}
+
+/// `clock` as `more` config, and the rules that let a script call it.
+fn with_clock(clock: &StdioMock) -> (String, &'static str) {
+    (
+        format!(
+            "[server.clock]\ncommand = {:?}\nargs = {:?}\n",
+            clock.program().display().to_string(),
+            clock.args()
+        ),
+        "[[label]]\ntools = [\"clock.*\"]\nadd   = []\n\n\
+         [[rule]]\nid      = \"clock\"\ntools   = [\"clock.set\"]\nverdict = \"allow\"\n",
+    )
+}
+
+/// 50 and 70 seconds after [`PLAN_T1`]: within the plan's `timeout` (60 s)
+/// of its approval at `PLAN_T1`, and past it.
+const PLAN_T1_PLUS_50S: &str = "2031-05-06T07:08:59Z";
+const PLAN_T1_PLUS_70S: &str = "2031-05-06T07:09:19Z";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_ends_its_timeout_after_its_answer_whatever_its_created_ms() {
+    // N1 of the re-check of #288 at `365777be`: while the plan is pending, a
+    // writer to the store sets its `created_ms`, which no seal covers, to 0;
+    // the person approves it at T1. The plan still ends its `timeout` (60 s)
+    // after the answer, not `expires_at_ms - created_ms` after it, which is
+    // decades. The script moves the test clock itself: at T1 + 50 s the plan
+    // answers the refund of line 2; at T1 + 70 s the refund of line 4 asks,
+    // and its decision says the plan `expired`.
+    let clock_mock = clock_server();
+    let (more, rules) = with_clock(&clock_mock);
+    let setup = Setup::with_rules(&more, rules);
+    let clock = setup.path().join("clock");
+    std::fs::write(&clock, PLAN_T1).expect("clock");
+    let clock_path = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_path.as_str())];
+    let answer_now = |verb: &str, id: &str| {
+        let keys = Keys::env();
+        let all: Vec<(&str, &str)> = keys.iter().copied().chain(env.iter().copied()).collect();
+        let run = callgate_with_env(setup.path(), setup.path(), &all, &["approvals", verb, id]);
+        assert_eq!(run.code, Some(0), "approvals {verb}: {}", run.stderr);
+    };
+
+    let (child, client) = setup.serve(&env).await;
+    let mut watch = setup
+        .command(&["approvals", "watch", "--json"], &env)
+        .spawn()
+        .expect("start approvals watch");
+    let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let code = format!(
+        "print(clock.set(path={clock_path:?}, content='{PLAN_T1_PLUS_50S}'))\n\
+         print(shop.refund(order='o-1', amount=5))\n\
+         print(clock.set(path={clock_path:?}, content='{PLAN_T1_PLUS_70S}'))\n\
+         print(shop.refund(order='o-2', amount=5))\n"
+    );
+    let mut script = script_in_background(&client, &code);
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    assert_eq!(bound_lines(&plan), [2, 4], "the sites approving binds");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+
+    // The writer: the pending plan's `created_ms`, 0.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let edited = sqlx::query(
+        "UPDATE approvals SET data = json_set(data, '$.created_ms', 0) WHERE approval_id = ?",
+    )
+    .bind(&plan_id)
+    .execute(&pool)
+    .await
+    .expect("edit the store")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(edited, 1, "the plan's row");
+    answer_now("approve", &plan_id);
+
+    let asked = tokio::time::timeout(LIMIT, async {
+        tokio::select! {
+            line = lines.next_line() => line.expect("read").expect("watch printed a line"),
+            answer = &mut script => panic!(
+                "no refund asked: the plan answered the refund made 70 s after its approval, \
+                 10 s past its end: {}",
+                answer.map(|a| a.text()).unwrap_or_default()
+            ),
+        }
+    })
+    .await
+    .expect("a request in time");
+    let asked: Value = serde_json::from_str(&asked).expect("a JSON request");
+    answer_now("deny", asked["id"].as_str().expect("id"));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    assert_eq!(asked["kind"], "call", "{asked}");
+    assert_eq!(asked["items"][0]["tool"], "shop.refund", "{asked}");
+    assert_eq!(setup.received(), ["refund"], "line 2's refund only");
+    let refunds = asks_of(&setup, "shop.refund").await;
+    assert_eq!(refunds.len(), 1, "{refunds:?}");
+    assert_plan_state(&refunds[0], &plan_id, "expired");
+}
+
+/// A loaded secret that is a Python name, so a script can pass it as an
+/// argument's keyword (N2 of the re-check of #288 at `365777be`), and its
+/// base64 form, unpadded (a name too) and padded.
+const KEY_SECRET: &str = "cgkey_288_n2_aaa7f3a9c1e5b2d8046";
+const KEY_SECRET_BASE64: &str = "Y2drZXlfMjg4X24yX2FhYTdmM2E5YzFlNWIyZDgwNDY";
+const KEY_SECRET_BASE64_PADDED: &str = "Y2drZXlfMjg4X24yX2FhYTdmM2E5YzFlNWIyZDgwNDY=";
+
+/// Every run of 8 characters of the key secret, in each of its forms:
+/// none of them may be stored or shown.
+fn key_secret_parts() -> Vec<&'static str> {
+    let mut parts = Vec::new();
+    for form in [KEY_SECRET, KEY_SECRET_BASE64_PADDED] {
+        for start in 0..=form.len() - 8 {
+            parts.push(&form[start..start + 8]);
+        }
+    }
+    parts
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_secret_in_a_dynamic_arguments_keyword_is_never_stored_or_shown() {
+    // N2 of the re-check of #288 at `365777be`: `shop` is given the secret
+    // `shop-token`, so it is loaded and redacted. A refund's dynamic
+    // argument has the secret as its keyword (first case) or the secret's
+    // base64 form (second case). In the first case the argument's
+    // expression ends with the secret, so the extractor's cut at 1,024
+    // characters falls 12 characters into it. The plan is denied. No part of
+    // the secret (8 characters of any form) is in the request `watch --json`
+    // prints, in the store's approval rows, in the journal, or anywhere in
+    // `journal.db`.
+    let pad = "p".repeat(1_024 - "x + '".len() - 12);
+    let cases = [
+        (
+            "the secret as the keyword, and at the cut",
+            format!(
+                "x = str(shop.get_order(order='o-1'))\n\
+                 shop.refund(order='o-1', amount=5, {KEY_SECRET}=x + '{pad}{KEY_SECRET}')\n"
+            ),
+        ),
+        (
+            "its base64 form as the keyword",
+            format!(
+                "x = str(shop.get_order(order='o-1'))\n\
+                 shop.refund(order='o-1', amount=5, {KEY_SECRET_BASE64}=x)\n"
+            ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, code) in cases {
+        let setup = Setup::new("");
+        let config = setup.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config).expect("config");
+        let with_secret = text.replacen(
+            "[server.shop]\n",
+            "[server.shop]\nenv = { SHOP_TOKEN = \"secret:shop-token\" }\n",
+            1,
+        );
+        assert_ne!(with_secret, text, "the config has `[server.shop]`");
+        std::fs::write(&config, with_secret).expect("write the config");
+        let env = [("CALLGATE_SECRET_SHOP_TOKEN", KEY_SECRET)];
+        let (child, client) = setup.serve(&env).await;
+        let mut watch = setup
+            .command(&["approvals", "watch", "--json"], &env)
+            .spawn()
+            .expect("start approvals watch");
+        let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+        let script = script_in_background(&client, &code);
+        let line = tokio::time::timeout(REQUEST_LIMIT, lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        let plan: Value = serde_json::from_str(&line).expect("a JSON request");
+        assert_eq!(plan["kind"], "plan", "{case}: {plan}");
+        let keys = Keys::env();
+        let all: Vec<(&str, &str)> = keys.iter().copied().chain(env.iter().copied()).collect();
+        let id = plan["id"].as_str().expect("id");
+        let run = callgate_with_env(setup.path(), setup.path(), &all, &["approvals", "deny", id]);
+        assert_eq!(run.code, Some(0), "{case}: approvals deny: {}", run.stderr);
+        let _ = script.await;
+        let _ = watch.start_kill();
+        stop(child, client).await;
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(setup.path().join("journal.db"))
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store");
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT data FROM approvals")
+            .fetch_all(&pool)
+            .await
+            .expect("the approval rows");
+        pool.close().await;
+        let rows: String = rows.into_iter().map(|(data,)| data).collect();
+        let journal: String = crate::support::journal_entries(setup.path())
+            .await
+            .into_iter()
+            .map(|e| e.data.to_string())
+            .collect();
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(setup.path()).expect("dir").flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("journal.db")
+            {
+                bytes.extend(std::fs::read(entry.path()).unwrap_or_default());
+            }
+        }
+        let file = String::from_utf8_lossy(&bytes);
+        for (place, text) in [
+            ("the request", line.as_str()),
+            ("the store's approval rows", rows.as_str()),
+            ("the journal", journal.as_str()),
+            ("journal.db", file.as_ref()),
+        ] {
+            if let Some(part) = key_secret_parts().into_iter().find(|p| text.contains(p)) {
+                let at = text.find(part).unwrap_or(0);
+                let from = (0..=at.saturating_sub(80))
+                    .rev()
+                    .find(|&i| text.is_char_boundary(i))
+                    .unwrap_or(0);
+                let around: String = text[from..].chars().take(200).collect();
+                wrong.push(format!("{case}: {place} holds `{part}`: …{around}…"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 // The ruling on #213 (finding 11 of the review of #288): with no channel.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
