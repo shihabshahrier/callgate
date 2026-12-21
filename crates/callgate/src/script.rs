@@ -374,7 +374,17 @@ impl Scripts {
                 return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
             }
         };
-        if row.state == ApprovalState::Pending || !engine.plan_script_is(&row, code, now) {
+        if row.state == ApprovalState::Pending {
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        // Nothing of the plan is read before every item's seal holds (N3 of
+        // the re-check of #288): a row changed in the store is journaled as
+        // `approval_invalid` and refused, as a call's is, and no script runs
+        // over it.
+        if !engine.seals_hold(&row, now).await {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
+        if !engine.plan_script_is(&row, code, now) {
             return error_result(&not_the_plan(run_id, approval_id));
         }
         // GAT-005: the run started on another `serve`, in the conversation

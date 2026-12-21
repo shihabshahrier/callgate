@@ -717,7 +717,9 @@ pub struct PlanCounts {
     pub unresolved: u64,
 }
 
-/// Where a plan item's call site is (APP-001).
+/// A plan item's call site (APP-001): where it is, and what the preview
+/// made of it, as the request's channels show it (interface.md, "Approval
+/// callback"; N4 of the re-check of #288).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteRecord {
     /// 1-based line and column.
@@ -725,6 +727,17 @@ pub struct SiteRecord {
     pub column: u64,
     /// `once`, `conditional` or `in loop`.
     pub context: String,
+    /// Whether a rule the preview could not decide could change its
+    /// verdict.
+    pub depends: bool,
+    /// Whether approving the plan approves its call.
+    pub bound: bool,
+    /// Its arguments known only when it runs, named as its arguments are
+    /// shown: what tells a dynamic argument's `"dynamic(…)"` from a literal
+    /// string of that form.
+    pub dynamic: Vec<String>,
+    /// Whether every argument is literal.
+    pub literal: bool,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -999,6 +1012,39 @@ pub trait SecretValues: Send + Sync {
     /// `value` with every string, and every object key, that holds a loaded
     /// secret redacted.
     fn redact(&self, value: &Value) -> Value;
+
+    /// [`redact`](Self::redact) of `value`, and the name each of its
+    /// top-level keys has in it, in `value`'s key order, from the one set
+    /// of secrets loaded now: the redaction's own key mapping, so what is
+    /// kept or looked up by key names the key as the redacted object has it
+    /// (N2 of the re-check of #288). By default each key is redacted as the
+    /// only key of an object; an implementation whose redaction renames
+    /// keys that then meet, or whose secrets can change between two calls,
+    /// gives its own.
+    fn redact_keyed(&self, value: &Value) -> (Value, Vec<String>) {
+        let keys = match value {
+            Value::Object(map) => map
+                .keys()
+                .map(|key| {
+                    let alone = Value::Object(Map::from_iter([(key.clone(), Value::Null)]));
+                    match self.redact(&alone) {
+                        Value::Object(map) if map.len() == 1 => map
+                            .into_iter()
+                            .next()
+                            .map(|(key, _)| key)
+                            .unwrap_or_default(),
+                        // Not an object of one key: the key as a string.
+                        _ => match self.redact(&Value::String(key.clone())) {
+                            Value::String(shown) => shown,
+                            other => other.to_string(),
+                        },
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (self.redact(value), keys)
+    }
 
     /// How many bytes at the end of `text` are the start of a secret cut
     /// short, on a character boundary: what a cut drops so it leaves no
@@ -1283,11 +1329,37 @@ impl Journal {
     /// to redact cannot be bound.
     pub fn bind_arguments(&self, arguments: &Value) -> Result<(Value, BoundArgs), NoMacKey> {
         let (shown, redacted) = redact_arguments(&self.config, arguments);
-        if !redacted {
-            return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
-        }
-        let key = self.config.mac_key.ok_or(NoMacKey)?;
-        Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
+        bound_by(&self.config, arguments, shown, redacted)
+    }
+
+    /// [`bind_arguments`](Self::bind_arguments), and the name each
+    /// top-level key of `arguments` has in the shown arguments, from the
+    /// same redaction: it renames a key that holds a secret, and a redacted
+    /// path replaces only a value. Empty for arguments that are no object.
+    /// What is kept or looked up by key uses the shown name, so no raw key
+    /// is stored (N2 of the re-check of #288).
+    pub fn bind_arguments_keyed(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
+        let (by_path, by_paths) = redact(arguments, &self.config.redact);
+        let (shown, names) = match &self.config.values {
+            Some(values) => values.redact_keyed(&by_path),
+            None => {
+                let names = by_path
+                    .as_object()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                (by_path.clone(), names)
+            }
+        };
+        let redacted = by_paths || shown != by_path;
+        let keys = arguments
+            .as_object()
+            .map(|map| map.keys().cloned().zip(names).collect())
+            .unwrap_or_default();
+        let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
+        Ok((shown, args, keys))
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -2247,6 +2319,10 @@ impl Writer {
                 if let Some(site) = &item.site {
                     data["site"] = json!({"line": site.line, "column": site.column});
                     data["context"] = json!(site.context);
+                    data["depends"] = json!(site.depends);
+                    data["bound"] = json!(site.bound);
+                    data["dynamic"] = json!(site.dynamic);
+                    data["literal"] = json!(site.literal);
                 }
                 data
             })
@@ -2639,6 +2715,21 @@ fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> Strin
     }
     kept.push('…');
     kept
+}
+
+/// `arguments` shown as `shown`, bound by their hash when nothing in them
+/// was `redacted`, else by their MAC under the MAC key.
+fn bound_by(
+    config: &JournalConfig,
+    arguments: &Value,
+    shown: Value,
+    redacted: bool,
+) -> Result<(Value, BoundArgs), NoMacKey> {
+    if !redacted {
+        return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
+    }
+    let key = config.mac_key.ok_or(NoMacKey)?;
+    Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
 }
 
 fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {

@@ -1147,7 +1147,7 @@ fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
         .map(|key| {
             format!(
                 "{}={}",
-                cut(key, !is_word(key)),
+                plan_cut(key, !is_word(key)),
                 plan_value_text(&map[key.as_str()], dynamic.contains(key))
             )
         })
@@ -1163,19 +1163,21 @@ fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
 /// One argument of a plan site: a string quoted; when `dynamic` and in the
 /// `dynamic(<expression text>)` form, `dynamic(…)` around the expression
 /// quoted, with the escaping every string has, so where the expression ends
-/// is never its text's choice (R4 of the re-check of #288); anything else as
-/// [`value_text`] shows it.
+/// is never its text's choice (R4 of the re-check of #288); an object or
+/// array as its compact JSON, quoted; a number, `true`, `false` or `null`
+/// as [`value_text`] shows it. Each is escaped by [`plan_escape_units`].
 fn plan_value_text(value: &Value, dynamic: bool) -> String {
     match value {
         Value::String(text) if dynamic => match text
             .strip_prefix("dynamic(")
             .and_then(|rest| rest.strip_suffix(')'))
         {
-            Some(expression) => format!("dynamic({})", cut(expression, true)),
-            None => cut(text, true),
+            Some(expression) => format!("dynamic({})", plan_cut(expression, true)),
+            None => plan_cut(text, true),
         },
-        Value::String(text) => cut(text, true),
-        other => value_text(other),
+        Value::String(text) => plan_cut(text, true),
+        Value::Object(_) | Value::Array(_) => plan_cut(&value.to_string(), true),
+        literal => value_text(literal),
     }
 }
 
@@ -1186,7 +1188,7 @@ fn plan_value_text(value: &Value, dynamic: bool) -> String {
 /// never bound.
 pub fn plan_binds_whole(arguments: &Value) -> bool {
     let whole = |text: &str| {
-        escape_units(text)
+        plan_escape_units(text)
             .iter()
             .map(|unit| unit.chars().count())
             .sum::<usize>()
@@ -1235,11 +1237,21 @@ fn is_literal(text: &str) -> bool {
 /// marker that says how many are left and where to read them all, and
 /// quoted when `quote` is set (ruling 6 on #215).
 fn cut(text: &str, quote: bool) -> String {
-    let units = escape_units(text);
+    cut_units(&escape_units(text), quote)
+}
+
+/// [`cut`] for a plan's keys, values and literals: escaped by
+/// [`plan_escape_units`].
+fn plan_cut(text: &str, quote: bool) -> String {
+    cut_units(&plan_escape_units(text), quote)
+}
+
+/// `units`, one escaped character each, cut as [`cut`] says.
+fn cut_units(units: &[String], quote: bool) -> String {
     let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
     let mut shown = String::new();
     let mut used = 0;
-    for unit in &units {
+    for unit in units {
         let width = unit.chars().count();
         if used + width > MAX_VALUE_CHARS {
             break;
@@ -1297,6 +1309,25 @@ fn escape_units(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `text` as a plan's quoted keys, values and literals print it (N5 of the
+/// re-check of #288): as [`escape_units`] does, and every character outside
+/// printable ASCII as `\u{…}` too. A character that looks like a quote
+/// (U+FF02, U+201C, U+201D, U+02BA and others) then never shows raw inside
+/// a quoted value, so no value can seem to close its quote.
+fn plan_escape_units(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            '"' => "\\\"".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            ' '..='~' => c.to_string(),
+            c => format!("\\u{{{:x}}}", u32::from(c)),
+        })
+        .collect()
+}
+
 /// `text` escaped for a line of the request.
 fn line_text(text: &str) -> String {
     escape_units(text).concat()
@@ -1318,6 +1349,12 @@ pub fn shown_arguments(arguments: &Value) -> Value {
             .map(|(key, value)| (shown_text(key), shown_value(value)))
             .collect(),
     )
+}
+
+/// An argument's key as [`shown_arguments`] and [`shown_arguments_within`]
+/// name it: escaped and cut as each key there is.
+pub fn shown_key(key: &str) -> String {
+    shown_text(key)
 }
 
 /// [`shown_arguments`] of a plan site the plan does not bind, in at most

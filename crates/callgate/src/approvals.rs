@@ -109,8 +109,21 @@ const PLAN_CLAIM: u32 = 0;
 struct PlanParts {
     sites: Vec<PlanItemSite>,
     summary: PlanSummary,
-    /// The script's MAC for [`PLAN_SCRIPT`] under the approval key ring.
-    script_mac: String,
+    /// The script, whose MAC the request keeps ([`plan_script_mac`]).
+    script: String,
+}
+
+/// The MAC of `script`, the script of plan request `approval_id` of run
+/// `run_id`, for [`PLAN_SCRIPT`] under the approval key ring: its claims
+/// name the request and the run as well as the script (N3 of the re-check
+/// of #288), so a MAC copied into another plan's row names the wrong
+/// request and run, and checks for neither.
+fn plan_script_claims(approval_id: &str, run_id: &str, script: &str) -> String {
+    callgate_gate::canonical_json(&json!({
+        "approval_id": approval_id,
+        "run_id": run_id,
+        "script": script,
+    }))
 }
 
 /// What a plan item adds to its call, kept in its sealed detail (APP-001).
@@ -121,22 +134,42 @@ struct PlanItemSite {
     dynamic: Vec<String>,
 }
 
+/// The name each top-level key of a call's arguments has among them as a
+/// request shows them ([`Journal::bind_arguments_keyed`]).
+type ShownKeys = BTreeMap<String, String>;
+
+/// A call's arguments as a request shows them, their binding, and their
+/// keys' shown names.
+type Shown = (Value, BoundArgs, ShownKeys);
+
 /// The arguments of each of a plan's `items` as its request shows them,
 /// and their binding (APP-001): a dynamic argument shows its expression's
 /// text, cut only once it is redacted, so the cut leaves no part of a
 /// secret (finding 3 of the review of #288). A request and the retry's
 /// comparison ([`Approvals::plan_matches`]) both read them here, so they
 /// bound the same plan the same way (R1 of the re-check of #288).
+///
+/// Each site's dynamic arguments are named here as the shown arguments
+/// name them, in `sites`: redaction renames a key that holds a secret, so
+/// a lookup by the raw name would miss its value and skip the drop, and a
+/// raw name kept or shown would hold the secret (N2 of the re-check).
 fn shown_plan_arguments(
     journal: &Journal,
     items: &[Asked],
-    sites: &[PlanItemSite],
-) -> Result<Vec<(Value, BoundArgs)>, NoMacKey> {
+    sites: &mut [PlanItemSite],
+) -> Result<Vec<Shown>, NoMacKey> {
     let mut bound = items
         .iter()
-        .map(|asked| journal.bind_arguments(&asked.arguments))
-        .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()?;
-    for ((shown, _), site) in bound.iter_mut().zip(sites) {
+        .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
+        .collect::<Result<Vec<Shown>, NoMacKey>>()?;
+    for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
+        let names: Vec<String> = site
+            .dynamic
+            .iter()
+            .filter_map(|key| keys.get(key).cloned())
+            .collect();
+        site.site.dynamic.clone_from(&names);
+        site.dynamic = names;
         let Value::Object(fields) = shown else {
             continue;
         };
@@ -610,7 +643,7 @@ impl Approvals {
         let plan = PlanParts {
             sites,
             summary,
-            script_mac: callgate_gate::approvals::sign_for(self.keys(), PLAN_SCRIPT, script),
+            script: script.to_owned(),
         };
         let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
         self.insert(&pending).await?;
@@ -635,11 +668,11 @@ impl Approvals {
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
-        let bound = match &plan {
-            Some(plan) => shown_plan_arguments(journal, &items, &plan.sites),
+        let bound = match &mut plan {
+            Some(plan) => shown_plan_arguments(journal, &items, &mut plan.sites),
             None => items
                 .iter()
-                .map(|asked| journal.bind_arguments(&asked.arguments))
+                .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
                 .collect(),
         }
         .map_err(RequestError::Unbound)?;
@@ -651,7 +684,7 @@ impl Approvals {
                     plan.sites
                         .iter()
                         .zip(&bound)
-                        .map(|(site, (shown, _))| (site.site.bound, shown)),
+                        .map(|(site, (shown, _, _))| (site.site.bound, shown)),
                 );
                 let mut asked_kept = Vec::with_capacity(kept.len());
                 let mut bound_kept = Vec::with_capacity(kept.len());
@@ -684,7 +717,7 @@ impl Approvals {
             items: items
                 .iter()
                 .zip(&bound)
-                .map(|(asked, (arguments, args))| Item {
+                .map(|(asked, (arguments, args, _))| Item {
                     tool: asked.tool.clone(),
                     arguments: arguments.clone(),
                     args: *args,
@@ -706,6 +739,13 @@ impl Approvals {
             ),
             None => render(&request, now_ms),
         };
+        let script_mac = plan.as_ref().map(|plan| {
+            callgate_gate::approvals::sign_for(
+                &self.keys,
+                PLAN_SCRIPT,
+                &plan_script_claims(&approval_id, run_id, &plan.script),
+            )
+        });
         let mut row = ApprovalRow {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -721,9 +761,9 @@ impl Approvals {
             channel: None,
             decided_ms: None,
         };
-        for (index, (asked, (arguments, args))) in items.iter().zip(bound).enumerate() {
+        for (index, (asked, (arguments, args, keys))) in items.iter().zip(bound).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let mut detail = detail(asked, &arguments);
+            let mut detail = detail(asked, &arguments, &keys);
             // A plan's item: its site, sealed with the rest (APP-001).
             if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
                 && let Some(PlanItemSite {
@@ -748,7 +788,11 @@ impl Approvals {
                         "sites_total": summary.sites_total,
                         "sites_shown": summary.sites_shown,
                         "unresolved": summary.unresolved,
-                        "script_mac": plan.script_mac,
+                        "script_mac": script_mac,
+                        // The plan's own `timeout`, sealed with the item:
+                        // approved, it answers that long from its answer
+                        // (ruling 6; N1 of the re-check of #288).
+                        "timeout_ms": self.timeout_ms,
                     }),
                 );
             }
@@ -819,10 +863,22 @@ impl Approvals {
         let mut decided = row.clone();
         decided.decided_ms = Some(now_ms);
         if answer == Answer::Approve {
+            // An approved plan's answer time goes under each item's seal
+            // (N1 of the re-check of #288), as a grant's does: its end is
+            // counted from it and the sealed `timeout`, never from the
+            // row's `created_ms` or `decided_ms`, which no seal covers.
+            if row.kind == Kind::Plan.as_str() {
+                for (item, bound) in decided.items.iter_mut().zip(&bindings) {
+                    if let Some(plan) = item.detail.get_mut("plan").and_then(Value::as_object_mut) {
+                        plan.insert("answered_ms".into(), json!(now_ms));
+                    }
+                    item.seal = seal(&self.keys, bound, &row.text, &item.detail);
+                }
+            }
             // A plan's site that binds nothing gets no token: it is decided
             // when it runs (APP-001). A plan's token lasts `timeout` from
             // this approval (ruling 6 on #288).
-            let ends = plan_ends_ms(&decided);
+            let ends = plan_signed_end_ms(&decided);
             for (stored, bound) in row.items.iter().zip(&bindings) {
                 if binds(&row, stored) {
                     let mut bound = bound.clone();
@@ -905,7 +961,7 @@ impl Approvals {
             return Err(None);
         }
         // Run out of time: no check failed, so nothing is journaled.
-        if plan_ends_ms(&row).is_none_or(|ends| ends <= now_ms) {
+        if plan_ends_ms(&row, now_ms).is_none_or(|ends| ends <= now_ms) {
             return Err(Some(PlanMiss::Expired));
         }
         let Some(args) = self
@@ -1010,17 +1066,29 @@ impl Approvals {
     }
 
     /// Whether plan request `row` was made for `script` at `now_ms`: its
-    /// sealed MAC of the script verifies (APP-001).
+    /// sealed MAC of the script, the request and the run verifies (APP-001;
+    /// N3 of the re-check of #288). Read only once the row's seals hold
+    /// ([`seals_hold`](Self::seals_hold)).
     pub(crate) fn plan_script_is(&self, row: &ApprovalRow, script: &str, now_ms: u64) -> bool {
         let mac = row
             .items
             .first()
             .and_then(|item| item.detail["plan"]["script_mac"].as_str());
+        let claims = plan_script_claims(&row.approval_id, &row.run_id, script);
         row.kind == Kind::Plan.as_str()
             && mac.is_some_and(|mac| {
-                callgate_gate::approvals::check_for(self.keys(), PLAN_SCRIPT, mac, script, now_ms)
+                callgate_gate::approvals::check_for(self.keys(), PLAN_SCRIPT, mac, &claims, now_ms)
                     .is_ok()
             })
+    }
+
+    /// Whether every item's seal of `row` holds at `now_ms` ([`sealed`]):
+    /// a plan is read only once they all do (N3 of the re-check of #288).
+    /// A broken seal is journaled as `approval_invalid`, as a call's is.
+    ///
+    /// [`sealed`]: Self::sealed
+    pub(crate) async fn seals_hold(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.sealed(row, now_ms).await.is_ok()
     }
 
     /// Whether plan request `row` asks about `items` and `summary`, as a
@@ -1044,7 +1112,7 @@ impl Approvals {
             return false;
         };
         let asked: Vec<Asked> = items.iter().map(|item| item.asked.clone()).collect();
-        let sites: Vec<PlanItemSite> = items
+        let mut sites: Vec<PlanItemSite> = items
             .iter()
             .map(|item| PlanItemSite {
                 site: item.site.clone(),
@@ -1052,7 +1120,7 @@ impl Approvals {
                 dynamic: item.dynamic.clone(),
             })
             .collect();
-        let Ok(shown) = shown_plan_arguments(journal, &asked, &sites) else {
+        let Ok(shown) = shown_plan_arguments(journal, &asked, &mut sites) else {
             return false;
         };
         let kept: Vec<(&PlanItem, bool, &BoundArgs)> = items
@@ -1062,9 +1130,9 @@ impl Approvals {
                 items
                     .iter()
                     .zip(&shown)
-                    .map(|(item, (shown, _))| (item.site.bound, shown)),
+                    .map(|(item, (shown, _, _))| (item.site.bound, shown)),
             ))
-            .filter_map(|((item, (_, args)), keep)| keep.map(|binds| (item, binds, args)))
+            .filter_map(|((item, (_, args, _)), keep)| keep.map(|binds| (item, binds, args)))
             .collect();
         let counts = &first.detail["plan"];
         if row.kind != Kind::Plan.as_str()
@@ -1296,23 +1364,43 @@ fn binding(row: &ApprovalRow, item: &ApprovalItem, args: BoundArgs) -> Binding {
     }
 }
 
-/// When approved plan `row` stops answering its sites (APP-001, ruling 6
-/// on #288): its own `timeout`, from its creation to its expiry, after it
-/// was approved. `None` for a request that is no decided plan.
-pub(crate) fn plan_ends_ms(row: &ApprovalRow) -> Option<u64> {
+/// An approved plan's answer time and its own `timeout`, as its first
+/// item's seal covers them (N1 of the re-check of #288): `None` for a
+/// request that is no plan, or a plan with no answer time sealed, which
+/// is no approved one. The row's `created_ms` and `decided_ms` are outside
+/// every seal, so neither is read.
+fn plan_times(row: &ApprovalRow) -> Option<(u64, u64)> {
     if row.kind != Kind::Plan.as_str() {
         return None;
     }
-    let timeout = row.expires_at_ms.saturating_sub(row.created_ms);
-    row.decided_ms
-        .map(|decided| decided.saturating_add(timeout))
+    let plan = &row.items.first()?.detail["plan"];
+    Some((plan["answered_ms"].as_u64()?, plan["timeout_ms"].as_u64()?))
+}
+
+/// When approved plan `row` stops answering its sites, at `now_ms`
+/// (APP-001, ruling 6 on #288): its `timeout` after its answer, counted
+/// from the smaller of the sealed answer time and now, so an answer time
+/// ahead of this clock never lengthens it (N1 of the re-check). `None`
+/// for a request that is no approved plan.
+pub(crate) fn plan_ends_ms(row: &ApprovalRow, now_ms: u64) -> Option<u64> {
+    let (answered, timeout) = plan_times(row)?;
+    Some(answered.min(now_ms).saturating_add(timeout))
+}
+
+/// The end an approved plan's site tokens were signed with: its `timeout`
+/// after the sealed answer time.
+fn plan_signed_end_ms(row: &ApprovalRow) -> Option<u64> {
+    let (answered, timeout) = plan_times(row)?;
+    Some(answered.saturating_add(timeout))
 }
 
 /// What item `item`'s token binds: what it [binds](stored_binding), until
-/// [`plan_ends_ms`] for an approved plan's site.
+/// [`plan_signed_end_ms`] for a plan's site. A plan's row with no sealed
+/// answer time binds the request's own expiry, which no site's token was
+/// signed with.
 fn token_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Invalid> {
     let mut bound = stored_binding(row, item)?;
-    if let Some(ends) = plan_ends_ms(row) {
+    if let Some(ends) = plan_signed_end_ms(row) {
         bound.expires_at_ms = ends;
     }
     Ok(bound)
@@ -1329,16 +1417,21 @@ fn stored_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Inv
 }
 
 /// What the journal's `approval` record holds about an item, kept with
-/// the request: its arguments as the request shows them, redacted.
-fn detail(asked: &Asked, arguments: &Value) -> Value {
+/// the request: its arguments as the request shows them, redacted, with
+/// `keys`, the name each raw key has among them.
+fn detail(asked: &Asked, arguments: &Value, keys: &ShownKeys) -> Value {
     // The top-level arguments the host's redaction touched: never offered
     // as a grant's constraint, whatever their shown value looks like
-    // (finding 6 of the review of #273).
+    // (finding 6 of the review of #273). Each is named as the shown
+    // arguments name it, never by its raw key, which may hold a secret
+    // (N2 of the re-check of #288).
     let redacted: Vec<&String> = match (asked.arguments.as_object(), arguments.as_object()) {
         (Some(raw), Some(shown)) => raw
             .iter()
-            .filter(|(key, value)| shown.get(*key) != Some(value))
-            .map(|(key, _)| key)
+            .filter_map(|(key, value)| {
+                let name = keys.get(key)?;
+                (name != key || shown.get(name) != Some(value)).then_some(name)
+            })
             .collect(),
         _ => Vec::new(),
     };
@@ -1418,6 +1511,19 @@ fn site_record(detail: &Value) -> SiteRecord {
         line: detail["site"]["line"].as_u64().unwrap_or(0),
         column: detail["site"]["column"].as_u64().unwrap_or(0),
         context: detail["context"].as_str().unwrap_or_default().to_owned(),
+        depends: detail["depends"].as_bool().unwrap_or(false),
+        bound: detail["bound"].as_bool().unwrap_or(false),
+        dynamic: detail["dynamic"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        literal: detail["literal"].as_bool().unwrap_or(false),
     }
 }
 

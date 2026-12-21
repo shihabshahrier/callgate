@@ -665,6 +665,12 @@ impl Approver {
                 PlanAnswer::Elsewhere { approval_id }
             }
             WaitEnd::Decided(row) => {
+                // A decided plan whose row changed in the store answers
+                // nothing (N3 of the re-check of #288): journaled as
+                // `approval_invalid`, as a call's is, and no call is made.
+                if !self.engine.seals_hold(&row, self.engine.now_ms()).await {
+                    return PlanAnswer::Unavailable;
+                }
                 match self.engine.claim_plan(&approval_id).await {
                     Ok(true) => {}
                     Ok(false) => return PlanAnswer::Elsewhere { approval_id },

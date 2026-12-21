@@ -4,7 +4,9 @@
 //! already redacted, with every argument escaped and cut as the text's
 //! are (`callgate_gate::approvals::shown_arguments`).
 
-use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments, shown_arguments_within};
+use callgate_gate::approvals::{
+    BoundArgs, Taint, shown_arguments, shown_arguments_within, shown_key,
+};
 use callgate_journal::ApprovalRow;
 use serde_json::{Map, Value, json};
 
@@ -22,9 +24,10 @@ pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 ///
 /// A plan's (APP-001; data.md, the `approval` record) also has
 /// `sites_total`, `sites_shown` and `unresolved`, and each item its
-/// `verdict`, `rules`, `site` (`line`, `column`), `context`, `depends` and
-/// `bound`. Only a site the plan binds has a binding (finding 10 of the
-/// review of #288). A site it does not bind is listed on one line, so its
+/// `verdict`, `rules`, `site` (`line`, `column`), `context`, `depends`,
+/// `bound`, `dynamic` (the names of the arguments it shows that are known
+/// only when it runs, as `arguments` names them) and `literal`. Only a site
+/// the plan binds has a binding (finding 10 of the review of #288). A site it does not bind is listed on one line, so its
 /// `arguments` and `offer` are shown in at most [`LISTED_ARGUMENT_BYTES`]
 /// each, keys in sorted order, with `more_arguments` counting the keys
 /// left out (ruling 9): the body stays under the callback's 1 MiB.
@@ -82,9 +85,26 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             };
             fields.insert("offer".into(), offered);
             if plan {
-                for key in ["verdict", "rules", "site", "context", "depends", "bound"] {
+                for key in [
+                    "verdict", "rules", "site", "context", "depends", "bound", "literal",
+                ] {
                     fields.insert(key.into(), detail[key].clone());
                 }
+                // `dynamic` and `literal` tell a dynamic argument from a
+                // literal string of its form (N4 of the re-check of #288).
+                // Each dynamic argument is named as `arguments` names it,
+                // and only one it shows: a listed site's are bounded.
+                let shown = fields.get("arguments").and_then(Value::as_object);
+                let dynamic: Vec<Value> = detail["dynamic"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(shown_key)
+                    .filter(|name| shown.is_some_and(|shown| shown.contains_key(name)))
+                    .map(Value::String)
+                    .collect();
+                fields.insert("dynamic".into(), Value::Array(dynamic));
             }
             Value::Object(fields)
         })
