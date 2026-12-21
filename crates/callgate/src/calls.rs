@@ -2855,6 +2855,36 @@ mod tests {
     /// `Calls` over no servers and an in-memory journal, its conversations
     /// in `store`, secret `tok-CANARY-conv-0123456789` loaded.
     fn calls_over(store: Arc<dyn Conversations>) -> Calls {
+        calls_over_on(store, Arc::new(crate::clock::SystemClock))
+    }
+
+    /// A clock a test moves, in milliseconds since 1970.
+    #[derive(Debug)]
+    struct Moved(AtomicU64);
+
+    impl Moved {
+        /// A clock at the system's time now.
+        fn now() -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(crate::clock::now_ms(
+                &crate::clock::SystemClock,
+            ))))
+        }
+
+        /// Moves the clock `ms` on.
+        fn advance(&self, ms: i64) {
+            self.0
+                .fetch_add(u64::try_from(ms).expect("forward"), Ordering::Relaxed);
+        }
+    }
+
+    impl Clock for Moved {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(UNIX_EPOCH + Duration::from_millis(self.0.load(Ordering::Relaxed)))
+        }
+    }
+
+    /// [`calls_over`] on `clock`.
+    fn calls_over_on(store: Arc<dyn Conversations>, clock: Arc<dyn Clock>) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
@@ -2874,7 +2904,7 @@ mod tests {
             gate,
             journal,
             Vec::new(),
-            RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+            RunIds::new(clock).expect("run ids"),
             Arc::new(secrets),
             Arc::new(
                 Pins::load(
@@ -3407,17 +3437,13 @@ mod tests {
     }
 
     /// A store that counts the conversation reads and writes that reach it
-    /// (#373), and can lose a conversation's row before one read, as if it
-    /// expired and was swept while a run ran. It keeps the labels of each
-    /// taint write, and can show one read's activity two margins old, as
-    /// if the run had outlasted the margin.
+    /// (#373), and keeps the labels of each taint write. A run that
+    /// outlasts the margin or the TTL is one whose test moves the clock.
     #[derive(Default)]
     struct Counted {
         inner: MemoryStore,
         reads: std::sync::atomic::AtomicUsize,
         writes: std::sync::atomic::AtomicUsize,
-        gone_once: std::sync::atomic::AtomicBool,
-        stale_once: std::sync::atomic::AtomicBool,
         written: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
@@ -3455,24 +3481,7 @@ mod tests {
         {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if self
-                .gone_once
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
-            {
-                return Ok(None);
-            }
-            let read = self.inner.conversation(key, now_ms, ttl_ms).await?;
-            if self
-                .stale_once
-                .swap(false, std::sync::atomic::Ordering::Relaxed)
-            {
-                let margin = callgate_journal::touch_margin_ms(ttl_ms);
-                return Ok(read.map(|mut read| {
-                    read.active_ms = now_ms - 2 * margin;
-                    read
-                }));
-            }
-            Ok(read)
+            self.inner.conversation(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_taint(
             &self,
@@ -3497,10 +3506,11 @@ mod tests {
     /// `calls_over` keeps taint an hour: its touch margin is a minute.
     const HOUR_MS: i64 = 3_600_000;
 
-    /// Criterion 1 of #373: a direct call in a conversation that has taint
-    /// and was active within the margin makes one read and no write before
-    /// its decision (the request's own activity included), and one read and
-    /// no write at delivery when it read nothing new.
+    /// Criterion 1 of #373, with ruling (b) on #376: a direct call in a
+    /// conversation that has taint and was active within the margin makes
+    /// one read and no write in all. The read is before its decision (the
+    /// request's own activity included); delivery, when the run read
+    /// nothing new, neither reads nor writes.
     #[tokio::test]
     async fn gat_005_a_direct_call_in_a_fresh_conversation_reads_once_and_writes_nothing() {
         let store = Arc::new(Counted::default());
@@ -3525,11 +3535,13 @@ mod tests {
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
             .await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
-        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+        assert_eq!(store.take(), (0, 0), "at delivery: (reads, writes)");
     }
 
     /// Criterion 2 of #373: the same call in a conversation whose stored
-    /// activity is past the margin makes exactly one write, the touch.
+    /// activity is past the margin makes exactly one write, the touch, and
+    /// one read. Delivery, within the margin of that touch, does neither
+    /// (ruling (b) on #376).
     #[tokio::test]
     async fn gat_005_a_direct_call_in_a_stale_conversation_writes_only_the_touch() {
         let store = Arc::new(Counted::default());
@@ -3570,12 +3582,13 @@ mod tests {
         calls
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
             .await;
-        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+        assert_eq!(store.take(), (0, 0), "at delivery: (reads, writes)");
     }
 
     /// Criterion 3 of #373: a direct call that reads something new writes
     /// its labels to the conversation once, and the next call in that
-    /// conversation is decided with them.
+    /// conversation is decided with them. Its delivery still reads (ruling
+    /// (b) on #376): the run's taint is not all in what its start read.
     #[tokio::test]
     async fn gat_005_a_direct_call_that_reads_something_new_writes_it_once() {
         let store = Arc::new(Counted::default());
@@ -3607,13 +3620,15 @@ mod tests {
         assert_eq!(store.take(), (1, 0), "the next call: (reads, writes)");
     }
 
-    /// Criterion 6 of #373: a run whose conversation row was removed while
-    /// it ran (expired and swept) writes its taint again at delivery, its
-    /// floor included, though it read nothing new.
+    /// Criterion 6 of #373, as ruling (b) on #376 words it: a run whose
+    /// conversation expired while it ran writes its taint again at
+    /// delivery, its floor included, though it read nothing new. The run
+    /// outlives the TTL and the margin on the clock.
     #[tokio::test]
-    async fn gat_005_a_conversation_row_gone_while_the_run_ran_is_written_again() {
+    async fn gat_005_a_conversation_that_expired_while_the_run_ran_is_written_again() {
         let store = Arc::new(Counted::default());
-        let calls = calls_over(store.clone());
+        let clock = Moved::now();
+        let calls = calls_over_on(store.clone(), clock.clone());
         let conversation = Conversation::named("chat-c6").expect("an id");
         calls
             .seed_conversation(&conversation, &["untrusted".to_owned()])
@@ -3627,16 +3642,23 @@ mod tests {
             .expect("taint");
         store.take();
         store.written();
-        store
-            .gone_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        clock.advance(HOUR_MS + callgate_journal::touch_margin_ms(HOUR_MS) + 1_000);
+        let now = calls.conversation_now();
+        assert_eq!(
+            store
+                .inner
+                .conversation("chat-c6", now, HOUR_MS)
+                .await
+                .expect("read"),
+            None,
+            "the conversation has not expired"
+        );
         calls
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
         // The write is the run's taint, its floor included, not a bare
-        // touch: the inner store still has the row, so reading it back
-        // alone would not tell (the tester's review of #376).
+        // touch (the tester's review of #376).
         assert_eq!(
             store.written(),
             [vec!["untrusted".to_owned()]],
@@ -3645,23 +3667,24 @@ mod tests {
         assert_eq!(
             store
                 .inner
-                .conversation_taint("chat-c6", calls.conversation_now(), HOUR_MS)
+                .conversation_taint("chat-c6", now, HOUR_MS)
                 .await
                 .expect("read"),
             ["untrusted"]
         );
     }
 
-    /// #373, point 3 of the PR: delivery writes when the conversation's
-    /// stored activity is past the margin, though the run read nothing new,
-    /// so a run that outlasted the margin leaves its conversation alive
-    /// `conversation_ttl` after its answer. The read at delivery shows the
-    /// activity two margins old; the write is the run's taint and moves the
-    /// activity to the delivery.
+    /// #373, point 3, and ruling (b) on #376: a direct call whose cached
+    /// activity is past the margin at delivery still reads, and writes
+    /// though the run read nothing new, so a run that outlasted the margin
+    /// leaves its conversation alive `conversation_ttl` after its answer.
+    /// The run outlasts the margin on the clock; the write is the run's
+    /// taint and moves the activity to the delivery.
     #[tokio::test]
     async fn gat_005_a_conversation_gone_stale_while_the_run_ran_is_touched_at_delivery() {
         let store = Arc::new(Counted::default());
-        let calls = calls_over(store.clone());
+        let clock = Moved::now();
+        let calls = calls_over_on(store.clone(), clock.clone());
         let conversation = Conversation::named("chat-c7").expect("an id");
         calls
             .seed_conversation(&conversation, &["untrusted".to_owned()])
@@ -3675,9 +3698,7 @@ mod tests {
             .expect("taint");
         store.take();
         store.written();
-        store
-            .stale_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        clock.advance(2 * callgate_journal::touch_margin_ms(HOUR_MS));
         let before = calls.conversation_now();
         calls
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
@@ -3692,6 +3713,38 @@ mod tests {
             .expect("alive")
             .active_ms;
         assert!(active >= before, "{active} < {before}");
+    }
+
+    /// Ruling (b) on #376: a script's delivery is unchanged. It reads its
+    /// conversation though the read at its start found every label of its
+    /// taint, within the margin.
+    #[tokio::test]
+    async fn gat_005_a_scripts_delivery_still_reads() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-c8").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        store.take();
+        let facts = callgate_journal::ReplayFacts {
+            seed: 1,
+            clock_ms: 0,
+            stubs_hash: [0; 32],
+            cpu_ms: 1_000,
+            memory_mb: 64,
+            output_kb: 64,
+            recursion: 100,
+            calls_per_run: 10,
+        };
+        let run_id = calls.start_script("pass", 1_000, facts, &named).await;
+        assert_eq!(store.take(), (1, 0), "at the start: (reads, writes)");
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
     }
 
     /// #373 leaves F1 of the review of #281 as it is: each call of a script
