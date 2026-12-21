@@ -1087,6 +1087,45 @@ async fn app_006_after_a_restart_an_expired_runs_refusal_is_kept_for_its_script(
     refusal_then_new_run(&setup, "approval_expired", true, expire).await;
 }
 
+/// The re-check of #368 at `4cf7ae16`, should-fix 2: a refusal the
+/// start's sweep kept is listed as finished until its sealed end (the
+/// conversation TTL, here a minute), and not after it, though no start
+/// sweeps meanwhile; the next resubmission then removes its row and
+/// starts a run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_kept_refusal_past_its_end_is_not_listed_and_goes() {
+    let setup = Setup::with("0s", "[taint]\nconversation_ttl = \"1m\"\n");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    deny(&setup, &requests[0]).await;
+    stop(child, client).await;
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let before = call(&client, Some("c1"), "resume_run", json!({})).await;
+    set_clock(&clock, 120);
+    let after = call(&client, Some("c1"), "resume_run", json!({})).await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert!(
+        before.to_string().contains(&run) && before.to_string().contains("finished"),
+        "not listed before its end: {before}"
+    );
+    assert!(
+        !after.to_string().contains(&run),
+        "listed past its end: {after}"
+    );
+    let (second, _) = pending_run(&again);
+    assert_ne!(second, run, "{again}");
+    let rows = edit_store(
+        setup.path(),
+        "UPDATE suspended SET wall_ms = wall_ms WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(rows, 0, "the row past its end stayed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_two_resubmissions_race_for_a_kept_refusal_and_one_run_starts() {
     // The refusal kept by the start's sweep is taken once: of two
