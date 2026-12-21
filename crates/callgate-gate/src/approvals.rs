@@ -39,7 +39,7 @@ use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
 pub const MAX_KEYS: usize = 8;
 
 /// Longest token [`verify`] reads; any longer one is malformed.
-const MAX_TOKEN_CHARS: usize = 128;
+pub const MAX_TOKEN_CHARS: usize = 128;
 
 /// Characters of an argument value a request shows, after escaping; the
 /// rest is cut with a marker (ruling 6 on #215).
@@ -448,36 +448,83 @@ fn purpose_bytes(purpose: &str, bytes: &str) -> String {
     canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
 }
 
-/// A token's or a seal's key and tag: its form (at most
-/// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
+/// A token's or a seal's form, `v1.<key id>.<base64url tag>`, parsed
+/// (TRU-003, #272). A token comes back from an approval channel (APP-005
+/// on), so any text is parsed strictly and within a bound: at most
+/// [`MAX_TOKEN_CHARS`], the version `v1`, a key id of 16 lower-case hex
+/// digits and a tag of exactly 32 bytes in unpadded base64url. Anything
+/// else is [`Invalid::Malformed`]. The form says nothing of the key or the
+/// tag: [`check_for`] and [`verify`] check those. It holds the tag, so it
+/// has no `==`, which would compare tags in variable time, and its `Debug`
+/// shows the key id and not the tag (N1 of the design review of #370).
+#[derive(Clone)]
+pub struct TokenForm {
+    /// The key id, 16 lower-case hex digits.
+    pub key_id: String,
+    /// The HMAC-SHA256 tag.
+    pub tag: [u8; 32],
+}
+
+impl fmt::Debug for TokenForm {
+    /// The key id, never the tag: with the key id, the tag is the whole
+    /// token.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenForm")
+            .field("key_id", &self.key_id)
+            .field("tag", &format_args!("<{} bytes>", self.tag.len()))
+            .finish()
+    }
+}
+
+// Tokens come back from approval channels: fuzzed by `approval_token`.
+impl callgate_proto::UntrustedParser for TokenForm {}
+
+impl TokenForm {
+    /// `token`'s form, or [`Invalid::Malformed`]. Nothing is allocated
+    /// before the length is checked.
+    pub fn parse(token: &str) -> Result<TokenForm, Invalid> {
+        if token.len() > MAX_TOKEN_CHARS {
+            return Err(Invalid::Malformed);
+        }
+        let mut parts = token.split('.');
+        let (Some("v1"), Some(id), Some(tag), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Invalid::Malformed);
+        };
+        if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Invalid::Malformed);
+        }
+        let tag: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(tag)
+            .ok()
+            .and_then(|tag| tag.try_into().ok())
+            .ok_or(Invalid::Malformed)?;
+        Ok(TokenForm {
+            key_id: id.to_owned(),
+            tag,
+        })
+    }
+
+    /// The token this form is read from: `v1.<key id>.<base64url tag>`.
+    pub fn text(&self) -> String {
+        format!("v1.{}.{}", self.key_id, URL_SAFE_NO_PAD.encode(self.tag))
+    }
+}
+
+/// A token's or a seal's key and tag: its form ([`TokenForm::parse`]),
 /// then its key, which must be in `ring` and unexpired at `now_ms`.
 fn parse_signed<'r>(
     ring: &'r KeyRing,
     token: &str,
     now_ms: u64,
-) -> Result<(&'r RingKey, Vec<u8>), Invalid> {
-    if token.len() > MAX_TOKEN_CHARS {
-        return Err(Invalid::Malformed);
-    }
-    let mut parts = token.split('.');
-    let (Some("v1"), Some(id), Some(tag), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(Invalid::Malformed);
-    };
-    if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(Invalid::Malformed);
-    }
-    let tag = URL_SAFE_NO_PAD
-        .decode(tag)
-        .ok()
-        .filter(|tag| tag.len() == 32)
-        .ok_or(Invalid::Malformed)?;
-    let key = ring.find(id).ok_or(Invalid::UnknownKey)?;
+) -> Result<(&'r RingKey, [u8; 32]), Invalid> {
+    let form = TokenForm::parse(token)?;
+    let key = ring.find(&form.key_id).ok_or(Invalid::UnknownKey)?;
     if key.expires_at_ms.is_some_and(|at| at <= now_ms) {
         return Err(Invalid::ExpiredKey);
     }
-    Ok((key, tag))
+    Ok((key, form.tag))
 }
 
 /// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
@@ -1045,6 +1092,24 @@ fn shown_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N1 of the design review of #370: a token form's `Debug` shows its
+    /// key id and never its tag, with which the key id is the whole token.
+    #[test]
+    fn tru_003_a_token_forms_debug_shows_no_tag() {
+        let ring = KeyRing::new(vec![line(7)]).expect("a ring");
+        let token = sign_for(&ring, "fuzz", "bytes");
+        let form = TokenForm::parse(&token).expect("a token");
+        assert_eq!(form.text(), token);
+        let shown = format!("{form:?}");
+        let tag = token.rsplit('.').next().expect("a tag");
+        assert!(
+            shown.contains(&form.key_id) && shown.contains("<32 bytes>"),
+            "{shown}"
+        );
+        assert!(!shown.contains(tag), "{shown}");
+        assert!(!shown.contains(&format!("{:?}", form.tag)), "{shown}");
+    }
 
     fn line(byte: u8) -> KeyLine {
         KeyLine {

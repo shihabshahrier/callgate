@@ -554,7 +554,6 @@ impl Approver {
         let delivery = self.callback.as_ref().map(|callback| {
             AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
                 self.clone(),
-                self.journal.clone(),
                 row.run_id.clone(),
                 pending.approval_id.clone(),
                 request_body(row),
@@ -569,10 +568,12 @@ impl Approver {
                     // The elicitation runs on its own, and is cancelled at
                     // the client once the wait ends without its answer.
                     let decided = Arc::new(Notify::new());
-                    tokio::spawn(
-                        self.clone()
-                            .elicit(peer.clone(), row.clone(), decided.clone()),
-                    );
+                    tokio::spawn(self.clone().elicit(
+                        peer.clone(),
+                        row.clone(),
+                        decided.clone(),
+                        client.ended(),
+                    ));
                     elicitation = Some(NotifyOnDrop(decided));
                 }
                 Some(ClientAsk::InputRequired) if hand => {
