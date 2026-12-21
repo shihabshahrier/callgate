@@ -205,9 +205,10 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
     advisories.apart = true;
     steps.push(advisories);
     if bench {
+        // The bench job's `timeout-minutes` in ci.yml (#364).
         steps.push(command(
             "bench: build callgate for the real-run tests",
-            minutes(30),
+            minutes(60),
             "cargo",
             &[
                 "build",
@@ -224,7 +225,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: harness tests",
-            minutes(30),
+            minutes(60),
             "uv",
             &["run", "--locked", "pytest", "-q"],
             Some("bench"),
@@ -233,7 +234,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: lint the harness",
-            minutes(30),
+            minutes(60),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
@@ -245,7 +246,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             "bench: protected-path differential",
             &["protected-diff", "--cases", "100000", "--seed", "309"],
         );
-        differential.timeout = minutes(30);
+        differential.timeout = minutes(60);
         steps.push(differential);
     }
     // The harness conformance suite (BEN-005, #236).
