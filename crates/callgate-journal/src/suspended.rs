@@ -209,9 +209,11 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// Every row not claimed yet, at most `limit`, by run id: the runs that
-    /// wait for a request, for a sweep of those whose request expired (A8
-    /// of the review of #280).
+    /// Every row not claimed yet and with no answer, at most `limit`, by run
+    /// id: the runs that wait for a request, for a sweep of those whose
+    /// request expired (A8 of the review of #280). A row with an answer is
+    /// an ended run: never swept (M2 of the re-check of #368, and F1 of the
+    /// re-check of #291).
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
@@ -700,7 +702,7 @@ impl SuspendedStore for MemoryStore {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken)
+            .filter(|row| !row.taken && row.answer.is_none())
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -859,7 +861,7 @@ impl SuspendedStore for SqliteStore {
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                     claimer, lease_until_ms
-             FROM suspended WHERE taken = 0 ORDER BY run_id LIMIT ?1",
+             FROM suspended WHERE taken = 0 AND answer IS NULL ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
         .fetch_all(self.pool())
