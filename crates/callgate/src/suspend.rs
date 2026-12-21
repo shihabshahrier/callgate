@@ -473,6 +473,16 @@ impl Suspensions {
         self.store.take_suspended(run_id, approval_id, &claim).await
     }
 
+    /// Claims run `run_id`'s row to end it, reading none of its columns:
+    /// `true` for the one caller that did (M2 of the re-check of #368).
+    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<bool, StoreError> {
+        let claim = Claim {
+            claimer: self.claimer.clone(),
+            now_ms: self.now_ms(),
+        };
+        self.store.claim_to_end(run_id, &claim).await
+    }
+
     /// What `row` holds, if it opens for its run and user under the key.
     pub(crate) fn open(&self, row: &SuspendedRow) -> Result<Stored, String> {
         let bytes = self
@@ -1022,6 +1032,10 @@ impl SuspendedStore for FailingPut {
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
         self.0.take_suspended(run_id, approval_id, claim).await
+    }
+
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        self.0.claim_to_end(run_id, claim).await
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {

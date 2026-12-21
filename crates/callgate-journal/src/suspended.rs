@@ -227,6 +227,13 @@ pub trait SuspendedStore: Send + Sync {
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError>;
 
+    /// Claims run `run_id`'s row with `claim` to end it, reading none of its
+    /// columns, so a row that does not decode can be claimed too: `true` for
+    /// the one caller that claimed it. A row that keeps an answer, is
+    /// claimed under a lease that holds, or is not stored is not claimed
+    /// (M2 of the re-check of #368 at `4cf7ae16`).
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
+
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
     /// later `resume_run` of the run gets. A run with no row keeps none. A
     /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
@@ -709,13 +716,27 @@ impl SuspendedStore for MemoryStore {
     ) -> Result<Option<SuspendedRow>, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).and_then(|row| {
-            let free = !row.taken || (row.answer.is_none() && row.lease_until_ms <= claim.now_ms);
+            // A row that keeps its answer ended: never claimed again (M2).
+            let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
             (free && row.approval_id == approval_id).then(|| {
                 row.taken = true;
                 row.claimer = Some(claim.claimer.clone());
                 row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
                 row.clone()
             })
+        }))
+    }
+
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        Ok(rows.get_mut(run_id).is_some_and(|row| {
+            let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
+            if free {
+                row.taken = true;
+                row.claimer = Some(claim.claimer.clone());
+                row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
+            }
+            free
         }))
     }
 }
@@ -859,12 +880,13 @@ impl SuspendedStore for SqliteStore {
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
         // One statement: only one claim finds the row free, unclaimed or
-        // past its lease with no answer.
+        // past its lease, and never one that keeps its answer (M2 of the
+        // re-check of #368 at `4cf7ae16`).
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?3,
                  lease_until_ms = ?4 + wall_ms + ?5
-             WHERE run_id = ?1 AND approval_id = ?2
-                 AND (taken = 0 OR (answer IS NULL AND lease_until_ms <= ?4))
+             WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?4)
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                  claimer, lease_until_ms",
         )
@@ -880,6 +902,24 @@ impl SuspendedStore for SqliteStore {
             Some(row) => Ok(Some(self.with_also(row).await?)),
             None => Ok(None),
         }
+    }
+
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        let claimed = sqlx::query(
+            "UPDATE suspended SET taken = 1, claimer = ?2,
+                 lease_until_ms = ?3 + ?4
+             WHERE run_id = ?1 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?3)",
+        )
+        .bind(run_id)
+        .bind(&claim.claimer)
+        .bind(int(claim.now_ms))
+        .bind(int(LEASE_GRACE_MS))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?
+        .rows_affected();
+        Ok(claimed == 1)
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {

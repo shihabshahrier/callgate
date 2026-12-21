@@ -603,12 +603,21 @@ impl Scripts {
             return refused();
         };
         let now = suspensions.now_ms();
-        // A claimed run: its answer once it ended, `run_resuming` while its
-        // claim's lease holds. Past the lease with no answer, the claimer
-        // stopped mid-way, and this resume claims it again (A2 of the
-        // review of #280).
-        if row.taken && (row.answer.is_some() || now < row.lease_until_ms) {
-            return claimed(calls, suspensions, &row, now, from).await;
+        // A run that ended: the answer it keeps, whether or not a resume
+        // claimed it. A row with an answer is never claimed or replayed (M2
+        // of the re-check of #368 at `4cf7ae16`: a run a resubmission
+        // ended was claimed and replayed after its end).
+        if row.answer.is_some() {
+            return match suspensions.answer_of(&row) {
+                Some(kept) => calls.deliver_kept(run_id, from, &kept).await,
+                None => error_result(&state_unreadable(run_id)),
+            };
+        }
+        // A claimed run: `run_resuming` while its claim's lease holds. Past
+        // the lease with no answer, the claimer stopped mid-way, and this
+        // resume claims it again (A2 of the review of #280).
+        if row.taken && now < row.lease_until_ms {
+            return still_resuming(&row, now);
         }
         // From the sealed state (F4 of the re-check of #285); one that does
         // not open goes on to its claim, and ends with `journal_error`.
@@ -1583,6 +1592,18 @@ async fn unjoinable(
     run_id: &str,
     why: &(dyn std::fmt::Display + Sync),
 ) -> CallToolResult {
+    // Claimed first, as `end_refused` claims (M2 of the re-check of #368
+    // at `4cf7ae16`): a run ended here can never be claimed and replayed
+    // after its end. One that another caller holds, or that ended already,
+    // is not ended again.
+    match suspensions.claim_to_end(run_id).await {
+        Ok(true) => {}
+        Ok(false) => return error_result(&join_unavailable()),
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
+            return error_result(&join_unavailable());
+        }
+    }
     tracing::warn!(run_id, error = %why, "a stored run a resubmission found can never be joined; it ends");
     let answer = error_result(&state_unreadable(run_id));
     let ended = calls
