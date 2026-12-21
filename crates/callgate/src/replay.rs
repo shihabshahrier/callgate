@@ -836,16 +836,23 @@ impl ReplayHost<'_> {
 /// outcome of call `seq` that stopped it (N4 of the re-check of #291): the
 /// pool hands outcomes over in `seq` order, so one held back would leave
 /// the worker waiting for it until its wall time, and the divergence
-/// unreported until then.
+/// unreported until then. For the same reason each call of `skipped`
+/// before `seq`, one the run never sent and that the batch set aside, gets
+/// `Halt` too (F5 of the re-check at `fc0021d5`); the divergence named
+/// stays call `seq`'s.
 fn halt_after(
     done: &tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
     gathered: Vec<(u64, ToolOutcome)>,
     end: Option<(u64, ToolOutcome)>,
+    skipped: &[BatchCall],
     seq: u64,
     halt: ToolOutcome,
 ) {
     for outcome in gathered.into_iter().chain(end) {
         let _ = done.send(outcome);
+    }
+    for call in skipped.iter().filter(|call| call.seq < seq) {
+        let _ = done.send((call.seq, ToolOutcome::Halt));
     }
     let _ = done.send((seq, halt));
 }
@@ -877,7 +884,7 @@ impl ToolHost for ReplayHost<'_> {
                 .await;
             match outcome {
                 ToolOutcome::Halt => {
-                    halt_after(&done, outcomes, end, call.seq, outcome);
+                    halt_after(&done, outcomes, end, &unsent, call.seq, outcome);
                     return;
                 }
                 ToolOutcome::End(_) if end.is_none() => end = Some((call.seq, outcome)),
@@ -888,9 +895,10 @@ impl ToolHost for ReplayHost<'_> {
             let arguments = Value::Object(call.arguments);
             if end.is_none() {
                 // Nothing in the batch ended the run: the record has no
-                // answer for this call, and the replay stops at it.
+                // answer for this call, and the replay stops at it. It is
+                // the first set aside, so none before it waits.
                 let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
-                halt_after(&done, outcomes, end, call.seq, outcome);
+                halt_after(&done, outcomes, end, &[], call.seq, outcome);
                 return;
             }
             let recorded = self.served.get(&call.seq).is_some_and(|entry| {
@@ -904,9 +912,11 @@ impl ToolHost for ReplayHost<'_> {
                 )
             });
             if !recorded {
-                // The record has no such call: the replay stops at it.
+                // The record has no such call: the replay stops at it. Each
+                // set aside before it was made, and has the end if it is
+                // before the end.
                 let outcome = self.answer(call.seq, &call.tool, &arguments, |_| false);
-                halt_after(&done, outcomes, end, call.seq, outcome);
+                halt_after(&done, outcomes, end, &[], call.seq, outcome);
                 return;
             }
             self.made
