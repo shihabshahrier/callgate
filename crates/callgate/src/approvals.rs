@@ -3143,4 +3143,143 @@ mod tests {
             assert!(invalid.is_empty(), "{name}: {invalid:?}");
         }
     }
+
+    /// N3 of the re-check of #288: a plan's script MAC names its request and
+    /// its run as well as its script. One copied into another plan's row,
+    /// with that plan's script, checks for no script there: from another
+    /// run, or from another plan of the same run. The copy changes the
+    /// row's sealed detail, so its seals do not hold either, which the
+    /// retry and the waiting script check before they read the plan; each
+    /// such check is journaled as `approval_invalid`.
+    #[tokio::test]
+    async fn app_001_a_plans_script_mac_names_its_request_and_run() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let literal = json!({"order": "o-1", "amount": 5});
+            let mut rows = Vec::new();
+            for (run, script) in [
+                ("run_1", "a = 1\n"),
+                ("run_2", "b = 2\n"),
+                ("run_1", "b = 2\n"),
+            ] {
+                let id = engine
+                    .request_plan(
+                        run,
+                        vec![plan_item(1, literal.clone(), "once", true, &[])],
+                        SUMMARY,
+                        script,
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested")
+                    .approval_id;
+                let row = engine.row(&id).await.expect("read").expect("stored");
+                rows.push((row, script));
+            }
+            for (row, script) in &rows {
+                assert!(
+                    engine.plan_script_is(row, script, NOW_MS),
+                    "{name}: its own"
+                );
+                assert!(engine.seals_hold(row, NOW_MS).await, "{name}: its own");
+            }
+            let first = &rows[0].0;
+            for (other, script) in &rows[1..] {
+                let mut copied = first.clone();
+                copied.items[0].detail["plan"]["script_mac"] =
+                    other.items[0].detail["plan"]["script_mac"].clone();
+                assert!(
+                    !engine.plan_script_is(&copied, script, NOW_MS),
+                    "{name}: the MAC of {} checks in {}",
+                    other.approval_id,
+                    first.approval_id
+                );
+                assert!(!engine.seals_hold(&copied, NOW_MS).await, "{name}");
+            }
+            let invalid: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| data["reason"].clone())
+                .collect();
+            assert_eq!(invalid, [json!("tampered"), json!("tampered")], "{name}");
+        }
+    }
+
+    /// N4 of the re-check of #288: each item of a plan says which of its
+    /// arguments are dynamic and whether all are literal, beside `depends`
+    /// and `bound`, in the body a channel gets and in the journal's item:
+    /// a literal string `"dynamic(order)"` shows as a dynamic argument's
+    /// text does, and only these tell them apart. A listed site's body
+    /// names only the dynamic arguments its bounded `arguments` show.
+    #[tokio::test]
+    async fn app_001_a_plans_items_say_which_arguments_are_dynamic() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let text = json!({"order": "dynamic(order)", "amount": 5});
+            let mut many = serde_json::Map::new();
+            for n in 0..30 {
+                many.insert(format!("a{n:02}"), json!("twenty characters ok"));
+            }
+            many.insert("zz".into(), json!("dynamic(x)"));
+            let id = engine
+                .request_plan(
+                    "run_1",
+                    vec![
+                        plan_item(1, text.clone(), "once", false, &["order"]),
+                        plan_item(2, text.clone(), "once", true, &[]),
+                        plan_item(3, Value::Object(many), "once", false, &["zz"]),
+                    ],
+                    PlanSummary {
+                        sites_total: 3,
+                        sites_shown: 3,
+                        unresolved: 0,
+                    },
+                    "code",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested")
+                .approval_id;
+            let row = engine.row(&id).await.expect("read").expect("stored");
+            let body = body::request_body(&row);
+            let item = |n: usize| body["items"][n].clone();
+            assert_eq!(
+                item(0)["arguments"]["order"],
+                item(1)["arguments"]["order"],
+                "{name}: the same text"
+            );
+            let said = |n: usize| (item(n)["dynamic"].clone(), item(n)["literal"].clone());
+            assert_eq!(said(0), (json!(["order"]), json!(false)), "{name}");
+            assert_eq!(said(1), (json!([]), json!(true)), "{name}");
+            assert!(item(2)["more_arguments"].as_u64() > Some(0), "{name}");
+            assert_eq!(said(2), (json!([]), json!(false)), "{name}: not shown");
+            engine
+                .answer(&id, Answer::Approve, "local", "terminal", NOW_MS + 1_000)
+                .await
+                .expect("approved");
+            journal_decided(&fixture, &id, NOW_MS + 1_000).await;
+            let records = fixture.records("run_1").await;
+            let (_, record) = records
+                .iter()
+                .find(|(kind, _)| *kind == EntryKind::Approval)
+                .expect("the approval record");
+            let items = record["items"].as_array().expect("items");
+            for (n, (dynamic, literal, bound)) in [
+                (json!(["order"]), false, false),
+                (json!([]), true, true),
+                (json!(["zz"]), false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let item = &items[n];
+                assert_eq!(item["dynamic"], dynamic, "{name}: item {n}");
+                assert_eq!(item["literal"], json!(literal), "{name}: item {n}");
+                assert_eq!(item["bound"], json!(bound), "{name}: item {n}");
+                assert_eq!(item["depends"], json!(false), "{name}: item {n}");
+            }
+        }
+    }
 }

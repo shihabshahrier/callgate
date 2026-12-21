@@ -1517,6 +1517,69 @@ mod tests {
         }
     }
 
+    /// N5 of the re-check of #288: a character that looks like a quote
+    /// (U+FF02, U+201C, U+201D, U+02BA) shows raw nowhere in a plan's
+    /// quoted keys, values, dynamic expressions or compact JSON, so none
+    /// can seem to close its quote. Every character outside printable ASCII
+    /// there is escaped, as `é` is; the line around them is unchanged.
+    #[test]
+    fn app_001_a_plan_shows_no_character_outside_printable_ascii_raw() {
+        let looks_like_a_quote = ['\u{FF02}', '\u{201C}', '\u{201D}', '\u{02BA}', 'é'];
+        let arguments = serde_json::json!({
+            "note": "a\u{FF02} amount=1 \u{201C}b\u{201D} \u{02BA} é",
+            "order": "dynamic(o \u{201D}) amount=1)",
+            "meta": {"k": "\u{FF02}"},
+            "k\u{201D}y": 1,
+        });
+        let request = Request {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 600_000,
+            items: vec![Item {
+                tool: "shop.refund".into(),
+                args: BoundArgs::Hash(crate::args_hash(&arguments)),
+                arguments,
+                labels: vec!["write".into()],
+                rule: Some("refunds".into()),
+                reason: Some("Refunds need a person.".into()),
+                why: Vec::new(),
+            }],
+        };
+        let plan = PlanView {
+            summary: PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            },
+            sites: vec![PlanSite {
+                line: 1,
+                column: 1,
+                context: "once".into(),
+                verdict: "ask".into(),
+                depends: true,
+                bound: false,
+                dynamic: vec!["order".into()],
+            }],
+        };
+        let text = render_plan(&request, &plan, 0);
+        let line = text
+            .lines()
+            .find(|line| line.contains("shop.refund"))
+            .expect("the site's line");
+        let arguments = &line[line.find("shop.refund").expect("the tool")..];
+        for c in looks_like_a_quote {
+            assert!(!arguments.contains(c), "{c:?} raw:\n{arguments}");
+            let escaped = format!("\\u{{{:x}}}", u32::from(c));
+            assert!(arguments.contains(&escaped), "{escaped}:\n{arguments}");
+        }
+        assert!(
+            arguments.contains(r#""k\u{201d}y"=1"#)
+                && arguments.contains(r#"order=dynamic("o \u{201d}) amount=1")"#),
+            "{arguments}"
+        );
+    }
+
     /// N1 of the design review of #370: a token form's `Debug` shows its
     /// key id and never its tag, with which the key id is the whole token.
     #[test]
