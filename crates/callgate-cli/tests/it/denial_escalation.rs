@@ -833,8 +833,16 @@ const META_KEY: &str = "io.callgate/conversation";
 async fn serve_http(
     setup: &Setup,
 ) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    serve_http_with(setup, &[]).await
+}
+
+/// [`serve_http`] with `env` added.
+async fn serve_http_with(
+    setup: &Setup,
+    env: &[(&str, &str)],
+) -> (Child, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut child = setup
-        .command(&["serve", "--http", "127.0.0.1:0"], &[])
+        .command(&["serve", "--http", "127.0.0.1:0"], env)
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2476,4 +2484,173 @@ async fn app_008_too_many_denials_matches_its_golden_file() {
         errors_md.contains("### too_many_denials"),
         "errors.md names the code"
     );
+}
+
+// --- N3 of the re-check of #291 at `7030a333`: the sweep's own failures ------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_sweep_pass_that_panics_is_logged_without_its_message_and_the_next_runs() {
+    // N3: each pass of `serve`'s sweep is a task of its own. The test hook
+    // `panic:sweep` makes the first pass after the start panic. `serve`
+    // logs that a pass panicked, without the panic's message (it is not
+    // known to hold no secret), and the next pass ends the denied run: the
+    // denial's own wake-up or the 10 s tick, whichever the panic did not
+    // take.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (mut child, url, logged) =
+        serve_http_with(&setup, &[("CALLGATE_TEST_STORE", "panic:sweep")]).await;
+    let client = stateless(&url).await;
+    let pending = send_in(
+        &client,
+        Some("c-1"),
+        "execute_code",
+        json!({"code": "print(svc.refund(n=1))\n"}),
+    )
+    .await
+    .expect("task");
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let (id, run_id) = delivered_request(&receiver, 1).await;
+    assert_eq!(run_id, run_id_of(&pending));
+    let (status, body) =
+        crate::approval_flows::answer(&listen, &id, &json!({"id": id, "answer": "deny"})).await;
+    assert_eq!(status, 204, "{body}");
+    let code = finished_within(&setup, &run_id, Duration::from_secs(30)).await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let lines = logged.lock().expect("lines").clone();
+    assert_eq!(code, "approval_denied");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("sweep-panic-message-3f9c")),
+        "the hook did not panic: {lines:#?}"
+    );
+    let panicked: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("a sweep of the stored runs panicked"))
+        .collect();
+    assert_eq!(panicked.len(), 1, "{lines:#?}");
+    assert!(
+        !panicked[0].contains("sweep-panic-message"),
+        "the sweep's log line holds the panic's message: {}",
+        panicked[0]
+    );
+}
+
+/// Whether run `run_id`'s stored row is claimed, `None` once it is gone.
+async fn claimed(setup: &Setup, run_id: &str) -> Option<bool> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let taken: Option<i64> = sqlx::query_scalar("SELECT taken FROM suspended WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the stored run");
+    pool.close().await;
+    taken.map(|taken| taken != 0)
+}
+
+/// Run `run_id`'s `run_finished` records.
+async fn run_finished(setup: &Setup, run_id: &str) -> Vec<callgate_journal::Entry> {
+    journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_leaves_the_next() {
+    // N3: `Sweeper::stop` stops the sweep between two runs, never in the
+    // middle of one, and `serve` waits for it. Every journal write is held
+    // back 2 s (`slow:journal`). Two stored runs are denied through
+    // `serve`'s own channel, which wakes the sweep; once it has claimed the
+    // first, and before that run's `run_finished` is written, `serve` gets
+    // SIGTERM. It exits 0; the first run has exactly one `run_finished`,
+    // `approval_denied`; the second is still stored and unclaimed, and the
+    // sweep of the next start ends it, once.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (mut child, client) = setup
+        .serve(&[("CALLGATE_TEST_STORE", "slow:journal")])
+        .await;
+    let mut runs = Vec::new();
+    for n in 1..=2 {
+        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+        let (id, run_id) = delivered_request(&receiver, n).await;
+        assert_eq!(run_id, run_id_of(&pending));
+        runs.push((id, run_id));
+    }
+    for (id, _) in &runs {
+        let (status, body) =
+            crate::approval_flows::answer(&listen, id, &json!({"id": id, "answer": "deny"})).await;
+        assert_eq!(status, 204, "{body}");
+    }
+    let (first, second) = (runs[0].1.clone(), runs[1].1.clone());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match claimed(&setup, &first).await {
+            Some(true) => break,
+            Some(false) => {}
+            None => panic!("the first run was ended before the test saw the sweep claim it"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not claim the first denied run in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = run_finished(&setup, &first).await;
+    let pid = child.id().expect("pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    drop(client);
+    assert!(
+        before.is_empty(),
+        "the first run had ended before SIGTERM: {before:#?}"
+    );
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not exit cleanly on SIGTERM: {status:?}"
+    );
+    let finished = run_finished(&setup, &first).await;
+    assert_eq!(finished.len(), 1, "{finished:#?}");
+    assert_eq!(finished[0].data["code"], "approval_denied", "{finished:#?}");
+    assert!(
+        run_finished(&setup, &second).await.is_empty(),
+        "the sweep went on to the second run after SIGTERM"
+    );
+    assert_eq!(
+        claimed(&setup, &second).await,
+        Some(false),
+        "the second run is not left stored and unclaimed"
+    );
+
+    // The next start's sweep ends the second run, once; the first keeps
+    // its one end.
+    let (child, client) = setup.serve(&[]).await;
+    let code = finished_within(&setup, &second, Duration::from_secs(30)).await;
+    stop(child, client).await;
+    assert_eq!(code, "approval_denied");
+    assert_eq!(run_finished(&setup, &second).await.len(), 1);
+    assert_eq!(run_finished(&setup, &first).await.len(), 1);
 }

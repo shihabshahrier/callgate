@@ -574,7 +574,10 @@ impl Scripts {
                 let pass = {
                     let (scripts, calls, halting) =
                         (scripts.clone(), calls.clone(), halting.clone());
-                    tokio::spawn(async move { scripts.end_refused_until(&calls, &halting).await })
+                    tokio::spawn(async move {
+                        panic_once_if_asked();
+                        scripts.end_refused_until(&calls, &halting).await;
+                    })
                 };
                 if let Err(error) = pass.await
                     && error.is_panic()
@@ -1305,6 +1308,23 @@ enum Stop {
 /// The stored runs a sweep reads at a time: it goes through every one, a
 /// page at a time (N3 of the re-check of #291).
 const SWEEP_PAGE: u32 = 256;
+
+/// `CALLGATE_TEST_STORE=panic:sweep` (test-hooks builds only; N3 of the
+/// re-check of #291): the first pass of `serve`'s sweep after its start
+/// panics, before it reads anything, so a test sees the panic logged
+/// without its message and the next pass run.
+#[cfg(feature = "test-hooks")]
+fn panic_once_if_asked() {
+    static PANICKED: AtomicBool = AtomicBool::new(false);
+    if std::env::var("CALLGATE_TEST_STORE").as_deref() == Ok("panic:sweep")
+        && !PANICKED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        panic!("the sweep's test hook panics: sweep-panic-message-3f9c");
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn panic_once_if_asked() {}
 
 /// How often `serve` sweeps for stored runs whose request expired, or was
 /// denied by another process: well within the minute R6 of the re-check
@@ -3895,6 +3915,134 @@ mod tests {
             suspensions.peek("run_00000").await.expect("peek").is_some(),
             "a run with no refusal was ended"
         );
+    }
+
+    /// Log lines a test reads.
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// N3 of the re-check of #291 at `7030a333`: a stored run whose row does
+    /// not open is warned of once per process, not at every sweep. A
+    /// process remembers at most 1,024 such rows; past that it forgets them
+    /// all, and warns again.
+    #[tokio::test]
+    async fn app_008_a_row_that_does_not_open_is_warned_of_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{Journal, JournalConfig, MemoryStore, ResultKey};
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let sealing = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone()),
+        );
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        for n in 0..2 {
+            let request = callgate_exec::RunRequest::new(
+                format!("run_{n:05}"),
+                callgate_proto::Language::Python,
+                "print(1)\n",
+            );
+            let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1"));
+            Suspend {
+                suspensions: &sealing,
+                snapshot: &snapshot,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+            }
+            .store(&format!("apr_{n:05}"), 1)
+            .await
+            .expect("stored");
+        }
+        // This process holds another key: neither row opens here.
+        let suspensions = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([4; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone()),
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        // Past every run's deadline: no process runs them.
+        clock.0.fetch_add(24 * 3_600_000, Relaxed);
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions.clone());
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let _logged = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let warned = |run_id: &str| {
+            String::from_utf8(lines.0.lock().expect("lines").clone())
+                .expect("UTF-8")
+                .lines()
+                .filter(|line| line.contains("does not open") && line.contains(run_id))
+                .count()
+        };
+
+        for _ in 0..3 {
+            scripts.end_refused_runs(&calls).await;
+        }
+        assert_eq!(warned("run_00000"), 1, "warned of at every sweep");
+        assert_eq!(warned("run_00001"), 1, "warned of at every sweep");
+        assert!(
+            suspensions.peek("run_00000").await.expect("peek").is_some(),
+            "a row that does not open was ended"
+        );
+
+        // 1,022 more rows fill what the process remembers, 1,024: the next
+        // one forgets them all, so the next sweep warns of both again.
+        for n in 0..1_022 {
+            assert!(suspensions.first_unopened(&format!("run_other_{n}")));
+        }
+        scripts.end_refused_runs(&calls).await;
+        assert_eq!(warned("run_00000"), 2, "not warned again past the bound");
+        assert_eq!(warned("run_00001"), 2, "not warned again past the bound");
     }
 
     /// N2 of the re-check of #291 at `7030a333`: a sweep never ends a run
