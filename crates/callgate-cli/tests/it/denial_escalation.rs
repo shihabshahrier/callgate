@@ -1651,6 +1651,64 @@ async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not
     assert_eq!(setup.received("unlisted"), 0);
 }
 
+/// [ask 1, ask 2]: `unlisted`, then `refund`.
+const UNLISTED_THEN_REFUND: &str = "import asyncio\n\
+                                    try:\n\
+                                    \x20   await asyncio.gather(svc.unlisted(n=1), svc.refund(n=2))\n\
+                                    except Exception:\n\
+                                    \x20   pass\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_refusal_before_a_certain_deny_that_ends_the_resumed_run_does_not_count() {
+    // N5, builder 3's reading, ruled on #291: [ask 1, ask 2], 1 denied and
+    // 2 approved after the short wait. Before the resume the policy denies
+    // `refund`, so the resumed batch's call 2 is a certain deny, its first
+    // of `denials_per_run = 1`, and the run ends at decision. The live run
+    // under this policy would never have asked call 1, so call 1's stored
+    // refusal is not acted on and does not count, though it comes first in
+    // `seq`: with `denials_per_conversation = 2` the conversation is not
+    // spent. A person did answer it, so its `approval` record is journaled,
+    // once (R4).
+    let setup = Setup::new(
+        "denials_per_run = 1\ndenials_per_conversation = 2",
+        "60s",
+        UNLISTED_ASKS,
+    );
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", UNLISTED_THEN_REFUND).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    watch.answer(&unlisted, "deny").await;
+    watch.answer(&refund, "approve").await;
+    stop(child, client).await;
+    stop_refunds(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let ended = resumed_once_answered(&client, "c-1", &run_id).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "too_many_denials", "{ended}");
+    assert!(
+        !spent_after,
+        "the stored refusal before the certain deny counted"
+    );
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("unlisted"), 0);
+    let refused = unlisted["id"].as_str().expect("an id");
+    let records = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == EntryKind::Approval
+                && e.data["approval_id"].as_str() == Some(refused)
+        })
+        .count();
+    assert_eq!(records, 1, "the refused request's `approval` records");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_resumed_run_journals_each_answered_request_once() {
     // R4 of the re-check of #291: [deny, ask 2, ask 3], `denials_per_run =
@@ -2069,6 +2127,58 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     assert_eq!(code_of(&sixth), "too_many_denials", "{sixth}");
     assert_eq!(setup.received("refund"), 0);
     assert_eq!(setup.received("ping"), 0);
+}
+
+/// The denials conversation `key` has counted, as the store holds them.
+async fn denials_counted(setup: &Setup, key: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the conversation");
+    pool.close().await;
+    counted
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
+    // Ruling 2 on #291 (`end_refused`): [ask 1, ask 2], both denied after
+    // the short wait and never resumed, `denials_per_run = 1`. The sweep
+    // ends the run `approval_denied` and counts each refused request of
+    // its batch, 2, where a resume counts them in `seq` order up to the
+    // run's end, 1 (`…_after_an_answer_ended_the_resumed_run_does_not_count`).
+    // With `denials_per_conversation = 2` the conversation is spent.
+    let setup = Setup::new(
+        "denials_per_run = 1\ndenials_per_conversation = 2",
+        "60s",
+        UNLISTED_ASKS,
+    );
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", TWO_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    watch.answer(&refund, "deny").await;
+    watch.answer(&unlisted, "deny").await;
+    let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    until_counted(&setup, "c-1", 2, WITHIN_A_MINUTE).await;
+    let spent_after = spent(&client, "c-1").await;
+    stop(child, client).await;
+    assert_eq!(code, json!("approval_denied"));
+    assert_eq!(denials_counted(&setup, "c-1").await, Some(2));
+    assert!(spent_after, "the sweep did not count both refusals");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("unlisted"), 0);
 }
 
 /// [allow that answers after 10 s, ask] (N2 of the re-check of #291 at
