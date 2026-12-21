@@ -804,13 +804,17 @@ async fn also_of<'c>(
     .fetch_all(executor)
     .await
     .map_err(sql)?;
+    // A request row that does not decode makes its run's row undecodable,
+    // as a column of the row itself does (the re-check of #368 at
+    // `4cf7ae16`): every caller then skips or ends such a run, and none
+    // fails whole on it.
     rows.iter()
         .map(|row| {
-            let sequence: i64 = row.try_get("sequence").map_err(sql)?;
+            let sequence: i64 = row.try_get("sequence").map_err(bad)?;
             Ok(AlsoWaits {
-                approval_id: row.try_get("approval_id").map_err(sql)?,
+                approval_id: row.try_get("approval_id").map_err(bad)?,
                 sequence: u64::try_from(sequence)
-                    .map_err(|_| StoreError::new("a negative sequence"))?,
+                    .map_err(|_| StoreError::undecodable("a negative sequence"))?,
             })
         })
         .collect()
@@ -866,7 +870,12 @@ impl SuspendedStore for SqliteStore {
             // A row that does not decode fails no sweep (N2 of the re-check
             // of #368): it is skipped, and said once.
             match row_of(row) {
-                Ok(decoded) => unclaimed.push(self.with_also(decoded).await?),
+                Ok(decoded) => match self.with_also(decoded).await {
+                    Ok(decoded) => unclaimed.push(decoded),
+                    // Its request list does not decode: skipped as well.
+                    Err(error) if error.is_undecodable() => undecodable_once(&error),
+                    Err(error) => return Err(error),
+                },
                 Err(error) => undecodable_once(&error),
             }
         }
