@@ -511,6 +511,10 @@ impl Scripts {
             let row = match suspensions.peek(&run.run_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => continue,
+                // A run that ended, whose row does not decode, waits for
+                // nothing: it is left out, not made to fail the listing for
+                // good (a nit of the re-check of #368 at `4cf7ae16`).
+                Err(error) if error.is_undecodable() && run.finished => continue,
                 // As `execute_code` answers for the same store (N4 of the
                 // re-check of #368): never "no run waits" when one may.
                 Err(error) => {
@@ -1615,6 +1619,12 @@ async fn unjoinable(
     run_id: &str,
     why: &(dyn std::fmt::Display + Sync),
 ) -> CallToolResult {
+    // The run id is the clear script row's: one that is not a run id ends
+    // nothing (a nit of the re-check of #368 at `4cf7ae16`).
+    if !is_run_id(run_id) {
+        tracing::warn!(run_id, "a stored script row names no run id");
+        return error_result(&join_unavailable());
+    }
     // Claimed first, as `end_refused` claims (M2 of the re-check of #368
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
