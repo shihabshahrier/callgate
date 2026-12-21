@@ -356,8 +356,10 @@ impl Approver {
     /// with its own answer; else it is suspended, waiting on those still
     /// open, and `resume_run` replays it once none is. A request that
     /// cannot be made or stored makes every ask [`Answered::Unavailable`]:
-    /// no call is asked about with a request missing, and the requests
-    /// stored before it are withdrawn (F7 of the re-check of #285).
+    /// no call is asked about with a request missing, and none of the
+    /// requests is stored, since the run and all its requests are stored in
+    /// one transaction (F7 of the re-check of #285, N1 of the re-check of
+    /// #368).
     pub(crate) async fn ask_each(
         self: &Arc<Self>,
         asks: Vec<Ask<'_>>,

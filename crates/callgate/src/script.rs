@@ -1754,10 +1754,13 @@ async fn standing(
 /// of the review of #280), unreplayed, with request `approval_id`'s
 /// `refusal`: claims it, so one process ends it; expires each request of
 /// `waits` (its sealed state's, F4 of the re-check of #285) still
-/// pending past its expiry, or journals how it was decided; journals
-/// `run_finished` with the refusal as its code and cause; and removes the
-/// row. The answer is what every later `resume_run` gets, from the journal.
-/// `None` when another process claimed it first.
+/// pending past its expiry, or journals how it was decided; and journals
+/// `run_finished` with the refusal as its code and cause. `answering` (a
+/// `resume_run`): the row is removed, and every later `resume_run` gets the
+/// answer from the journal. Else (a sweep): the refusal is kept on the row
+/// for the first resubmission of its script, until its sealed end (point 3
+/// of the re-check of #368). `None` when another process claimed it first,
+/// or the row keeps an answer already: an ended run is not ended again.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,

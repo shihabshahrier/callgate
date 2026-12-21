@@ -454,9 +454,10 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
-    /// pending, without storing it: a suspendable run is stored first, under
-    /// the request's id (APP-006, ruling 4 on #218), and only then the
-    /// request ([`insert`](Self::insert)). Asks use
+    /// pending, without storing it: a suspendable run and its requests are
+    /// stored together, in one transaction, under the request's id (APP-006,
+    /// ruling 4 on #218, N1 of the re-check of #368); outside a stored run,
+    /// [`insert`](Self::insert) stores it. Asks use
     /// [`prepare_for`](Self::prepare_for).
     #[cfg(test)]
     pub(crate) fn prepare(
