@@ -80,7 +80,7 @@ impl Conversations for Failing {
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.check("touch_conversation")?;
         self.inner.touch_conversation(key, now_ms, ttl_ms).await
     }

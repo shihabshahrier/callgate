@@ -55,7 +55,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use conversations::{ConversationRead, Conversations, touch_margin_ms};
+pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{

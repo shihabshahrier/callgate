@@ -68,13 +68,16 @@ pub struct ConversationRead {
 pub trait Conversations: Send + Sync {
     /// Activity in conversation `key` at `now_ms`: an alive conversation's
     /// expiry restarts. An expired one, or one with no taint, is left as it
-    /// is.
+    /// is. `true` when a row moved, its stored activity now `now_ms` or
+    /// later; `false` when no alive row was there, so a caller never takes
+    /// a touch that stored nothing for activity in the store (S1 of the
+    /// design review of #376).
     async fn touch_conversation(
         &self,
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 
     /// Conversation `key` at `now_ms`, its taint and stored activity, in one
     /// read: `None` when it expired or has no taint. Reading is not
@@ -116,8 +119,10 @@ pub trait Conversations: Send + Sync {
 
 /// The latest stored activity at which a conversation is expired at
 /// `now_ms`: it is alive while its activity is after this, so for `ttl_ms`
-/// and the touch margin past it.
-fn alive_after(now_ms: i64, ttl_ms: i64) -> i64 {
+/// and the touch margin past it. Every read, touch, add and sweep uses it,
+/// and so does the host when it decides that a row it read cannot have
+/// died since (the ruling on criterion 8 of #376).
+pub fn alive_after(now_ms: i64, ttl_ms: i64) -> i64 {
     now_ms
         .saturating_sub(ttl_ms)
         .saturating_sub(touch_margin_ms(ttl_ms))
@@ -143,14 +148,15 @@ impl Conversations for MemoryStore {
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut rows = self.conversations();
         if let Some((_, active)) = rows.get_mut(key)
             && *active > alive_after(now_ms, ttl_ms)
         {
             *active = (*active).max(now_ms);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn conversation(
@@ -197,10 +203,10 @@ impl Conversations for SqliteStore {
         key: &str,
         now_ms: i64,
         ttl_ms: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         // One statement, so no transaction: only an alive row moves.
-        sqlx::query(
+        let done = sqlx::query(
             "UPDATE conversations SET active_ms = MAX(active_ms, ?)
              WHERE key = ? AND active_ms > ?",
         )
@@ -210,7 +216,7 @@ impl Conversations for SqliteStore {
         .execute(self.pool())
         .await
         .map_err(sql)?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
     async fn conversation(
@@ -609,5 +615,60 @@ mod tests {
             .await
             .expect("add");
         assert_eq!(count(&store).await, 3);
+    }
+
+    /// S1 of the design review of #376: a touch says whether a row moved,
+    /// so the host notes activity only the store holds. No row, an expired
+    /// row, and an alive row, on each backend.
+    async fn a_touch_says_whether_a_row_moved(store: &dyn Conversations) {
+        let ttl = MINUTE;
+        let margin = touch_margin_ms(ttl);
+        assert!(
+            !store.touch_conversation("c", 0, ttl).await.expect("touch"),
+            "no row moved"
+        );
+        store
+            .add_conversation_taint("c", &labels(&["untrusted"]), 0, ttl)
+            .await
+            .expect("add");
+        assert!(
+            store
+                .touch_conversation("c", 1_000, ttl)
+                .await
+                .expect("touch"),
+            "an alive row did not move"
+        );
+        let read = store
+            .conversation("c", 1_000, ttl)
+            .await
+            .expect("read")
+            .expect("alive");
+        assert!(read.active_ms >= 1_000, "{}", read.active_ms);
+        let expired = 1_000 + ttl + margin;
+        assert!(
+            !store
+                .touch_conversation("c", expired, ttl)
+                .await
+                .expect("touch"),
+            "an expired row moved"
+        );
+        assert_eq!(
+            store.conversation("c", expired, ttl).await.expect("read"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn gat_005_memory_touch_says_whether_a_row_moved() {
+        a_touch_says_whether_a_row_moved(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_005_sqlite_touch_says_whether_a_row_moved() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        a_touch_says_whether_a_row_moved(&store).await;
     }
 }

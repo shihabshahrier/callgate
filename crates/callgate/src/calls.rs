@@ -108,8 +108,9 @@ pub(crate) struct Calls {
     /// The latest stored activity this process read or wrote for each
     /// conversation, by key (#373): one whose activity is known to be
     /// within the touch margin is not touched again. A value is never later
-    /// than what is stored, since activity only moves forward and a row
-    /// added again starts from now.
+    /// than what is stored, since activity only moves forward, a row added
+    /// again starts from now, and a touch is noted only when it moved a row
+    /// (S1 of the design review of #376).
     stored_activity: Mutex<HashMap<String, i64>>,
     /// Whether `serve` has said once that a stateless client sends no
     /// conversation id, so it shares its principal's conversation (F2 of
@@ -141,6 +142,33 @@ struct RunConversation {
     /// been decided with it yet: a direct run's one call is decided with
     /// that read, and the gate does not read again for it (#373).
     joined_read: bool,
+    /// For a direct run, each row the read at its start found, which
+    /// delivery may take as still holding the run's taint without reading
+    /// it again ([`Calls::joined_already`]). Empty for a script, whose
+    /// delivery reads.
+    start_rows: Vec<ReadRow>,
+}
+
+/// A conversation's row as one read found it (#373).
+#[derive(Debug, Clone)]
+struct ReadRow {
+    /// The conversation's key.
+    key: String,
+    /// Now on `serve`'s clock, when it was read.
+    read_ms: i64,
+    /// Its stored activity then.
+    active_ms: i64,
+    /// Its labels then, sorted, one of each.
+    taint: Vec<String>,
+}
+
+/// The labels of `rows`, sorted, one of each.
+fn labels_of(rows: &[ReadRow]) -> Vec<String> {
+    rows.iter()
+        .flat_map(|row| row.taint.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[async_trait::async_trait]
@@ -341,22 +369,34 @@ impl Calls {
             .touch_conversation(key, now, self.conversation_ttl_ms)
             .await
         {
-            Ok(()) => self.note_activity(key, now),
+            // Noted only when a row moved, so the noted activity is never
+            // ahead of the store's (S1 of the design review of #376): a row
+            // that expired since the read stays unnoted.
+            Ok(true) => self.note_activity(key, now),
+            Ok(false) => {}
             Err(error) => {
                 tracing::warn!(error = %error, "a conversation's activity could not be stored");
             }
         }
     }
 
-    /// The taint of `keys` now, one read each, sorted and one of each. A
-    /// read is a call in the conversation (F1 of the review of #281), so a
-    /// conversation whose stored activity is stale is touched.
+    /// The taint of `keys` now, one read each, sorted and one of each.
     async fn read_taint(
         &self,
         keys: &[String],
     ) -> Result<Vec<String>, callgate_journal::StoreError> {
+        Ok(labels_of(&self.read_rows(keys).await?))
+    }
+
+    /// The alive rows of `keys` now, one read each. A read is a call in
+    /// the conversation (F1 of the review of #281), so a conversation whose
+    /// stored activity is stale is touched.
+    async fn read_rows(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<ReadRow>, callgate_journal::StoreError> {
         let now = self.conversation_now();
-        let mut labels = std::collections::BTreeSet::new();
+        let mut rows = Vec::new();
         for key in keys {
             if let Some(read) = self
                 .conversations
@@ -364,10 +404,15 @@ impl Calls {
                 .await?
             {
                 self.touch_if_stale(key, read.active_ms, now).await;
-                labels.extend(read.taint);
+                rows.push(ReadRow {
+                    key: key.clone(),
+                    read_ms: now,
+                    active_ms: read.active_ms,
+                    taint: read.taint,
+                });
             }
         }
-        Ok(labels.into_iter().collect())
+        Ok(rows)
     }
 
     /// Adds `labels` to conversation `conversation`'s taint now, as a run's
@@ -404,8 +449,12 @@ impl Calls {
     /// - A context the front end gave no conversation (the bench, a later
     ///   binding) gets one minted for its run, which reads and writes the
     ///   store like any other (F4); without randomness, the principal's.
-    async fn join_conversation(&self, run_id: &str, from: &CallContext) -> String {
-        self.join_conversations(run_id, from, None, &[]).await
+    ///
+    /// A `direct` run (one call, not a script) keeps the rows its start
+    /// read found, for its delivery (#373).
+    async fn join_conversation(&self, run_id: &str, from: &CallContext, direct: bool) -> String {
+        self.join_conversations(run_id, from, None, &[], direct)
+            .await
     }
 
     /// [`join_conversation`](Self::join_conversation), also joining the
@@ -419,6 +468,7 @@ impl Calls {
         from: &CallContext,
         also: Option<&str>,
         floor: &[String],
+        direct: bool,
     ) -> String {
         let (mut keys, returned) = self.conversations_of(from);
         if let Some(also) = also
@@ -428,14 +478,14 @@ impl Calls {
         }
         // The floor: a store that cannot be read now leaves it as `floor`,
         // and every call reads again, failing closed while it cannot.
-        let (read, joined_read) = match self.read_taint(&keys).await {
-            Ok(labels) => (labels, true),
+        let (rows, joined_read) = match self.read_rows(&keys).await {
+            Ok(rows) => (rows, true),
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a conversation's taint could not be read at the run's start");
                 (Vec::new(), false)
             }
         };
-        let floor = union(floor, &read);
+        let floor = union(floor, &labels_of(&rows));
         let key = keys[0].clone();
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
@@ -444,6 +494,7 @@ impl Calls {
                 returned,
                 floor,
                 joined_read,
+                start_rows: if direct { rows } else { Vec::new() },
             },
         );
         key
@@ -491,12 +542,6 @@ impl Calls {
             .and_then(|conversation| conversation.keys.first().cloned())
     }
 
-    /// The taint of run `run_id`'s conversations now (GAT-005), for the
-    /// gate: read again at each call, which is activity in them, and joined
-    /// to everything read for the run before, so it never shrinks within a
-    /// run (F1 of the review of #281). `Err` when the store cannot return
-    /// it, which fails the call closed (`taint_unavailable`). A run that
-    /// joined no conversation (one this process did not start) has none.
     /// The conversation taint call `caller`'s call of run `run_id` is
     /// decided with (GAT-005; #373). A direct run has one call: the read at
     /// its start is the read for that call's decision, and the gate does
@@ -519,6 +564,12 @@ impl Calls {
         self.conversation_taint(run_id).await
     }
 
+    /// The taint of run `run_id`'s conversations now (GAT-005): read again,
+    /// which is activity in them, and joined to everything read for the
+    /// run before, so it never shrinks within a run (F1 of the review of
+    /// #281). `Err` when the store cannot return it, which fails the call
+    /// closed (`taint_unavailable`). A run that joined no conversation (one
+    /// this process did not start) has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
         let Some(keys) = lock(&self.run_conversations)
             .get(run_id)
@@ -567,6 +618,7 @@ impl Calls {
                 conversation.returned,
                 answer,
                 &taint,
+                &conversation.start_rows,
             )
             .await;
         Ended {
@@ -591,7 +643,7 @@ impl Calls {
         kept: &Kept,
     ) -> CallToolResult {
         let (keys, returned) = self.conversations_of(from);
-        self.deliver(run_id, &keys, returned, &kept.answer, &kept.taint)
+        self.deliver(run_id, &keys, returned, &kept.answer, &kept.taint, &[])
             .await
     }
 
@@ -697,7 +749,9 @@ impl Calls {
     /// that its conversation does not record. A server's own
     /// `_meta["io.callgate/conversation"]` never reaches the client, and an
     /// answer to a stateless request returns the id minted for it there
-    /// (`returned`).
+    /// (`returned`). A direct run's `start_rows` spare it the read of each
+    /// conversation they show already holds `taint`
+    /// ([`joined_already`](Self::joined_already)).
     async fn deliver(
         &self,
         run_id: &str,
@@ -705,10 +759,15 @@ impl Calls {
         returned: Option<String>,
         answer: &CallToolResult,
         taint: &[String],
+        start_rows: &[ReadRow],
     ) -> CallToolResult {
         let mut answer = answer.clone();
         if !taint.is_empty() {
+            let now = self.conversation_now();
             for key in keys {
+                if self.joined_already(key, start_rows, taint, now) {
+                    continue;
+                }
                 if let Err(error) = self.join_taint(key, taint).await {
                     tracing::error!(
                         run_id = %run_id,
@@ -735,6 +794,51 @@ impl Calls {
                 .insert(CONVERSATION_META_KEY.to_owned(), Value::String(id));
         }
         answer
+    }
+
+    /// Whether conversation `key` holds every label of `taint`, with no
+    /// touch owed, as a direct run's start read showed it, so its delivery
+    /// need not read it again (#373; the ruling on criterion 8 of #376, as
+    /// corrected). All four hold:
+    ///
+    /// 1. **The run's own start read** found the key's row, with activity
+    ///    `a0` and labels `L0` (`start_rows`). A key joined later
+    ///    (`join_retry`), a resumed run, and a key whose start read found
+    ///    no row are read.
+    /// 2. **That row cannot have died:** the clock has not stepped back
+    ///    since, and `a0` is alive now by the store's own rule
+    ///    ([`alive_after`](callgate_journal::alive_after)). The expiry
+    ///    sweep is the only deleter of a row and uses the same rule, so the
+    ///    row read is the row there now, and a live row's labels only grow.
+    /// 3. **Every label of `taint` is in `L0`,** that key's own labels.
+    /// 4. **No touch is owed:** the later of `a0` and the activity this
+    ///    process noted for the key is within the touch margin of `now`.
+    ///    The noted activity is never ahead of the store's.
+    ///
+    /// It rests on every `serve` on one store having the same
+    /// `conversation_ttl` (gate.md).
+    fn joined_already(
+        &self,
+        key: &str,
+        start_rows: &[ReadRow],
+        taint: &[String],
+        now: i64,
+    ) -> bool {
+        let Some(row) = start_rows.iter().find(|row| row.key == key) else {
+            return false;
+        };
+        let ttl = self.conversation_ttl_ms;
+        if now < row.read_ms || row.active_ms <= callgate_journal::alive_after(now, ttl) {
+            return false;
+        }
+        if !taint.iter().all(|label| row.taint.contains(label)) {
+            return false;
+        }
+        let noted = lock(&self.stored_activity)
+            .get(key)
+            .copied()
+            .unwrap_or(row.active_ms);
+        now.saturating_sub(row.active_ms.max(noted)) <= callgate_journal::touch_margin_ms(ttl)
     }
 
     /// `taint` joins conversation `key` now (#373): its row is read, and
@@ -991,7 +1095,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        run = run.conversation(self.join_conversation(&run_id, from).await);
+        run = run.conversation(self.join_conversation(&run_id, from, true).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, mode, None, from.trace());
@@ -1019,7 +1123,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        run = run.conversation(self.join_conversation(&run_id, from).await);
+        run = run.conversation(self.join_conversation(&run_id, from, false).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, "code", Some(0), from.trace());
@@ -1501,10 +1605,12 @@ impl Calls {
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
             .taint(self.run_taint(run_id));
-        // GAT-005: the conversation's taint, read now, so a run decides
-        // each call with what other runs of the conversation added since it
-        // began; one the store cannot return fails the call closed. It is
-        // the run's floor, which a run stored at this call keeps (J2).
+        // GAT-005: the conversation's taint. A script's call reads it now,
+        // so it decides with what other runs of the conversation added
+        // since the script began; a direct run's one call is decided with
+        // the read at its start (#373). One the store cannot return fails
+        // the call closed. It is the run's floor, which a run stored at
+        // this call keeps (J2).
         let (state, floor) = match self.decision_taint(run_id, caller).await {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
@@ -1951,7 +2057,7 @@ impl Calls {
         // of their taint, and its answer taints both. Its floor starts from
         // the one its stored run kept (`floor`), so a wait longer than
         // `conversation_ttl` clears none of it (J2 of the delta re-review).
-        self.join_conversations(run_id, from, started_in, floor)
+        self.join_conversations(run_id, from, started_in, floor, false)
             .await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry
@@ -2928,7 +3034,7 @@ mod tests {
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.touch_conversation(key, now_ms, ttl_ms).await
         }
         async fn conversation(
@@ -3064,7 +3170,7 @@ mod tests {
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.inner.touch_conversation(key, now_ms, ttl_ms).await
         }
         async fn conversation(
@@ -3409,7 +3515,7 @@ mod tests {
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.touch_conversation(key, now_ms, ttl_ms).await
         }
         async fn conversation(
@@ -3467,7 +3573,7 @@ mod tests {
             key: &str,
             now_ms: i64,
             ttl_ms: i64,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.touch_conversation(key, now_ms, ttl_ms).await
@@ -3745,6 +3851,67 @@ mod tests {
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
             .await;
         assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+    }
+
+    /// A store whose one conversation reads alive and two margins stale,
+    /// and whose touch moves no row, as if the sweep of another replica
+    /// removed it between the read and the touch. It counts the reads.
+    #[derive(Default)]
+    struct Swept {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Conversations for Swept {
+        async fn touch_conversation(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            Ok(false)
+        }
+        async fn conversation(
+            &self,
+            _key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(callgate_journal::ConversationRead {
+                taint: vec!["untrusted".to_owned()],
+                active_ms: now_ms - 2 * callgate_journal::touch_margin_ms(ttl_ms),
+            }))
+        }
+        async fn add_conversation_taint(
+            &self,
+            _key: &str,
+            _labels: &[String],
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Ok(())
+        }
+    }
+
+    /// S1 of the design review of #376: a touch that moved no row is not
+    /// noted as activity, so the process's noted activity is never ahead
+    /// of the store's, and the next request reads the conversation again.
+    #[tokio::test]
+    async fn gat_005_a_touch_that_moved_no_row_is_not_noted() {
+        let store = Arc::new(Swept::default());
+        let calls = calls_over(store.clone());
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-s1").expect("an id"));
+        calls.conversation_activity(&named).await;
+        calls.conversation_activity(&named).await;
+        assert_eq!(
+            store.reads.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "the second request took the first's touch, which stored nothing, for activity"
+        );
     }
 
     /// #373 leaves F1 of the review of #281 as it is: each call of a script
