@@ -442,7 +442,7 @@ impl Scripts {
         from: &CallContext,
     ) -> Option<CallToolResult> {
         let found = suspensions
-            .answered_scripts(LOCAL_USER, conversation, script_mac)
+            .refused_scripts(LOCAL_USER, conversation, script_mac)
             .await
             .ok()?;
         let now = suspensions.now_ms();

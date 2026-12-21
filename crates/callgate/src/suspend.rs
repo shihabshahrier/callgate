@@ -303,16 +303,17 @@ impl Suspensions {
             .await
     }
 
-    /// The runs of `user` with that script key that keep an answer (point
-    /// 3 of the re-check of #368).
-    pub(crate) async fn answered_scripts(
+    /// The runs of `user` with that script key that keep a refusal for a
+    /// resubmission, newest first (point 3 and M1 of the re-checks of
+    /// #368).
+    pub(crate) async fn refused_scripts(
         &self,
         user: &str,
         conversation: &str,
         script_mac: &str,
     ) -> Result<Vec<String>, StoreError> {
         self.store
-            .answered_scripts(user, conversation, script_mac)
+            .refused_scripts(user, conversation, script_mac)
             .await
     }
 
@@ -1040,15 +1041,13 @@ impl SuspendedStore for FailingPut {
         self.0.waiting_scripts(user, conversation, script_mac).await
     }
 
-    async fn answered_scripts(
+    async fn refused_scripts(
         &self,
         user: &str,
         conversation: &str,
         script_mac: &str,
     ) -> Result<Vec<String>, StoreError> {
-        self.0
-            .answered_scripts(user, conversation, script_mac)
-            .await
+        self.0.refused_scripts(user, conversation, script_mac).await
     }
 
     async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {

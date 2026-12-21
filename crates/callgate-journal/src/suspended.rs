@@ -285,10 +285,13 @@ pub trait SuspendedStore: Send + Sync {
     ) -> Result<Vec<String>, StoreError>;
 
     /// The runs of `user` whose script key is `conversation` and
-    /// `script_mac`, stored with a kept answer, by run id, at most
-    /// [`MAX_JOIN_CANDIDATES`]: a refusal a sweep kept for the first
-    /// resubmission is among them (point 3 of the re-check of #368).
-    async fn answered_scripts(
+    /// `script_mac` and that keep a refusal for the first resubmission
+    /// (point 3 of the re-check of #368), newest run id first, at most
+    /// [`MAX_JOIN_CANDIDATES`]. Only runs with an end in
+    /// `suspended_refusals` (M1 of the re-check at `4cf7ae16`): a run's own
+    /// final answer is kept for good, so runs of the script that finished
+    /// would otherwise fill the limit and hide the refusal.
+    async fn refused_scripts(
         &self,
         user: &str,
         conversation: &str,
@@ -577,25 +580,27 @@ impl SuspendedStore for MemoryStore {
         Ok(runs)
     }
 
-    async fn answered_scripts(
+    async fn refused_scripts(
         &self,
         user: &str,
         conversation: &str,
         script_mac: &str,
     ) -> Result<Vec<String>, StoreError> {
         let rows = self.suspended_rows();
+        let refusals = self.suspended_refusals();
         let mut runs: Vec<String> = self
             .suspended_scripts()
             .values()
             .filter(|s| s.user == user && s.conversation == conversation)
             .filter(|s| s.script_mac == script_mac)
+            .filter(|s| refusals.contains_key(&s.run_id))
             .filter(|s| {
                 rows.get(&s.run_id)
                     .is_some_and(|row| row.user == user && row.answer.is_some())
             })
             .map(|s| s.run_id.clone())
             .collect();
-        runs.sort();
+        runs.sort_by(|a, b| b.cmp(a));
         runs.truncate(usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX));
         Ok(runs)
     }
@@ -1017,7 +1022,7 @@ impl SuspendedStore for SqliteStore {
         .map_err(sql)
     }
 
-    async fn answered_scripts(
+    async fn refused_scripts(
         &self,
         user: &str,
         conversation: &str,
@@ -1026,9 +1031,10 @@ impl SuspendedStore for SqliteStore {
         sqlx::query_scalar(
             "SELECT c.run_id FROM suspended_scripts AS c
              JOIN suspended AS s ON s.run_id = c.run_id
+             JOIN suspended_refusals AS r ON r.run_id = c.run_id
              WHERE c.user = ?1 AND c.conversation = ?2 AND c.script_mac = ?3
                AND s.user = ?1 AND s.answer IS NOT NULL
-             ORDER BY c.run_id LIMIT ?4",
+             ORDER BY c.run_id DESC LIMIT ?4",
         )
         .bind(user)
         .bind(conversation)
