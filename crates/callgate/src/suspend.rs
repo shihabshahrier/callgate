@@ -200,11 +200,28 @@ pub(crate) struct Suspensions {
     /// The rows that did not open, already warned of (N3 of the re-check
     /// of #291), at most [`UNOPENED_KEPT`].
     unopened: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The rows found not to open, and not remembered, since a sweep pass
+    /// last logged them ([`Unopened::Unremembered`]).
+    unremembered: std::sync::atomic::AtomicU64,
 }
 
 /// How many rows that do not open a process remembers it warned of: past
-/// that it forgets them all and warns again.
+/// that it remembers no more, and each sweep pass logs one line with how
+/// many others it found (F4 of the re-check of #291 at `fc0021d5`).
 const UNOPENED_KEPT: usize = 1_024;
+
+/// A row found not to open, as the process that found it remembers it
+/// ([`Suspensions::found_unopened`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    /// The first time: warned of, and remembered.
+    First,
+    /// Warned of before.
+    Again,
+    /// Not remembered, since [`UNOPENED_KEPT`] rows are: counted, and each
+    /// sweep pass logs the count once ([`Suspensions::unremembered`]).
+    Unremembered,
+}
 
 /// Run `.1` runs in this process while this lives
 /// ([`Suspensions::running_here`]).
@@ -249,20 +266,34 @@ impl Suspensions {
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
             running: std::sync::Mutex::default(),
             unopened: std::sync::Mutex::default(),
+            unremembered: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// Whether this is the first time this process finds run `run_id`'s
-    /// row does not open.
-    pub(crate) fn first_unopened(&self, run_id: &str) -> bool {
+    /// Run `run_id`'s row does not open: whether this process found that
+    /// before, and remembers it.
+    pub(crate) fn found_unopened(&self, run_id: &str) -> Unopened {
         let mut unopened = self
             .unopened
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if unopened.len() >= UNOPENED_KEPT {
-            unopened.clear();
+        if unopened.contains(run_id) {
+            return Unopened::Again;
         }
-        unopened.insert(run_id.to_owned())
+        if unopened.len() >= UNOPENED_KEPT {
+            self.unremembered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Unopened::Unremembered;
+        }
+        unopened.insert(run_id.to_owned());
+        Unopened::First
+    }
+
+    /// How many rows were found not to open, and not remembered, since the
+    /// last call.
+    pub(crate) fn unremembered(&self) -> u64 {
+        self.unremembered
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn running(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
@@ -441,7 +472,9 @@ impl Suspensions {
             .map_err(|error| error.to_string())?;
         // Its run may run until its wall-time deadline at the latest: what
         // is left of its wall time, plus the short wait, which does not
-        // count against it (N2 of the re-check of #291).
+        // count against it (N2 of the re-check of #291), plus a claim's
+        // grace for the run's own end, its last records (F3 of the re-check
+        // at `fc0021d5`).
         let wait_ms = u64::try_from(self.short_wait.as_millis()).unwrap_or(u64::MAX);
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
@@ -455,7 +488,8 @@ impl Suspensions {
             live_until_ms: self
                 .now_ms()
                 .saturating_add(snapshot.limits.duration_ms)
-                .saturating_add(wait_ms),
+                .saturating_add(wait_ms)
+                .saturating_add(callgate_journal::LEASE_GRACE_MS),
             sealed,
             answer: None,
             also: also
@@ -639,6 +673,24 @@ pub(crate) fn resuming(run_id: &str, retry_after_ms: u64) -> ModelError {
         format!("Run {run_id} is being resumed by another callgate process."),
         "Its request was answered, and a run is resumed in one place at a time; nothing more \
          was sent from here.",
+        format!(
+            "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
+            retry_after_ms.div_ceil(1000)
+        ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
+/// `run_resuming` for stored run `run_id`, which some callgate process may
+/// still run ([`Suspensions::may_run`]; F2 of the re-check of #291 at
+/// `fc0021d5`): it is neither resumed nor ended from here until that run
+/// suspends or ends, at the latest in `retry_after_ms`.
+pub(crate) fn still_runs(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!("Run {run_id} is still running in a callgate process."),
+        "A run that still runs is not resumed or ended from here; nothing more was sent from \
+         here.",
         format!(
             "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
             retry_after_ms.div_ceil(1000)

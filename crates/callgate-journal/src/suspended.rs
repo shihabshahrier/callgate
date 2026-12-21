@@ -103,8 +103,9 @@ pub struct SuspendedRow {
     /// claimed with no answer kept and past its lease is claimed again.
     pub lease_until_ms: u64,
     /// Until when the process that stored it may still be running its run,
-    /// in milliseconds since 1970: the run's wall-time deadline, set when
-    /// it is stored, and 0 once the run suspended or ended. No sweep ends a
+    /// in milliseconds since 1970: the run's wall-time deadline plus
+    /// [`LEASE_GRACE_MS`] for its own end, set when it is stored, and 0
+    /// once the run suspended or ended. No sweep ends a
     /// run before it (N2 of the re-check of #291), so a process that died
     /// running one frees it by then.
     pub live_until_ms: u64,
@@ -139,18 +140,22 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// The rows not claimed yet whose run id sorts after `after` (`""` for
-    /// the first), at most `limit`, by run id: the runs that wait for a
-    /// request, a page at a time, for a sweep of those whose request was
-    /// refused (A8 of the review of #280; N3 of the re-check of #291).
+    /// The rows not claimed yet and with no answer whose run id sorts after
+    /// `after` (`""` for the first), at most `limit`, by run id: the runs
+    /// that wait for a request, a page at a time, for a sweep of those
+    /// whose request was refused (A8 of the review of #280; N3 of the
+    /// re-check of #291). A row with an answer is an ended run (F1 of the
+    /// re-check of #291 at `fc0021d5`): no sweep reads it.
     async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
     /// by compare-and-set: the row as stored, `None` when it waits for
     /// another request, is not stored, is claimed under a lease that holds
-    /// at `claim.now_ms`, or has its answer. A claim whose lease passed
-    /// with no answer kept (the claimer stopped mid-way) is taken again:
-    /// never two replays at once (A2 of the review of #280).
+    /// at `claim.now_ms`, or has its answer, claimed or not: a row with an
+    /// answer is an ended run, never claimed (F1 of the re-check of #291 at
+    /// `fc0021d5`). A claim whose lease passed with no answer kept (the
+    /// claimer stopped mid-way) is taken again: never two replays at once
+    /// (A2 of the review of #280).
     async fn take_suspended(
         &self,
         run_id: &str,
@@ -330,7 +335,7 @@ impl SuspendedStore for MemoryStore {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken && row.run_id.as_str() > after)
+            .filter(|row| !row.taken && row.answer.is_none() && row.run_id.as_str() > after)
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -346,7 +351,7 @@ impl SuspendedStore for MemoryStore {
     ) -> Result<Option<SuspendedRow>, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).and_then(|row| {
-            let free = !row.taken || (row.answer.is_none() && row.lease_until_ms <= claim.now_ms);
+            let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
             (free && row.approval_id == approval_id).then(|| {
                 row.taken = true;
                 row.claimer = Some(claim.claimer.clone());
@@ -496,7 +501,8 @@ impl SuspendedStore for SqliteStore {
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                     claimer, lease_until_ms, live_until_ms
-             FROM suspended WHERE taken = 0 AND run_id > ?2 ORDER BY run_id LIMIT ?1",
+             FROM suspended WHERE taken = 0 AND answer IS NULL AND run_id > ?2
+             ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
         .bind(after)
@@ -516,13 +522,13 @@ impl SuspendedStore for SqliteStore {
         approval_id: &str,
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
-        // One statement: only one claim finds the row free, unclaimed or
-        // past its lease with no answer.
+        // One statement: only one claim finds the row free, with no answer,
+        // and unclaimed or past its lease.
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?3,
                  lease_until_ms = ?4 + wall_ms + ?5
              WHERE run_id = ?1 AND approval_id = ?2
-                 AND (taken = 0 OR (answer IS NULL AND lease_until_ms <= ?4))
+                 AND answer IS NULL AND (taken = 0 OR lease_until_ms <= ?4)
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                  claimer, lease_until_ms, live_until_ms",
         )
