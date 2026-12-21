@@ -1793,8 +1793,12 @@ impl Writer {
                 .map_err(|error| error.to_string());
             if let Err(message) = &result {
                 // Not stored, or not known to be: the cached chain state may be
-                // wrong now; reload it from the store next time.
+                // wrong now; reload it from the store next time. Whether the
+                // run has its `run_finished` is reloaded with it, from what
+                // the store holds (the re-check of #368 at `4cf7ae16`): a
+                // `run_state` is dropped only after an end that was stored.
                 self.chains.remove(&group.run_id);
+                self.finished.remove(&group.run_id);
                 self.fail(&group.run_id, message);
             }
             for done in group.waiting {
