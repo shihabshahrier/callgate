@@ -2631,8 +2631,22 @@ async fn app_008_a_sweep_pass_that_panics_is_logged_without_its_message_and_the_
     drop(client);
     let _ = child.start_kill();
     let _ = child.wait().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let lines = logged.lock().expect("lines").clone();
+    // The reader of `serve`'s stderr may be behind under load: wait for
+    // both lines, at most 10 s, then assert on what came.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let lines = loop {
+        let lines = logged.lock().expect("lines").clone();
+        let both = lines
+            .iter()
+            .any(|line| line.contains("sweep-panic-message-3f9c"))
+            && lines
+                .iter()
+                .any(|line| line.contains("a sweep of the stored runs panicked"));
+        if both || tokio::time::Instant::now() >= deadline {
+            break lines;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(code, "approval_denied");
     assert!(
         lines

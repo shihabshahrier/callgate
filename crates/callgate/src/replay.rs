@@ -1001,6 +1001,56 @@ mod tests {
         assert_eq!(ended_unanswered(&entries), BTreeSet::from([1]));
     }
 
+    /// F5 of the re-check of #291 at `fc0021d5`: a replay that diverges at
+    /// a call after one the run never sent (recorded `not_sent`) halts the
+    /// unsent call too. The pool hands outcomes over in `seq` order, so
+    /// with nothing for the unsent call the divergence would wait for the
+    /// run's wall time. With `[ask 1 not_sent, allow 2, deny 3]` and a
+    /// divergence at 2, call 1 gets `Halt` as well, and the divergence named
+    /// is still call 2's.
+    #[tokio::test]
+    async fn app_008_a_divergence_after_an_unsent_call_halts_that_call_too() {
+        let served = BTreeMap::new();
+        let outcomes = BTreeMap::new();
+        let unsent = BTreeSet::from([1]);
+        let host = ReplayHost {
+            run_id: "run_1",
+            served: &served,
+            outcomes: &outcomes,
+            unsent: &unsent,
+            config: JournalConfig::default(),
+            divergence: Mutex::new(None),
+            made: Mutex::new(std::collections::BTreeSet::new()),
+        };
+        let position = callgate_proto::Position { line: 1, column: 1 };
+        let calls = [(1, "svc.refund"), (2, "svc.ping"), (3, "svc.blocked")]
+            .into_iter()
+            .map(|(seq, tool)| BatchCall::new(seq, tool.to_owned(), Map::new(), position))
+            .collect();
+        let (done, mut delivered) = tokio::sync::mpsc::unbounded_channel();
+        host.calls(calls, done).await;
+        let mut halted = Vec::new();
+        while let Ok((seq, outcome)) = delivered.try_recv() {
+            assert!(
+                matches!(outcome, ToolOutcome::Halt),
+                "call {seq}: {outcome:?}"
+            );
+            halted.push(seq);
+        }
+        halted.sort_unstable();
+        assert_eq!(
+            halted,
+            [1, 2],
+            "every call up to the divergence gets an outcome"
+        );
+        let diverged = host
+            .divergence
+            .into_inner()
+            .expect("lock")
+            .expect("a divergence");
+        assert_eq!(diverged.sequence, 2);
+    }
+
     /// L1 of the review of #277: a call recorded with redacted arguments
     /// stops the replay as one it cannot match, not as one the record
     /// lacks; any other unmatched call is one the record lacks.

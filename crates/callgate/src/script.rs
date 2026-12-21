@@ -3934,8 +3934,9 @@ mod tests {
 
     /// N3 of the re-check of #291 at `7030a333`: a stored run whose row does
     /// not open is warned of once per process, not at every sweep. A
-    /// process remembers at most 1,024 such rows; past that it forgets them
-    /// all, and warns again.
+    /// process remembers at most 1,024 such rows; past that it remembers no
+    /// more, and each sweep pass logs one line with how many others it
+    /// found (F4 of the re-check at `fc0021d5`).
     #[tokio::test]
     async fn app_008_a_row_that_does_not_open_is_warned_of_once() {
         use std::sync::Arc;
@@ -3958,7 +3959,7 @@ mod tests {
             .clocked(clock.clone()),
         );
         let stored = std::sync::atomic::AtomicBool::new(false);
-        for n in 0..2 {
+        for n in 0..3 {
             let request = callgate_exec::RunRequest::new(
                 format!("run_{n:05}"),
                 callgate_proto::Language::Python,
@@ -4017,32 +4018,81 @@ mod tests {
                 .with_max_level(tracing::Level::WARN)
                 .finish(),
         );
-        let warned = |run_id: &str| {
+        let logged = || {
             String::from_utf8(lines.0.lock().expect("lines").clone())
                 .expect("UTF-8")
                 .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let warned = |run_id: &str| {
+            logged()
+                .iter()
                 .filter(|line| line.contains("does not open") && line.contains(run_id))
                 .count()
+        };
+        let counted = || {
+            logged()
+                .iter()
+                .filter(|line| line.contains("stored runs do not open"))
+                .map(|line| line.contains("runs=1"))
+                .collect::<Vec<_>>()
         };
 
         for _ in 0..3 {
             scripts.end_refused_runs(&calls).await;
         }
-        assert_eq!(warned("run_00000"), 1, "warned of at every sweep");
-        assert_eq!(warned("run_00001"), 1, "warned of at every sweep");
+        for n in 0..3 {
+            let run_id = format!("run_{n:05}");
+            assert_eq!(warned(&run_id), 1, "{run_id}: warned of at every sweep");
+        }
         assert!(
             suspensions.peek("run_00000").await.expect("peek").is_some(),
             "a row that does not open was ended"
         );
+        assert!(
+            counted().is_empty(),
+            "counted under the bound: {:?}",
+            logged()
+        );
 
-        // 1,022 more rows fill what the process remembers, 1,024: the next
-        // one forgets them all, so the next sweep warns of both again.
-        for n in 0..1_022 {
-            assert!(suspensions.first_unopened(&format!("run_other_{n}")));
+        // 1,021 more rows fill what the process remembers, 1,024. A fourth
+        // row that does not open is not remembered: each pass logs one line
+        // that counts it, and never warns of it, or again of the first
+        // three.
+        for n in 0..1_021 {
+            assert_eq!(
+                suspensions.found_unopened(&format!("run_other_{n}")),
+                Unopened::First
+            );
         }
-        scripts.end_refused_runs(&calls).await;
-        assert_eq!(warned("run_00000"), 2, "not warned again past the bound");
-        assert_eq!(warned("run_00001"), 2, "not warned again past the bound");
+        let request = callgate_exec::RunRequest::new(
+            "run_00003".to_owned(),
+            callgate_proto::Language::Python,
+            "print(1)\n",
+        );
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1"));
+        Suspend {
+            suspensions: &sealing,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        }
+        .store("apr_00003", 1)
+        .await
+        .expect("stored");
+        // Past its deadline too.
+        clock.0.fetch_add(24 * 3_600_000, Relaxed);
+        for pass in 1..=2 {
+            scripts.end_refused_runs(&calls).await;
+            assert_eq!(counted(), vec![true; pass], "pass {pass}: {:?}", logged());
+        }
+        for n in 0..4 {
+            let run_id = format!("run_{n:05}");
+            let once = usize::from(n < 3);
+            assert_eq!(warned(&run_id), once, "{run_id}: warned past the bound");
+        }
     }
 
     /// N2 of the re-check of #291 at `7030a333`: a sweep never ends a run
