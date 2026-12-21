@@ -87,7 +87,9 @@ impl Bench {
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
-    /// run of its own, and how long `Calls::call` took. A call that is not
+    /// run of its own, and how long the run's start and `Calls::call` took.
+    /// The start is timed because a direct call's conversation is read
+    /// there (#373; S2 of the design review of #376). A call that is not
     /// answered, or answered with an error, is an `Err`.
     pub async fn call(
         &self,
@@ -121,6 +123,7 @@ impl Bench {
         arguments: Value,
     ) -> Result<Duration, String> {
         let from = CallContext::new().with_conversation(conversation);
+        let begun = Instant::now();
         let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
@@ -138,7 +141,6 @@ impl Bench {
             resume: None,
             recorded: None,
         };
-        let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
         let took = begun.elapsed();
         let (answer, end) = match end {
