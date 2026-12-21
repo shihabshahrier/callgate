@@ -69,7 +69,9 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
+pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
 
 /// What a request asks about: one call. A plan's sites (APP-001) join when
 /// plans make requests.
@@ -331,21 +333,9 @@ impl Approvals {
         crate::clock::now_ms(self.clock.as_ref())
     }
 
-    /// [`sign_for`](callgate_gate::approvals::sign_for)'s token for `bytes`
-    /// with `purpose`, under the ring's signing key.
-    pub(crate) fn sign_for(&self, purpose: &str, bytes: &str) -> String {
-        callgate_gate::approvals::sign_for(&self.keys, purpose, bytes)
-    }
-
-    /// Whether `token` is [`Self::sign_for`]'s for `purpose` and `bytes`.
-    pub(crate) fn check_for(
-        &self,
-        purpose: &str,
-        token: &str,
-        bytes: &str,
-        now_ms: u64,
-    ) -> Result<(), Invalid> {
-        callgate_gate::approvals::check_for(&self.keys, purpose, token, bytes, now_ms)
+    /// The approval key ring.
+    pub(crate) fn keys(&self) -> &KeyRing {
+        &self.keys
     }
 
     /// The journal, for what only `serve`'s engine does.
