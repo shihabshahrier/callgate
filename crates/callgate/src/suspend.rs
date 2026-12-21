@@ -983,7 +983,8 @@ pub(crate) fn waiting_all(run_id: &str, open: &[Open]) -> CallToolResult {
 fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     let named = std::env::var("CALLGATE_TEST_STORE").ok();
     match named.as_deref() {
-        Some("fail:put_suspended") => Arc::new(FailingPut(store)),
+        Some("fail:put_suspended") => Arc::new(FailingPut(store, Fails::Put)),
+        Some("fail:unclaimed") => Arc::new(FailingPut(store, Fails::Unclaimed)),
         _ => store,
     }
 }
@@ -993,24 +994,41 @@ fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     store
 }
 
-/// A store whose `put_suspended` fails (test-hooks builds only).
+/// A store whose `put_suspended`, or `unclaimed`, fails (test-hooks
+/// builds only).
 #[cfg(feature = "test-hooks")]
-struct FailingPut(Arc<dyn SuspendedStore>);
+struct FailingPut(Arc<dyn SuspendedStore>, Fails);
+
+/// What a [`FailingPut`] fails.
+#[cfg(feature = "test-hooks")]
+#[derive(PartialEq, Eq)]
+enum Fails {
+    /// Storing a waiting run.
+    Put,
+    /// Listing the runs not claimed (the start's sweep).
+    Unclaimed,
+}
 
 #[cfg(feature = "test-hooks")]
 #[async_trait::async_trait]
 impl SuspendedStore for FailingPut {
-    async fn put_suspended(&self, _: &SuspendedRow) -> Result<(), StoreError> {
-        Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        if self.1 == Fails::Put {
+            return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
+        }
+        self.0.put_suspended(row).await
     }
 
     async fn store_waiting(
         &self,
-        _: &SuspendedRow,
-        _: Option<&SuspendedScript>,
-        _: &[ApprovalRow],
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[ApprovalRow],
     ) -> Result<(), StoreError> {
-        Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
+        if self.1 == Fails::Put {
+            return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
+        }
+        self.0.store_waiting(row, script, approvals).await
     }
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
@@ -1018,6 +1036,9 @@ impl SuspendedStore for FailingPut {
     }
 
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        if self.1 == Fails::Unclaimed {
+            return Err(StoreError::new("unclaimed fails (CALLGATE_TEST_STORE)"));
+        }
         self.0.unclaimed(limit).await
     }
 

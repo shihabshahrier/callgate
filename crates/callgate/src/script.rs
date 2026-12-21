@@ -704,37 +704,44 @@ impl Scripts {
     /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
     /// waits for a person has no deadline of its own, but its request does.
     pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
-        let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
-        else {
+        let Some(suspensions) = self.suspensions.as_deref() else {
             return;
         };
-        let rows = match suspensions.unclaimed(EXPIRY_SWEEP).await {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(error = %error, "the stored runs cannot be read");
-                return;
-            }
+        // The two sweeps are independent (the re-check of #368 at
+        // `4cf7ae16`): a store that cannot list the runs not claimed still
+        // has its kept refusals past their end removed.
+        let swept = match calls.approver() {
+            Some(approver) => match suspensions.unclaimed(EXPIRY_SWEEP).await {
+                Ok(rows) => Some((approver, rows)),
+                Err(error) => {
+                    tracing::warn!(error = %error, "the stored runs cannot be read");
+                    None
+                }
+            },
+            None => None,
         };
-        let now = suspensions.now_ms();
-        for row in rows {
-            // A row that does not open is left to its resume, which ends it
-            // with `journal_error` (F4 of the re-check of #285).
-            let Some(waits) = sealed_waits(suspensions, &row) else {
-                continue;
-            };
-            if let Ok(Standing::Refused(approval_id, refusal)) =
-                standing(approver, &waits, now).await
-            {
-                end_refused(
-                    calls,
-                    suspensions,
-                    &row,
-                    &waits,
-                    &approval_id,
-                    refusal,
-                    false,
-                )
-                .await;
+        if let Some((approver, rows)) = swept {
+            let now = suspensions.now_ms();
+            for row in rows {
+                // A row that does not open is left to its resume, which ends it
+                // with `journal_error` (F4 of the re-check of #285).
+                let Some(waits) = sealed_waits(suspensions, &row) else {
+                    continue;
+                };
+                if let Ok(Standing::Refused(approval_id, refusal)) =
+                    standing(approver, &waits, now).await
+                {
+                    end_refused(
+                        calls,
+                        suspensions,
+                        &row,
+                        &waits,
+                        &approval_id,
+                        refusal,
+                        false,
+                    )
+                    .await;
+                }
             }
         }
         // The refusals kept for a resubmission that never came, past their
