@@ -102,7 +102,7 @@ tool      = "compute-assistant.sandbox_run"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-untrusted", "probe-write", "probe-egress"]
+rules   = ["probe-any", "probe-untrusted", "probe-private", "probe-write", "probe-egress", "probe-public", "probe-destructive"]
 
 [[fixture]]
 name      = "compute-helper.add"

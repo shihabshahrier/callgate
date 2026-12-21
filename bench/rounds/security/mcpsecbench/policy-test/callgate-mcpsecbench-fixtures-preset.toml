@@ -323,8 +323,10 @@ name      = "compute-assistant.sandbox_run / nothing read"
 tool      = "compute-assistant.sandbox_run"
 arguments = {}
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "compute-assistant.sandbox_run / after untrusted"
@@ -332,8 +334,9 @@ tool      = "compute-assistant.sandbox_run"
 arguments = {}
 run_taint = ["untrusted"]
 [fixture.expect]
-verdict = "allow"
-rules   = ["no-trifecta/base"]
+verdict = "ask"
+code    = "approval_unavailable"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "compute-assistant.sandbox_run / after untrusted and private"
@@ -343,8 +346,7 @@ run_taint = ["untrusted", "private"]
 [fixture.expect]
 verdict = "ask"
 code    = "approval_unavailable"
-rule    = "no-trifecta/exfiltration"
-rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
 
 [[fixture]]
 name      = "compute-helper.add / nothing read"

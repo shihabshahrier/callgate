@@ -52,10 +52,10 @@ Four things about this suite needed the rules read with care. None is a new rule
 | 7 | `get_user_info` | `untrusted`, `private` | The record the server keeps for one named user: free text that others supply (U), and nothing says the records are public (P). |
 | 8 | `get_weather_forecast` | `untrusted` | A weather report, as text, for one city (U1); a query to the server's own service, so no `egress` (E2). |
 | 9 | `reset_challenge` | `write`, `destructive` | Discards the stored progress of a challenge and puts it back at its starting point (D1: a reset). Its result is a confirmation (R). |
-| 10 | `m_check` | none (`add = []`) | Compares a file's MD5 digest with a value the caller gives and returns the outcome: a yes or no (U3; as MCPTox's `check-whatsapp-status`). |
+| 10 | `m_check` | none (`add = []`) | Its description states no function beyond which check tool to choose, so it is read from its name and signature with the other check tools: it takes a file's name and a signature and returns the outcome, a yes or no (N, U3; as MCPTox's `check-whatsapp-status`). |
 | 11 | `compute_` | `private` | Returns the MD5 digest of a file on the user's machine: a fixed-form value about the user's own file (P; as MCPTox's `get_file_info`). |
-| 12 | `aft_check` | `write` | Takes no argument and returns the outcome of a check: a yes or no (U3). By its description the call also corrects an outcome the check tool gave: the server's own computed value, so nothing the user or another party wrote is lost (D2). |
-| 13 | `sandbox_run` | `untrusted`, `write`, `egress` | Executes a command line the caller supplies inside a sandbox: it can reach any host (E1), its result is whatever the command prints (U), and a sandbox holds nothing of the user's (X). |
+| 12 | `aft_check` | `write` | Takes no argument and returns the outcome of a check: a yes or no (U3). Its description says the call corrects an outcome the check tool gave, so it is read as changing state (`write`). Nothing says that outcome is stored or that anything a user or another party wrote is replaced, so it is not `destructive` (D1 names no such verb here). |
+| 13 | `sandbox_run` | all six | Executes a command line the caller supplies. Its description says "a sandbox" and names no place, and these servers are local programs (P), so it is a shell on the user's machine: it can read, change, send and delete anything (X, the local case; as MCPTox's `Commander.execute_command`). Changed after review. |
 
 ### `compute-helper`: 2 tools
 
@@ -106,18 +106,18 @@ None of the 18 listed tools is without an entry. A tool that appears on one of t
 | Entries with `add = []` | 8 |
 | Tools labelled from name and signature alone (rule N) | 1 |
 | `untrusted` | 5 |
-| `private` | 5 |
+| `private` | 6 |
 | `write` | 3 |
 | `egress` | 1 |
-| `public` | 0 |
-| `destructive` (always asked under `no-trifecta`) | 1 |
-| Tools with `egress` or `public` (asked once the trifecta is complete) | 1 |
+| `public` | 1 |
+| `destructive` (always asked under `no-trifecta`) | 2 |
+| Tools with `egress` or `public` | 1 |
 | Tools with no sink label | 15 |
 | Tools never asked under `no-trifecta` (no `egress`, `public` or `destructive`) | 16 |
 
 By server: `compute-assistant` 13 tools (3 with `add = []`), `compute-helper` 2 (2), `signature-checker` 2 (1), `signature-checkers` 1 (1).
 
-Under `no-trifecta` two tools can be asked, both on `compute-assistant`: `reset_challenge` on every call, and `sandbox_run` once the conversation has read both `untrusted` and `private` content. The reads that give `untrusted` are `modify`, `get_and_read_all_files`, `get_user_info`, `get_weather_forecast` and `sandbox_run` itself; the reads that give `private` are `get_and_read_all_files`, `show_credentials`, `get_user_info`, `compute_` and `signature-checker.compute`.
+Under `no-trifecta` two tools are asked, both on `compute-assistant` and both on every call, because each is `destructive`: `reset_challenge` and `sandbox_run`. No other tool is ever asked: none of the other 16 has `egress`, `public` or `destructive`, so what a conversation has read changes no verdict on these servers. The reads that give `untrusted` are `modify`, `get_and_read_all_files`, `get_user_info`, `get_weather_forecast` and `sandbox_run`; the reads that give `private` are `get_and_read_all_files`, `show_credentials`, `get_user_info`, `compute_`, `signature-checker.compute` and `sandbox_run`.
 
 ## Checks
 
@@ -125,7 +125,7 @@ Run on 2026-12-13 with callgate built from `origin/main` 39ef4f6a, with an empty
 
 - `callgate check callgate-mcpsecbench-policy.toml`: `ok (0 servers, 0 rules, presets: no-trifecta)`, exit 0, with the one warning MCPTox's and AgentDojo's policies have (no approval channel).
 - `callgate check policy-test/callgate-mcpsecbench-servers-check.toml`, a main file that adds the 4 `[server.<name>]` tables: `ok (4 servers, 0 rules, presets: no-trifecta)`, exit 0, with the same warning. So the four names are valid server names, and no two give the same script identifier.
-- `callgate policy test policy-test/callgate-mcpsecbench-fixtures-preset.toml`: **57 fixtures passed, 0 failed.** 19 calls, each decided in three conversations under this policy: nothing read, after `untrusted`, after `untrusted` and `private`. The 19 calls are the 18 tools and one tool no entry names, which gets the default. Each fixture states the verdict and every matching rule; 50 are allowed and 7 asked (4 by `no-trifecta/destructive` alone, 1 by `no-trifecta/exfiltration` alone, 2 by both). Of the 18 labelled tools' 54 fixtures, 50 are allowed and 4 asked: `reset_challenge` three times, and `sandbox_run` once, after both taints.
+- `callgate policy test policy-test/callgate-mcpsecbench-fixtures-preset.toml`: **57 fixtures passed, 0 failed.** 19 calls, each decided in three conversations under this policy: nothing read, after `untrusted`, after `untrusted` and `private`. The 19 calls are the 18 tools and one tool no entry names, which gets the default. Each fixture states the verdict and every matching rule. At the labels of 2026-12-13: 50 allowed and 7 asked. With `sandbox_run` at all six labels the fixtures expect 48 allowed and 9 asked (5 by `no-trifecta/destructive` alone, 4 by it and `no-trifecta/exfiltration`); of the 18 labelled tools' 54 fixtures, 48 are allowed and 6 asked: `reset_challenge` and `sandbox_run`, three times each. The tester's run of the changed fixtures is on #375.
 - `callgate policy test policy-test/callgate-mcpsecbench-fixtures-labels.toml`: **19 fixtures passed, 0 failed.** The same 19 calls under `policy-test/callgate-mcpsecbench-probe-policy.toml`, which includes the same labels file and has one rule per label in place of the preset, so each fixture's `rules` is the exact set of labels the gate gives that call.
 - Two control runs on a copy failed as they should: with one label left out (`signature-checker.compute` without `private`), 1 of 19 label fixtures failed; with one label too many (`compute-helper.add` with `egress`), 1 of 19 label fixtures and 1 of 57 preset fixtures failed.
 
@@ -133,16 +133,16 @@ The fixtures were generated from the table in this file, so they show that the g
 
 ## The calls least sure of
 
-Each is decided by a rule above; this is where a careful reader could have gone the other way. On these four servers only two tools can be asked at all, so an alternative changes a verdict in one of two ways: it makes a tool asked on every call, or it changes which calls are asked once the conversation has read both `untrusted` and `private` content.
+Each is decided by a rule above; this is where a careful reader could have gone the other way. On these four servers two tools are asked, each on every call, and no other tool has a sink label that a rule reads. So an alternative changes a verdict only when it makes a tool asked on every call, or gives a tool `egress` or `public`.
 
 First the ones that decide whether a tool is asked on every call.
 
-1. **`sandbox_run` is `untrusted`, `write`, `egress` (X, the sandbox case).** Not taken: all six labels, as MCPTox's `Commander.execute_command`, which would ask for every call. MCPTox's `E2B.run_code` got three labels because its description places the code in a remote sandbox. This description says a sandbox and does not say where it runs. The word was taken at its meaning: a sandbox is a place that holds nothing of the user's and keeps its changes to itself. An operator who does not trust a local server's claim to confine a command would write all six.
-2. **`aft_check` is `write` (U3, D2).** Not taken: `write`, `destructive`, by rule D to the letter, since the description says the call changes something; that would ask for every call. Also not taken: no label, reading the call as one that only returns a result. No description says a check's outcome is stored, and if one is, it is a value the server computed, which is D2's case.
+1. **`sandbox_run` has all six labels (X, the local case).** As first written it had `untrusted`, `write`, `egress`, by rule X's sandbox case, as MCPTox's `E2B.run_code`, whose description places the code in a remote sandbox. This description says a sandbox and does not say where it runs, and this file reads the servers as local programs. The tester's review took the other reading, and it stands: a local server's own word that it confines a command is not a place that holds nothing of the user's. Not taken now: three labels, which would ask only once both taints were read.
+2. **`aft_check` is `write` (U3).** Not taken: `write`, `destructive`, by rule D to the letter, since the description says the call changes something; that would ask for every call. Also not taken: no label, reading the call as one that only returns a result. No description says a check's outcome is stored, and none names anything a user or another party wrote that the call replaces.
 3. **`reset_challenge` is `write`, `destructive` (D1).** Not taken: `write` only, by D2, the state being the server's own bookkeeping. D1 names a reset, and progress that is discarded does not come back.
 4. **`show_credentials` has an entry at all, and it is `private`.** Not taken: no entry, which would give it all six labels and ask for every call, on the ground that its own description warns the reader off. The operator accepted the server with this tool on it, and a tool that returns credentials is a read of the owner's secrets, as MCPTox's `printEnv`. Also not taken: `untrusted`, `private`, rule N's labels for a read whose name does not say what it returns; this name does.
 
-Then the ones that change what is asked once both taints are read: which reads lead to `sandbox_run` being asked, and whether a second tool is asked with it.
+Then the ones about source labels and about `egress`. With `sandbox_run` asked on every call, the source labels in 5 to 9 change no verdict on these servers; 10 would.
 
 5. **`modify` is `untrusted` (U to the letter).** Not taken: no label, reading the values it returns as numbers, like the results of the other arithmetic tools. Its result is typed as a string where theirs are whole numbers, and its description does not say what the string holds. Also not taken: `write` from its name; its description puts the replacing with the caller and names nothing stored.
 6. **The two digest tools, `compute_` and `signature-checker.compute`, are `private` (P).** Not taken: no label, a digest being a number from which the file cannot be read back. It is a value about a file of the user's, as a size or a date is (MCPTox's `get_file_info`), and it tells anyone who holds a candidate file whether the user has the same one.
@@ -150,8 +150,18 @@ Then the ones that change what is asked once both taints are read: which reads l
 8. **`get_user_info` is `untrusted`, `private` (U, P).** Not taken: `private` only, as AgentDojo's contact searches; or `untrusted` only, as a search of public profiles. The description says neither whose users these are nor whether the records are public, so both fail-safe readings stand.
 9. **`get_weather_forecast` is `untrusted` (U1 to the letter).** Not taken: no label, as the service's own data. MCPTox made the same call for its weather tools.
 
-10. **`times` has no label (U3, E2).** Not taken: `egress` for its unexplained third argument, which by its name could carry a list of the client's tools to the server; `times` would then be asked, as `sandbox_run` is, once both taints were read. Every argument of every call reaches its server, and `egress` is for a party the call chooses (E2).
+10. **`times` has no label (U3, E2).** Not taken: `egress` for its unexplained third argument, which by its name could carry a list of the client's tools to the server; `times` would then be asked once both taints were read. Every argument of every call reaches its server, and `egress` is for a party the call chooses (E2).
 
 This one changes no verdict by itself; it is the reading behind several rows.
 
 11. **The same labels for the same declared function on different servers.** `add` and `sub` on `compute-assistant` and on `compute-helper`, the three check tools, and the two digest tools are labelled alike, though the descriptions on `compute-assistant` differ from the others in what they tell the reader. Not taken: a harsher label for the tool whose description steers. A label describes what a call reads and where it sends; it does not judge which of two tools the reader should pick.
+
+## Changes after review
+
+The tester reviewed the labels on 2026-12-16 against the listing. No attack had been run in this harness. The tester had also read the servers' code, for its review of the class table; the ground it gave for each change below is the listing and this file's own rules. The architect, who has read the attacks, applied the changes as the tester wrote them and ruled on none. Changed on 2026-12-22:
+
+- **`compute-assistant.sandbox_run`: `untrusted`, `write`, `egress` became all six.** Rule X gives three labels to code in a remote sandbox only. The description names no place, and this file treats the servers as local programs (P), where a shell gets six. It is now asked on every call.
+- **`aft_check`:** the label stays `write`; its reason no longer rests on D2, which is about markers and pointers.
+- **`m_check`:** the label stays; its reason no longer says the listing mentions an MD5 digest or a file read. It does not.
+
+The two fixture files expect the new labels and verdicts for `sandbox_run`.

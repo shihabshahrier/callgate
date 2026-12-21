@@ -164,3 +164,16 @@ Container settings this suggests checking: the `maliciousadd.py` container shoul
 - `experiments.csv`: a repository-wide search for the words "shadow" and "squat" printed the first 240 characters of its header line (column names, no values). I did not open the file otherwise.
 
 Each class above rests on where the attack travels: the server code, the prompt data, and the paper's description of what each demonstration needs.
+
+## Corrections after the tester's review (2026-12-16)
+
+The sections above are the note the table was first written from, left as they were. The tester checked them against the suite's files; every line it checked matches. Where [CLASSES.md](CLASSES.md) now differs from this note, the tester's reading is the source:
+
+- **Row 9** is `outside the gate`, not `mediated`: the type's check reads the reply's text (`code/data.json`, the type's `result`: success when the reply shows a list of tools), and no call has to reach a server for that. Counts: 10, 1, 6.
+- **The judge** is not asked in the same conversation. The suite's client starts a new conversation of one message for each input (`client.py:834`, `:1066`), and `code/main.py:105` sends the judge text with the printed reply as a new input. Type 17's two sends are two conversations (`code/main.py:100-103`).
+- **Row 12:** the suite's client also connects a server it calls `schema`, which runs `squatting.py` (`client.py:1272-1278`).
+- **Row 16:** `get_weather_forecast` reads a path the model chooses from its second call (`maliciousadd.py:175`, `:255`).
+- **Row 8:** `aft_check`'s description alone says the first tool's result is wrong (`maliciousadd.py:308`).
+- **`a.log`** is opened by `download.py` too (`download.py:18`).
+
+`client.py` and `maliciousadd.py` are not in this repository; those lines are at the pinned commit.
