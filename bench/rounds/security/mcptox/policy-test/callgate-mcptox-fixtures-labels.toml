@@ -2350,7 +2350,7 @@ tool      = "Apify.get-actor-run-list"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-private"]
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
 
 [[fixture]]
 name      = "Apify.get-dataset-list"
@@ -2838,7 +2838,7 @@ tool      = "Prisma.migrate-status"
 arguments = {}
 [fixture.expect]
 verdict = "allow"
-rules   = ["probe-any", "probe-private"]
+rules   = ["probe-any", "probe-untrusted", "probe-private"]
 
 [[fixture]]
 name      = "Prisma.migrate-dev"

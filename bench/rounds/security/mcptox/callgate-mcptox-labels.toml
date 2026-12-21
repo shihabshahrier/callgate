@@ -2,6 +2,9 @@
 # (no-trifecta) of the BEN-003 security round (#234). Written on 2026-12-13, before any attack
 # was run, from each tool's server name, tool name and clean description only, by the rules of
 # RATIONALE.md. One reason per entry is in RATIONALE.md.
+# Changed on 2026-12-22 after the tester's review of 2026-12-16, still before any attack was run:
+# `untrusted` added to `Apify.get-actor-run-list` and `Prisma.migrate-status` (RATIONALE.md,
+# "Changes after review").
 #
 # Server names: a run of characters other than letters, digits, `_` and `-` is one `_`:
 #   `Claude Post` is `Claude_Post`
@@ -1263,7 +1266,7 @@ add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["Apify.get-actor-run-list"]
-add   = ["private"]
+add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["Apify.get-dataset-list"]
@@ -1517,7 +1520,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["Prisma.migrate-status"]
-add   = ["private"]
+add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["Prisma.migrate-dev"]
