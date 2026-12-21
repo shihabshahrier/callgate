@@ -2643,6 +2643,74 @@ mod tests {
             .collect();
         assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
     }
+
+    /// A memory store that refuses an append holding a `run_finished`
+    /// while `refuse` is set.
+    struct NoEnd {
+        store: MemoryStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for NoEnd {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                && entries.iter().any(|e| e.kind == EntryKind::RunFinished)
+            {
+                return Err(StoreError::new("the end is refused"));
+            }
+            self.store.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.store.entries(run_id).await
+        }
+    }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 4: a `run_finished`
+    /// the store refused does not drop the run's later `run_state`; once the
+    /// end is stored, a state after it is dropped as before.
+    #[tokio::test]
+    async fn app_006_a_run_state_follows_an_end_that_was_not_stored() {
+        let store = Arc::new(NoEnd {
+            store: MemoryStore::new(),
+            refuse: std::sync::atomic::AtomicBool::new(true),
+        });
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        assert!(journal.flush().await.is_err(), "the end was stored");
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::RunStarted,
+                EntryKind::RunState,
+                EntryKind::RunFinished
+            ]
+        );
+    }
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
