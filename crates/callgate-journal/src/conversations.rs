@@ -577,6 +577,72 @@ mod tests {
         );
     }
 
+    /// The design review of #376: a direct call may skip its delivery read
+    /// because nothing but the expiry sweep removes a conversation's row,
+    /// by the rule a read uses. So the sweep in `add_conversation_taint` is
+    /// the only SQL in the crates' code that deletes rows of that table, or
+    /// drops it, and it deletes only rows past `alive_after`. Tests, which
+    /// damage stores on purpose, are left out: `tests` and `benches`
+    /// directories, `tests.rs` files, and each file's `#[cfg(test)] mod`.
+    #[test]
+    fn gat_005_the_expiry_sweep_is_the_only_delete_of_a_conversation_row() {
+        let table = "conversations";
+        let patterns = [
+            format!("delete from {table}"),
+            format!("drop table {table}"),
+            format!("drop table if exists {table}"),
+        ];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut dirs = vec![crates.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("a directory").flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                if path.is_dir() {
+                    if !["target", "tests", "benches"].iter().any(|n| name == *n) {
+                        dirs.push(path);
+                    }
+                    continue;
+                }
+                if name == "tests.rs"
+                    || !matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("rs" | "sql")
+                    )
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("a source file");
+                let mut flat = text
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some(at) = flat.find("#[cfg(test)] mod ") {
+                    flat.truncate(at);
+                }
+                for pattern in &patterns {
+                    for (at, _) in flat.match_indices(pattern.as_str()) {
+                        let shown = path.strip_prefix(&crates).unwrap_or(&path);
+                        found.push((
+                            shown.display().to_string(),
+                            flat[at..].chars().take(160).collect::<String>(),
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:#?}");
+        let (file, statement) = &found[0];
+        assert_eq!(file, "callgate-journal/src/conversations.rs", "{found:#?}");
+        assert!(
+            statement.contains("where active_ms <= ? limit ?)")
+                && statement.contains(".bind(after)"),
+            "{statement}"
+        );
+    }
+
     #[tokio::test]
     async fn gat_005_expired_conversations_are_swept_a_few_at_a_time() {
         let dir = tempfile::tempdir().expect("dir");

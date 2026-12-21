@@ -2981,6 +2981,11 @@ mod tests {
             self.0
                 .fetch_add(u64::try_from(ms).expect("forward"), Ordering::Relaxed);
         }
+
+        /// Steps the clock `ms` back.
+        fn back(&self, ms: u64) {
+            self.0.fetch_sub(ms, Ordering::Relaxed);
+        }
     }
 
     impl Clock for Moved {
@@ -3551,9 +3556,16 @@ mod tests {
         reads: std::sync::atomic::AtomicUsize,
         writes: std::sync::atomic::AtomicUsize,
         written: std::sync::Mutex<Vec<Vec<String>>>,
+        /// How many of the next reads fail.
+        failing: std::sync::atomic::AtomicUsize,
     }
 
     impl Counted {
+        /// Makes the next `n` reads fail.
+        fn fail_reads(&self, n: usize) {
+            self.failing.store(n, std::sync::atomic::Ordering::Relaxed);
+        }
+
         /// The reads and writes since the last call, as (reads, writes).
         fn take(&self) -> (usize, usize) {
             use std::sync::atomic::Ordering::Relaxed;
@@ -3587,6 +3599,14 @@ mod tests {
         {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let failed = self.failing.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            );
+            if failed.is_ok() {
+                return Err(callgate_journal::StoreError::new("a failing read"));
+            }
             self.inner.conversation(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_taint(
@@ -3932,6 +3952,334 @@ mod tests {
                 .expect("taint");
             assert_eq!(store.take().0, 1, "a script's call read nothing");
         }
+    }
+
+    /// The design review of #376, its four steps: direct call X reads its
+    /// conversation, which holds `untrusted`, and waits. The row expires.
+    /// Call Y in the same conversation delivers `finance`, which makes the
+    /// row again with `finance` alone and notes the conversation active
+    /// now. When X delivers, its start read shows `untrusted` and the noted
+    /// activity is fresh, but the row X read is dead: X reads and writes,
+    /// and the conversation keeps both labels.
+    #[tokio::test]
+    async fn gat_005_a_row_that_died_while_a_direct_call_waited_gets_its_taint_again() {
+        let store = Arc::new(Counted::default());
+        let clock = Moved::now();
+        let calls = calls_over_on(store.clone(), clock.clone());
+        let conversation = Conversation::named("chat-t1").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let x = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&x, Caller::Direct).await,
+            Ok(vec!["untrusted".to_owned()])
+        );
+        clock.advance(HOUR_MS + callgate_journal::touch_margin_ms(HOUR_MS) + 1_000);
+        let y = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&y, Caller::Direct).await,
+            Ok(Vec::new()),
+            "the row did not expire"
+        );
+        calls.taint(&y, [finance("svc.read")]);
+        calls
+            .finish(&y, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        store.take();
+        let answer = calls
+            .finish(&x, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        assert_eq!(store.take(), (1, 1), "X at delivery: (reads, writes)");
+        assert_eq!(
+            store
+                .inner
+                .conversation_taint("chat-t1", calls.conversation_now(), HOUR_MS)
+                .await
+                .expect("read"),
+            ["finance", "untrusted"]
+        );
+    }
+
+    /// The design review of #376: a direct call whose start read found no
+    /// row has no row to rest on, so its delivery reads, and writes what
+    /// the run read.
+    #[tokio::test]
+    async fn gat_005_a_direct_call_whose_start_found_no_row_reads_at_delivery() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-t2").expect("an id"));
+        let run_id = calls.start("direct", &named, None).await;
+        assert_eq!(
+            calls.decision_taint(&run_id, Caller::Direct).await,
+            Ok(Vec::new())
+        );
+        calls.taint(&run_id, [finance("svc.read")]);
+        store.take();
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+        assert_eq!(
+            store
+                .inner
+                .conversation_taint("chat-t2", calls.conversation_now(), HOUR_MS)
+                .await
+                .expect("read"),
+            ["finance"]
+        );
+    }
+
+    /// The design review of #376: a conversation a direct run joins after
+    /// its start, a `requestState` retry's, was not in its start read, so
+    /// delivery reads it and writes the run's taint there. The conversation
+    /// the start read found holding that taint, within the margin, is
+    /// spared the read.
+    #[tokio::test]
+    async fn gat_005_a_conversation_a_direct_run_joined_later_is_read_at_delivery() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let first = Conversation::named("chat-t3a").expect("an id");
+        calls
+            .seed_conversation(&first, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(first);
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        let retry =
+            CallContext::new().with_conversation(Conversation::named("chat-t3b").expect("an id"));
+        calls.join_retry(&run_id, &retry).await.expect("joined");
+        store.take();
+        store.written();
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
+        assert_eq!(store.written(), [vec!["untrusted".to_owned()]]);
+        assert_eq!(
+            store
+                .inner
+                .conversation_taint("chat-t3b", calls.conversation_now(), HOUR_MS)
+                .await
+                .expect("read"),
+            ["untrusted"]
+        );
+    }
+
+    /// The design review of #376: once the clock has stepped back since a
+    /// direct call's start read, that read cannot show the row is still
+    /// the one there, so delivery reads.
+    #[tokio::test]
+    async fn gat_005_a_clock_stepped_back_makes_a_direct_calls_delivery_read() {
+        let store = Arc::new(Counted::default());
+        let clock = Moved::now();
+        let calls = calls_over_on(store.clone(), clock.clone());
+        let conversation = Conversation::named("chat-t4").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        store.take();
+        clock.back(1_000);
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+    }
+
+    /// The design review of #376: when the read at delivery fails, the
+    /// answer is withheld (`taint_unavailable`), as when the write fails,
+    /// and nothing is written.
+    #[tokio::test]
+    async fn gat_005_a_failed_read_at_delivery_withholds_the_answer() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-t6").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("direct", &named, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        calls.taint(&run_id, [finance("svc.read")]);
+        store.take();
+        store.fail_reads(1);
+        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        assert_eq!(answer.is_error, Some(true), "{answer:?}");
+        let structured = answer.structured_content.expect("structured");
+        assert_eq!(structured["code"], "taint_unavailable");
+        assert!(
+            !format!("{:?}", answer.content).contains("ROW-4471"),
+            "{:?}",
+            answer.content
+        );
+        assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
+    }
+
+    /// The design review of #376: a direct run whose start read failed has
+    /// no read to decide with, so its decision reads the store.
+    #[tokio::test]
+    async fn gat_005_a_direct_decision_after_a_failed_start_read_reads_again() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-t7").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        store.take();
+        store.fail_reads(1);
+        let run_id = calls.start("direct", &named, None).await;
+        assert_eq!(store.take().0, 1, "the start did not read");
+        assert_eq!(
+            calls.decision_taint(&run_id, Caller::Direct).await,
+            Ok(vec!["untrusted".to_owned()])
+        );
+        assert_eq!(store.take().0, 1, "the decision did not read");
+    }
+
+    /// The design review of #376: only a direct run's first decision is
+    /// made with its start read; a second one reads.
+    #[tokio::test]
+    async fn gat_005_a_direct_runs_second_decision_reads_again() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-t8").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("direct", &named, None).await;
+        store.take();
+        for (decision, reads) in [("first", 0), ("second", 1)] {
+            assert_eq!(
+                calls.decision_taint(&run_id, Caller::Direct).await,
+                Ok(vec!["untrusted".to_owned()]),
+                "the {decision} decision"
+            );
+            assert_eq!(store.take().0, reads, "the {decision} decision's reads");
+        }
+    }
+
+    /// The design review of #376: the noted activity is per conversation.
+    /// A conversation active just now spares no other its touch: not a
+    /// request in one whose stored activity is past the margin (read and
+    /// touched), nor the delivery of a direct run that outlasted the margin
+    /// in another (read and written).
+    #[tokio::test]
+    async fn gat_005_a_fresh_conversation_spares_no_other_its_touch() {
+        let store = Arc::new(Counted::default());
+        let clock = Moved::now();
+        let calls = calls_over_on(store.clone(), clock.clone());
+        let margin = callgate_journal::touch_margin_ms(HOUR_MS);
+        let fresh = Conversation::named("chat-t9a").expect("an id");
+        calls
+            .seed_conversation(&fresh, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let fresh = CallContext::new().with_conversation(fresh);
+        calls.conversation_activity(&fresh).await;
+        store
+            .inner
+            .add_conversation_taint(
+                "chat-t9b",
+                &["untrusted".to_owned()],
+                calls.conversation_now() - margin - 1_000,
+                HOUR_MS,
+            )
+            .await
+            .expect("seeded");
+        store.take();
+        let stale =
+            CallContext::new().with_conversation(Conversation::named("chat-t9b").expect("an id"));
+        calls.conversation_activity(&stale).await;
+        assert_eq!(store.take(), (1, 1), "a request: (reads, writes)");
+
+        // A direct run in chat-t9c outlasts the margin; chat-t9a is active
+        // again just before it delivers.
+        let long = Conversation::named("chat-t9c").expect("an id");
+        calls
+            .seed_conversation(&long, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let long = CallContext::new().with_conversation(long);
+        let run_id = calls.start("direct", &long, None).await;
+        calls
+            .decision_taint(&run_id, Caller::Direct)
+            .await
+            .expect("taint");
+        clock.advance(2 * margin);
+        calls
+            .seed_conversation(
+                &Conversation::named("chat-t9a").expect("an id"),
+                &["untrusted".to_owned()],
+            )
+            .await
+            .expect("seeded");
+        calls.conversation_activity(&fresh).await;
+        store.take();
+        calls
+            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .await;
+        assert_eq!(
+            store.take(),
+            (1, 1),
+            "a direct call's delivery: (reads, writes)"
+        );
+    }
+
+    /// The design review of #376: the noted activity is kept for at most
+    /// `ACTIVITY_KEPT` (4,096) conversations. At 4,096, a conversation
+    /// noted just now is still known. One more and, since every one is
+    /// within the margin, the map is cleared: the dropped conversation
+    /// costs one read at its next request, and nothing else.
+    #[tokio::test]
+    async fn gat_005_past_4096_conversations_a_dropped_one_costs_one_read() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-t10").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        calls.conversation_activity(&named).await;
+        let now = calls.conversation_now();
+        for i in 0..ACTIVITY_KEPT - 1 {
+            calls.note_activity(&format!("other-{i}"), now);
+        }
+        store.take();
+        calls.conversation_activity(&named).await;
+        assert_eq!(
+            store.take(),
+            (0, 0),
+            "at 4,096 conversations: (reads, writes)"
+        );
+        calls.note_activity("one-more", now);
+        calls.conversation_activity(&named).await;
+        assert_eq!(store.take(), (1, 0), "dropped: (reads, writes)");
+        calls.conversation_activity(&named).await;
+        assert_eq!(store.take(), (0, 0), "noted again: (reads, writes)");
     }
 
     /// F4 of the architect's review of #281: a run started with a context
