@@ -1302,6 +1302,30 @@ async fn app_006_a_due_end_whose_row_does_not_decode_is_dropped() {
     assert_eq!(rows, 1, "the row was removed");
 }
 
+/// A nit of the re-check of #368 at `4cf7ae16`: once a resubmission has
+/// ended a run whose row does not decode, the listing of its conversation
+/// leaves that run out instead of answering `journal_error` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_ended_run_whose_row_does_not_decode_is_not_listed() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    edit_store(
+        setup.path(),
+        "UPDATE suspended SET sequence = 'not a number' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let ended = submit(&client, Some("c1"), SCRIPT).await;
+    let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "journal_error", "{ended}");
+    assert_ne!(code_of(&listed), "journal_error", "{listed}");
+    assert!(!listed.to_string().contains(&run), "{listed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_listing_that_cannot_read_a_stored_run_answers_journal_error() {
     // c1's run waits and its row then does not decode: `resume_run {}`
