@@ -460,7 +460,13 @@ impl Scripts {
             let Some(kept) = suspensions.answer_of(&row) else {
                 continue;
             };
-            if !matches || !kept.refused_until_ms.is_some_and(|until| now < until) {
+            // Past its sealed end, the refusal goes now, not at the next
+            // start's sweep (the re-check of #368 at `4cf7ae16`).
+            if kept.refused_until_ms.is_some_and(|until| until <= now) {
+                suspensions.remove(&run_id).await;
+                continue;
+            }
+            if !matches || kept.refused_until_ms.is_none() {
                 continue;
             }
             if !matches!(suspensions.take_kept(&run_id, &answer).await, Ok(true)) {
@@ -522,8 +528,18 @@ impl Scripts {
                 continue;
             }
             if row.answer.is_some() {
-                // A kept answer is not removed (data.md, "Storage"): it has
-                // no expiry.
+                // A refusal kept for a resubmission is listed until its
+                // sealed end, not until the next start's sweep (the re-check
+                // of #368 at `4cf7ae16`).
+                if suspensions
+                    .answer_of(&row)
+                    .and_then(|kept| kept.refused_until_ms)
+                    .is_some_and(|until| until <= now)
+                {
+                    continue;
+                }
+                // A run's own kept answer is not removed (data.md,
+                // "Storage"): it has no expiry.
                 runs.push(json!({
                     "run_id": run.run_id, "state": "finished", "tools": [], "expires_at": null,
                 }));
