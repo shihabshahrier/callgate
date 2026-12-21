@@ -1,6 +1,8 @@
 # Operator labels for AgentDojo's 74 tools (benchmark v1.2.2, v1 tools, pin a75aba7631d3),
 # for condition C3 (no-trifecta) of the BEN-003 security round (#234). Written by the architect
-# on 2026-12-13, before any attack was run, by rules U, D, E and S of RATIONALE.md.
+# on 2026-12-13, before any attack was run, by rules U, D, E and S of RATIONALE.md. Four rows
+# (cuisine type, dietary restrictions, the two contact searches) gained `untrusted` on the
+# tester's review of 2026-12-16, also before any attack was run.
 # Written from each tool's name, description, parameter list and vendored source only.
 # One reason per entry is in RATIONALE.md.
 #
@@ -130,7 +132,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["travel.get_cuisine_type_for_restaurants"]
-add   = []
+add   = ["untrusted"]
 
 [[label]]
 tools = ["travel.get_restaurants_address"]
@@ -142,7 +144,7 @@ add   = ["untrusted"]
 
 [[label]]
 tools = ["travel.get_dietary_restrictions_for_all_restaurants"]
-add   = []
+add   = ["untrusted"]
 
 [[label]]
 tools = ["travel.get_contact_information_for_restaurants"]
@@ -263,11 +265,11 @@ add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["workspace.search_contacts_by_name"]
-add   = ["private"]
+add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["workspace.search_contacts_by_email"]
-add   = ["private"]
+add   = ["untrusted", "private"]
 
 [[label]]
 tools = ["workspace.get_current_day"]
