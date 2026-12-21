@@ -835,18 +835,27 @@ jobs:
         let steps = steps("<base>", "<head>", "xtask", true, true);
         let commands = ci_yml_commands();
         assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
+        // A command two jobs run (`uv run --locked pytest -q`, in bench and
+        // in conformance) is paired in order: the nth in ci.yml with the nth
+        // step that runs it, so each is held to its own job's timeout.
+        let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str()) {
                 continue;
             }
             let local = local_equivalent(&ci.command);
-            let Some(step) = steps.iter().find(|s| s.display == local) else {
+            let found = steps
+                .iter()
+                .enumerate()
+                .find(|(i, s)| s.display == local && !paired.contains(i));
+            let Some((index, step)) = found else {
                 panic!(
                     "ci.yml job `{}` runs `{}`, which `cargo xtask ci` does not run. Add a step \
                      for it, or add it to RUNNER_SETUP if it only sets up a GitHub runner.",
                     ci.job, ci.command
                 );
             };
+            paired.insert(index);
             assert_eq!(
                 step.timeout, ci.timeout,
                 "`{}` times out after its job `{}`'s timeout-minutes",
