@@ -192,3 +192,24 @@ path = "fuzz_targets/schema_paths.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "approval_token"
+path = "fuzz_targets/approval_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_ring"
+path = "fuzz_targets/key_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_state"
+path = "fuzz_targets/request_state.rs"
+test = false
+doc = false
+bench = false

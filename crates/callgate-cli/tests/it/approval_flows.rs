@@ -1308,3 +1308,62 @@ fn app_005_the_answer_parser_has_a_fuzz_target() {
         "no fuzz target says it fuzzes an approval answer (`//! fuzzes: …Answer`)"
     );
 }
+
+// --- #272 (TRU-003 for APP-003 and APP-005): the token, key-ring and requestState parsers ---
+
+#[test]
+fn tru_003_the_approval_parsers_have_fuzz_targets_with_seeds() {
+    // #272: the approval token parser (`v1.<key id>.<base64url tag>`), the
+    // key-ring parser (1 to 8 lines, strict RFC 3339 expiries) and the MCP
+    // channel's `requestState` parser (`Approver::verified`) read untrusted
+    // or external input. Each has a target that says what it fuzzes (so
+    // `cargo xtask check-fuzz` holds its type marked `UntrustedParser`),
+    // bounds what one input may allocate, has seeds of every class the
+    // issue names, and is in testing.md's Fuzzing table.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let testing =
+        std::fs::read_to_string(root.join("docs/engineering/testing.md")).expect("testing.md");
+    let mut wrong = Vec::new();
+    for (target, seeds) in [
+        // A valid token, and #241's malformed classes: no version, another
+        // version, a missing or empty part, bad base64url, a tag too short
+        // or too long.
+        ("approval_token", 6),
+        // Rings of one and of 8 lines, a 9th line, each expiry form (none,
+        // `Z`, an offset) and a time that is not RFC 3339.
+        ("key_ring", 5),
+        // Valid, tampered, expired, oversized and of the wrong purpose.
+        ("request_state", 5),
+    ] {
+        let file = root.join(format!("fuzz/fuzz_targets/{target}.rs"));
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            wrong.push(format!("{target}: no fuzz/fuzz_targets/{target}.rs"));
+            continue;
+        };
+        if !text
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .any(|line| line.starts_with("//! fuzzes: "))
+        {
+            wrong.push(format!("{target}: no `//! fuzzes:` line"));
+        }
+        if !text.contains("#[global_allocator]") {
+            wrong.push(format!(
+                "{target}: no allocation bound (`#[global_allocator]`)"
+            ));
+        }
+        let found = std::fs::read_dir(root.join(format!("fuzz/seeds/{target}")))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        if found < seeds {
+            wrong.push(format!("{target}: {found} seeds, fewer than {seeds}"));
+        }
+        if !testing
+            .lines()
+            .any(|line| line.starts_with(&format!("| `{target}` |")))
+        {
+            wrong.push(format!("{target}: not in testing.md's Fuzzing table"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

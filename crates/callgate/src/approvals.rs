@@ -76,7 +76,9 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
+pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
 
 /// What a request asks about: one call, or the call sites of a script
 /// before it runs (APP-001).
@@ -451,21 +453,9 @@ impl Approvals {
         crate::clock::now_ms(self.clock.as_ref())
     }
 
-    /// [`sign_for`](callgate_gate::approvals::sign_for)'s token for `bytes`
-    /// with `purpose`, under the ring's signing key.
-    pub(crate) fn sign_for(&self, purpose: &str, bytes: &str) -> String {
-        callgate_gate::approvals::sign_for(&self.keys, purpose, bytes)
-    }
-
-    /// Whether `token` is [`Self::sign_for`]'s for `purpose` and `bytes`.
-    pub(crate) fn check_for(
-        &self,
-        purpose: &str,
-        token: &str,
-        bytes: &str,
-        now_ms: u64,
-    ) -> Result<(), Invalid> {
-        callgate_gate::approvals::check_for(&self.keys, purpose, token, bytes, now_ms)
+    /// The approval key ring.
+    pub(crate) fn keys(&self) -> &KeyRing {
+        &self.keys
     }
 
     /// The journal, for what only `serve`'s engine does.
@@ -620,7 +610,7 @@ impl Approvals {
         let plan = PlanParts {
             sites,
             summary,
-            script_mac: self.sign_for(PLAN_SCRIPT, script),
+            script_mac: callgate_gate::approvals::sign_for(self.keys(), PLAN_SCRIPT, script),
         };
         let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
         self.insert(&pending).await?;
@@ -1027,7 +1017,10 @@ impl Approvals {
             .first()
             .and_then(|item| item.detail["plan"]["script_mac"].as_str());
         row.kind == Kind::Plan.as_str()
-            && mac.is_some_and(|mac| self.check_for(PLAN_SCRIPT, mac, script, now_ms).is_ok())
+            && mac.is_some_and(|mac| {
+                callgate_gate::approvals::check_for(self.keys(), PLAN_SCRIPT, mac, script, now_ms)
+                    .is_ok()
+            })
     }
 
     /// Whether plan request `row` asks about `items` and `summary`, as a
