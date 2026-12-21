@@ -2831,19 +2831,33 @@ async fn app_001_an_approved_plan_still_approves_its_sites_after_a_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_plan_whose_decided_ms_was_edited_answers_nothing_past_its_end() {
-    // The re-check of #288 (from N1 of #289): a writer to the store moves
-    // the plan's `decided_ms`, which no seal covers, two hours ahead while
-    // the run is stored. The plan's end is under each bound site's token
-    // (its binding's `expires_at_ms`, signed when the plan was approved),
-    // so line 3, made after the plan's real end (an hour from its
-    // approval), asks: the plan answers nothing past it, and the token that
-    // no longer matches is journaled as `approval_invalid`.
-    let code = "print(svc.refund(order='o-9'))\n\
-                print(svc.refund(order='o-' + '1'))\n\
-                print(svc.refund(order='o-8'))\n";
-    let setup = Setup::with_scenario(&slow_refund(4_000), "0s");
+    // The re-check of #288 (from N1 of #289), and the re-check at
+    // `365777be`: a writer to the store moves the plan's `decided_ms`, which
+    // no seal covers, two hours ahead while the run is stored. The plan's
+    // end does not move with it. Line 3 moves the test clock two hours on,
+    // past the plan's end (an hour from its approval) and before the edited
+    // one, so line 4 asks and its decision says the plan `expired`; with the
+    // clock unmoved the plan would answer it. The script moves the clock
+    // itself, so no wait races the move.
+    let setup = Setup::with_scenario(&clock_svc(), "0s");
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[rule]]\nid = \"clock\"\ntools = [\"svc.set_clock\"]\nverdict = \"allow\"\n"
+        ),
+    )
+    .expect("write the config");
+    let clock = setup.path().join("clock").display().to_string();
+    let code = format!(
+        "print(svc.refund(order='o-9'))\n\
+         print(svc.refund(order='o-' + '1'))\n\
+         print(svc.set_clock(path={clock:?}, content='2031-05-06T09:08:09Z'))\n\
+         print(svc.refund(order='o-8'))\n"
+    );
     let (child, client) = setup.serve(&[]).await;
-    let waiting = planned(&setup, &client, code).await;
+    let waiting = planned(&setup, &client, &code).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     stop(child, client).await;
@@ -2867,35 +2881,17 @@ async fn app_001_a_plan_whose_decided_ms_was_edited_answers_nothing_past_its_end
     .expect("edit the plan's row");
     pool.close().await;
 
-    // Resumed at T1: line 2's approval makes it. While it runs (4 s), the
-    // clock moves two hours on, past the plan's real end and before the
-    // edited one.
+    // Resumed at T1: line 2's approval makes it, and line 3 moves the
+    // clock to 09:08:09.
     let (child, client) = setup.serve(&[]).await;
-    let resume_id = run_id.clone();
-    let peer = client.peer().clone();
-    let resumed = tokio::spawn(async move {
-        peer.call_tool(
-            CallToolRequestParams::new("resume_run")
-                .with_arguments(object(json!({"run_id": resume_id}))),
-        )
-        .await
-    });
-    wait_for("line 2's refund", || setup.received("refund") == 2).await;
-    setup.set_clock("2031-05-06T09:08:09Z");
-    let resumed = serde_json::to_value(
-        resumed
-            .await
-            .expect("the resume's task")
-            .expect("resume_run"),
-    )
-    .expect("json");
+    let resumed = resume(&client, &run_id).await;
     stop(child, client).await;
 
-    assert!(awaits_approval(&resumed), "line 3 did not ask: {resumed}");
+    assert!(awaits_approval(&resumed), "line 4 did not ask: {resumed}");
     assert_eq!(setup.received("refund"), 2, "{resumed}");
     let pending = setup.pending();
     assert_eq!(pending.len(), 1, "{pending:?}");
-    // Line 3's own request, made after the clock moved: it expires an hour
+    // Line 4's own request, made after the clock moved: it expires an hour
     // after 09:08:09.
     assert_eq!(pending[0]["kind"], "call", "{pending:?}");
     assert_eq!(pending[0]["items"][0]["tool"], "svc.refund", "{pending:?}");
@@ -2903,18 +2899,34 @@ async fn app_001_a_plan_whose_decided_ms_was_edited_answers_nothing_past_its_end
         pending[0]["expires_at"], "2031-05-06T10:08:09.000Z",
         "{pending:?}"
     );
-    let invalid: Vec<Value> = journal_entries(setup.path())
+    let asks: Vec<Value> = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Decision)
         .await
         .into_iter()
-        .filter(|e| e.kind == callgate_journal::EntryKind::ApprovalInvalid)
-        .map(|e| e.data)
+        .filter(|d| d["tool"] == "svc.refund" && d["verdict"] == "ask")
         .collect();
-    assert!(
-        invalid
-            .iter()
-            .any(|i| i["approval_id"] == json!(plan_id) && i["reason"] == "wrong_binding"),
-        "{invalid:?}"
+    assert_eq!(
+        asks.last().map(|d| d["plan"].clone()),
+        Some(json!({"approval_id": plan_id, "state": "expired"})),
+        "line 4's decision: {asks:?}"
     );
+}
+
+/// `svc` with `set_clock`, which writes its `content` to its `path`.
+fn clock_svc() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("ping"), tool("refund"), tool("fetch"), tool("set_clock")],
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                          "fetch": {"json": {"n": 7}}, "set_clock": "write_file"}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

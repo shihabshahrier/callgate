@@ -1393,11 +1393,12 @@ async fn app_001_a_bound_site_asks_again_when_a_rule_the_plan_did_not_show_asks(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_only_sites_within_the_plans_bounds_bind() {
-    // A site binds only if its arguments render to at most 2,048 bytes,
-    // and at most 64 sites bind, in source order. Lines 1 to 20 are refunds
-    // with a note of 2,100 characters; lines 21 to 90 are small refunds.
-    // Only lines 21 to 84 bind, and the text stays far under the callback's
-    // 1 MiB.
+    // A site binds only if each of its values is shown whole, and at most
+    // 64 sites bind, in source order. Lines 1 to 20 are refunds with a note
+    // of 2,100 characters, over the 200 a value shows; lines 21 to 90 are
+    // small refunds. Only lines 21 to 84 bind, and the text stays far under
+    // the callback's 1 MiB. The 2,048-byte bound has its own test (the
+    // re-check of #288 at `365777be`).
     let mut code = String::new();
     for i in 0..20 {
         code.push_str(&format!(
@@ -1425,6 +1426,53 @@ async fn app_001_only_sites_within_the_plans_bounds_bind() {
         (21..=84).collect::<Vec<u64>>(),
         "the sites approving binds"
     );
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+}
+
+/// A refund whose ten notes are each shown whole and whose arguments
+/// render to `bytes`: `amount=5 n0="…" … n9="…" order="o-…"`, keys in
+/// order, one space between them, each note quoted. Nine notes are of 200
+/// characters, the most a value shows; the tenth makes up the rest.
+fn refund_rendering_to(order: &str, bytes: usize) -> String {
+    let fixed = "amount=5".len() + format!("order=\"{order}\"").len() + 11;
+    let notes = bytes - fixed - 10 * "nX=\"\"".len();
+    let last = notes - 9 * 200;
+    assert!(last <= 200, "{bytes} bytes need a note over 200 characters");
+    let mut arguments = format!("order='{order}', amount=5");
+    for i in 0..10 {
+        let length = if i == 9 { last } else { 200 };
+        arguments.push_str(&format!(", n{i}='{}'", "n".repeat(length)));
+    }
+    format!("shop.refund({arguments})\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_site_whose_arguments_render_over_2048_bytes_does_not_bind() {
+    // The re-check of #288 at `365777be`: the bound of 2,048 bytes on a
+    // site's rendered arguments, on its own. Each note is shown whole, so
+    // only the bytes decide: line 1 renders to 2,048 bytes and binds, line
+    // 2 to 2,049 and does not.
+    let code = format!(
+        "{}{}",
+        refund_rendering_to("o-1", 2_048),
+        refund_rendering_to("o-2", 2_049)
+    );
+    let setup = Setup::new("");
+    let (child, client) = setup.serve(&[]).await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = script_in_background(&client, &code);
+    let plan = next_request(&mut lines).await;
+    setup.answer("deny", plan["id"].as_str().expect("id"));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+    assert_eq!(plan["kind"], "plan", "{}", plan["kind"]);
+    assert_eq!(bound_lines(&plan), [1], "the sites approving binds");
+    let listed: Vec<u64> = items(&plan)
+        .iter()
+        .filter_map(|item| item["site"]["line"].as_u64())
+        .collect();
+    assert_eq!(listed, [1, 2], "the plan's sites");
     assert!(setup.received().is_empty(), "{:?}", setup.received());
 }
 
@@ -1692,8 +1740,23 @@ async fn app_001_a_rule_added_to_an_approved_site_in_the_store_answers_nothing()
     let plan_id = plan["id"].as_str().expect("id").to_owned();
     setup.answer("approve", &plan_id);
 
-    // The run is in `slow.wait`: the reply item gains the rule it asks by.
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    // The run is in `slow.wait`, so the plan's own wait has read its row
+    // and found it sound: the reply item gains the rule it asks by. A fixed
+    // sleep could edit the row first under load, and that wait would then
+    // journal a second `approval_invalid` (the re-check of #288 at
+    // `365777be`).
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !slow
+        .requests()
+        .iter()
+        .any(|r| r.method == "tools/call" && r.tool.as_deref() == Some("wait"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`slow.wait` was not called"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
