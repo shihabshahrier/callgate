@@ -102,7 +102,7 @@ impl ObservedTypes for MemoryStore {
 #[async_trait]
 impl ObservedTypes for SqliteStore {
     async fn observed_salt(&self, fresh: ObservedSalt) -> Result<ObservedSalt, StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         let mut tx = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -129,7 +129,7 @@ impl ObservedTypes for SqliteStore {
         pin: &str,
         update: ObservedUpdate<'_>,
     ) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         // The write lock before the read, so a sample from another process
         // is never lost between them (item 4 on #230).
         let mut tx = self

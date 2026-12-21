@@ -198,7 +198,7 @@ impl Conversations for SqliteStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         // One statement, so no transaction: only an alive row moves.
         sqlx::query(
             "UPDATE conversations SET active_ms = MAX(active_ms, ?)
@@ -243,7 +243,7 @@ impl Conversations for SqliteStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         let after = alive_after(now_ms, ttl_ms);
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // writers (two replicas included) never both read the old taint

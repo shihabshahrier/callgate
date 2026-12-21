@@ -396,7 +396,7 @@ fn millis(ms: u64) -> Result<i64, StoreError> {
 #[async_trait]
 impl ApprovalStore for SqliteStore {
     async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         sqlx::query(
             "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
         )
@@ -425,7 +425,7 @@ impl ApprovalStore for SqliteStore {
         decided: &ApprovalRow,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         let done = sqlx::query(
             "UPDATE approvals SET state = ?1, data = ?2
              WHERE approval_id = ?3 AND state = 'pending' AND expires_at_ms > ?4",
@@ -441,7 +441,7 @@ impl ApprovalStore for SqliteStore {
     }
 
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         // One statement: the insert happens only for an approved request,
         // and the primary key lets exactly one spend of an item through.
         let done = sqlx::query(
@@ -463,7 +463,7 @@ impl ApprovalStore for SqliteStore {
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
         // transaction that reads first cannot take it after another
         // connection writes meanwhile (`SQLITE_BUSY`, which the busy
@@ -525,7 +525,7 @@ impl ApprovalStore for SqliteStore {
         channel: &str,
         cap: u32,
     ) -> Result<Option<u32>, StoreError> {
-        let _turn = self.write_turn().await;
+        let _turn = self.write_turn().await?;
         // One statement: counted only for a pending request, and only under
         // the cap; a count at the cap is left as it is and nothing returns.
         let counted = sqlx::query(
