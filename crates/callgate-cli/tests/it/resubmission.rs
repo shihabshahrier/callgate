@@ -1087,6 +1087,65 @@ async fn app_006_after_a_restart_an_expired_runs_refusal_is_kept_for_its_script(
     refusal_then_new_run(&setup, "approval_expired", true, expire).await;
 }
 
+/// [`serve_clocked`], with `env` set for `serve` too.
+async fn serve_clocked_with(setup: &Setup, clock: &Path, env: &[(&str, &str)]) -> (Child, Client) {
+    let mut child = setup
+        .command(&["serve", "--stdio"])
+        .env("CALLGATE_TEST_CLOCK", clock)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+/// The re-check of #368 at `4cf7ae16`, should-fix 3: a start whose store
+/// cannot list the runs not claimed (`CALLGATE_TEST_STORE=fail:unclaimed`)
+/// still removes a kept refusal past its end: the two sweeps run apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_failed_listing_still_removes_refusals_past_their_end() {
+    let setup = Setup::with("0s", "[taint]\nconversation_ttl = \"1m\"\n");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    deny(&setup, &requests[0]).await;
+    stop(child, client).await;
+    // The start's sweep keeps the refusal, for a minute.
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    stop(child, client).await;
+    let kept = edit_store(
+        setup.path(),
+        "UPDATE suspended SET wall_ms = wall_ms WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    set_clock(&clock, 120);
+    let (child, client) =
+        serve_clocked_with(&setup, &clock, &[("CALLGATE_TEST_STORE", "fail:unclaimed")]).await;
+    stop(child, client).await;
+    let left = edit_store(
+        setup.path(),
+        "UPDATE suspended SET wall_ms = wall_ms WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(kept, 1, "the refusal was not kept");
+    assert_eq!(left, 0, "the refusal past its end stayed");
+}
+
 /// The re-check of #368 at `4cf7ae16`, should-fix 2: a refusal the
 /// start's sweep kept is listed as finished until its sealed end (the
 /// conversation TTL, here a minute), and not after it, though no start
