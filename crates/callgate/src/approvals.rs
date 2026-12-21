@@ -938,7 +938,8 @@ impl Approvals {
     /// `Err` says why it did not answer, checked in the ruled order
     /// (13 Dec on #288): expired, unbound, spent, rules. `Err(None)` when
     /// the plan cannot be read or is no approved plan of the run, or a
-    /// token failed its check, journaled apart.
+    /// token failed its check, or an approved plan has no sealed answer
+    /// time or `timeout`; each failed check is journaled apart.
     pub(crate) async fn plan_answer(
         &self,
         approval_id: &str,
@@ -960,8 +961,16 @@ impl Approvals {
         {
             return Err(None);
         }
+        // An approved plan always has its answer time and `timeout` sealed:
+        // one without them was changed in the store, so it is journaled as
+        // `approval_invalid` and answers nothing (the re-check of N1 on
+        // #288).
+        let Some(ends) = plan_ends_ms(&row, now_ms) else {
+            self.invalid(&row, Invalid::Tampered).await;
+            return Err(None);
+        };
         // Run out of time: no check failed, so nothing is journaled.
-        if plan_ends_ms(&row, now_ms).is_none_or(|ends| ends <= now_ms) {
+        if ends <= now_ms {
             return Err(Some(PlanMiss::Expired));
         }
         let Some(args) = self
