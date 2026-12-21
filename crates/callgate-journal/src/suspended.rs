@@ -1875,4 +1875,38 @@ mod tests {
             .expect("store");
         keeps_refusal_ends(&store).await;
     }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 1: a run whose request
+    /// list does not decode (a sequence that is not a number, or one below
+    /// zero) is undecodable, as a row whose own column does not decode is;
+    /// `unclaimed` skips it and reads the others.
+    #[tokio::test]
+    async fn app_006_a_run_whose_requests_do_not_decode_is_skipped() {
+        for sequence in ["'not a number'", "-1"] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            store
+                .put_suspended(&row("run_1", "apr_1"))
+                .await
+                .expect("row");
+            store
+                .put_suspended(&row("run_2", "apr_2"))
+                .await
+                .expect("row");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO suspended_requests (run_id, approval_id, sequence) \
+                 VALUES ('run_1', 'apr_x', {sequence})"
+            )))
+            .execute(store.pool())
+            .await
+            .expect("insert");
+            let error = store.suspended("run_1").await.expect_err("does not decode");
+            assert!(error.is_undecodable(), "{sequence}: {error}");
+            let unclaimed = store.unclaimed(10).await.expect("the others are read");
+            let ids: Vec<&str> = unclaimed.iter().map(|row| row.run_id.as_str()).collect();
+            assert_eq!(ids, ["run_2"], "{sequence}");
+        }
+    }
 }
