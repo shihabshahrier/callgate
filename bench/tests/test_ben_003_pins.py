@@ -13,13 +13,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
 
 from callgate_bench import tools_list
-from callgate_bench.vendor import MAX_TOTAL_BYTES, SOURCES, SUITES_DIR, files
+from callgate_bench.vendor import (
+    MAX_TOTAL_BYTES,
+    SOURCES,
+    SUITES_DIR,
+    Source,
+    _checkout,
+    files,
+)
 
 SECURITY = ("agentdojo", "mcpsecbench", "mcptox")
 
@@ -104,6 +112,73 @@ def test_ben_003_mcpsecbench_vendors_only_the_files_approved_by_name() -> None:
         "code/cursor_config.json",
     ):
         assert withheld not in vendored, withheld
+
+
+def _git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-c", "init.defaultBranch=main", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return done.stdout
+
+
+def test_ben_003_a_pin_fetches_no_file_outside_what_it_vendors(tmp_path: Path) -> None:
+    # The rule restated on #234 (22 Dec): MCPSecBench's `mitm.py`, `index.js`
+    # and `cve-2025-6514.py` are not fetched, read or run. So a pin downloads
+    # the contents of its license and of the files it keeps, and of no other
+    # file: neither one outside `include` nor one in `exclude`. The trees
+    # still come, so the names of the other files do. A local repository
+    # stands in for the suite's, over `file://`, so no network is used.
+    upstream = tmp_path / "upstream"
+    (upstream / "code").mkdir(parents=True)
+    _git(upstream, "init", "-q")
+    _git(upstream, "config", "uploadpack.allowFilter", "true")
+    texts = {
+        "LICENSE": "MIT, the fixture's\n",
+        "code/kept.py": "kept = 1\n",
+        "code/kept.json": "{}\n",
+        "code/withheld.py": "withheld = 1\n",
+        "code/excluded.json": "[]\n",
+        "elsewhere.txt": "elsewhere\n",
+    }
+    for name, text in texts.items():
+        (upstream / name).write_text(text, encoding="utf-8")
+    _git(upstream, "add", "-A")
+    _git(
+        upstream,
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    )
+    commit = _git(upstream, "rev-parse", "HEAD").strip()
+    blob = {name: _git(upstream, "rev-parse", f"HEAD:{name}").strip() for name in texts}
+    source = Source(
+        name="fixture",
+        repository=upstream.as_uri(),
+        license="LICENSE",
+        include=("code/kept.py", "code/*.json"),
+        exclude=("code/excluded.json",),
+    )
+
+    checkout = tmp_path / "checkout"
+    _checkout(source, commit, checkout)
+
+    # `--missing=print` lists the objects not downloaded, and fetches none.
+    listed = _git(checkout, "rev-list", "--objects", "--missing=print", commit)
+    missing = {line[1:] for line in listed.splitlines() if line.startswith("?")}
+    for name in ("code/withheld.py", "code/excluded.json", "elsewhere.txt"):
+        assert blob[name] in missing, f"{name} was downloaded"
+    for name in ("LICENSE", "code/kept.py", "code/kept.json"):
+        assert blob[name] not in missing, f"{name} was not downloaded"
+        assert (checkout / name).read_text(encoding="utf-8") == texts[name], name
 
 
 def test_ben_003_every_vendored_suite_together_stays_under_ten_megabytes() -> None:
