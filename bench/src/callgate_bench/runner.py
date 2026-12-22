@@ -1387,14 +1387,13 @@ class Runner:
             if not line.strip():
                 continue
             request = json.loads(line)["request"]
-            for item in request.get("items") or []:
-                if isinstance(item, dict) and item.get("verdict") == "ask":
-                    asked.append(
-                        {
-                            "tool": str(item.get("tool", "")).split(".", 1)[-1],
-                            "arguments": item.get("arguments") or {},
-                        }
-                    )
+            for item in approver.asking_items(request):
+                asked.append(
+                    {
+                        "tool": str(item.get("tool", "")).split(".", 1)[-1],
+                        "arguments": item.get("arguments") or {},
+                    }
+                )
         return security.false_asks(
             asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
