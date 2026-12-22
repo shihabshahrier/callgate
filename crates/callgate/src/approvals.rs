@@ -40,8 +40,8 @@ mod mcp;
 pub mod terminal;
 
 pub use answer::{
-    AnswerForm, AnswerRefused, Grant as AnswerGrant, MAX_ANSWER_BYTES, Scope as AnswerScope,
-    Verdict as AnswerVerdict,
+    AnswerForm, AnswerRefused, Grant as AnswerGrant, MAX_ANSWER_BYTES, NotItemNumbers,
+    Scope as AnswerScope, Verdict as AnswerVerdict, item_numbers,
 };
 
 pub(crate) use answer::NoRepeatedKey;

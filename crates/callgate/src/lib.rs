@@ -52,7 +52,8 @@ pub use redaction::redact_panic_message;
 #[doc(hidden)]
 pub use approvals::{
     AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
-    MAX_ANSWER_BYTES, MAX_REQUEST_STATE_CHARS, RequestState, terminal,
+    MAX_ANSWER_BYTES, MAX_REQUEST_STATE_CHARS, NotItemNumbers, RequestState, item_numbers,
+    terminal,
 };
 pub use code::MetaToolCall;
 

@@ -361,31 +361,46 @@ async fn watch(terminal: &Terminal) -> Result<(), Refusal> {
             if !shown.text.ends_with('\n') {
                 outln!();
             }
-            // `g` grants the first item's offer for its run, or, where a run
-            // grant would cover no later call (a direct call), for its
-            // conversation; an item that offers no grant has no `g` (F7 of
-            // the review of #289).
-            let first = &shown.body["items"][0];
-            let offered = |scope: &str| {
-                first["scopes"]
-                    .as_array()
-                    .is_some_and(|scopes| scopes.iter().any(|offered| offered == scope))
+            // `g` grants an item's offer for its run, or, where a run grant
+            // would cover no later call (a direct call), for its
+            // conversation; with no item offering a grant there is no `g` (F7
+            // of the review of #289). A request of several items, a plan's,
+            // asks which items, as the message labels them, then the scope
+            // (G4 on the terminal, item 1 of the review of `2d47678b`).
+            let items = shown.body["items"].as_array().cloned().unwrap_or_default();
+            let scopes_of = |item: &Value| -> Vec<&'static str> {
+                if item.get("offer").is_none() {
+                    return Vec::new();
+                }
+                ["run", "conversation"]
+                    .into_iter()
+                    .filter(|scope| {
+                        item["scopes"]
+                            .as_array()
+                            .is_some_and(|scopes| scopes.iter().any(|offered| offered == scope))
+                    })
+                    .collect()
             };
-            let grant_scope = if first.get("offer").is_none() {
-                None
-            } else if offered("run") {
-                Some("run")
-            } else if offered("conversation") {
-                Some("conversation")
-            } else {
-                None
+            let offering: Vec<u32> = items
+                .iter()
+                .filter(|item| !scopes_of(item).is_empty())
+                .filter_map(|item| item["item"].as_u64().and_then(|n| u32::try_from(n).ok()))
+                .collect();
+            let several = items.len() > 1;
+            let grant_scope = match items.first() {
+                Some(first) if !several => scopes_of(first).first().copied(),
+                _ => None,
             };
-            match grant_scope {
-                Some(scope) => out!(
+            match (grant_scope, several && !offering.is_empty()) {
+                (Some(scope), _) => out!(
                     "{}: [a]pprove, [d]eny, [g]rant for this {scope}, [s]kip? ",
                     escape::line(&shown.id)
                 ),
-                None => out!("{}: [a]pprove, [d]eny, [s]kip? ", escape::line(&shown.id)),
+                (None, true) => out!(
+                    "{}: [a]pprove, [d]eny, [g]rant, [s]kip? ",
+                    escape::line(&shown.id)
+                ),
+                (None, false) => out!("{}: [a]pprove, [d]eny, [s]kip? ", escape::line(&shown.id)),
             }
             let reply = match lines.next_line().await {
                 Ok(Some(reply)) => reply,
@@ -398,7 +413,67 @@ async fn watch(terminal: &Terminal) -> Result<(), Refusal> {
                 ("g" | "grant", Some(scope)) => {
                     json!({"id": shown.id, "answer": "grant", "item": 1,
                                        "scope": scope,
-                                       "constraints": first["offer"]})
+                                       "constraints": items[0]["offer"]})
+                }
+                ("g" | "grant", None) if several && !offering.is_empty() => {
+                    out!("items to grant, as the message labels them (such as 2,5): ");
+                    let Ok(Some(named)) = lines.next_line().await else {
+                        return Ok(());
+                    };
+                    let Ok(numbers) =
+                        callgate::item_numbers(named.trim_end_matches('\r'), &offering)
+                    else {
+                        errln!(
+                            "invalid_answer: not the numbers of items that offer a grant; {} is \
+                             still pending",
+                            escape::line(&shown.id)
+                        );
+                        continue;
+                    };
+                    let chosen: Vec<&Value> = numbers
+                        .iter()
+                        .filter_map(|n| items.iter().find(|item| item["item"] == json!(n)))
+                        .collect();
+                    // The scopes every chosen item offers, `run` first.
+                    let common: Vec<&'static str> = ["run", "conversation"]
+                        .into_iter()
+                        .filter(|scope| chosen.iter().all(|item| scopes_of(item).contains(scope)))
+                        .collect();
+                    if common.is_empty() {
+                        errln!(
+                            "invalid_answer: those items offer no scope in common; {} is still \
+                             pending",
+                            escape::line(&shown.id)
+                        );
+                        continue;
+                    }
+                    out!("scope [{}]: ", common.join("/"));
+                    let Ok(Some(scope)) = lines.next_line().await else {
+                        return Ok(());
+                    };
+                    let scope = match scope.trim() {
+                        "" => common[0],
+                        named => match common.iter().find(|offered| **offered == named) {
+                            Some(scope) => *scope,
+                            None => {
+                                errln!(
+                                    "invalid_answer: `{}` is not a scope those items offer; {} \
+                                     is still pending",
+                                    escape::line(named),
+                                    escape::line(&shown.id)
+                                );
+                                continue;
+                            }
+                        },
+                    };
+                    let grants: Vec<Value> = chosen
+                        .iter()
+                        .map(|item| {
+                            json!({"item": item["item"], "scope": scope,
+                                   "constraints": item["offer"]})
+                        })
+                        .collect();
+                    json!({"id": shown.id, "answer": "approve", "grants": grants})
                 }
                 _ => {
                     outln!("skipped {}", escape::line(&shown.id));
