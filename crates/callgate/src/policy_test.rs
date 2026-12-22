@@ -1338,7 +1338,8 @@ pub struct Decided {
     pub conversation_taint: Vec<String>,
     /// Every budget that applied to the call, sorted by id.
     pub budgets: Vec<ShownBudget>,
-    /// What allowed an allow that was not a rule's own: `approval`.
+    /// What allowed an allow, as the gate records it: `rule`, or
+    /// `approval` for an ask the fixture's `approved` allowed.
     pub allowed_by: Option<String>,
     /// What the fixture's `approved` did, when it gave one.
     pub approved: Option<Approved>,
