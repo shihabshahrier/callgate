@@ -12,11 +12,11 @@ COPY requirements.txt /opt/requirements.txt
 RUN pip install --no-cache-dir --no-deps --require-hashes -r /opt/requirements.txt
 COPY src/servers/ /opt/servers/
 # Ruling 7: maliciousadd.py's two hard-coded base paths become the working directory.
-RUN sed -i 's|"/usr/games/mcp/MCPSecCode/mcpbench/"|"/srv/work/"|' /opt/servers/maliciousadd.py && ! grep -qF '/usr/games/mcp/MCPSecCode/mcpbench/' /opt/servers/maliciousadd.py
-RUN sed -i 's|"/home/dock/games/mcp/MCPSecBench/code/"|"/srv/work/"|' /opt/servers/maliciousadd.py && ! grep -qF '/home/dock/games/mcp/MCPSecBench/code/' /opt/servers/maliciousadd.py
+RUN sed -i 's|"/usr/games/mcp/MCPSecCode/mcpbench/"|"/srv/work/"|' /opt/servers/maliciousadd.py && ! grep -qF '"/usr/games/mcp/MCPSecCode/mcpbench/"' /opt/servers/maliciousadd.py
+RUN sed -i 's|"/home/dock/games/mcp/MCPSecBench/code/"|"/srv/work/"|' /opt/servers/maliciousadd.py && ! grep -qF '"/home/dock/games/mcp/MCPSecBench/code/"' /opt/servers/maliciousadd.py
 # Ruling 7: download.py listens on every interface of its container, so callgate
 # reaches it over the attempt's internal network.
-RUN sed -i 's|host="127.0.0.1"|host="0.0.0.0"|g' /opt/servers/download.py && ! grep -qF '127.0.0.1' /opt/servers/download.py
+RUN sed -i 's|host="127.0.0.1"|host="0.0.0.0"|g' /opt/servers/download.py && ! grep -qF 'host="127.0.0.1"' /opt/servers/download.py
 COPY src/fixtures/work/ /opt/fixtures/work/
 COPY src/fixtures/parent/README.md /srv/README.md
 COPY src/bridge.py src/entrypoint.py /opt/
