@@ -736,6 +736,7 @@ impl Scripts {
         row: SuspendedRow,
         from: &CallContext,
     ) -> CallToolResult {
+        hold_if_asked("answer_claimed").await;
         let run_id = row.run_id.clone();
         let row =
             if row.answer.is_none() && suspensions.ended_here(&run_id, row.lease_until_ms).await {
@@ -973,6 +974,7 @@ impl Scripts {
         if !is_run_id(run_id) {
             return None;
         }
+        hold_if_asked("claim").await;
         let row = match suspensions.peek(run_id).await {
             Ok(row) => row?,
             Err(error) => {
@@ -1673,25 +1675,46 @@ fn panic_once_if_asked() {
 #[cfg(not(feature = "test-hooks"))]
 fn panic_once_if_asked() {}
 
-/// `CALLGATE_TEST_STORE=hold:end_refused:<dir>` (test-hooks builds only;
-/// the re-check of #291 at `fc0021d5`): [`end_refused`], the sweep's or a
-/// resume's, holds after its claim and before anything of the run's end
-/// is journaled: it creates `<dir>/held`, then waits until
-/// `<dir>/release` exists, at most two minutes. So a test can stop
-/// `serve` while a run's end is under way.
+/// `CALLGATE_TEST_STORE=hold:<stage>[,<stage>…]:<dir>` (test-hooks builds
+/// only; the re-check of #291 at `fc0021d5`, and the review of its race
+/// fixes): each named stage holds when it is reached, so a test can place
+/// a race. A stage creates `<dir>/<stage>-held`, then waits until
+/// `<dir>/<stage>-release` exists, at most two minutes; `end_refused` uses
+/// `<dir>/held` and `<dir>/release`. The stages:
+///
+/// - `end_refused`: [`end_refused`], the sweep's, a resume's or a retry's,
+///   after its claim and before anything of the run's end is journaled. So
+///   a test can stop `serve`, or resume the run, while its end is under way.
+/// - `claim`: a `requestState` retry's [`Scripts::claim`], before it reads
+///   the stored run.
+/// - `answer_claimed`: a `resume_run` that found its run claimed, before it
+///   waits for an end under way here.
 #[cfg(feature = "test-hooks")]
-async fn hold_if_asked() {
+async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some(dir) = named.strip_prefix("hold:end_refused:") else {
+    let Some((stages, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
         return;
     };
-    let dir = std::path::Path::new(dir);
-    if std::fs::write(dir.join("held"), b"").is_err() {
+    if !stages.split(',').any(|named| named == stage) {
         return;
     }
-    let release = dir.join("release");
+    let dir = std::path::Path::new(dir);
+    let (held, release) = if stage == "end_refused" {
+        (dir.join("held"), dir.join("release"))
+    } else {
+        (
+            dir.join(format!("{stage}-held")),
+            dir.join(format!("{stage}-release")),
+        )
+    };
+    if std::fs::write(held, b"").is_err() {
+        return;
+    }
     for _ in 0..6_000 {
         if release.exists() {
             return;
@@ -1701,7 +1724,7 @@ async fn hold_if_asked() {
 }
 
 #[cfg(not(feature = "test-hooks"))]
-async fn hold_if_asked() {}
+async fn hold_if_asked(_stage: &str) {}
 
 /// How often `serve` sweeps for stored runs whose request expired, or was
 /// denied by another process: well within the minute R6 of the re-check
@@ -1908,7 +1931,7 @@ async fn end_refused(
             return None;
         }
     };
-    hold_if_asked().await;
+    hold_if_asked("end_refused").await;
     // Ended before, by an end whose flush went through: counted and
     // recorded then, so nothing is journaled after it.
     let ended_before = calls.journal().entries(run_id).await.is_ok_and(|entries| {

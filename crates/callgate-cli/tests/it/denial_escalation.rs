@@ -30,7 +30,8 @@ use callgate_journal::EntryKind;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
-use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
+use rmcp::model::{CallToolRequestParams, ClientConfig, MetaObject, RequestMetaObject};
+use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
@@ -3447,4 +3448,155 @@ async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_replays_past_a_re
     stop(child, client).await;
     assert_eq!(setup.received("slow"), 1, "#3 was sent once");
     replays_as_recorded(&setup, &answer);
+}
+
+/// Waits, at most 20 s, until `path` exists: a stage of the hold hook was
+/// reached (`CALLGATE_TEST_STORE=hold:…`).
+async fn reached(path: &Path, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} was not reached in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The one script run's id, as its `run_started` names it.
+async fn the_script_run(setup: &Setup) -> String {
+    let runs: Vec<String> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["mode"] == "code")
+        .map(|e| e.run_id)
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs[0].clone()
+}
+
+/// A refund that asks when it runs, under the plan preview (APP-001): in
+/// a loop of one, the approved plan does not bind it.
+const RUNTIME_REFUND: &str = "for _ in range(1):\n    print(svc.refund(n=1))\n";
+
+/// `Setup::new`'s config with the MCP channel alone, and `line` in
+/// `[approvals]` (APP-005): a 2026-07-28 client answers in the protocol.
+fn with_mcp(setup: &Setup, line: &str) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"terminal\"]",
+        &format!("channels = [\"mcp\"]\n{line}"),
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the terminal channel");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// `callgate serve --stdio` with `env`, for a 2026-07-28 client that
+/// answers `input_required` (APP-005).
+async fn serve_answering(
+    setup: &Setup,
+    env: &[(&str, &str)],
+) -> (Child, RunningService<RoleClient, ClientConfig>) {
+    let mut child = setup
+        .command(&["serve", "--stdio"], env)
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle(
+            crate::approval_mcp::answering_client(),
+            transport,
+            Revision::V2026_07_28.lifecycle(),
+        ),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+/// `execute_code` with `code`, as a 2026-07-28 client sends it.
+fn execute(code: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("execute_code")
+        .with_arguments(crate::approval_mcp::object(json!({"code": code})))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_that_end() {
+    // F3 of the architect's review of the race fixes on #291: a client
+    // denies a stored run's request by its `requestState` retry, on
+    // `serve`'s own `mcp` channel. The denial wakes the sweep, which claims
+    // the run to end it (held by `hold:end_refused`). The retry reaches its
+    // claim after that (held by `hold:claim` until the sweep holds, which
+    // places the race) and finds the run claimed. It is not told that
+    // another process resumes the run: it waits for that end, and once the
+    // end is released it answers `approval_denied`. The run has one
+    // `run_finished`, and its row is gone.
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,claim:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let plan = input_required(once(&client, execute(RUNTIME_REFUND)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let asked =
+        input_required(once(&client, retry(execute(RUNTIME_REFUND), &state, approve())).await);
+    let (_, state) = the_request(&asked);
+    let run_id = the_script_run(&setup).await;
+    let peer = client.peer().clone();
+    let denying = tokio::spawn(async move {
+        let denial = retry(
+            execute(RUNTIME_REFUND),
+            &state,
+            json!({"action": "decline"}),
+        );
+        tokio::time::timeout(LIMIT, peer.call_tool_once(denial))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    reached(&hold.join("claim-held"), "the retry's claim").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+    std::fs::write(hold.join("claim-release"), b"").expect("release the retry");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = denying.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let answer = complete(denying.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert!(
+        !early,
+        "the retry was answered while this process was ending the run: {answer:?}"
+    );
+    assert_eq!(
+        code(&answer).as_deref(),
+        Some("approval_denied"),
+        "{answer:?}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the held run",
+    )
+    .await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        None,
+        "the row is still stored"
+    );
 }
