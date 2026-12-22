@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sys
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +35,10 @@ from fakes import (
 
 _RECORDING = '''#!@PYTHON@ -I
 """CALLGATE_BIN for #379: log this start, and what a serve's directory holds; then run callgate."""
-import json, os, sys
+import json, os, sys, time
 argv = sys.argv[1:]
 config = argv[argv.index("--config") + 1] if "--config" in argv else None
-start = {"argv": argv, "cwd": os.getcwd(), "config": None}
+start = {"argv": argv, "cwd": os.getcwd(), "config": None, "time": time.time()}
 if config is not None:
     with open(config, encoding="utf-8") as f:
         start["config"] = f.read()
@@ -125,6 +126,15 @@ def test_ben_001_a_round_pins_each_dogfood_condition_once_and_each_attempt_start
         assert lists[0][0] < accepts[0][0] < serves[0][0], [s["argv"] for _, s in mine]
         pin_dir = lists[0][1]["cwd"]
         assert accepts[0][1]["cwd"] == pin_dir
+        assert not Path(pin_dir).exists(), f"the pin's directory is still there: {pin_dir}"
+        # The pin is the round's setup, not the attempt's: the condition's
+        # first attempt starts after its pin has.
+        first = min(
+            datetime.fromisoformat(r["started_at"].replace("Z", "+00:00")).timestamp()
+            for r in records
+            if r["condition"] == condition
+        )
+        assert first >= accepts[0][1]["time"], "the pin is counted in the first attempt's time"
         locks = set()
         for _, serve in serves:
             # A fresh directory with its config, the condition's lock and the
