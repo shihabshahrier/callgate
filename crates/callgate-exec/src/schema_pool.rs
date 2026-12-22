@@ -40,8 +40,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use callgate_proto::schema::{
-    CheckFuture, CheckPath, Failure, SCHEMA_EXIT_MEMORY, SchemaAnswer, SchemaCheck, SchemaOutcome,
-    SchemaRequest, check_schema_ready, decode_schema_answer,
+    CheckFuture, CheckPath, Failure, SCHEMA_EXIT_MEMORY, SCHEMA_WORKER_CPU_SECONDS, SchemaAnswer,
+    SchemaCheck, SchemaOutcome, SchemaRequest, check_schema_ready, decode_schema_answer,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, ChildStdout};
@@ -69,10 +69,18 @@ pub const SCHEMA_MEMORY_MIB: u64 = 512;
 /// Most schema workers a pool keeps.
 pub const MAX_SCHEMA_WORKERS: usize = 4;
 
-/// The CPU time a worker must have left over its life to take a request:
-/// a check, a compile and the check again, with the limit's rounding (F5 of
-/// the review of #372). Below it the worker is retired at checkout.
-const LIFETIME_MARGIN: Duration = Duration::from_secs(10);
+/// The longest one call holds one worker, in wall time: a check, a compile
+/// and the check again (a compile sent once more goes to a fresh worker).
+const LONGEST_CALL: Duration =
+    Duration::from_secs(CHECK_WALL.as_secs() * 2 + COMPILE_WALL.as_secs());
+
+/// The age past which a worker is retired by default: its lifetime CPU
+/// limit (F5 of the review of #372; item 3 of the architect's re-check).
+/// A worker is one thread that uses CPU only while it handles a request, so
+/// its age since the host started it bounds the CPU time it has used, on
+/// every platform: retired once its age and [`LONGEST_CALL`] would pass
+/// this, it never meets its hard `RLIMIT_CPU` inside a request.
+pub const SCHEMA_WORKER_LIFETIME: Duration = Duration::from_secs(SCHEMA_WORKER_CPU_SECONDS);
 
 /// Bytes asked of the reader at a time.
 const READ_CHUNK: usize = 16 * 1024;
@@ -215,6 +223,8 @@ pub(crate) fn version_refused(found: &str) -> Option<String> {
 
 /// A started, ready schema worker.
 pub(crate) struct SchemaWorker {
+    /// When the host started it: its age bounds its CPU time (F5).
+    pub(crate) started: std::time::Instant,
     pub(crate) process: Process,
     pub(crate) channel: SchemaChannel<ChildStdout, ChildStdin>,
 }
@@ -361,6 +371,8 @@ pub struct SchemaPool {
     /// How many workers one server's checks may hold at once:
     /// `max(1, workers - 1)`.
     per_server: usize,
+    /// The age past which a worker is retired ([`SCHEMA_WORKER_LIFETIME`]).
+    lifetime: Duration,
 }
 
 impl fmt::Debug for SchemaPool {
@@ -388,13 +400,16 @@ impl SchemaPool {
                 .clamp(1, MAX_SCHEMA_WORKERS)
                 .saturating_sub(1)
                 .max(1),
+            lifetime: SCHEMA_WORKER_LIFETIME,
         }
     }
 
-    /// Retires each worker by its age against `lifetime` (item 3 of the
-    /// architect's re-check on #372). Not yet built: the test comes first.
+    /// Retires each worker at checkout once its age, and the longest a
+    /// call holds a worker (70 s), would pass `lifetime`, in place of
+    /// [`SCHEMA_WORKER_LIFETIME`]: for tests, which cannot wait an hour.
     #[must_use]
-    pub fn lifetime(self, _lifetime: Duration) -> Self {
+    pub fn lifetime(mut self, lifetime: Duration) -> Self {
+        self.lifetime = lifetime;
         self
     }
 
@@ -653,17 +668,13 @@ impl SchemaPool {
                 return self.sandbox.spawn_schema().await;
             };
             // One that ended while idle (a kill from outside) is replaced
-            // (F5);
-            // one near its lifetime CPU limit is retired before a check
-            // could meet that limit.
+            // (F5). One so old that a call could take it past its lifetime
+            // CPU limit is retired first, on every platform (item 3 of the
+            // architect's re-check on #372).
             if !worker.process.is_alive() {
                 continue;
             }
-            if worker
-                .process
-                .cpu_left()
-                .is_some_and(|left| left < LIFETIME_MARGIN)
-            {
+            if worker.started.elapsed() + LONGEST_CALL >= self.lifetime {
                 worker.process.kill().await;
                 continue;
             }

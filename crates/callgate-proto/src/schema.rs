@@ -44,6 +44,11 @@ pub const MAX_SCHEMA_TEXT_CHARS: usize = 4000;
 /// Longest crate version a schema worker's `ready` may give.
 pub const MAX_WORKER_VERSION_CHARS: usize = 64;
 
+/// The CPU time a schema worker may use over its life, in seconds: the hard
+/// `RLIMIT_CPU` it sets as it confines itself, a backstop. The host retires
+/// a worker before any request could meet it (F5 of the review of #372).
+pub const SCHEMA_WORKER_CPU_SECONDS: u64 = 3600;
+
 /// The exit status of a schema worker that ended because it would hold
 /// more than its memory limit (F2 of the review of #372): the host names
 /// that limit by this status, never by what the worker wrote.

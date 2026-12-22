@@ -38,10 +38,11 @@ pub const MEMORY_BYTES: usize = 512 * 1024 * 1024;
 /// [`MEMORY_BYTES`] for what the count does not see (the 256 MiB stack,
 /// the binary, the allocator's slack), and not enforced on macOS; the CPU
 /// seconds over its life, a backstop too, since the host bounds each
-/// request by the worker's CPU time and retires a worker before this.
+/// request by the worker's CPU time and retires a worker by its age before
+/// this.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
     address_space_bytes: 1024 * 1024 * 1024,
-    cpu_seconds: 3600,
+    cpu_seconds: callgate_proto::schema::SCHEMA_WORKER_CPU_SECONDS,
 };
 
 /// The main thread's stack, raised before the worker re-execs itself: room

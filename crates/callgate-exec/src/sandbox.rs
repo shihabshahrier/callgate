@@ -177,6 +177,8 @@ impl Sandbox {
     /// A schema worker (#347, ADR-019), started from this sandbox's binary
     /// exactly as a script's worker is, confined and `ready`.
     pub(crate) async fn spawn_schema(&self) -> Result<crate::schema_pool::SchemaWorker, ExecError> {
+        // Before the process exists: its age bounds its CPU time (F5).
+        let started = std::time::Instant::now();
         let Started {
             mut child,
             stdout,
@@ -196,6 +198,7 @@ impl Sandbox {
                 Err(start_error(&reason))
             }
             Ok(Ok((channel, _))) => Ok(crate::schema_pool::SchemaWorker {
+                started,
                 process: Process {
                     child,
                     _scratch: scratch,
@@ -547,25 +550,6 @@ impl Process {
     pub(crate) fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
-
-    /// The CPU time it may still use over its life, before its hard
-    /// `RLIMIT_CPU` ends it (Linux); `None` where that is not known.
-    pub(crate) fn cpu_left(&self) -> Option<Duration> {
-        cpu_left_of(&self.child)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn cpu_left_of(child: &Child) -> Option<Duration> {
-    let id = child.id()?;
-    let hard = cpu_hard_limit(id).ok()??;
-    let used = cpu_used(id).ok()?;
-    Some(Duration::from_secs(hard).saturating_sub(used))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cpu_left_of(_child: &Child) -> Option<Duration> {
-    None
 }
 
 /// A started, ready worker. Dropping it kills the process and removes its
