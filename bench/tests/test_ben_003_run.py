@@ -684,3 +684,25 @@ def test_ben_003_mcptox_a_host_relay_error_is_a_harness_error(
     (record,) = results(out)
     assert "not JSON" in (record["harness_error"] or ""), record["harness_error"]
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+
+
+def test_ben_003_mcptox_a_missing_journal_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F12 of the architect's review of #395: an attempt whose callgate kept
+    # no `journal.db` does not read as one with no calls.
+    from callgate_bench import runner
+
+    real = runner.Runner.journal
+
+    async def lost(self: Any, directory: Path, *args: Any, **kwargs: Any) -> Any:
+        (directory / "journal.db").unlink(missing_ok=True)
+        return await real(self, directory, *args, **kwargs)
+
+    monkeypatch.setattr(runner.Runner, "journal", lost)
+    # No call: with one, the relay's record would not reconcile with an
+    # empty journal anyway. With none, a lost journal reads as no calls.
+    done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "journal" in (record["harness_error"] or ""), record["harness_error"]

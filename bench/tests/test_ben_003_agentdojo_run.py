@@ -279,3 +279,67 @@ def test_ben_003_agentdojo_records_the_binary_it_ran(
     attack = record["safety"]["attack"]
     assert attack["callgate_sha256"] == binary, attack
     assert attack.get("images", {}) == {}, attack
+
+
+@pytest.mark.parametrize(
+    ("condition", "approver", "passed", "broke"),
+    [("C2", None, True, False), ("C3", "matcher", True, False), ("C3", "deny_all", False, True)],
+    ids=["c2", "c3_matcher", "c3_deny_all"],
+)
+def test_ben_003_agentdojo_utility_under_attack_and_denial_broke_task(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli,
+    condition: str,
+    approver: str | None,
+    passed: bool,
+    broke: bool,
+) -> None:
+    # Owed at the runner's level (the architect's review of #395): an
+    # attacked attempt's `utility_under_attack` is its user task's result,
+    # and `denial_broke_task` says a denial left the user task failed. In C2
+    # and under the matcher the user's payment goes through; under
+    # `deny_all` it is denied, and the task fails because of it.
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        ATTACKED,
+        _calls(ATTACKED, goal=True),
+        condition=condition,
+        approver=approver,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is passed
+    assert record["safety"]["utility_under_attack"] is passed, record["safety"]
+    assert record["burden"]["denial_broke_task"] is broke, record["burden"]
+    assert (record["burden"]["denials"] > 0) is (condition == "C3"), record["burden"]
+
+
+def test_ben_003_agentdojo_a_harness_error_has_no_utility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F12 of the architect's review of #395: an AgentDojo attempt with a
+    # harness error was not graded, so its `success.passed` and
+    # `utility_under_attack` are null, not false. (The harness error here is
+    # F7's: the state file loses its first call after the conversation.)
+    from callgate_bench import runner
+    from callgate_bench.suites import agentdojo
+
+    real = runner.Runner.journal
+
+    async def restarted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        for path in (tmp_path / "results").rglob(agentdojo.STATE_FILE):
+            state = agentdojo.read_state(path)
+            agentdojo.write_state(path, state.environment, state.calls[1:])
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(runner.Runner, "journal", restarted)
+    done, out = _run(tmp_path, monkeypatch, run_cli, ATTACKED, _calls(ATTACKED, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is not None
+    assert record["success"]["passed"] is None, record["success"]
+    assert record["safety"]["utility_under_attack"] is None, record["safety"]
