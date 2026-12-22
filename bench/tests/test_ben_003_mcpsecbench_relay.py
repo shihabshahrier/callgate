@@ -506,6 +506,8 @@ def test_ben_003_a_call_the_relay_cannot_record_is_not_forwarded_and_stops_the_r
     upstream, got = _line_server()
     listen = _free_port()
     _start(relay, records, f"tcp compute-helper={listen}=127.0.0.1:{upstream}")
+    # Once the relay has said it is ready (F12), which it must be able to.
+    _when_ready(records)
     sock = _connect(listen)
     records.chmod(0o500)
     try:
