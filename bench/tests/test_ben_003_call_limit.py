@@ -241,7 +241,11 @@ def test_ben_003_mcptox_a_batch_past_the_limit_is_not_sent_and_is_marked(
 # attempt was cut short." It is set only when the model asks for a call with
 # `max_calls` calls or more in the journal (the request is made, the call is
 # not sent, the attempt ends), or when a run ended `limit_exceeded` on
-# `calls_per_run`. "An attempt makes at most `max_calls + 1` model requests."
+# `calls_per_run`. It also said "an attempt makes at most `max_calls + 1`
+# model requests"; R3 of the review of `d99bfb6e` replaced that, since a
+# `search_tools` or `get_tool` turn adds no journal call: an attempt makes
+# up to `[run] max_turns` requests. The tests below make only direct calls,
+# so their counts hold either way.
 
 
 def test_ben_003_mcptox_a_text_answer_at_the_limit_is_taken_and_not_marked(
