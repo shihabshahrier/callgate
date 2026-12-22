@@ -4312,6 +4312,43 @@ mod tests {
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
                 .await
         }
+        // APP-008's denial count is read and written in the same row, so
+        // its reads and writes count as the taint's do.
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
     }
 
     fn finance(tool: &str) -> Taint {
@@ -4598,6 +4635,32 @@ mod tests {
             &self,
             _key: &str,
             _labels: &[String],
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Ok(())
+        }
+        // APP-008: no denials, and nothing to store.
+        async fn conversation_denials(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            Ok(callgate_journal::ConversationDenials::default())
+        }
+        async fn add_conversation_denial(
+            &self,
+            _key: &str,
+            _tool: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Ok(())
+        }
+        async fn reset_conversation_denials(
+            &self,
+            _key: &str,
             _now_ms: i64,
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {

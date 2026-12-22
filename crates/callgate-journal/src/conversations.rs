@@ -1036,20 +1036,21 @@ mod tests {
             "the reset kept the conversation alive"
         );
 
-        // A denial is activity; the count expires with the conversation,
-        // and a denial after that starts again from none, taint too.
+        // A denial is activity; the count expires with the conversation
+        // (a TTL and the touch margin, 6 s for a minute's TTL, after it;
+        // #373), and a denial after that starts again from none, taint too.
         store
             .add_conversation_denial("c", "svc.c", 89_000, ttl)
             .await
             .expect("add");
-        assert_eq!(read("c", 148_999).await.count, 1);
-        assert_eq!(read("c", 149_000).await, ConversationDenials::default());
+        assert_eq!(read("c", 154_999).await.count, 1);
+        assert_eq!(read("c", 155_000).await, ConversationDenials::default());
         store
-            .add_conversation_denial("c", "svc.d", 150_000, ttl)
+            .add_conversation_denial("c", "svc.d", 156_000, ttl)
             .await
             .expect("add");
         assert_eq!(
-            read("c", 150_000).await,
+            read("c", 156_000).await,
             ConversationDenials {
                 count: 1,
                 refused: vec!["svc.d".to_owned()],
@@ -1057,7 +1058,7 @@ mod tests {
         );
         assert!(
             store
-                .conversation_taint("c", 150_000, ttl)
+                .conversation_taint("c", 156_000, ttl)
                 .await
                 .expect("taint")
                 .is_empty()
