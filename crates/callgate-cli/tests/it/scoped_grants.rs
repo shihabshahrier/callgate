@@ -3442,6 +3442,67 @@ async fn serve_answering(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_watch_grants_the_plan_site_it_is_told() {
+    // Item 1 of the architect's review of `2d47678b` on #289 (G4 on the
+    // terminal): on a request of several items, the interactive `watch`
+    // offers `[g]rant` when any item offers one, even when the first does
+    // not ask, then asks for the item numbers, read by the same parser as
+    // the MCP form's `items`, then the scope. `g`, `3`, `run` approves the
+    // plan and grants site 3 alone, for the run.
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup
+        .command(&["approvals", "watch"], &[])
+        .spawn()
+        .expect("start approvals watch");
+    let mut stdin = watch.stdin.take().expect("stdin");
+    let mut out = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let shown = tokio::spawn(async move {
+        let mut all = String::new();
+        while let Ok(Some(line)) = out.next_line().await {
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    stdin.write_all(b"g\n3\nrun\n").await.expect("answer");
+    let answer = script_in_background(&client, THIRD_ASKS)
+        .await
+        .expect("task");
+    drop(stdin);
+    stop(child, client).await;
+    let _ = watch.start_kill();
+    let shown = tokio::time::timeout(LIMIT, shown)
+        .await
+        .map(Result::unwrap_or_default)
+        .unwrap_or_default();
+
+    assert!(!answer.failed(), "{}; watch showed {shown}", text(&answer));
+    assert!(shown.contains("[g]rant"), "{shown}");
+    assert_eq!(setup.received("create_pull_request").len(), 1, "{shown}");
+    let entries = journal_entries(setup.path()).await;
+    let granted: Vec<(Value, Value, Value)> = grant_records(&entries)
+        .into_iter()
+        .map(|g| {
+            (
+                g["tool"].clone(),
+                g["constraints"].clone(),
+                g["channel"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        granted,
+        [(
+            json!("gh.create_pull_request"),
+            json!({"owner": "acme"}),
+            json!("terminal")
+        )],
+        "site 3 alone is granted; watch showed {shown}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_the_mcp_form_grants_the_plan_site_it_names() {
     // G4 of the architect's review of 8d148ea7 on #289: on every channel a
     // grant choice names its site with the label the message uses, and
