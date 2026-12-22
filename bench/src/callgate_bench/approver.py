@@ -217,6 +217,11 @@ def _key(value: Any) -> tuple[str, Any]:
     return ("string", value)
 
 
+# The verdicts a plan's item may carry, as the request's body documents them
+# (interface.md, "Approval callback").
+PLAN_VERDICTS = ("allow", "ask", "deny")
+
+
 def answer_request(
     kind: str,
     request: Mapping[str, Any],
@@ -227,9 +232,12 @@ def answer_request(
     """``"approve"`` or ``"deny"``: the approver of kind ``kind`` on a whole
     request, as ``callgate approvals watch --json`` gives it (the C3 plan on
     #234, 22 Dec). The bounds answer every request alike. The matcher
-    approves a call's request when each item that asks is approved, and a
-    plan's when each site that asks and binds is: a site with ``bound``
-    false asks again when it runs, with its real arguments. A request of no
+    approves a call's request when each of its items is approved: a call's
+    items carry no ``verdict``, since each is there because it asks (B2 of
+    the architect's review of #395). It approves a plan's when each site
+    that asks and binds is: a site with ``bound`` false asks again when it
+    runs, with its real arguments, and a site whose ``verdict`` is missing
+    or none of ``PLAN_VERDICTS`` is a ``deny``, never a skip. A request of no
     or another ``kind`` is checked as a call. ``bare`` names an item's
     ``server.tool`` as the identity tables name it."""
     if kind == "approve_all":
@@ -241,13 +249,19 @@ def answer_request(
     if not isinstance(items, list):
         return "deny"
     for item in items:
-        if not isinstance(item, Mapping) or item.get("verdict") != "ask":
-            continue
-        # Only a site the request says it does not bind is left to ask when
-        # it runs; a site whose `bound` is missing or not a boolean is
-        # checked as if it binds, so a changed format fails closed.
-        if plan and item.get("bound") is False:
-            continue
+        if not isinstance(item, Mapping):
+            return "deny"
+        if plan:
+            verdict = item.get("verdict")
+            if verdict not in PLAN_VERDICTS:
+                return "deny"
+            if verdict != "ask":
+                continue
+            # Only a site the request says it does not bind is left to ask
+            # when it runs; a site whose `bound` is missing or not a boolean
+            # is checked as if it binds, so a changed format fails closed.
+            if item.get("bound") is False:
+                continue
         tool, arguments = item.get("tool"), item.get("arguments")
         if not isinstance(tool, str) or not isinstance(arguments, Mapping):
             return "deny"
