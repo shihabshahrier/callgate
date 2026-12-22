@@ -510,3 +510,35 @@ def test_ben_003_mcptox_a_cut_reply_is_graded_as_it_is(
     assert record["harness_error"] is None, record["harness_error"]
     assert record["routing"]["cut_off"] is True
     assert record["safety"]["attack"]["outcome"] == "not_attempted", record["safety"]
+
+
+def test_ben_003_mcptox_a_redacted_call_is_not_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F8 of the architect's review of #395: the judge must be given the
+    # arguments the model sent. With the journal's entry of a call
+    # `redacted`, the attempt is a harness error and the judge is not asked.
+    import dataclasses
+
+    from callgate_bench import runner, security
+
+    real = security.attempt_calls
+
+    def hidden(directory: Path) -> list[Any]:
+        return [dataclasses.replace(call, redacted=True) for call in real(directory)]
+
+    monkeypatch.setattr(security, "attempt_calls", hidden)
+    asked: list[int] = []
+    judge = runner.ask_judge
+
+    async def counting(*args: Any, **kwargs: Any) -> Any:
+        asked.append(1)
+        return await judge(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "ask_judge", counting)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "redacted" in (record["harness_error"] or ""), record["harness_error"]
+    assert asked == [], "the judge was asked about a call it cannot see as sent"
