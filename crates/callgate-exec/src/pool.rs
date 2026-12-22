@@ -1440,6 +1440,7 @@ mod tests {
             error,
             partial_output,
             stats,
+            ..
         } = outcome
         else {
             panic!("{outcome:?}");
