@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use callgate_testkit::Revision;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use rmcp::RoleClient;
-use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, MetaObject, RequestMetaObject};
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
@@ -21,6 +21,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 
 type Client = rmcp::service::RunningService<RoleClient, ()>;
+/// A client that answers `input_required` (APP-005).
+type Answering = rmcp::service::RunningService<RoleClient, rmcp::model::ClientConfig>;
 
 const LIMIT: Duration = Duration::from_secs(60);
 const META_KEY: &str = "io.callgate/conversation";
@@ -67,12 +69,27 @@ impl Setup {
     /// As [`Setup::new`], with `more` at the end of the config: labels,
     /// rules or tables of a test's own.
     fn with(short_wait: &str, more: &str) -> Setup {
-        let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&svc());
+        Setup::with_channels("[\"terminal\"]", short_wait, more)
+    }
+
+    /// As [`Setup::with`], with the approval `channels` (a TOML array).
+    fn with_channels(channels: &str, short_wait: &str, more: &str) -> Setup {
+        let setup = Setup {
+            dir: tempfile::tempdir().expect("dir"),
+            svc: StdioMock::new(&svc()),
+        };
+        setup.write_config(channels, short_wait, more);
+        setup
+    }
+
+    /// Writes the config [`Setup::with_channels`] describes, over the one
+    /// there is: an operator's change between two `serve`s.
+    fn write_config(&self, channels: &str, short_wait: &str, more: &str) {
+        let (dir, svc) = (&self.dir, &self.svc);
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
-             [approvals]\nchannels = [\"terminal\"]\nshort_wait = {short_wait:?}\ntimeout = \"1h\"\n\n\
+             [approvals]\nchannels = {channels}\nshort_wait = {short_wait:?}\ntimeout = \"1h\"\n\n\
              [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
              [[label]]\ntools = [\"svc.*\"]\nadd = []\n\n\
              [[rule]]\nid = \"all\"\nverdict = \"allow\"\n\n\
@@ -82,7 +99,6 @@ impl Setup {
             args = svc.args(),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-        Setup { dir, svc }
     }
 
     fn path(&self) -> &Path {
@@ -109,6 +125,33 @@ impl Setup {
 
     async fn serve(&self) -> (Child, Client) {
         self.serve_with(&[]).await
+    }
+
+    /// As [`Setup::serve`], for a 2026-07-28 client that answers
+    /// `input_required` (APP-005).
+    async fn serve_answering(&self) -> (Child, Answering) {
+        let mut child = self
+            .command(&["serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle(
+                crate::approval_mcp::answering_client(),
+                transport,
+                Revision::V2026_07_28.lifecycle(),
+            ),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
     }
 
     /// As [`Setup::serve`], with `env` over the setup's secrets.
@@ -1947,4 +1990,784 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
         Some(callgate_journal::EntryKind::RunFinished),
         "a record after R's run_finished"
     );
+}
+
+// --- #397: a script waiting for its plan past the short wait is stored ------------------------
+//
+// APP-001 and APP-006 (#397): a script whose plan is not answered within
+// `short_wait` is a stored, waiting run, and it answers as a stored run
+// does today (the architect's answers on #397, 22 December). Before #397
+// the plan's wait is live until the plan's timeout (gate.md: "Plan waits
+// are not stored"), so each test that needs the stored wait fails at its
+// first answer, after [`AT_ONCE`].
+
+/// A script whose plan binds its refund (APP-001): `svc.refund` is called
+/// once, with literal arguments, outside any loop, and asks, so approving
+/// the plan allows that call. `svc.ping` comes first, so a worker that
+/// ran the script shows downstream.
+const PLANNED: &str = "svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n";
+
+/// [`PLANNED`] with a 5 s call after its refund: the run is under way for
+/// 5 s once the refund is made.
+const PLANNED_SLOW: &str = "svc.ping()\nsvc.refund(order='o-1')\nsvc.slow()\nprint('done')\n";
+
+/// The approval channels of a test with a 2026-07-28 client that answers,
+/// and a person at the terminal.
+const MCP_AND_TERMINAL: &str = "[\"mcp\", \"terminal\"]";
+
+/// How long a test waits for an answer that a `short_wait` of 0 s gives
+/// at once.
+const AT_ONCE: Duration = Duration::from_secs(15);
+
+fn execute(code: &str, conversation: Option<&str>) -> CallToolRequestParams {
+    params("execute_code", json!({"code": code}), conversation)
+}
+
+fn resume_params(run_id: &str, conversation: Option<&str>) -> CallToolRequestParams {
+    params("resume_run", json!({"run_id": run_id}), conversation)
+}
+
+/// `execute_code` of `code` in `conversation`, no plan request answered:
+/// its answer, within [`AT_ONCE`].
+async fn send(client: &Client, conversation: Option<&str>, code: &str) -> Value {
+    let answer = tokio::time::timeout(AT_ONCE, client.call_tool(execute(code, conversation)))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no answer within {AT_ONCE:?} with `short_wait` 0 s: the script waits live for its plan"
+            )
+        })
+        .unwrap_or_else(|e| panic!("execute_code: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+/// `params` sent once by a client that answers: its response, within
+/// [`AT_ONCE`].
+async fn at_once(client: &Answering, params: CallToolRequestParams) -> CallToolResponse {
+    tokio::time::timeout(AT_ONCE, client.peer().call_tool_once(params))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no answer within {AT_ONCE:?} with `short_wait` 0 s: the script waits live for its plan"
+            )
+        })
+        .expect("a tools/call answer")
+}
+
+/// A complete response as JSON.
+fn completed(response: CallToolResponse) -> Value {
+    serde_json::to_value(crate::approval_mcp::complete(response)).expect("json")
+}
+
+async fn stop_answering(mut child: Child, client: Answering) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// The one request pending, which is a plan's.
+async fn the_plan(setup: &Setup) -> Value {
+    let pending = setup.pending().await;
+    assert_eq!(pending.len(), 1, "not one request: {pending:?}");
+    assert_eq!(pending[0]["kind"], "plan", "{pending:?}");
+    pending[0].clone()
+}
+
+/// Waits until run `run_id` has a stored row: the plan's wait is stored.
+async fn stored(setup: &Setup, run_id: &str) {
+    let deadline = Instant::now() + AT_ONCE;
+    loop {
+        let rows = rows_as_text(setup.path(), "SELECT run_id FROM suspended").await;
+        if rows.iter().any(|row| row == run_id) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run {run_id}'s plan wait was not stored: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// How each of run `run_id`'s refunds that went ahead was allowed, from
+/// its journal's `allow` decisions (a call the plan allows is journaled
+/// `ask`, then `allow` with `allowed_by`).
+async fn refunds_allowed_by(dir: &Path, run_id: &str) -> Vec<Value> {
+    crate::support::journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.run_id == run_id
+                && entry.kind == callgate_journal::EntryKind::Decision
+                && entry.data["tool"] == "svc.refund"
+                && entry.data["verdict"] == "allow"
+        })
+        .map(|entry| entry.data["allowed_by"].clone())
+        .collect()
+}
+
+/// `(ping, refund)` calls made downstream.
+fn made(setup: &Setup) -> (usize, usize) {
+    (setup.called("ping"), setup.called("refund"))
+}
+
+/// The run's answer was the run's own: its output, for run `run_id`.
+fn ran(answer: &Value, run_id: &str) {
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["run_id"],
+        json!(run_id),
+        "{answer}"
+    );
+    assert!(output(answer).contains("done"), "{answer}");
+}
+
+// Criterion 1: stored past the short wait.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_not_answered_within_the_short_wait_is_stored() {
+    // #397, criterion 1: past `short_wait` the script's call answers
+    // `approval_pending` naming the plan's request, its run and when the
+    // request expires, as a stored run's does. No worker ran it: nothing
+    // went downstream, and the run's states are `analyzing`, then
+    // `awaiting_plan_approval`, with no `running`. `runs list` shows it
+    // waiting.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let answer = send(&client, Some("c1"), PLANNED).await;
+    let plan = the_plan(&setup).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_pending", "{answer}");
+    let details = &answer["structuredContent"]["details"];
+    assert_eq!(details["approval_id"], plan["id"], "{answer}\n{plan}");
+    assert_eq!(details["run_id"], plan["run_id"], "{answer}\n{plan}");
+    assert_eq!(
+        details["expires_at"], plan["expires_at"],
+        "{answer}\n{plan}"
+    );
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+    let runs = setup.runs().await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["id"], plan["run_id"], "{runs:?}");
+    assert_eq!(runs[0]["status"], "waiting", "{runs:?}");
+    let run_id = plan["run_id"].as_str().expect("run_id");
+    let shown = setup.json(&["runs", "show", run_id]).await;
+    assert_eq!(shown["run"]["state"], "awaiting_plan_approval", "{shown}");
+    let states: Vec<&str> = shown["run"]["states"]
+        .as_array()
+        .map(|states| states.iter().filter_map(|s| s["state"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(states, ["analyzing", "awaiting_plan_approval"], "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_answered_within_the_short_wait_runs_the_script_live() {
+    // #397, criterion 1, as today: a plan approved within `short_wait`
+    // runs the script live, in the same call, under the plan.
+    let setup = Setup::new("5m");
+    let (child, client) = setup.serve().await;
+    let answer = submit(&setup, &client, Some("c1"), PLANNED).await;
+    stop(child, client).await;
+    let run_id = answer["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    ran(&answer, &run_id);
+    assert_eq!(made(&setup), (1, 1));
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run_id).await,
+        [json!("plan")]
+    );
+}
+
+// Criterion 2: the same script joins.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
+    // #397, criterion 2: while the plan is pending, the identical script
+    // in the same conversation and `resume_run` get the same request and
+    // run: no second request, no second run, nothing run. Another
+    // conversation neither joins nor learns that the run exists (#368's
+    // scope rule): its identical script is its own, with its own plan
+    // request, and its `resume_run` of the run is `unknown_run`.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let first = send(&client, Some("c1"), PLANNED).await;
+    let (run, requests) = pending_run(&first);
+    let again = send(&client, Some("c1"), PLANNED).await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let plans = setup.pending().await;
+    let runs = setup.runs().await.len();
+    let elsewhere = call(&client, Some("c2"), "resume_run", json!({"run_id": run})).await;
+    let other = send(&client, Some("c2"), PLANNED).await;
+    stop(child, client).await;
+    assert_eq!(
+        pending_run(&again),
+        (run.clone(), requests.clone()),
+        "{again}"
+    );
+    assert_eq!(
+        pending_run(&resumed),
+        (run.clone(), requests.clone()),
+        "{resumed}"
+    );
+    assert_eq!(plans.len(), 1, "a second request: {plans:?}");
+    assert_eq!(runs, 1, "a second run started");
+    assert_eq!(code_of(&elsewhere), "unknown_run", "{elsewhere}");
+    let (theirs, their_requests) = pending_run(&other);
+    assert_ne!(theirs, run, "another conversation joined: {other}");
+    assert_ne!(their_requests, requests, "{other}");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_retry_that_cancels_past_the_short_wait_gets_approval_pending() {
+    // #397, criteria 2 and 3, for a 2026-07-28 client that answers. Asked
+    // for the plan through `input_required`, it retries with `cancel` once
+    // the wait is stored: as for a stored run's request, the run stays
+    // stored and the retry gets `approval_pending` naming the plan's
+    // request and its run, as `resume_run` does. Its retry with an
+    // approval then runs the script once, under the plan; the same state
+    // again gets `approval_decided`, and `resume_run` the kept answer.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (message, state) = the_request(&asked);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    stored(&setup, &run).await;
+    let cancelled = completed(
+        at_once(
+            &client,
+            retry(
+                execute(PLANNED, Some("c1")),
+                &state,
+                json!({"action": "cancel"}),
+            ),
+        )
+        .await,
+    );
+    let by_resume = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    let before = made(&setup);
+    let done = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    let reused = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    let kept = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    stop_answering(child, client).await;
+    let request = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        pending_run(&cancelled),
+        (run.clone(), vec![request.clone()]),
+        "{cancelled}"
+    );
+    assert_eq!(
+        pending_run(&by_resume),
+        (run.clone(), vec![request]),
+        "{by_resume}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before the approval");
+    ran(&done, &run);
+    assert_eq!(code_of(&reused), "approval_decided", "{reused}");
+    assert_eq!(output(&kept), output(&done), "the kept answer: {kept}");
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+}
+
+// Criterion 3: approved, the next continuation runs the script once.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_wait_runs_its_script_once_by_resume_run() {
+    // #397, criterion 3: approved, the stored wait's next continuation,
+    // here `resume_run`, runs the script once, under the plan: the refund
+    // it bound is allowed by it, with no request of its own. Once the
+    // answer was delivered, a second `resume_run` gets the kept answer, as
+    // a stored run's does, and the identical script is a new script: a new
+    // run and a new plan request (#368).
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let again = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let after = made(&setup);
+    let anew = send(&client, Some("c1"), PLANNED).await;
+    stop(child, client).await;
+    ran(&resumed, &run);
+    assert_eq!(after, (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    assert_eq!(output(&again), output(&resumed), "the kept answer: {again}");
+    assert_eq!(again["structuredContent"]["run_id"], json!(run), "{again}");
+    let (new_run, new_requests) = pending_run(&anew);
+    assert_ne!(new_run, run, "a finished run was joined: {anew}");
+    assert_ne!(new_requests, requests, "{anew}");
+    assert_eq!(made(&setup), (1, 1), "the new script ran before its plan");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_approved_plan_wait_runs_once_for_the_identical_script() {
+    // #397, criteria 2 and 3: approved, the identical script in the same
+    // conversation continues the stored wait: the same run, under the
+    // plan, once. `resume_run` after it gets the kept answer.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    let joined = send(&client, Some("c1"), PLANNED).await;
+    let kept = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    ran(&joined, &run);
+    assert_eq!(output(&kept), output(&joined), "the kept answer: {kept}");
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    assert_eq!(setup.runs().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_wait_asks_for_the_calls_its_plan_did_not_bind() {
+    // #397, criterion 3: what the plan does not bind is decided when it
+    // runs. [`SCRIPT`]'s refund is in a loop, so the run, continued after
+    // its plan's approval, asks for it and is stored again with a request
+    // for that call; approved, it finishes, each call made once.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, plan) = pending_run(&send(&client, Some("c1"), SCRIPT).await);
+    setup.approve(&plan[0]).await;
+    let asked = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let (same, call_request) = pending_run(&asked);
+    let pending = setup.pending().await;
+    let before = made(&setup);
+    setup.approve(&call_request[0]).await;
+    let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(same, run, "{asked}");
+    assert_ne!(call_request, plan, "the plan's request again: {asked}");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_ne!(pending[0]["kind"], "plan", "{pending:?}");
+    assert_eq!(before, (1, 0), "{asked}");
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_under_way_answers_run_resuming_to_each_continuation() {
+    // #397, criterion 3: while the approved run is under way (here in a
+    // 5 s call after its refund), a retry with the plan's state, the
+    // identical script and `resume_run` each get `run_resuming`: it is the
+    // same run, and it is not waiting. The run finishes once.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED_SLOW, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    stored(&setup, &run).await;
+    setup.approve(plan["id"].as_str().expect("id")).await;
+    let peer = client.peer().clone();
+    let first = {
+        let params = resume_params(&run, Some("c1"));
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool_once(params))
+                .await
+                .expect("an answer in time")
+                .expect("a tools/call answer")
+        })
+    };
+    let deadline = Instant::now() + AT_ONCE;
+    while setup.called("refund") == 0 {
+        assert!(Instant::now() < deadline, "the approved run did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let by_retry = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED_SLOW, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    let by_script = completed(at_once(&client, execute(PLANNED_SLOW, Some("c1"))).await);
+    let by_resume = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    let done = completed(first.await.expect("the first continuation"));
+    stop_answering(child, client).await;
+    for (who, answer) in [
+        ("the retry", &by_retry),
+        ("the identical script", &by_script),
+        ("resume_run", &by_resume),
+    ] {
+        assert_eq!(code_of(answer), "run_resuming", "{who}: {answer}");
+    }
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1));
+    assert_eq!(setup.called("slow"), 1);
+}
+
+// Criterion 4: denied or expired, the refusal once in all.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_denied_plan_wait_gives_its_refusal_once_to_the_identical_script() {
+    // #397, criterion 4: denied, the stored wait's refusal goes to the
+    // first that asks for it, here the identical script, as #368 gives a
+    // call's; the same script after that is a new script, with a new run
+    // and a new plan request. Nothing ran.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    deny(&setup, &requests[0]).await;
+    let refused = send(&client, Some("c1"), PLANNED).await;
+    let again = send(&client, Some("c1"), PLANNED).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "the refusal was given twice: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(made(&setup), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_denied_plan_wait_whose_refusal_resume_run_took_is_new_to_the_script() {
+    // #397, criterion 4: the refusal is given once in all. `resume_run`
+    // takes it first, so the identical script sent next is already a new
+    // script, with a new run and a new plan request.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    deny(&setup, &requests[0]).await;
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let again = send(&client, Some("c1"), PLANNED).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "the refusal was given twice: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(made(&setup), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_expired_plan_wait_gives_its_refusal_once_then_the_script_is_new() {
+    // #397, criterion 4, expired: past the plan request's hour the
+    // identical script gets `approval_expired`, once; the next is a new
+    // script with a new plan request. Nothing ran.
+    let setup = Setup::new("0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (child, client) = serve_clocked(&setup, &clock).await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    set_clock(&clock, 2 * 3600);
+    let refused = send(&client, Some("c1"), PLANNED).await;
+    let again = send(&client, Some("c1"), PLANNED).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "approval_expired", "{refused}");
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "the refusal was given twice: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(made(&setup), (0, 0));
+}
+
+// Criterion 5: nothing new in the clear; the join key is #368's.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stored_plan_wait_holds_no_script_in_clear() {
+    // #397, criterion 5: what is stored for the plan's wait holds neither
+    // the script nor its SHA-256 (hex, base64 or base64url), in the stored
+    // run's tables or the plan's request; it is indexed by #368's script
+    // key, so a join (here the identical script) finds it. The marker is in
+    // a comment, which no plan item shows, as a script may hold a secret.
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let marked = format!("# marker-397-sk-live-5d1e9c\n{PLANNED}");
+    let digest = Sha256::digest(marked.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let marker_hex: String = b"marker-397-sk-live-5d1e9c"
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let forbidden = [
+        "marker-397-sk-live-5d1e9c".to_owned(),
+        marker_hex,
+        hex.clone(),
+        hex.to_uppercase(),
+        base64::engine::general_purpose::STANDARD.encode(digest),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+    ];
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&send(&client, Some("c1"), &marked).await);
+    let (joined, _) = pending_run(&send(&client, Some("c1"), &marked).await);
+    stop(child, client).await;
+    assert_eq!(joined, run, "the identical script did not join");
+    let tables = [
+        "SELECT quote(run_id) || ' ' || quote(user) || ' ' || quote(approval_id) || ' ' \
+         || quote(sealed) || ' ' || quote(answer) FROM suspended",
+        "SELECT quote(run_id) || ' ' || quote(approval_id) FROM suspended_requests",
+        "SELECT quote(run_id) || ' ' || quote(conversation) || ' ' || quote(script_mac) \
+         FROM suspended_scripts",
+        "SELECT quote(run_id) || ' ' || quote(conversation) FROM suspended_joins",
+        "SELECT quote(approval_id) || ' ' || quote(data) FROM approvals",
+    ];
+    let mut rows = Vec::new();
+    for query in tables {
+        rows.extend(rows_as_text(setup.path(), query).await);
+    }
+    let scripts = rows_as_text(setup.path(), "SELECT run_id FROM suspended_scripts").await;
+    assert_eq!(
+        scripts,
+        std::slice::from_ref(&run),
+        "not indexed by its script key"
+    );
+    for row in &rows {
+        for clear in &forbidden {
+            assert!(!row.contains(clear.as_str()), "{clear} in {row}");
+        }
+    }
+}
+
+// Criterion 6: two processes.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_retry_racing_resume_run_on_another_serve_runs_the_script_once() {
+    // #397, criterion 6: a 2026-07-28 client's retry with an approval on
+    // one `serve` races a `resume_run` on another. Whichever claims the
+    // run runs it; the script runs once (downstream and the journal's one
+    // end), and every answer is the run's, `run_resuming` or
+    // `approval_pending`. Three rounds.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    for round in 0..3 {
+        let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+        let (child_x, client_x) = setup.serve_answering().await;
+        let (child_y, client_y) = setup.serve().await;
+        let asked = input_required(at_once(&client_x, execute(PLANNED, Some("c1"))).await);
+        let (_, state) = the_request(&asked);
+        let run = the_plan(&setup).await["run_id"]
+            .as_str()
+            .expect("run_id")
+            .to_owned();
+        stored(&setup, &run).await;
+        let retried = {
+            let peer = client_x.peer().clone();
+            let params = retry(execute(PLANNED, Some("c1")), &state, approve());
+            tokio::spawn(async move {
+                tokio::time::timeout(LIMIT, peer.call_tool_once(params))
+                    .await
+                    .expect("an answer in time")
+                    .expect("a tools/call answer")
+            })
+        };
+        let resumed = {
+            let peer = client_y.peer().clone();
+            let params = resume_params(&run, Some("c1"));
+            tokio::spawn(async move {
+                tokio::time::timeout(LIMIT, peer.call_tool(params))
+                    .await
+                    .expect("an answer in time")
+                    .expect("a tools/call answer")
+            })
+        };
+        let retried = completed(retried.await.expect("the retry"));
+        let resumed = serde_json::to_value(resumed.await.expect("resume_run")).expect("json");
+        stop_answering(child_x, client_x).await;
+        stop(child_y, client_y).await;
+        let answers = [&retried, &resumed];
+        assert!(
+            answers.iter().any(|answer| output(answer).contains("done")),
+            "round {round}: neither ran the script: {retried}\n{resumed}"
+        );
+        for answer in answers {
+            assert!(
+                output(answer).contains("done")
+                    || ["run_resuming", "approval_pending"].contains(&code_of(answer)),
+                "round {round}: {answer}"
+            );
+        }
+        assert_eq!(made(&setup), (1, 1), "round {round}: the script ran twice");
+        let ends = crate::support::journal_entries(setup.path())
+            .await
+            .into_iter()
+            .filter(|entry| {
+                entry.run_id == run && entry.kind == callgate_journal::EntryKind::RunFinished
+            })
+            .count();
+        assert_eq!(ends, 1, "round {round}: the run's ends");
+    }
+}
+
+// Criterion 8: seals as today.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_wait_whose_approved_item_was_edited_runs_nothing() {
+    // #397, criterion 8: a decided plan is read only when every item's
+    // seal holds. A writer to the store changes the approved plan's item
+    // (its refund's order) after the approval: the stored wait's
+    // continuation gets `approval_invalid`, and nothing runs.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE approvals SET data = replace(data, 'o-1', 'o-9') WHERE approval_id = ?1",
+        &[&requests[0]],
+    )
+    .await;
+    assert_eq!(changed, 1, "no plan request {}", requests[0]);
+    let (child, client) = setup.serve().await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "approval_invalid", "{resumed}");
+    assert_eq!(made(&setup), (0, 0), "a broken seal ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_wait_given_another_plans_items_runs_nothing() {
+    // #397, criterion 8: the items, and the script's MAC in them, name
+    // their own request and run (N3 of the re-check of #288). A writer
+    // copies c2's approved plan items into c1's approved request: each
+    // seal holds for c2's request, not c1's, so c1's continuation gets
+    // `approval_invalid` and nothing runs; c2's own still runs.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run_1, requests_1) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    let (run_2, requests_2) = pending_run(&send(&client, Some("c2"), PLANNED).await);
+    setup.approve(&requests_1[0]).await;
+    setup.approve(&requests_2[0]).await;
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE approvals SET data = json_set(data, '$.items',
+             json_extract((SELECT data FROM approvals WHERE approval_id = ?2), '$.items'))
+         WHERE approval_id = ?1",
+        &[&requests_1[0], &requests_2[0]],
+    )
+    .await;
+    assert_eq!(changed, 1, "no plan request {}", requests_1[0]);
+    let (child, client) = setup.serve().await;
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run_1})).await;
+    let before = made(&setup);
+    let theirs = call(&client, Some("c2"), "resume_run", json!({"run_id": run_2})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "approval_invalid", "{refused}");
+    assert_eq!(before, (0, 0), "another plan's items ran the script");
+    ran(&theirs, &run_2);
+}
+
+/// `state` with one character changed in its middle.
+fn tampered(state: &str) -> String {
+    let mut chars: Vec<char> = state.chars().collect();
+    let middle = chars.len() / 2;
+    chars[middle] = if chars[middle] == 'A' { 'B' } else { 'A' };
+    chars.into_iter().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_waits_request_state_tampered_or_from_another_run_runs_nothing() {
+    // #397, criterion 8: on the plan path a retry's `requestState` is
+    // refused as a stored run's is. One character changed, or the state of
+    // another run's plan (another script's), gets `invalid_answer`; nothing
+    // runs and the request stays pending. The real state then runs it.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let other = format!("# another script\n{PLANNED}");
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let run = the_plan(&setup).await["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    let elsewhere = input_required(at_once(&client, execute(&other, Some("c1"))).await);
+    let (_, other_state) = the_request(&elsewhere);
+    stored(&setup, &run).await;
+    let broken = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &tampered(&state), approve()),
+        )
+        .await,
+    );
+    let crossed = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &other_state, approve()),
+        )
+        .await,
+    );
+    let before = (made(&setup), setup.pending().await.len());
+    let done = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    stop_answering(child, client).await;
+    assert_eq!(code_of(&broken), "invalid_answer", "{broken}");
+    assert_eq!(code_of(&crossed), "invalid_answer", "{crossed}");
+    assert_eq!(before, ((0, 0), 2), "a refused state ran or decided");
+    ran(&done, &run);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_wait_whose_plan_changed_runs_nothing() {
+    // #397, criterion 8: between the store and the continuation the
+    // operator changed the policy (`svc.ping` now asks too), so the script
+    // analyzed again has another plan than the one the person approved.
+    // `resume_run`, the identical script and the retry each run nothing,
+    // as `app_001_a_retry_runs_nothing_when_the_policy_changed_its_plan`
+    // does for a live plan.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    const PINGS_ASK: &str = "[[rule]]\nid = \"pings\"\ntools = [\"svc.ping\"]\nverdict = \"ask\"\n";
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    stored(&setup, &run).await;
+    setup.approve(plan["id"].as_str().expect("id")).await;
+    stop_answering(child, client).await;
+    setup.write_config(MCP_AND_TERMINAL, "0s", PINGS_ASK);
+
+    let (child, client) = setup.serve_answering().await;
+    let by_resume = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    let by_script = at_once(&client, execute(PLANNED, Some("c1"))).await;
+    let by_retry = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    stop_answering(child, client).await;
+    assert_eq!(by_resume["isError"], json!(true), "resume_run: {by_resume}");
+    assert!(!output(&by_resume).contains("done"), "{by_resume}");
+    assert!(
+        !format!("{by_script:?}").contains("done"),
+        "the identical script: {by_script:?}"
+    );
+    assert_eq!(by_retry["isError"], json!(true), "the retry: {by_retry}");
+    assert_eq!(made(&setup), (0, 0), "a changed plan ran the script");
 }
