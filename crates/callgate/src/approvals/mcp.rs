@@ -982,6 +982,9 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
     for (key, value) in content {
         match key.as_str() {
             "answer" if value.is_string() => {}
+            // This guard only picks the message for `scope` or `expires` on
+            // a form with no grant ("a key the form does not have"): the
+            // check after the match refuses them anyway.
             "scope" | "expires" if value.is_string() && !scopes.is_empty() => {}
             name => match name.strip_prefix("keep.") {
                 Some(kept) if offered.iter().any(|(key, _)| key == kept) => {

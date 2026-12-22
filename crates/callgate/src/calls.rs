@@ -427,22 +427,26 @@ impl Calls {
             "grt_malformed".to_owned()
         };
         // At most `MAX_NOTED_INVALID_GRANTS` records a process, the last
-        // marked `capped`; later ones are logged only, and nothing is
-        // forgotten, so no row is journaled twice (N4 of the re-check of
-        // #289 at `ca1ab657`).
+        // marked `capped`, and nothing is forgotten, so no row is journaled
+        // twice (N4 of the re-check of #289 at `ca1ab657`). Past the cap
+        // nothing is said: one warning says the cap is reached, once a
+        // process, so a store with many bad rows does not fill the log on
+        // each read (the architect's pre-merge item on #289).
         let capped = {
             let mut noted = lock(&self.invalid_grants);
-            if noted.contains(&shown) {
-                return;
-            }
-            if noted.len() >= MAX_NOTED_INVALID_GRANTS {
-                tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal; it grants nothing (no longer journaled: the cap is reached)");
+            if noted.contains(&shown) || noted.len() >= MAX_NOTED_INVALID_GRANTS {
                 return;
             }
             noted.insert(shown.clone());
             noted.len() == MAX_NOTED_INVALID_GRANTS
         };
         tracing::warn!(run_id = %run_id, grant_id = %shown, "a grant row in the store fails its seal (changed in the store, or sealed under a key no longer in the ring); it grants nothing");
+        if capped {
+            tracing::warn!(
+                cap = MAX_NOTED_INVALID_GRANTS,
+                "grant rows that fail their seal reached the cap: later ones are neither journaled nor logged by this process"
+            );
+        }
         self.journal
             .grant_invalid(GrantInvalid {
                 run_id: run_id.to_owned(),
@@ -3835,7 +3839,7 @@ mod tests {
 
     /// N4 of the re-check of #289 at `ca1ab657`: a process journals at most
     /// `MAX_NOTED_INVALID_GRANTS` rows that fail their seal, the last
-    /// marked `capped`, and none twice: past the cap they are logged only.
+    /// marked `capped`, and none twice: past the cap, none.
     #[tokio::test]
     async fn app_004_invalid_grant_records_stop_at_the_cap_and_none_repeats() {
         let calls = calls_over(Arc::new(MemoryStore::new()));
