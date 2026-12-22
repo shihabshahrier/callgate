@@ -98,6 +98,10 @@ const SEAL_INLINE_BYTES: usize = 64 * 1024;
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// At most one error event per this interval for records written on the
+/// defensive no-MAC-key path (#70).
+const NO_MAC_KEY_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
 // --- records ---------------------------------------------------------------------
 
 /// A run starts.
@@ -1120,10 +1124,38 @@ struct Shared {
     queue_waits: AtomicU64,
     /// When the last full-queue warning was logged, and the waits since.
     queue_warning: Mutex<(Option<Instant>, u64)>,
+    /// Redacted calls and decisions written with no MAC key (#70).
+    redacted_without_mac_key: AtomicU64,
+    /// When the last error about them was logged, and the records since.
+    no_mac_key_error: Mutex<(Option<Instant>, u64)>,
     /// Runs whose records the store refused.
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    /// Counts a `what` (a call, a rejected call, a decision) written with
+    /// arguments redacted and no MAC key, and logs an error at most once per
+    /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
+    /// argument value (#70).
+    fn count_no_mac_key(&self, what: &'static str) {
+        self.redacted_without_mac_key
+            .fetch_add(1, Ordering::Relaxed);
+        let mut error = lock(&self.no_mac_key_error);
+        let (last, since) = &mut *error;
+        *since += 1;
+        if last.is_none_or(|at| at.elapsed() >= NO_MAC_KEY_ERROR_INTERVAL) {
+            tracing::error!(
+                record = what,
+                records = *since,
+                "the journal wrote records with redacted arguments and no MAC key, so with \
+                 neither a hash nor a MAC of them: a bug, since startup refuses this"
+            );
+            *last = Some(Instant::now());
+            *since = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1192,6 +1224,8 @@ impl Journal {
             capacity,
             queue_waits: AtomicU64::new(0),
             queue_warning: Mutex::new((None, 0)),
+            redacted_without_mac_key: AtomicU64::new(0),
+            no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
             unreported_error: Mutex::new(None),
         });
@@ -1474,6 +1508,15 @@ impl Journal {
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {
         self.shared.queue_waits.load(Ordering::Relaxed)
+    }
+
+    /// How many redacted calls, rejected calls and decisions were written
+    /// with no MAC key, so with neither a hash nor a MAC of their arguments
+    /// (#70). Startup refuses redaction without the MAC key (#60), so any
+    /// count is a bug: a bug metric, which OPS-003 exports as
+    /// `callgate_journal_redacted_without_mac_key_total`.
+    pub fn redacted_without_mac_key(&self) -> u64 {
+        self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
     /// Waits until every record queued before this call is stored. Reports a
@@ -1901,6 +1944,9 @@ impl Writer {
                     let _ = done.send(Err(message));
                     return None;
                 };
+                if matches!(args, CallArgs::Redacted(None)) {
+                    self.shared.count_no_mac_key("decision");
+                }
                 (
                     EntryKind::Decision,
                     decision_data(&decision, args, sequence, at_ms),
@@ -2220,6 +2266,9 @@ impl Writer {
                     "idempotency_key_mac".into(),
                     json!(mac(&key, key_input.as_bytes())),
                 );
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("call");
             }
             self.admit_decision(call, &hash, CallArgs::Redacted(args_mac));
         } else {
@@ -2320,6 +2369,9 @@ impl Writer {
                 .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
             if args_mac.is_some() {
                 data.insert("args_mac".into(), json!(args_mac));
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("rejected call");
             }
         } else {
             data.insert(
