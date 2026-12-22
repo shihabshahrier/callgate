@@ -52,7 +52,8 @@ fn svc() -> Scenario {
                                                                  "note": {"type": "string"}}}})
     };
     let tools: Vec<Value> = [
-        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow", "lag",
+        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow",
+        "lag", "failing",
     ]
     .map(tool)
     .to_vec();
@@ -62,6 +63,8 @@ fn svc() -> Scenario {
                               "metered": {"text": "metered"}, "hang": "hang",
                               "slow": {"delayed": {"delay_ms": 2000, "then": {"text": "slowed"}}},
                               "lag": {"delayed": {"delay_ms": 10_000, "then": {"text": "lagged"}}},
+                              "failing": {"delayed": {"delay_ms": 1000,
+                                                      "then": {"tool_error": "failed"}}},
                               // 0.7 MiB: two pass `run_results_mb = 1` (DAT-002).
                               "heavy": {"huge": 734_003}}})
         .to_string(),
@@ -70,13 +73,14 @@ fn svc() -> Scenario {
 }
 
 /// `ping`, `metered`, `hang` (never answers), `heavy` (0.7 MiB), `slow`
-/// (answers after 2 s) and `lag` (after 10 s) allowed, `blocked` denied,
+/// (answers after 2 s), `lag` (after 10 s) and `failing` (a tool error
+/// after 1 s) allowed, `blocked` denied,
 /// `refund` asked about, `unlisted` matched by no rule.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
 tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy", "svc.slow",
-           "svc.lag"]
+           "svc.lag", "svc.failing"]
 verdict = "allow"
 
 [[rule]]
@@ -253,8 +257,32 @@ fn send(client: &Client, conversation: &str, tool: &str, arguments: Value) -> Jo
             .await
             .expect("an answer in time")
             .expect("a tool result");
-        serde_json::to_value(answer).expect("json")
+        let answer = serde_json::to_value(answer).expect("json");
+        each_call_once(&answer);
+        answer
     })
+}
+
+/// Every call is in `answer`'s partial-failure report at most once, so
+/// none is both `denied` and `abandoned` (the 1-in-30 flake on #291: call
+/// #4 was both). Checked on every answer this module gets; an answer with
+/// no report passes.
+fn each_call_once(answer: &Value) {
+    let structured = &answer["structuredContent"];
+    let Some(calls) = structured["details"]["calls"]
+        .as_array()
+        .or_else(|| structured["calls"].as_array())
+    else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for call in calls {
+        let seq = call["seq"].as_u64().expect("a call's seq");
+        assert!(
+            seen.insert(seq),
+            "call #{seq} is in the report more than once: {answer}"
+        );
+    }
 }
 
 /// A direct call of `svc.<tool>` in `conversation`.
@@ -900,7 +928,9 @@ fn send_in(
             .await
             .expect("an answer in time")
             .expect("a tool result");
-        serde_json::to_value(answer).expect("json")
+        let answer = serde_json::to_value(answer).expect("json");
+        each_call_once(&answer);
+        answer
     })
 }
 
