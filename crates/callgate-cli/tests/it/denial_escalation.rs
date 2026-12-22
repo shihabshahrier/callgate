@@ -1993,6 +1993,152 @@ async fn app_008_an_ask_still_waiting_when_its_run_ends_is_not_sent() {
     assert_eq!(ends[0]["reason"], "not_sent", "{ends:#?}");
 }
 
+/// A call's entry in `answer`'s partial-failure report.
+fn report_entry(answer: &Value, seq: u64) -> Value {
+    answer["structuredContent"]["details"]["calls"]
+        .as_array()
+        .expect("a report")
+        .iter()
+        .find(|call| call["seq"] == json!(seq))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_ends_there_while_a_call_is_out() {
+    // The 1-in-30 flake of `app_008_a_run_ended_with_a_not_sent_call_
+    // replays_to_its_end` on #291, made certain: #3 is `slow` (2 s), so it
+    // is still out when the script could act on #2's denial. The second
+    // denial (#4) ends the run, which is certain before anything is sent:
+    // the run ends there with `too_many_denials`, whatever the script does
+    // with an earlier result. #3 is sent once and keeps its result, #5 is
+    // not sent, and each call is in the report once.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.slow(n=3), \
+         svc.blocked(n=4), svc.ping(n=5))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    assert_eq!(setup.received("ping"), 1, "#5 was not sent");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    assert_eq!(report_entry(&answer, 5)["status"], "abandoned", "{answer}");
+    let (exit, document) = replayed(&setup, &run_id_of(&answer));
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_whose_end_is_certain_answers_it_whatever_its_script_does() {
+    // I2 of the architect's ruling on the #291 race: [failing, slow, ask]
+    // after a first denial, `denials_per_run = 2`. The person refuses the
+    // ask at once: the second denial, so the run's end is certain while
+    // `slow` is out. A second later `failing`'s tool error reaches the
+    // script, which catches it and ends on its own before `slow` is back.
+    // The run still answers `too_many_denials`, once `slow` is back and
+    // recorded.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "import asyncio\n\
+                        try:\n\
+                        \x20   await svc.blocked(n=1)\n\
+                        except Exception:\n\
+                        \x20   pass\n\
+                        try:\n\
+                        \x20   await asyncio.gather(svc.failing(n=2), svc.slow(n=3), \
+                        svc.refund(n=4))\n\
+                        except Exception:\n\
+                        \x20   pass\n"}),
+    );
+    let refund = watch.next().await;
+    watch.answer(&refund, "deny").await;
+    let answer = running.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("slow"), 1);
+    assert_eq!(report_entry(&answer, 2)["status"], "tool_error", "{answer}");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#3 is back and recorded: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_call_the_script_makes_after_its_runs_end_is_certain_is_not_sent() {
+    // I1 of the architect's ruling on the #291 race: [ping, deny, slow,
+    // deny], `denials_per_run = 2`. Call 4's denial makes the run's end
+    // certain before anything is sent. Whatever the script gets meanwhile,
+    // a call it makes after that (#5) is not sent, and the run answers
+    // `too_many_denials`.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.slow(n=3), \
+         svc.blocked(n=4))\n\
+         except Exception:\n\
+         \x20   svc.metered(n=5)\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("metered"), 0, "#5 was sent");
+    assert_eq!(setup.received("slow"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denial_whose_run_ended_another_way_is_in_the_report_once() {
+    // The sibling of the flake (builder 3's cause on #291): [heavy, heavy,
+    // blocked, ask], `run_results_mb = 1`. #3's denial is held until every
+    // call of the batch is out, and the ask (#4) is never answered, so it
+    // never is: the second `heavy` ends the run (DAT-002) first. #3, which
+    // the script never got, is in the report once, `abandoned`, and its
+    // result is `abandoned` with `not_sent`.
+    let setup = Setup::new("run_results_mb = 1", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.blocked(n=3), \
+         svc.refund(n=4))\n\
+         except Exception:\n\
+         \x20   pass\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "limit_exceeded", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(report_entry(&answer, 3)["status"], "abandoned", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "not_sent", "{ends:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_run_ended_by_wall_time_with_a_call_in_flight_is_refused_results_missing() {
     // R5 of the re-check of #291: a call sent and never answered, its run
