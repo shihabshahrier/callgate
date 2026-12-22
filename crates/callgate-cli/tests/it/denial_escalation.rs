@@ -4054,3 +4054,106 @@ async fn app_008_a_retry_that_reads_its_run_again_acts_only_on_the_request_it_na
     assert_eq!(stored, Some(false), "the run waiting on B was claimed");
     assert_eq!(setup.received("refund"), 1, "a refund sent twice");
 }
+
+/// [`TWO_ASKS_APART`] with one more `slow` call (2 s) after the second ask:
+/// a replay approved at B keeps the run claimed, waiting on B, for 2 s.
+const TWO_ASKS_THEN_SLOW: &str = aliased!(
+    "print(refund(n=1))\nprint(svc.slow(n=2))\nprint(refund(n=3))\nprint(svc.slow(n=4))\n"
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own_was_decided() {
+    // The architect's ruling on the `lost_claim` survivor of N1's fix
+    // (#291, 22 Dec). Two `serve` processes share one store: X holds a
+    // retry's claim right before its `take` (`hold:claim_take`), Y has no
+    // hook. A run stored on Y waits on request A.
+    // - R2, a retry approving A on X, reads the run (waiting on A, not
+    //   claimed) and is held before its `take`.
+    // - R1, the same retry on Y, claims the run and replays it: the replay
+    //   reaches B and stores the run waiting on B.
+    // - R3, a retry approving B on Y, claims it; its replay is in its last
+    //   `slow`, so the run is claimed, with no answer, waiting on B.
+    // - R2 is released: its `take` of A finds nothing, and the run it reads
+    //   then waits on B, which R2 does not name. It is told how A was
+    //   decided (`approval_decided`), never that its run is being resumed
+    //   (`run_resuming`): the claim it lost was not about its request. The
+    //   run stays claimed by R3, and R2 sends nothing.
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child_y, client_y) = serve_answering(&setup, &[]).await;
+    let (mut child_x, client_x) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let asked_a = input_required(once(&client_y, execute(TWO_ASKS_THEN_SLOW)).await);
+    let (message, state_a) = the_request(&asked_a);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    let run_id = the_script_run(&setup).await;
+    let spawn = |client: &RunningService<RoleClient, ClientConfig>, state: &str| {
+        let peer = client.peer().clone();
+        let retried = retry(execute(TWO_ASKS_THEN_SLOW), state, approve());
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool_once(retried))
+                .await
+                .expect("an answer in time")
+                .expect("a tools/call answer")
+        })
+    };
+
+    let r2 = spawn(&client_x, &state_a);
+    reached(&hold.join("claim_take-held"), "R2's take").await;
+    let asked_b = input_required(spawn(&client_y, &state_a).await.expect("R1"));
+    let (_, state_b) = the_request(&asked_b);
+    assert_ne!(state_b, state_a, "R1's replay did not ask B");
+    // B's ask waits live for the short wait, then stores the run: R3 is
+    // sent once it is stored, unclaimed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(false) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R1's replay did not store the run on B"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r3 = spawn(&client_y, &state_b);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(true) {
+        if r3.is_finished() {
+            let answer = r3.await.expect("R3");
+            panic!("R3 answered before it claimed the run: {answer:?}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R3's replay did not claim the run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release R2");
+    let r2 = r2.await.expect("R2");
+    let still_claimed = claimed(&setup, &run_id).await;
+    let r3 = complete(r3.await.expect("R3"));
+    for (child, client) in [(&mut child_x, client_x), (&mut child_y, client_y)] {
+        drop(client);
+        if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+            let _ = child.start_kill();
+        }
+    }
+
+    let shown = format!("{r2:?}");
+    assert_eq!(
+        code(&complete(r2)).as_deref(),
+        Some("approval_decided"),
+        "R2, whose claim was lost to B's: {shown}"
+    );
+    assert_eq!(
+        still_claimed,
+        Some(true),
+        "R2 changed the run R3 had claimed"
+    );
+    let r3 = serde_json::to_value(r3).expect("json");
+    assert_ne!(r3["isError"], json!(true), "R3: {r3}");
+    assert_eq!(setup.received("refund"), 2, "A and B, each once");
+    assert_eq!(setup.received("slow"), 2, "each `slow` once");
+}
