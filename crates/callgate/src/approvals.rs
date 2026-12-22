@@ -398,10 +398,6 @@ enum Used {
     Quiet,
 }
 
-/// Whether approving `row` mints a token for `item`: every item of a
-/// call's request, and a plan's sites that bind their call (APP-001). The
-/// `bound` flag is in the item's sealed detail, so it cannot be changed in
-/// the store.
 /// A bound on what the size rule's line adds to the body (the architect's
 /// addition on #289, 15:30), escaped as JSON.
 const LEFT_OUT_LINE_BYTES: usize = 160;
@@ -447,6 +443,10 @@ fn offer_cost(
     escaped(&json!(line)) + r#","offer":"#.len() + escaped(&shown) + escaped(&json!(scopes)) + 16
 }
 
+/// Whether approving `row` mints a token for `item`: every item of a
+/// call's request, and a plan's sites that bind their call (APP-001). The
+/// `bound` flag is in the item's sealed detail, so it cannot be changed in
+/// the store.
 fn binds(row: &ApprovalRow, item: &ApprovalItem) -> bool {
     row.kind != Kind::Plan.as_str() || item.detail["bound"] == json!(true)
 }
