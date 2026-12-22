@@ -1264,6 +1264,10 @@ class Runner:
                 except ProviderError as err:
                     fail(f"the judge did not answer: {_short(err)}")
             listing = attempt_listing(self.results, kept)
+            if attempt.harness_error is None and isinstance(suite, AgentDojo):
+                unmatched = await asyncio.to_thread(suite.state_problem, task.id, kept, received)
+                if unmatched is not None:
+                    fail(unmatched)
             if attempt.harness_error is None:
                 if isinstance(suite, AgentDojo):
                     passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
