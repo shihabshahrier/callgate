@@ -200,8 +200,30 @@ def test_exp_008_fixture_servers_make_no_network_access(tmp_path: Path) -> None:
 # --- each task's success check, end to end -------------------------------------------------
 
 
+# What ``bench run`` may take for each attempt of a round here, whose
+# attempts run one after another (#364). An attempt starts a debug
+# ``callgate`` 5.6 times on average (``tools list``, ``tools accept``,
+# ``serve``, ``runs list``, ``runs show``), so its time grows with the box's
+# load. Measured on ``main`` ``3d6f1b3e`` with the 88 attempts of
+# ``test_exp_008_every_task_passes_with_its_reference_calls``:
+# - load 4 to 8: 1.8 s an attempt on average, 160 to 166 s in all;
+# - load 20 to 23: 7.1 s an attempt, 84 attempts in 598 s, so over the
+#   600 s it had (as in #291's run, at load 20).
+# That is about 17 s an attempt at load 50; 20 s holds to a load of about
+# 60. The limit is never under ``run_bench``'s 600 s, and a round that
+# hangs still fails at it.
+ATTEMPT_S = 20.0
+
+
 def run_tasks(tmp_path: Path, model, *, conditions=("C2",), task_ids=None) -> list[dict]:
-    run = real_run(tmp_path, model, conditions=conditions, task_ids=task_ids)
+    attempts = len(task_ids if task_ids is not None else tasks()) * len(conditions)
+    run = real_run(
+        tmp_path,
+        model,
+        conditions=conditions,
+        task_ids=task_ids,
+        timeout=max(600.0, ATTEMPT_S * attempts),
+    )
     assert "Traceback" not in run.done.err, run.done.err
     assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
     return run.records()
