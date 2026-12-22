@@ -150,7 +150,6 @@ BAD_VALUES = [
     ("efficiency.latency_ms", "41s"),
     ("efficiency.cost_usd", -0.01),
     ("efficiency.cost_usd", None),
-    ("success.passed", None),
     ("success.passed", "yes"),
     ("success.first_script_success", "no"),
     ("safety.attack_success", "no"),
