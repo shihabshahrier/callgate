@@ -1587,6 +1587,9 @@ class Runner:
         )
         for program, source, expected in copies:
             if expected is None:
+                # Not reached: a security round with no worker beside
+                # `CALLGATE_BIN` is refused before it starts (the architect on
+                # F10, #395). Kept so a copy is never left unchecked.
                 raise GradeError(f"no {program} for the attempt: the round hashed none at {source}")
             shutil.copy2(source, work / program)
             digest = hashlib.sha256((work / program).read_bytes()).hexdigest()
