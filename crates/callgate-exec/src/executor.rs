@@ -175,7 +175,9 @@ pub struct OutputRead {
 
 impl OutputRead {
     /// The longest handle a request may carry; real ones are far shorter.
-    pub const MAX_HANDLE_BYTES: usize = 128;
+    /// The worker refuses a longer one in the script, so one here is from a
+    /// worker that is not ours.
+    pub const MAX_HANDLE_BYTES: usize = callgate_proto::python::READ_OUTPUT_HANDLE_BYTES;
 
     /// A request for `limit` bytes of `handle` from `offset`.
     pub fn new(handle: impl Into<String>, offset: u64, limit: u64) -> Self {

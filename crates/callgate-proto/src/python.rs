@@ -19,6 +19,13 @@ pub const READ_OUTPUT: &str = "callgate.read_output";
 /// `read_output`'s default `limit`, in bytes.
 pub const READ_OUTPUT_LIMIT: u64 = 64 * 1024;
 
+/// The longest `handle` `read_output` takes, in UTF-8 bytes; real handles
+/// are far shorter. The host reads a longer one as a worker that is not
+/// ours, so the worker refuses it first, with a `ValueError` in the script,
+/// and a script cannot cause a protocol violation (F1 of the review of
+/// the race fixes on #291).
+pub const READ_OUTPUT_HANDLE_BYTES: usize = 128;
+
 /// Python's keywords (soft keywords such as `type` and `match` are valid
 /// names), and `__debug__`, which is no keyword but can be neither assigned
 /// nor a parameter or a class field ("cannot assign to __debug__"; H3 in

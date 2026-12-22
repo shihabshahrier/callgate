@@ -36,3 +36,9 @@
 - A stored run's sealed state now holds `denials_per_run`. The state is read strictly
   (`deny_unknown_fields`), so a callgate from before this change cannot open a run stored by
   this one, and ends it with `journal_error` rather than run it.
+
+### Fixed
+
+- `callgate.read_output` with a handle longer than 128 bytes now raises `ValueError` in the
+  script. Before, the worker sent it, and the host stopped the run as a broken sandbox protocol
+  (`internal_error`), which also hid an end `denials_per_run` had made certain.

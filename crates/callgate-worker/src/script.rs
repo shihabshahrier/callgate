@@ -30,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
+use callgate_proto::python::{
+    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+};
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
     Position, ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
@@ -677,6 +679,17 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
             ));
         }
     };
+    // The host takes no longer handle: one from the worker would be a
+    // protocol violation, which a script must not be able to cause (F1 of
+    // the review of the race fixes on #291).
+    if handle.len() > READ_OUTPUT_HANDLE_BYTES {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!(
+                "read_output() handle must be at most {READ_OUTPUT_HANDLE_BYTES} bytes"
+            )),
+        ));
+    }
     let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
         None => Ok(default),
         Some(value) if value.type_name() == "int" => value
