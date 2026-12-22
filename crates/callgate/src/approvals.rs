@@ -3257,10 +3257,11 @@ mod tests {
             item.asked.rule = Some(rule(3));
             item.asked.scopes = vec!["run".to_owned(), "conversation".to_owned()];
             item.asked.why = why.clone();
-            // A rule's reason has no cap until #407, so the worst plan can
-            // pass 1 MiB through it; with today's other caps the offers alone
-            // leave the body at about 988 KB.
-            item.asked.reason = Some("r".repeat(1_000));
+            // A rule's reason has no cap until #407. With today's caps and
+            // every site offering, the body is about 988 KB; 400 characters
+            // of reason take it past 1 MiB with every offer, and leave it
+            // under without them, so the size rule decides.
+            item.asked.reason = Some("r".repeat(400));
             item
         };
         let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES).map(|line| site(line, true)).collect();
