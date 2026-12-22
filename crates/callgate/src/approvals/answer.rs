@@ -630,7 +630,7 @@ mod tests {
             let refused = parsed(bad.clone()).expect_err(&bad.to_string());
             assert_eq!(refused.code(), "invalid_answer");
         }
-        let many: Vec<Value> = (1..=101)
+        let many: Vec<Value> = (1..=MAX_GRANTS + 1)
             .map(|item| json!({"item": item, "scope": "run"}))
             .collect();
         assert!(parsed(json!({"id": "apr_1", "answer": "approve", "grants": many})).is_err());
