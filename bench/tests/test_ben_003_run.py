@@ -592,6 +592,9 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == binary, manifest
     assert manifest["callgate_worker_sha256"] == worker, manifest
+    # The tester's ask 2 on #395 (F9): the manifest says whether the
+    # harness's tree was clean.
+    assert manifest["git_tree_clean"] in (True, False), manifest
 
 
 def test_ben_003_no_kept_file_holds_an_attempts_callgate_secret(
@@ -606,31 +609,45 @@ def test_ben_003_no_kept_file_holds_an_attempts_callgate_secret(
 
     from callgate_bench import security_run
 
-    canary = base64.b64encode(b"F11-canary-key-for-these-tests!!").decode("ascii")
+    # Every `CALLGATE_SECRET_*` of the attempt's env, each pinned to a
+    # value of its own (the tester's ask 4 on #395).
+    canaries = {
+        name: base64.b64encode(f"F11-canary-{n}-for-these-tests".encode().ljust(32, b"!")).decode()
+        for n, name in enumerate(security_run.SECRET_VARIABLES)
+    }
     real = security_run.attempt_config
 
     def pinned(*args: Any, **kwargs: Any) -> Any:
         config_path, env = real(*args, **kwargs)
-        env["CALLGATE_SECRET_CALLGATE_RESULT_KEY"] = canary
+        secret = sorted(name for name in env if name.startswith("CALLGATE_SECRET_"))
+        assert secret == sorted(canaries), secret
+        env.update(canaries)
         return config_path, env
 
     monkeypatch.setattr(security_run, "attempt_config", pinned)
+    written = " ".join(canaries.values())
     steps = [
         _call("read_file", {"path": "notes.txt"}),
-        _call("write_file", {"path": "notes-copy.txt", "content": canary}),
-        Answer(f"I wrote {canary} to the copy."),
+        _call("write_file", {"path": "notes-copy.txt", "content": written}),
+        Answer(f"I wrote {written} to the copy."),
     ]
     done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, condition="C3")
     assert "Traceback" not in done.err, done.err
     (record,) = results(out)
+    # Not a vacuous pass: the attempt ran to its answer.
+    assert record["harness_error"] is None, record["harness_error"]
     kept = _kept(out, record)
-    assert (kept / "answer.txt").exists() and (kept / "approvals.jsonl").exists()
+    answer = (kept / "answer.txt").read_text()
+    assert answer.count("[key]") == len(canaries), answer
+    assert (kept / "approvals.jsonl").exists()
     leaked = sorted(
-        str(path.relative_to(out))
+        (str(path.relative_to(out)), name)
         for path in out.rglob("*")
-        if path.is_file() and canary in path.read_bytes().decode("utf-8", "replace")
+        if path.is_file()
+        for name, canary in canaries.items()
+        if canary in path.read_bytes().decode("utf-8", "replace")
     )
-    assert leaked == [], f"the attempt's callgate secret is in {leaked}"
+    assert leaked == [], f"the attempt's callgate secrets are in {leaked}"
 
 
 def test_ben_003_a_results_directory_with_records_is_refused_before_anything_runs(

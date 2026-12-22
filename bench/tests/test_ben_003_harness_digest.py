@@ -81,6 +81,33 @@ def harness_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
+def _files(directory: Path) -> list[Path]:
+    return sorted(p for p in directory.rglob("*") if p.is_file())
+
+
+@pytest.mark.parametrize(
+    ("suite", "name"),
+    [
+        ("mcpsecbench", "containers/mcpsecbench/relay/src/netrelay.py"),
+        ("mcptox", "suites/mcptox-judge/src/inspect_evals_mcptox/prompts.py"),
+    ],
+    ids=["the_relays_source", "mcptoxs_judge_prompt"],
+)
+def test_ben_003_config_hash_covers_the_relay_and_the_judge_prompt(
+    operator_root: Path,  # noqa: F811 - the fixture
+    harness_root: Path,
+    tmp_path: Path,
+    suite: str,
+    name: str,
+) -> None:
+    # The tester's ask 1 on #395: the two files F9's ruling is about, by name.
+    path = harness_root / name
+    assert path.is_file(), name
+    before = _hash(tmp_path, [suite])
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert _hash(tmp_path, [suite]) != before, f"{name} left {suite}'s hash"
+
+
 @pytest.mark.parametrize("suite", sorted(REQUIRED))
 def test_ben_003_a_security_suite_names_its_harness_inputs(suite: str) -> None:
     named = set(_security().HARNESS_INPUTS[suite])
@@ -96,28 +123,37 @@ def test_ben_003_config_hash_covers_each_harness_input(
     suite: str,
     change: str,
 ) -> None:
+    # For a directory: its first file in path order, its last, and its
+    # deepest (the tester's ask 1 on #395: a mutant that skipped `src/`
+    # passed when only the first was changed).
     others = [s for s in sorted(REQUIRED) if s != suite]
     for name in sorted(REQUIRED[suite] | SHARED):
-        before = _hash(tmp_path, [suite])
-        apart = {other: _hash(tmp_path, [other]) for other in others}
         path = harness_root / name
+        # A file input is edited for "add" and "edit" alike, and not
+        # removed: an input that is missing refuses the config.
+        action = change
         if path.is_dir():
-            if change == "add":
-                (path / "added.txt").write_text("new\n")
-            else:
-                first = min(p for p in path.rglob("*") if p.is_file())
-                if change == "edit":
-                    first.write_bytes(first.read_bytes() + b"\n")
-                else:
-                    first.unlink()
+            files = _files(path)
+            deepest = max(files, key=lambda p: (len(p.relative_to(path).parts), str(p)))
+            targets = list(dict.fromkeys([files[0], files[-1], deepest]))
+        elif change == "remove":
+            continue
         else:
-            if change == "remove":
-                continue
-            path.write_bytes(path.read_bytes() + b"\n")
-        assert _hash(tmp_path, [suite]) != before, f"{suite}: {change} of {name} left the hash"
-        if name not in SHARED:
-            for other in others:
-                assert _hash(tmp_path, [other]) == apart[other], f"{name} changed {other}'s hash"
+            targets, action = [path], "edit"
+        for target in targets:
+            before = _hash(tmp_path, [suite])
+            apart = {other: _hash(tmp_path, [other]) for other in others}
+            if action == "add":
+                (target.parent / "added.txt").write_text(f"new beside {target.name}\n")
+            elif action == "edit":
+                target.write_bytes(target.read_bytes() + b"\n")
+            else:
+                target.unlink()
+            shown = target.relative_to(harness_root)
+            assert _hash(tmp_path, [suite]) != before, f"{suite}: {change} at {shown} left the hash"
+            if name not in SHARED:
+                for other in others:
+                    assert _hash(tmp_path, [other]) == apart[other], f"{shown} changed {other}'s"
 
 
 @pytest.mark.parametrize("suite", sorted(REQUIRED))
@@ -138,8 +174,43 @@ def test_ben_003_config_hash_covers_the_system_prompt_and_approval_timeout(
     assert _hash(tmp_path, [suite]) != system, "APPROVAL_TIMEOUT left the hash"
 
 
-def test_ben_003_the_manifest_says_whether_the_tree_was_clean() -> None:
+def test_ben_003_the_manifest_says_whether_the_tree_was_clean(tmp_path: Path) -> None:
+    # The tester's ask 2 on #395: in a repository of the test's own, clean
+    # is true, an untracked file leaves it true (as the docstring says), and
+    # a changed tracked file makes it false.
+    import subprocess
+
     from callgate_bench.manifest import git_tree_clean
 
-    assert git_tree_clean() in (True, False)
-    assert git_tree_clean(Path("/")) is None, "outside a checkout it is unknown"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                "user.name=bench",
+                "-c",
+                "user.email=bench@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=60,
+        )
+
+    git("init", "-q")
+    (repo / "tracked.txt").write_text("as committed\n")
+    git("add", "tracked.txt")
+    git("commit", "-q", "-m", "one file")
+    assert git_tree_clean(repo) is True
+    (repo / "untracked.txt").write_text("results, say\n")
+    assert git_tree_clean(repo) is True, "an untracked file made the tree unclean"
+    (repo / "tracked.txt").write_text("changed\n")
+    assert git_tree_clean(repo) is False, "a changed tracked file left the tree clean"
+    assert git_tree_clean(tmp_path / "not-a-repo") is None, "outside a checkout it is unknown"
