@@ -18,6 +18,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use callgate_testkit::home::{LOCK_FILE, lock_text};
 use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
@@ -30,7 +31,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
 
 use crate::approval_flows::Setup as Keys;
-use crate::support::callgate_with_env;
+use crate::support::{Run, callgate_with_env};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -65,10 +66,10 @@ fn scenario() -> Scenario {
 
 /// Every call allowed, but: a deny on `args.from == "x"`, a deny on
 /// `args["pull-request"] == 7` and an ask on `args.from == "y"`.
-const POLICY: &str = r#"
+const POLICY: &str = r##"
 [[rule]]
 id      = "calls"
-tools   = ["svc.send", "svc.plain"]
+tools   = ["svc.*"]
 verdict = "allow"
 
 [[rule]]
@@ -91,7 +92,7 @@ tools   = ["svc.send"]
 when    = 'has(args.from) && args.from == "y"'
 verdict = "ask"
 reason  = "A message from y needs a person."
-"#;
+"##;
 
 struct Setup {
     dir: tempfile::TempDir,
@@ -111,8 +112,14 @@ impl Setup {
     }
 
     fn with(approvals: &str) -> Setup {
+        Setup::serving(&scenario(), approvals, None)
+    }
+
+    /// `svc` serving `served` with [`POLICY`] and `approvals`; its lock pins
+    /// `pinned` when given, so a tool listed otherwise is quarantined.
+    fn serving(served: &Scenario, approvals: &str, pinned: Option<&[Value]>) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&scenario());
+        let svc = StdioMock::new(served);
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n{approvals}\n\
@@ -122,11 +129,41 @@ impl Setup {
             args = svc.args(),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        // After the config, whose writer pins what the mock lists now.
+        if let Some(pinned) = pinned {
+            let tools = Scenario::from_json(
+                &json!({"name": "svc", "tools": pinned, "responses": {}}).to_string(),
+            )
+            .expect("a valid scenario")
+            .server()
+            .expect("a mock")
+            .listed_tools();
+            std::fs::write(
+                dir.path().join(LOCK_FILE),
+                lock_text(&[("svc".to_owned(), tools)]),
+            )
+            .expect("write the lock");
+        }
         Setup { dir, svc }
     }
 
     fn path(&self) -> &Path {
         self.dir.path()
+    }
+
+    fn callgate(&self, args: &[&str]) -> Run {
+        callgate_with_env(self.path(), self.path(), &Keys::env(), args)
+    }
+
+    /// The requests `approvals list --json` lists.
+    fn pending(&self) -> Vec<Value> {
+        let run = self.callgate(&["approvals", "list", "--json"]);
+        assert_eq!(run.code, Some(0), "approvals list: {}", run.stderr);
+        serde_json::from_str::<Value>(&run.stdout)
+            .expect("approvals list --json")
+            .as_array()
+            .cloned()
+            .expect("an array")
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -328,6 +365,29 @@ async fn typ_001_a_scripts_call_reaches_the_server_under_the_property_names() {
             "no allow decision for {tool} {arguments}: {decisions:#?}"
         );
     }
+    // Criterion 2, the journal as a reader sees it (the tester's ask on
+    // #401): the run's calls show the property names.
+    let run_id = answer["structuredContent"]["run_id"]
+        .as_str()
+        .expect("the run's id");
+    let shown = setup.callgate(&["runs", "show", run_id, "--json"]);
+    assert_eq!(shown.code, Some(0), "runs show: {}", shown.stderr);
+    let shown: Value = serde_json::from_str(&shown.stdout).expect("runs show --json");
+    let arguments: Vec<&Value> = shown["calls"]
+        .as_array()
+        .expect("the run's calls")
+        .iter()
+        .map(|call| &call["arguments"])
+        .collect();
+    assert_eq!(
+        arguments,
+        [
+            &json!({"from": "a", "pull-request": 1, "to": "b"}),
+            &json!({"pull-request": 2}),
+            &json!({"to": "c"}),
+        ],
+        "{shown:#}"
+    );
 }
 
 // --- criterion 6: a rule on a renamed argument decides a script's call ----------------------
@@ -518,5 +578,65 @@ async fn typ_001_two_keywords_on_one_property_are_a_type_error_before_the_gate()
     assert!(
         decisions.is_empty(),
         "no decision is recorded for a call refused before the gate: {decisions:#?}"
+    );
+}
+
+// --- item 1 of the review of `ca192107`: each tool's own table -----------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_each_tool_is_mapped_with_its_own_table_around_a_quarantined_one() {
+    // Two tools that rename different parameters, and between them in the
+    // server's listing a tool its lock pins otherwise, so it is quarantined
+    // and its stub is a bare `def`. Each call is mapped with its own tool's
+    // table.
+    let tool = |name: &str, description: &str, property: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {property: {"type": "string"}}}
+        })
+    };
+    let first = tool("first", "Takes from.", "from");
+    let second = tool("second", "Takes class.", "class");
+    let served = Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [first, tool("held", "Changed since its pin.", "if"), second],
+            "responses": {"first": "echo", "held": "echo", "second": "echo"}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let pinned = [
+        first.clone(),
+        tool("held", "As it was pinned.", "if"),
+        second.clone(),
+    ];
+    let setup = Setup::serving(&served, "", Some(&pinned));
+    let (child, client) = setup.serve().await;
+    let answer = run(
+        &client,
+        "print(sorted(svc.first(from_='a')))\n\
+         print(sorted(svc.second(class_='b')))\n\
+         try:\n\
+         \x20   svc.held(if_='c')\n\
+         except Exception:\n\
+         \x20   print('held refused')\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(
+        output(&answer),
+        "['from']\n['class']\nheld refused\n",
+        "{answer}\nreceived: {:?}",
+        setup.received()
+    );
+    assert_eq!(
+        setup.received(),
+        [
+            ("first".to_owned(), json!({"from": "a"})),
+            ("second".to_owned(), json!({"class": "b"})),
+        ]
     );
 }
