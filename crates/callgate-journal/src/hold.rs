@@ -49,6 +49,9 @@ pub enum CheckpointStage {
     /// The quiet trigger's wait: while the quiet timer is armed and this
     /// stage is named, the task waits for `quiet-release` instead of the
     /// quiet time. The release stands for the quiet time having passed.
+    /// It also ends the wait after a close whose tail did not copy
+    /// everything (criterion 10b): while this stage is named, the task
+    /// attempts no close until `quiet-release` exists ([`wait_over`]).
     Quiet,
 }
 
@@ -68,6 +71,10 @@ impl CheckpointStage {
     }
 }
 
+/// The longest a stage holds when its release never comes.
+#[cfg(feature = "test-hooks")]
+const HOLD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Holds at `stage` when `CALLGATE_TEST_STORE` names it: creates
 /// `<dir>/<stage>-held`, then waits until `<dir>/<stage>-release` exists,
 /// at most two minutes. `true` when it held, so a stage that stands for a
@@ -81,13 +88,23 @@ pub async fn hold_if_asked(stage: &str) -> bool {
     if std::fs::write(dir.join(format!("{stage}-held")), b"").is_err() {
         return false;
     }
-    for _ in 0..6_000 {
-        if release.exists() {
-            break;
-        }
+    let until = tokio::time::Instant::now() + HOLD_AT_MOST;
+    while !release.exists() && tokio::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     true
+}
+
+/// Whether a wait that began at `since`, and that `stage` stands for, is
+/// over, when `CALLGATE_TEST_STORE` names the stage: once
+/// `<dir>/<stage>-release` exists, or after two minutes, as a hold. It
+/// does not wait and creates no `-held` file, so a caller that checks it
+/// at every turn of a loop does not block. `None` when the stage is not
+/// named: the caller's own clock decides.
+#[cfg(feature = "test-hooks")]
+pub fn wait_over(stage: &str, since: tokio::time::Instant) -> Option<bool> {
+    let dir = named_dir(stage)?;
+    Some(dir.join(format!("{stage}-release")).exists() || since.elapsed() >= HOLD_AT_MOST)
 }
 
 /// [`hold_if_asked`] for a stage that holds at every hit: once released,
@@ -124,4 +141,10 @@ pub async fn hold_if_asked(_stage: &str) -> bool {
 #[cfg(not(feature = "test-hooks"))]
 pub async fn hold_each_time(_stage: &str) -> bool {
     false
+}
+
+/// [`wait_over`] in a build without test hooks: the caller's clock decides.
+#[cfg(not(feature = "test-hooks"))]
+pub fn wait_over(_stage: &str, _since: tokio::time::Instant) -> Option<bool> {
+    None
 }

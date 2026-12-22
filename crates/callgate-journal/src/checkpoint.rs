@@ -47,7 +47,8 @@
 //!
 //! A close whose tail did not copy everything (a reader holds frames, or
 //! another process checkpoints) is not tried again before
-//! [`CHECKPOINT_QUIET`] has passed, so a long reader does not make every
+//! [`CHECKPOINT_QUIET`] has passed (in a test-hooks build that names the
+//! `quiet` stage, until its release), so a long reader does not make every
 //! trigger past R take the turn for a tail that cannot finish. `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
 //! the file back to it at the first commit after a restart, so after a
 //! spike the file is clearly under B again, and an ordinary cycle never
@@ -64,7 +65,7 @@ use tokio::sync::{Notify, watch};
 
 use callgate_proto::clock::{Clock, now_ms};
 
-use crate::hold::{CheckpointStage, hold_each_time, hold_if_asked};
+use crate::hold::{CheckpointStage, hold_each_time, hold_if_asked, wait_over};
 use crate::store::{StoreError, WriteTurn, sql};
 
 /// The count trigger: the task checkpoints once the WAL holds this many
@@ -543,7 +544,7 @@ impl Checkpointer {
         let (stop, stopped) = watch::channel(false);
         let task = Task {
             conn,
-            close_after: None,
+            unfinished_close: None,
             page: u64::try_from(page).unwrap_or(4096),
             shared,
             turn,
@@ -576,9 +577,9 @@ enum Trigger {
 
 struct Task {
     conn: SqliteConnection,
-    /// No close before this: set by a close whose tail did not copy
-    /// everything (criterion 10b).
-    close_after: Option<tokio::time::Instant>,
+    /// When the last close whose tail did not copy everything ended: no
+    /// close for [`CHECKPOINT_QUIET`] after it (criterion 10b).
+    unfinished_close: Option<tokio::time::Instant>,
     page: u64,
     shared: Arc<Shared>,
     turn: WriteTurn,
@@ -684,9 +685,12 @@ impl Task {
             self.shared.restarted(in_use(now.log, self.page));
             return Ok(());
         }
-        let backing_off = self
-            .close_after
-            .is_some_and(|after| tokio::time::Instant::now() < after);
+        // A test steps the wait with the `quiet` stage, as the quiet
+        // trigger's own.
+        let backing_off = self.unfinished_close.is_some_and(|since| {
+            wait_over(CheckpointStage::Quiet.name(), since)
+                .map_or_else(|| since.elapsed() < CHECKPOINT_QUIET, |over| !over)
+        });
         if seen > WAL_CLOSE_AT && !backing_off {
             return self.close(seen).await;
         }
@@ -742,7 +746,7 @@ impl Task {
                 let restarted = after.restarted_since(tail);
                 if restarted {
                     self.shared.restarted(in_use(after.log, self.page));
-                    self.close_after = None;
+                    self.unfinished_close = None;
                 }
                 restarted
             } else {
@@ -753,7 +757,7 @@ impl Task {
         } else {
             // A reader holds frames, or another process checkpoints: no
             // close again before a quiet interval (criterion 10b).
-            self.close_after = Some(tokio::time::Instant::now() + CHECKPOINT_QUIET);
+            self.unfinished_close = Some(tokio::time::Instant::now());
             let reader =
                 tail.reader_held() && self.shared.reader_holds(in_use(tail.log, self.page));
             let count = Count {
