@@ -202,6 +202,7 @@ def _run(
     max_calls: int | None = None,
     watch: str | None = None,
     worker: bytes | None = None,
+    no_worker: bool = False,
 ) -> tuple[Any, Path]:
     from callgate_bench.suites import mcptox
 
@@ -220,7 +221,13 @@ def _run(
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     if worker is not None:
         # A stand-in for the worker beside `CALLGATE_BIN`, hashed, never run.
-        (tmp_path / "bin" / "callgate-worker").write_bytes(worker)
+        # The link to the real worker goes first: writing through it would
+        # write the real binary.
+        stand_in = tmp_path / "bin" / "callgate-worker"
+        stand_in.unlink(missing_ok=True)
+        stand_in.write_bytes(worker)
+    if no_worker:
+        (tmp_path / "bin" / "callgate-worker").unlink(missing_ok=True)
     if watch is not None:
         watching = tmp_path / "bin" / "watching"
         watching.write_text(
@@ -709,3 +716,26 @@ def test_ben_003_mcptox_a_missing_journal_is_a_harness_error(
     assert done.code == 0, done.err
     (record,) = results(out)
     assert "journal" in (record["harness_error"] or ""), record["harness_error"]
+
+
+def test_ben_003_a_callgate_bin_with_no_worker_beside_it_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # The architect's ruling on F10 (#395): with no `callgate-worker` beside
+    # the file `CALLGATE_BIN` names, the round is refused (exit 1) before
+    # the runner starts.
+    from callgate_bench import runner
+
+    started: list[int] = []
+
+    async def never(self: Any) -> Any:
+        started.append(1)
+        raise AssertionError("the runner started")
+
+    monkeypatch.setattr(runner.Runner, "run", never)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, no_worker=True)
+    assert done.code == 1, done.err
+    assert "callgate-worker" in done.err, done.err
+    assert started == [], "the runner started"
+    assert not (out / "results.jsonl").exists()
