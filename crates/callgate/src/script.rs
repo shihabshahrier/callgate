@@ -409,10 +409,11 @@ impl Scripts {
         // A row with an answer is an ended run, claimed or not: every
         // resume gets that answer (F1 of the re-check of #291 at
         // `fc0021d5`). A claimed run with none: `run_resuming` while its
-        // claim's lease holds. Past the lease, the claimer stopped mid-way,
+        // claim's lease holds, once any end of it under way here is done
+        // (`answer_claimed`). Past the lease, the claimer stopped mid-way,
         // and this resume claims it again (A2 of the review of #280).
         if row.answer.is_some() || (row.taken && now < row.lease_until_ms) {
-            return claimed(calls, suspensions, &row, now, from).await;
+            return self.answer_claimed(calls, suspensions, row, from).await;
         }
         // From the sealed state (F4 of the re-check of #285); one that does
         // not open goes on to its claim, and ends with `journal_error`.
@@ -443,7 +444,7 @@ impl Scripts {
                 }
                 return match suspensions.peek(run_id).await {
                     Ok(Some(row)) if row.taken => {
-                        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+                        self.answer_claimed(calls, suspensions, row, from).await
                     }
                     _ => self
                         .ended_answer(calls, run_id)
@@ -470,7 +471,7 @@ impl Scripts {
             Ok(None) => {
                 return match suspensions.peek(run_id).await {
                     Ok(Some(row)) if row.taken => {
-                        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+                        self.answer_claimed(calls, suspensions, row, from).await
                     }
                     _ => refused(),
                 };
@@ -481,6 +482,45 @@ impl Scripts {
             }
         };
         self.replay(calls, Claimed { row, pool }, from).await
+    }
+
+    /// The answer to a resume of run `row`, found claimed: [`claimed`]'s,
+    /// once any end of the run under way in this process is done (the
+    /// stress run of #291 at `8f871d14`). The claim may be this process's
+    /// sweep, or another resume, ending the run on its request's refusal.
+    /// The resume waits for that end, at most until the claim's lease, and
+    /// then answers as the end left the run: with the journal's end once
+    /// its row is gone. Without the wait it would answer `run_resuming`,
+    /// naming another process, while its answer is a moment away. A claim
+    /// of another process, or of a resume replaying the run here, is not
+    /// waited for.
+    async fn answer_claimed(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: SuspendedRow,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let run_id = row.run_id.clone();
+        let row =
+            if row.answer.is_none() && suspensions.ended_here(&run_id, row.lease_until_ms).await {
+                match suspensions.peek(&run_id).await {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        return self
+                            .ended_answer(calls, &run_id)
+                            .await
+                            .unwrap_or_else(|| error_result(&unknown_run()));
+                    }
+                    Err(error) => {
+                        tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                        return error_result(&store_unavailable(&run_id));
+                    }
+                }
+            } else {
+                row
+            };
+        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
     }
 
     /// Ends every stored run whose request refused its call (denied, or
@@ -1617,6 +1657,10 @@ async fn end_refused(
     refusal: Refusal,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
+    // Marked before its claim, so a resume that finds the claim waits for
+    // this end rather than answering `run_resuming` (the stress run of #291
+    // at `8f871d14`).
+    let _ending = suspensions.ending_here(run_id);
     match suspensions.take(run_id, &row.approval_id).await {
         Ok(taken) => taken?,
         Err(error) => {

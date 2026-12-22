@@ -30,8 +30,9 @@
   at once when `serve`'s own channel (`mcp`, `callback`) stores the denial, and within 10 s,
   by a sweep `serve` runs at its start and every 10 s, when the request expires or is denied
   through `callgate approvals`. The sweep never ends a run some process still runs, and it
-  counts each denied or expired request of the run once. If the count cannot be read, a new script is
-  refused with `taint_unavailable`.
+  counts each denied or expired request of the run once. A `resume_run` that comes while
+  `serve` is ending such a run waits for that end and answers with it, not `run_resuming`. If
+  the count cannot be read, a new script is refused with `taint_unavailable`.
 - A stored run's sealed state now holds `denials_per_run`. The state is read strictly
   (`deny_unknown_fields`), so a callgate from before this change cannot open a run stored by
   this one, and ends it with `journal_error` rather than run it.

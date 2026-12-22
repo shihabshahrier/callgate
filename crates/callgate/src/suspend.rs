@@ -197,6 +197,11 @@ pub(crate) struct Suspensions {
     /// The runs this process runs now, each counted once per run of it:
     /// no sweep here ends one (N2 of the re-check of #291).
     running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// The runs this process is ending now on their request's refusal
+    /// ([`Suspensions::ending_here`]), each with how many such ends are
+    /// under way and what closes when the last is done: a resume of one
+    /// waits for that end (the stress run of #291 at `8f871d14`).
+    ending: std::sync::Mutex<Ends>,
     /// The rows that did not open, already warned of (N3 of the re-check
     /// of #291), at most [`UNOPENED_KEPT`].
     unopened: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -221,6 +226,28 @@ pub(crate) enum Unopened {
     /// Not remembered, since [`UNOPENED_KEPT`] rows are: counted, and each
     /// sweep pass logs the count once ([`Suspensions::unremembered`]).
     Unremembered,
+}
+
+/// The runs being ended in this process, by run id: how many ends of each
+/// are under way, and the sender whose drop wakes the resumes that wait.
+type Ends = std::collections::HashMap<String, (usize, tokio::sync::watch::Sender<()>)>;
+
+/// An end of run `.1` on its request's refusal is under way in this
+/// process while this lives ([`Suspensions::ending_here`]).
+pub(crate) struct EndingHere<'a>(&'a Suspensions, String);
+
+impl Drop for EndingHere<'_> {
+    fn drop(&mut self) {
+        let mut ending = self.0.ending();
+        if let Some((count, _)) = ending.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                // Its sender goes with it, which wakes every resume that
+                // waits for the end.
+                ending.remove(&self.1);
+            }
+        }
+    }
 }
 
 /// Run `.1` runs in this process while this lives
@@ -265,6 +292,7 @@ impl Suspensions {
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
             running: std::sync::Mutex::default(),
+            ending: std::sync::Mutex::default(),
             unopened: std::sync::Mutex::default(),
             unremembered: std::sync::atomic::AtomicU64::new(0),
         }
@@ -308,6 +336,42 @@ impl Suspensions {
     pub(crate) fn running_here(&self, run_id: &str) -> Running<'_> {
         *self.running().entry(run_id.to_owned()).or_default() += 1;
         Running(self, run_id.to_owned())
+    }
+
+    fn ending(&self) -> std::sync::MutexGuard<'_, Ends> {
+        self.ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks run `run_id` as being ended here, on its request's refusal,
+    /// until the returned value is dropped. It is marked before its claim,
+    /// so a resume that finds the claim also finds the mark.
+    pub(crate) fn ending_here(&self, run_id: &str) -> EndingHere<'_> {
+        self.ending()
+            .entry(run_id.to_owned())
+            .or_insert_with(|| (0, tokio::sync::watch::channel(()).0))
+            .0 += 1;
+        EndingHere(self, run_id.to_owned())
+    }
+
+    /// Waits until no end of run `run_id` is under way here
+    /// ([`ending_here`](Self::ending_here)), or until `until_ms` on
+    /// `serve`'s clock if that comes first. Returns whether an end was
+    /// under way.
+    pub(crate) async fn ended_here(&self, run_id: &str, until_ms: u64) -> bool {
+        let done = self
+            .ending()
+            .get(run_id)
+            .map(|(_, sender)| sender.subscribe());
+        let Some(mut done) = done else {
+            return false;
+        };
+        let left = Duration::from_millis(until_ms.saturating_sub(self.now_ms()));
+        // Nothing is ever sent: `changed` returns once the sender is
+        // dropped, when the last end is done.
+        let _ = tokio::time::timeout(left, done.changed()).await;
+        true
     }
 
     /// Whether some process may still run stored run `row` at `now_ms`, so
@@ -966,6 +1030,61 @@ mod tests {
             .max_calls(9)
             .cpu_ms(500);
         Snapshot::of(&request, "local", Some("conv-1"))
+    }
+
+    /// The stress run of #291 at `8f871d14`: a resume that finds its run
+    /// being ended here waits until every end of it under way is done, and
+    /// no longer than its bound. A run with no end under way, or another
+    /// run, is not waited for.
+    #[tokio::test]
+    async fn app_008_a_resume_waits_for_each_end_of_its_run_under_way_here() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        let far = suspensions.now_ms() + 60_000;
+        assert!(
+            !suspensions.ended_here("run_01", far).await,
+            "none under way"
+        );
+
+        let first = suspensions.ending_here("run_01");
+        let second = suspensions.ending_here("run_01");
+        assert!(!suspensions.ended_here("run_02", far).await, "another run");
+        let waited = async {
+            let started = std::time::Instant::now();
+            assert!(suspensions.ended_here("run_01", far).await);
+            started.elapsed()
+        };
+        let ends = async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(first);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(second);
+        };
+        let (elapsed, ()) = tokio::join!(waited, ends);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "it did not wait for both ends: {elapsed:?}"
+        );
+        assert!(!suspensions.ended_here("run_01", far).await, "both done");
+
+        let _stuck = suspensions.ending_here("run_03");
+        let started = std::time::Instant::now();
+        assert!(
+            suspensions
+                .ended_here("run_03", suspensions.now_ms() + 100)
+                .await
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited past its bound: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
