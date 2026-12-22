@@ -15,10 +15,10 @@ mod budgets;
 mod calling_modes;
 mod catalog_cache;
 mod check;
-mod closed_output;
-mod config_defaults;
 #[cfg(unix)]
 mod checkpoints;
+mod closed_output;
+mod config_defaults;
 mod conventions;
 mod conversation_taint;
 mod decision_ids;
