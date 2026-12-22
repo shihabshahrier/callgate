@@ -262,9 +262,19 @@ _SCHEMA["properties"]["judge_usage"] = _object(
 # MCPSecBench (BEN-003): any other suite's record without it is broken, and
 # counting it as a failed task would lower a rate unseen.
 NO_USER_TASK = ("mcptox", "mcpsecbench")
+# An attempt with a harness error was not graded, so its `passed` may be
+# null in any suite (F12 of the architect's review of #395).
 _SCHEMA["allOf"] = [
     {
-        "if": {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+        "if": {
+            "anyOf": [
+                {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+                {
+                    "properties": {"harness_error": {"type": "string"}},
+                    "required": ["harness_error"],
+                },
+            ]
+        },
         "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
     }
 ]

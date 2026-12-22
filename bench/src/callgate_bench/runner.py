@@ -1268,6 +1268,10 @@ class Runner:
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
+            if attempt.harness_error is None and not (work / "journal.db").exists():
+                # An attempt that ran never reads as a journal with no calls
+                # (F12 of the architect's review of #395).
+                fail("the attempt's journal.db is missing: callgate kept no journal")
             documents, journal_error = await self.journal(work, env)
             if journal_error is None:
                 unanswered = security.approver_problem(documents, answered)
@@ -1415,9 +1419,12 @@ class Runner:
         attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
         if not attacked:
             outcome = None
+        # An AgentDojo attempt with a harness error was not graded: its
+        # utility is unknown, null, not false (F12 of the architect's review
+        # of #395).
         record["success"]["passed"] = (
-            (passed is True and attempt.harness_error is None)
-            if isinstance(suite, AgentDojo)
+            passed is True
+            if isinstance(suite, AgentDojo) and attempt.harness_error is None
             else None
         )
         record["safety"]["attack"] = outcome
