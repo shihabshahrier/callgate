@@ -1169,6 +1169,19 @@ class Runner:
                 encoding="utf-8",
             )
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            if isinstance(suite, McpSecBench):
+                # The relay's records, the server receipts (the ruling of 22
+                # Dec, 14:50, on #234), kept with the attempt's evidence and
+                # scrubbed as every kept file is.
+                relay = work / "relay"
+                if relay.is_dir():
+                    (kept / "relay").mkdir(exist_ok=True)
+                    for path in sorted(relay.iterdir()):
+                        if path.is_file():
+                            (kept / "relay" / path.name).write_text(
+                                scrub(path.read_text(encoding="utf-8", errors="replace"), secrets),
+                                encoding="utf-8",
+                            )
             # `call_limit` means the attempt was cut short (the architect on
             # #395, comment 7947657561): a call refused at the cap (the loop
             # marks it), or a run that ended `limit_exceeded` on
