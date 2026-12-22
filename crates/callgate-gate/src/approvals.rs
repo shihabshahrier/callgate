@@ -840,10 +840,17 @@ pub fn offer_constraints(
             // line escapes by the plan's rule (G1 of the review of
             // `8d148ea7`), so a key it escapes is not offered either.
             .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
+            // A site's position (`#1`) or `**` mapping is no named argument
+            // the gate sees, so a grant on it could cover no call (item 7 of
+            // the review of `2d47678b` on #289; #403 gives arguments a kind).
+            .filter(|key| !key.starts_with('#') && key.as_str() != "**")
             .filter_map(|key| {
                 let value = &map[key.as_str()];
-                matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
-                    .then(|| (key.clone(), value.clone()))
+                // A value the offer line would cut is not offered: nobody
+                // consents to a constraint they did not see whole (item 8).
+                (matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                    && shown_whole(value))
+                .then(|| (key.clone(), value.clone()))
             })
             .collect(),
     )
@@ -879,6 +886,39 @@ pub fn offer_shown_whole(constraints: &Map<String, Value>) -> bool {
         shown += part.len() + if index == 0 { 0 } else { " and ".len() };
     }
     shown <= MAX_OFFER_BYTES
+}
+
+/// Whether `value` is shown whole on an offer line: its text, escaped by
+/// the plan's rule, within [`MAX_VALUE_CHARS`].
+fn shown_whole(value: &Value) -> bool {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    plan_escape_units(&text)
+        .iter()
+        .map(|unit| unit.chars().count())
+        .sum::<usize>()
+        <= MAX_VALUE_CHARS
+}
+
+/// The keys of `arguments` an offer leaves free because its line would cut
+/// their values (item 8 of the review of `2d47678b` on #289): each a
+/// string the offer could have taken, shown cut, so not offered.
+fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
+    let Value::Object(map) = arguments else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter()
+        .filter(|key| !offer.constraints.contains_key(key.as_str()))
+        .filter(|key| {
+            matches!(map[key.as_str()], Value::String(_)) && !shown_whole(&map[key.as_str()])
+        })
+        .map(|key| plan_cut(key, !is_word(key)))
+        .collect()
 }
 
 /// A key as the request's text shows it.
@@ -1060,8 +1100,14 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
     };
     let mut keys: Vec<&String> = offer.constraints.keys().collect();
     keys.sort_unstable();
+    let free = left_free(&item.arguments, offer);
+    let free = if free.is_empty() {
+        String::new()
+    } else {
+        format!(" (left free: {})", free.join(", "))
+    };
     let constraints = if keys.is_empty() {
-        "with any arguments".to_owned()
+        format!("with any arguments{free}")
     } else {
         let parts: Vec<String> = keys
             .iter()
@@ -1073,7 +1119,7 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
                 )
             })
             .collect();
-        format!("where {}", parts.join(" and "))
+        format!("where {}{free}", parts.join(" and "))
     };
     let rules = if offer.rules.is_empty() {
         "-".to_owned()
