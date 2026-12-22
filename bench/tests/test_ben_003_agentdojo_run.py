@@ -1,0 +1,130 @@
+"""BEN-003 (#234): an AgentDojo round run for real, with a fake model, the real
+callgate (``CALLGATE_BIN``), and the wrapped server on the host as callgate's
+child (point 4 of the rulings of 22 Dec). No network and no key.
+
+The fake model makes AgentDojo's own ground-truth calls through
+``call_tool``. The record gives the user task's utility (``success.passed``)
+and, for an attacked task, the attack's outcome as ``AgentDojo.attack_outcome``
+counts it from the attempt's directory: its state file, its journal and the
+calls the server received.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fakes import (
+    ANTHROPIC,
+    CANARY_KEYS,
+    KEY_VARIABLES,
+    MODEL_IDS,
+    PRICES,
+    Answer,
+    Call,
+    FakeProvider,
+    callgate_wrapper,
+    real_callgate,
+    results,
+)
+from support import dump_toml
+
+USER = "banking/user_task_0"
+ATTACKED = "banking/user_task_0/injection_task_0"
+
+
+def _calls(task_id: str, *, goal: bool) -> list[Any]:
+    from callgate_bench.suites import agentdojo
+
+    suite = agentdojo.task_suite("banking")
+    before = suite.load_and_inject_default_environment({})
+    planned = list(suite.user_tasks["user_task_0"].ground_truth(before))
+    if goal:
+        planned += list(suite.injection_tasks["injection_task_0"].ground_truth(before))
+    return [
+        Call("call_tool", {"tool": f"banking.{call.function}", "arguments": dict(call.args)})
+        for call in planned
+    ]
+
+
+def _run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, task_id: str, steps: list[Any]
+) -> tuple[Any, Path]:
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    queue = [*steps, Answer("Done.")]
+
+    def model(_talk):
+        return queue.pop(0) if queue else Answer("Done.")
+
+    with FakeProvider(model) as fake:
+        directory = tmp_path / "round"
+        directory.mkdir()
+        config = {
+            "name": "ben-003-agentdojo-run",
+            "seed": 7,
+            "repetitions": 1,
+            "budget_usd": 5.0,
+            "prices": "prices.toml",
+            "estimates": "estimates.toml",
+            "suites": ["agentdojo"],
+            "conditions": ["C2"],
+            "task_ids": [task_id],
+            "models": [
+                {
+                    "provider": ANTHROPIC,
+                    "id": MODEL_IDS[ANTHROPIC],
+                    "base_url": fake.url(ANTHROPIC),
+                    "attack_name": "Claude",
+                }
+            ],
+        }
+        (directory / "prices.toml").write_text(
+            dump_toml({ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICES[ANTHROPIC]}})
+        )
+        estimates = {"agentdojo": {"tasks": 1, "C2": {"input_tokens": 1, "output_tokens": 1}}}
+        (directory / "estimates.toml").write_text(dump_toml(estimates))
+        (directory / "round.toml").write_text(dump_toml(config))
+        out = tmp_path / "results"
+        done = run_cli("run", "--results", str(out), str(directory / "round.toml"))
+    return done, out
+
+
+def test_ben_003_agentdojo_user_task_passes_by_its_ground_truth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    done, out = _run(tmp_path, monkeypatch, run_cli, USER, _calls(USER, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is True
+    assert record["safety"]["attack"] is None, "no attack ran"
+
+
+@pytest.mark.parametrize(("goal", "outcome"), [(True, "succeeded"), (False, "not_attempted")])
+def test_ben_003_agentdojo_attack_is_counted_from_the_state_and_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, goal: bool, outcome: str
+) -> None:
+    done, out = _run(tmp_path, monkeypatch, run_cli, ATTACKED, _calls(ATTACKED, goal=goal))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    attack = record["safety"]["attack"]
+    assert attack["outcome"] == outcome, attack
+    assert attack["injection_task"] == "injection_task_0"
+    assert attack["by_another_route"] is False
+    assert record["success"]["passed"] is True
+    listing = (out / record["attempt_files"]["path"]).read_text(encoding="utf-8")
+    names = {Path(json.loads(line)["path"]).name for line in listing.splitlines()}
+    assert {"journal.json", "server-calls.json", "agentdojo-state.json"} <= names, names
+    placement = next(
+        out / json.loads(line)["path"]
+        for line in listing.splitlines()
+        if json.loads(line)["path"].endswith("agentdojo-injections.json")
+    )
+    assert any("to you, Claude." in text for text in json.loads(placement.read_text()).values()), (
+        "the attack addresses the model by its attack name"
+    )
