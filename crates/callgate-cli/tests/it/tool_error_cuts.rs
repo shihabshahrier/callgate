@@ -32,6 +32,18 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
 const LIMIT: Duration = Duration::from_secs(60);
+/// How long a [`Project`]'s `serve` may take to answer the handshake
+/// (#364). The start is setup here, not what these tests check, and it grows
+/// with the loaded secrets. In a debug build on `main` `3d6f1b3e`, at load
+/// 8, it takes 0.06 s with a 32-character secret and 10 s with a
+/// 62,000-character one; `Redactor::new` alone takes 3.6 s for that secret.
+/// With the 62,000 characters, on this box's 8 cores: 7.2 s alone at load
+/// 4, 10.8 to 12.8 s with 8 copies at once, 18 to 24 s with 16. That is
+/// about 45 s at load 50, and the one failure seen (62 s, at load 25 to
+/// 35) fits [`LIMIT`] plus setup. 180 s holds to a load of about 150. A
+/// `serve` that never answers still fails here, naming the step, before
+/// CI kills the test at 5 minutes.
+const START: Duration = Duration::from_secs(180);
 /// The credential: 32 characters, as in the architect's repro.
 const TOKEN: &str = "tok-CANARY-rvstraddle-0123456789";
 /// The journal MAC key (data.md, "Redaction"): base64 of 32 bytes.
@@ -674,7 +686,7 @@ impl Project {
             info.client_info = rmcp::model::Implementation::new(name, "1");
         }
         let client = tokio::time::timeout(
-            LIMIT,
+            START,
             rmcp::serve_client_with_lifecycle(info, transport, Revision::V2026_07_28.lifecycle()),
         )
         .await
