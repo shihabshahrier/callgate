@@ -757,3 +757,95 @@ async fn typ_001_properties_named_like_a_sites_markers_are_shown_bound_and_sent_
     );
     assert_eq!(setup.received().len(), 1, "{:?}", setup.received());
 }
+
+// --- item 4 of the review of `ca192107`: a resume across a refused call --------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_resume_and_a_replay_pass_a_call_refused_before_the_host() {
+    // The refused call has a `seq` and no record. The run then makes a call
+    // that asks and is stored (`short_wait = "0s"`); approved, its resume
+    // replays: the refused call is refused again, and the stored call is
+    // sent once, under the property names. `callgate replay` of the
+    // finished run matches too, so it maps with the run's recorded table
+    // (the tester's surviving mutant on #401).
+    let setup = Setup::with(
+        "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"1h\"\nshort_wait = \"0s\"\n",
+    );
+    let (child, client) = setup.serve().await;
+    let code = "try:\n\
+                \x20   svc.send(**{'from_': 1, 'from': 2})\n\
+                except TypeError as error:\n\
+                \x20   print('TypeError:', error)\n\
+                v = 'y'\n\
+                print(sorted(svc.send(from_=v, to='b')))\n";
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("a tool result")
+    });
+    // A plan request, if the preview raises one, is approved.
+    let mut answered = std::collections::BTreeSet::new();
+    while !started.is_finished() {
+        for request in setup.pending() {
+            if request["kind"] == "plan"
+                && let Some(id) = request["id"].as_str()
+                && answered.insert(id.to_owned())
+            {
+                let approved = setup.callgate(&["approvals", "approve", id]);
+                assert_eq!(approved.code, Some(0), "approve: {}", approved.stderr);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let waiting = serde_json::to_value(started.await.expect("the script's task")).expect("json");
+    assert_eq!(
+        waiting["structuredContent"]["code"], "approval_pending",
+        "the second call is stored: {waiting}"
+    );
+    let details = &waiting["structuredContent"]["details"];
+    let approval = details["approval_id"].as_str().expect("approval_id");
+    let run_id = details["run_id"].as_str().expect("run_id").to_owned();
+    assert!(setup.received().is_empty(), "sent before its approval");
+    let approved = setup.callgate(&["approvals", "approve", approval]);
+    assert_eq!(
+        approved.code,
+        Some(0),
+        "approvals approve: {}",
+        approved.stderr
+    );
+    let resumed = match call(&client, "resume_run", json!({"run_id": run_id})).await {
+        Answer::Result(result) => serde_json::to_value(result).expect("json"),
+        other => panic!("resume_run: {other:?}"),
+    };
+    stop(child, client).await;
+
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        output(&resumed),
+        "TypeError: svc.send() got multiple values for argument 'from'\n['from', 'to']\n",
+        "{resumed}"
+    );
+    assert_eq!(
+        setup.received(),
+        [("send".to_owned(), json!({"from": "y", "to": "b"}))],
+        "the stored call is sent once, under the property names"
+    );
+    let replayed = setup.callgate(&["replay", &run_id, "--json"]);
+    assert_eq!(
+        replayed.code,
+        Some(0),
+        "{}\n{}",
+        replayed.stdout,
+        replayed.stderr
+    );
+    let document: Value = serde_json::from_str(&replayed.stdout).expect("replay --json");
+    assert_eq!(document["matched"], json!(true), "{document}");
+}
