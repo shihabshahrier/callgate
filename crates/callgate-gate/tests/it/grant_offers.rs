@@ -133,3 +133,46 @@ fn app_004_a_plan_sites_offer_line_is_escaped_by_the_plan_rule() {
     );
     assert_escaped(&offer_line(&text));
 }
+
+/// G6 of the review of `8d148ea7` on #289: a listed site's line shows no
+/// labels, while its grant carries the preview's (a `when` on a dynamic
+/// argument counts as holding). Its offer line names them, so a later call
+/// that adds a label, and asks again, is one the person could foresee.
+#[test]
+fn app_004_a_listed_sites_offer_names_the_labels_its_grant_carries() {
+    let mut listed = request(json!({"order": "o-1", "amount": "dynamic(x)"}));
+    listed.items[0].labels = vec!["egress".to_owned(), "public".to_owned()];
+    let plan = PlanView {
+        summary: PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        },
+        sites: vec![PlanSite {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            verdict: "ask".to_owned(),
+            depends: true,
+            bound: false,
+            dynamic: vec!["amount".to_owned()],
+        }],
+    };
+    let mut constraints = Map::new();
+    constraints.insert("order".to_owned(), json!("o-1"));
+    let offer = Offer {
+        constraints,
+        rules: vec!["refunds".to_owned()],
+        scopes: vec!["run".to_owned()],
+    };
+    let text = render_plan_with_offers(&listed, &plan, &[Some(offer.clone())], NOW_MS);
+    let line = offer_line(&text);
+    assert!(
+        line.contains("with labels egress, public"),
+        "the offer names its grant's labels: {line}"
+    );
+    // With none, it says nothing of labels.
+    listed.items[0].labels.clear();
+    let text = render_plan_with_offers(&listed, &plan, &[Some(offer)], NOW_MS);
+    assert!(!offer_line(&text).contains("labels"), "{text}");
+}
