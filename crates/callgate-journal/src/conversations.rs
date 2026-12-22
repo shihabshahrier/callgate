@@ -20,9 +20,10 @@
 //! - **The key** is the conversation id as the host keys it (the client's
 //!   id, `mac:<hex>`, or a minted `conv_…`); it is stored as it is.
 //!
-//! A conversation with no taint has no row: touching it changes nothing,
-//! so a stream of fresh conversations that read nothing stores nothing.
-//! Expired rows are deleted a few at a time as taint is added.
+//! A conversation with no taint and no denials has no row: touching it
+//! changes nothing, so a stream of fresh conversations that read nothing
+//! stores nothing. Expired rows are deleted a few at a time as taint or a
+//! denial is added.
 //!
 //! **Denials** (APP-008; gate.md, "Escalation and fatigue"): the same row
 //! counts the conversation's denials since its last approved request, and
@@ -135,8 +136,9 @@ impl ConversationDenials {
     }
 }
 
-/// Expired rows deleted at most each time taint is added, so the work per
-/// call stays bounded however many conversations expired.
+/// Expired rows deleted at most each time a row changes
+/// (`change_conversation`: taint or a denial added), so the work per call
+/// stays bounded however many conversations expired.
 const SWEEP: i64 = 32;
 
 /// How old a conversation's stored activity may be before activity in it is
@@ -162,12 +164,12 @@ pub struct ConversationRead {
 /// Conversation taint, kept per conversation key (GAT-005).
 #[async_trait]
 pub trait Conversations: Send + Sync {
-    /// Activity in conversation `key` at `now_ms`: an alive conversation's
-    /// expiry restarts. An expired one, or one with no taint, is left as it
-    /// is. `true` when a row moved, its stored activity now `now_ms` or
-    /// later; `false` when no alive row was there, so a caller never takes
-    /// a touch that stored nothing for activity in the store (S1 of the
-    /// design review of #376).
+    /// Activity in conversation `key` at `now_ms`: any alive row's expiry
+    /// restarts, whether it holds taint, denials or both. An expired row,
+    /// or a key with no row, is left as it is. `true` when a row moved, its
+    /// stored activity now `now_ms` or later; `false` when no alive row was
+    /// there, so a caller never takes a touch that stored nothing for
+    /// activity in the store (S1 of the design review of #376).
     async fn touch_conversation(
         &self,
         key: &str,
