@@ -1340,11 +1340,16 @@ async fn jrn_001_an_entry_stored_after_run_finished_leaves_the_run_as_it_ended()
     assert_eq!(code, Some(0), "{text}");
 
     // Another process's journal on the same store, after the run ended: it
-    // holds no head of the run, so it reads the stored one.
+    // holds no head of the run, so it reads the stored one. It is dated by
+    // the system clock, as `serve`'s is, so its records are dated after the
+    // run's end, as they are when they race it.
     let store = SqliteStore::open(&setup.path().join("journal.db"))
         .await
         .expect("open the store");
-    let other = Journal::new(Arc::new(store), JournalConfig::default());
+    let other = Journal::new(
+        Arc::new(store),
+        JournalConfig::default().clock(Arc::new(callgate::clock::SystemClock)),
+    );
     other
         .approval_delivery_failed(DeliveryFailed {
             run_id: run_id.clone(),
