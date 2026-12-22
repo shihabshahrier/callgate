@@ -44,11 +44,13 @@ from typing import Any
 
 import pytest
 from fakes import (
+    ANTHROPIC,
     CANARY_KEYS,
     DEAD_PROXY,
     KEY_VARIABLES,
     FakeProvider,
     callgate_wrapper,
+    every_file_text,
     real_callgate,
     replay,
     results,
@@ -450,6 +452,40 @@ def test_ben_002_an_mcpmark_verify_that_raises_is_a_graded_fail(tmp_path: Path) 
     assert grader_runs(state), "the grader did not run"
     assert record["harness_error"] is None, record["harness_error"]
     assert record["success"]["passed"] is False
+
+
+@pytest.mark.parametrize("suite", [MCPMARK, UNIVERSE])
+def test_ben_002_a_graders_last_line_leaves_no_key_of_the_run_in_its_record(
+    tmp_path: Path, suite: str
+) -> None:
+    # The quoted last line is text the suite's code printed. The child is
+    # not a sandbox: it can read what the harness's user can, the keys file
+    # included, so that line may hold a key the run holds. It passes the
+    # same scrub as every other text in a record: the record quotes the line
+    # with `[key]` in the key's place, and no file the round wrote holds the
+    # key (the architect's review of #387 on #391).
+    key = CANARY_KEYS[ANTHROPIC]  # the round's model's: one of `Runner.secrets()`
+    root, state = stand_in(tmp_path, suite, "die", 1)
+    if suite == MCPMARK:
+        grader = root / suite / "tasks" / TASKS[suite] / "verify.py"
+    else:
+        grader = root / suite / "mcpuniverse" / "evaluator" / "functions.py"
+    said = '"stand-in grader 387: about to die"'
+    text = grader.read_text(encoding="utf-8")
+    assert text.count(said) == 1, grader
+    grader.write_text(
+        text.replace(said, repr(f"stand-in grader 387: read {key} from the keys file")),
+        encoding="utf-8",
+    )
+    _, (record,) = run_round(tmp_path, suite, root)
+    assert grader_runs(state), "the grader did not run"
+    error = record["harness_error"]
+    assert error is not None, record
+    assert "stand-in grader 387: read [key] from the keys file" in error, error
+    assert key not in json.dumps(record), "the run's key is in the attempt's record"
+    assert key not in every_file_text(tmp_path / "results"), (
+        "the run's key is in a file the round wrote"
+    )
 
 
 def test_ben_002_the_stand_in_tree_is_the_vendored_one_but_the_grader(tmp_path: Path) -> None:
