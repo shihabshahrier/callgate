@@ -3600,3 +3600,68 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
         "the row is still stored"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answers_that_end() {
+    // F4 of the architect's review of the race fixes on #291. A person
+    // denies a stored run's request through `serve`'s own channel, and the
+    // sweep claims the run to end it (held by `hold:end_refused`). A
+    // `resume_run` reads the row as claimed and is held right after that
+    // read (`hold:answer_claimed`). The sweep is released and finishes: the
+    // run's end is journaled, its row removed, and the end's mark here
+    // dropped. Then the resume goes on. It must not answer `run_resuming`
+    // from the row it read: it answers the run's end, `approval_denied`.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,answer_claimed:{}", hold.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": RUNTIME_REFUND}),
+    );
+    let (plan, _) = delivered_request(&receiver, 1).await;
+    answer_in(&listen, &plan, "approve", "the plan").await;
+    let pending = running.await.expect("task");
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 2).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+
+    let resume = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    reached(
+        &hold.join("answer_claimed-held"),
+        "the resume's read of the claim",
+    )
+    .await;
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await.is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not end the run in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The row is gone; the sweep's mark goes when its end returns, at once.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(hold.join("answer_claimed-release"), b"").expect("release the resume");
+    let answer = resume.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_denied", "{answer}");
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the ended run",
+    )
+    .await;
+}
