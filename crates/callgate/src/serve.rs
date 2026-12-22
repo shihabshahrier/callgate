@@ -548,12 +548,15 @@ pub(crate) async fn open(
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open(path).await.map_err(|error| {
-        ServeError(format!(
-            "cannot open the journal at {}: {error}",
-            path.display()
-        ))
-    })?;
+    let pending = PendingTools::open(path)
+        .await
+        .map_err(|error| {
+            ServeError(format!(
+                "cannot open the journal at {}: {error}",
+                path.display()
+            ))
+        })?
+        .taking_turns(&store);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
