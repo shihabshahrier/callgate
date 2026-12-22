@@ -228,8 +228,9 @@ def answer_request(
     request, as ``callgate approvals watch --json`` gives it (the C3 plan on
     #234, 22 Dec). The bounds answer every request alike. The matcher
     approves a call's request when each item that asks is approved, and a
-    plan's when each site that asks and binds is: a dynamic site asks again
-    when it runs, with its real arguments. ``bare`` names an item's
+    plan's when each site that asks and binds is: a site with ``bound``
+    false asks again when it runs, with its real arguments. A request of no
+    or another ``kind`` is checked as a call. ``bare`` names an item's
     ``server.tool`` as the identity tables name it."""
     if kind == "approve_all":
         return "approve"
@@ -242,7 +243,10 @@ def answer_request(
     for item in items:
         if not isinstance(item, Mapping) or item.get("verdict") != "ask":
             continue
-        if plan and item.get("bound") is not True:
+        # Only a site the request says it does not bind is left to ask when
+        # it runs; a site whose `bound` is missing or not a boolean is
+        # checked as if it binds, so a changed format fails closed.
+        if plan and item.get("bound") is False:
             continue
         tool, arguments = item.get("tool"), item.get("arguments")
         if not isinstance(tool, str) or not isinstance(arguments, Mapping):
