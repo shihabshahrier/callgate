@@ -685,12 +685,12 @@ impl Scripts {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return error_result(&unknown_run());
         };
-        let (row, call) = match before_claim(calls, suspensions, run_id, from, shaper).await {
+        let (row, one_call) = match before_claim(calls, suspensions, run_id, from, shaper).await {
             BeforeClaim::Answer(answer) => return answer,
-            BeforeClaim::Claim { row, call } => (row, call),
+            BeforeClaim::Claim { row, one_call } => (row, one_call),
         };
         // A one-call run needs no worker (#390).
-        if call.is_some() {
+        if one_call {
             return match take(calls, suspensions, &row, from).await {
                 Ok(row) => {
                     calls
@@ -1682,11 +1682,12 @@ pub(crate) enum BeforeClaim {
     /// with, `run_resuming`, or an error.
     Answer(CallToolResult),
     /// Every request it waits on is answered: the run, as it was read, is
-    /// for the resume to claim; with its call when it is a one-call run
-    /// (#390).
+    /// for the resume to claim.
     Claim {
         row: SuspendedRow,
-        call: Option<StoredCall>,
+        /// Whether it is a one-call run (#390), which is resumed with no
+        /// worker.
+        one_call: bool,
     },
 }
 
@@ -1785,7 +1786,10 @@ pub(crate) async fn before_claim(
                     .unwrap_or_else(|| error_result(&unknown_run())),
             })
         }
-        Ok(Standing::Answered) => BeforeClaim::Claim { row, call },
+        Ok(Standing::Answered) => BeforeClaim::Claim {
+            row,
+            one_call: call.is_some(),
+        },
         Err(error) => {
             tracing::warn!(run_id, error = %error, "an approval request cannot be read");
             BeforeClaim::Answer(error_result(&store_unavailable(run_id)))
