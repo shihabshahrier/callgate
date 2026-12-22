@@ -1914,4 +1914,31 @@ mod tests {
             assert_eq!(ids, ["run_2"], "{sequence}");
         }
     }
+
+    /// The re-check of #368 at `e6b6100f`: `claim_to_end` holds a lease of
+    /// [`LEASE_GRACE_MS`] from the claim's time in every store, whatever
+    /// the run's wall-time limit (`row` has 1,000 ms).
+    async fn ends_under_the_grace(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("row");
+        let claim = Claim {
+            claimer: "here".to_owned(),
+            now_ms: 5_000,
+        };
+        assert!(store.claim_to_end("run_1", &claim).await.expect("claim"));
+        let claimed = store.suspended("run_1").await.expect("read").expect("row");
+        assert_eq!(claimed.lease_until_ms, 5_000 + LEASE_GRACE_MS);
+    }
+
+    #[tokio::test]
+    async fn app_006_claim_to_end_leases_for_the_grace_in_both_stores() {
+        ends_under_the_grace(&MemoryStore::new()).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        ends_under_the_grace(&store).await;
+    }
 }
