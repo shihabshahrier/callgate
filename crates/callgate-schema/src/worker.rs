@@ -316,4 +316,69 @@ mod tests {
             Err(Fatal::Io(_))
         ));
     }
+
+    /// Item 1 of the architect's re-check on #372 (N1), on the worker's
+    /// side: the worker's own loop never ends between two requests of one
+    /// call. A compile that leaves `serve`'s `Schemas` spent is answered
+    /// `spent: true`, and the call's check after it is still answered; the
+    /// loop ends only when stdin closes. The pool's tests use a stand-in
+    /// and `Schemas`' tests call `answer` directly, so only this test sees
+    /// the loop itself.
+    #[test]
+    fn gat_002_a_worker_spent_by_a_compile_still_answers_that_calls_check() {
+        /// Reads `input`; on its first read, after `serve` has taken its
+        /// baseline, it holds `leak` bytes the cache does not own (reserved,
+        /// never touched), past `MAX_CACHED_BYTES`.
+        struct Leaking<'a> {
+            input: &'a [u8],
+            leak: usize,
+            held: Option<Vec<u8>>,
+        }
+        impl Read for Leaking<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.held.is_none() {
+                    self.held = Some(Vec::with_capacity(self.leak));
+                }
+                self.input.read(buf)
+            }
+        }
+        let mut input = Vec::new();
+        for request in [
+            SchemaRequest::Compile {
+                id: 1,
+                hash: HASH.into(),
+                schema: r#"{"type":"object","required":["a"]}"#.into(),
+                formats: false,
+            },
+            SchemaRequest::Check {
+                id: 2,
+                hash: HASH.into(),
+                formats: false,
+                value: r#"{"a":1}"#.into(),
+                path: CheckPath::Arguments,
+            },
+        ] {
+            input.extend(request.encode().expect("encodes"));
+        }
+        let mut reader = Leaking {
+            input: &input,
+            leak: crate::MAX_CACHED_BYTES + (32 << 20),
+            held: None,
+        };
+        let mut output = Vec::new();
+        serve(&mut reader, &mut output).expect("served until stdin closed");
+        assert!(reader.held.is_some(), "the leak was never made");
+        let answers = answers(&output);
+        assert_eq!(
+            answers.get(1),
+            Some(&SchemaAnswer::Compiled { id: 1, spent: true }),
+            "{answers:?}"
+        );
+        assert_eq!(
+            answers.get(2),
+            Some(&SchemaAnswer::Valid { id: 2 }),
+            "the check after the spending compile: {answers:?}"
+        );
+        assert_eq!(answers.len(), 3, "{answers:?}");
+    }
 }
