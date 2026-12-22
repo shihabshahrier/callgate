@@ -43,14 +43,18 @@ impl From<StoreError> for RunsError {
 }
 
 /// Opens the journal at `path` read-only. A journal that does not exist is
-/// an error, and is not created.
-pub async fn open(path: &Path) -> Result<JournalReader, RunsError> {
+/// an error, and is not created. `config` is the main config file the path
+/// came from, if any: a store callgate would refuse is refused here too
+/// (#299).
+pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, RunsError> {
     if !path.exists() {
         return Err(RunsError(format!(
             "there is no journal at {}",
             path.display()
         )));
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
     JournalReader::open(path).await.map_err(|error| {
         RunsError(format!(
             "cannot read the journal {}: {error}",
@@ -346,10 +350,16 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
-    /// Its changes of state while people decided (APP-006): each
-    /// `run_state` record, its time as RFC 3339. None for a run that never
-    /// asked.
+    /// Its changes of state (APP-001, APP-006): each `run_state` record,
+    /// its time as RFC 3339. None for a run that never asked and had no
+    /// plan preview.
     pub states: Vec<Value>,
+    /// Its state now (runtime.md, "Run lifecycle"): its end's `state` once
+    /// it ended, else its last `run_state`, else `running`.
+    pub state: String,
+    /// Its plan preview's note in `run_started` (APP-001), when it has one:
+    /// `{"state": "skipped", "cause": "no_channel"}`.
+    pub plan: Option<Value>,
 }
 
 /// One call of a run.
@@ -387,6 +397,8 @@ pub struct DecisionView {
     pub labels: Vec<LabelView>,
     /// The run taint it decided with, sorted (GAT-004).
     pub run_taint: Vec<String>,
+    /// The conversation taint it decided with, sorted (GAT-005).
+    pub conversation_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
     /// Every budget that applied, as the decision recorded it (GAT-007):
@@ -440,10 +452,15 @@ impl Detail {
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
-            // cli.md, "runs show": each `run_state` record, for a run that
-            // waited for a person (APP-006).
+            // cli.md, "runs show": the state now, and each `run_state`
+            // record, for a run that had a plan preview or waited for a
+            // person (APP-001, APP-006).
+            fields.insert("state".into(), json!(self.state));
             if !self.states.is_empty() {
                 fields.insert("states".into(), json!(self.states));
+            }
+            if let Some(plan) = &self.plan {
+                fields.insert("plan".into(), plan.clone());
             }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
@@ -497,6 +514,7 @@ impl CallView {
                         label
                     }).collect::<Vec<_>>(),
                     "run_taint": d.run_taint,
+                    "conversation_taint": d.conversation_taint,
                     "policy_hash": d.policy_hash,
                 });
                 // No field when no budget applied (data.md, "Phase 2 records").
@@ -606,6 +624,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     rules: strings(&data["rules"]),
                     labels: label_views(&data["labels"]),
                     run_taint: strings(&data["run_taint"]),
+                    conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
                 };
@@ -658,6 +677,10 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             .and_then(|result| result.error_code.clone())
             .unwrap_or_else(|| "rejected".to_owned())
     });
+    let state = finished
+        .and_then(|f| text(&f["state"]))
+        .or_else(|| states.last().and_then(|s| text(&s["state"])))
+        .unwrap_or_else(|| "running".to_owned());
     Detail {
         summary,
         rejected,
@@ -676,6 +699,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         approvals,
         approvals_invalid,
         states,
+        state,
+        plan: started.and_then(|s| s.get("plan")).cloned(),
     }
 }
 

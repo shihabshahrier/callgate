@@ -209,6 +209,20 @@ pub trait ApprovalStore: Send + Sync {
     /// request is not approved.
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
 
+    /// Whether item `item` of request `approval_id` was used already
+    /// ([`spend_approval`](Self::spend_approval)). Read only: an approved
+    /// plan's site that a rule keeps from answering a call is not spent by
+    /// it, but the call's decision says whether it was (APP-001).
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
+
+    /// Claims decided request `approval_id` once, as `claim`, by
+    /// compare-and-set, whatever its answer: `true` for the first claim, and
+    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// run goes on once, where its script waits or for a retry on another
+    /// `serve`). A claim is kept beside the spends, under a number no item
+    /// has.
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError>;
+
     /// Request `approval_id`, if it is still pending at its expiry, `now_ms`
     /// or before, made expired by compare-and-set and returned as stored
     /// now. A decided request, or one not due yet, is left as it is: `None`.
@@ -224,6 +238,27 @@ pub trait ApprovalStore: Send + Sync {
     /// when it was made, then its id): what `callgate approvals list`
     /// shows (APP-005).
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+
+    /// Counts a failure of `channel` for request `approval_id` (APP-005,
+    /// #350), at once: only while the request is pending, and while the
+    /// channel's count is under `cap`. The new count when it was counted,
+    /// so its `approval_delivery_failed` record is written; `None` when it
+    /// was not. Kept in the store, beside the request's row, so a restart
+    /// does not reset it, and apart from the row, so a decision written
+    /// from a copy of the row read earlier does not lose it.
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError>;
+
+    /// Request `approval_id`'s counted failures, by channel (empty when
+    /// none): the closing `approval` record's `delivery_failures`.
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError>;
 }
 
 /// The approval rows of a [`MemoryStore`].
@@ -231,6 +266,7 @@ pub trait ApprovalStore: Send + Sync {
 pub(crate) struct MemoryApprovals {
     rows: HashMap<String, ApprovalRow>,
     spent: HashSet<(String, u32)>,
+    failures: BTreeMap<(String, String), u32>,
 }
 
 #[async_trait]
@@ -275,6 +311,22 @@ impl ApprovalStore for MemoryStore {
         Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
     }
 
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        Ok(self
+            .approvals()
+            .spent
+            .contains(&(approval_id.to_owned(), item)))
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        let decided = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        Ok(decided && approvals.spent.insert((approval_id.to_owned(), claim)))
+    }
+
     async fn expire_approval(
         &self,
         approval_id: &str,
@@ -303,6 +355,44 @@ impl ApprovalStore for MemoryStore {
         pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
         Ok(pending)
     }
+
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        let mut approvals = self.approvals();
+        let pending = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state == ApprovalState::Pending);
+        if !pending {
+            return Ok(None);
+        }
+        let count = approvals
+            .failures
+            .entry((approval_id.to_owned(), channel.to_owned()))
+            .or_insert(0);
+        if *count >= cap {
+            return Ok(None);
+        }
+        *count += 1;
+        Ok(Some(*count))
+    }
+
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError> {
+        Ok(self
+            .approvals()
+            .failures
+            .iter()
+            .filter(|((id, _), _)| id == approval_id)
+            .map(|((_, channel), count)| (channel.clone(), *count))
+            .collect())
+    }
 }
 
 /// The approval tables, created with the journal's (`SqliteStore::open`).
@@ -318,6 +408,15 @@ pub(crate) const SCHEMA: &[&str] = &[
         item        INTEGER NOT NULL,
         PRIMARY KEY (approval_id, item)
     )",
+    // A request's channel failures, counted (APP-005, #350): beside its
+    // row, so a restart keeps them, and apart from it, so a decision
+    // written from an earlier copy of the row does not lose them.
+    "CREATE TABLE IF NOT EXISTS approval_failures (
+        approval_id TEXT    NOT NULL,
+        channel     TEXT    NOT NULL,
+        count       INTEGER NOT NULL,
+        PRIMARY KEY (approval_id, channel)
+    )",
 ];
 
 fn millis(ms: u64) -> Result<i64, StoreError> {
@@ -327,6 +426,7 @@ fn millis(ms: u64) -> Result<i64, StoreError> {
 #[async_trait]
 impl ApprovalStore for SqliteStore {
     async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         sqlx::query(
             "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
         )
@@ -355,6 +455,7 @@ impl ApprovalStore for SqliteStore {
         decided: &ApprovalRow,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         let done = sqlx::query(
             "UPDATE approvals SET state = ?1, data = ?2
              WHERE approval_id = ?3 AND state = 'pending' AND expires_at_ms > ?4",
@@ -370,6 +471,7 @@ impl ApprovalStore for SqliteStore {
     }
 
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         // One statement: the insert happens only for an approved request,
         // and the primary key lets exactly one spend of an item through.
         let done = sqlx::query(
@@ -386,12 +488,53 @@ impl ApprovalStore for SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        let row = sqlx::query("SELECT 1 FROM approval_spends WHERE approval_id = ?1 AND item = ?2")
+            .bind(approval_id)
+            .bind(i64::from(item))
+            .fetch_optional(self.pool())
+            .await
+            .map_err(sql)?;
+        Ok(row.is_some())
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        // A write, so it takes this process's write turn as a spend does
+        // (#373): a plan's claim never sleeps in SQLite's busy handler
+        // behind another write of this `serve`.
+        let _turn = self.write_turn().await?;
+        // As a spend, in one statement, for a request in any state but
+        // pending.
+        let done = sqlx::query(
+            "INSERT INTO approval_spends (approval_id, item)
+             SELECT ?1, ?2 WHERE EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(approval_id)
+        .bind(i64::from(claim))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn expire_approval(
         &self,
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
+        // transaction that reads first cannot take it after another
+        // connection writes meanwhile (`SQLITE_BUSY`, which the busy
+        // timeout does not wait out), so of many requests expiring at once
+        // some were left pending (found by #350's 20 sessions).
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
         let due = sqlx::query(
             "SELECT data FROM approvals
              WHERE approval_id = ?1 AND state = 'pending' AND expires_at_ms <= ?2",
@@ -435,5 +578,53 @@ impl ApprovalStore for SqliteStore {
             .collect::<Result<Vec<_>, StoreError>>()?;
         pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
         Ok(pending)
+    }
+
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // One statement: counted only for a pending request, and only under
+        // the cap; a count at the cap is left as it is and nothing returns.
+        let counted = sqlx::query(
+            "INSERT INTO approval_failures (approval_id, channel, count)
+             SELECT ?1, ?2, 1 WHERE ?3 > 0 AND EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state = 'pending')
+             ON CONFLICT (approval_id, channel) DO UPDATE SET count = count + 1
+                 WHERE count < ?3
+             RETURNING count",
+        )
+        .bind(approval_id)
+        .bind(channel)
+        .bind(i64::from(cap))
+        .fetch_optional(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(counted.map(|row| u32::try_from(row.get::<i64, _>("count")).unwrap_or(u32::MAX)))
+    }
+
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT channel, count FROM approval_failures WHERE approval_id = ?1 ORDER BY channel",
+        )
+        .bind(approval_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("channel"),
+                    u32::try_from(row.get::<i64, _>("count")).unwrap_or(u32::MAX),
+                )
+            })
+            .collect())
     }
 }

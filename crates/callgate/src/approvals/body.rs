@@ -4,18 +4,35 @@
 //! already redacted, with every argument escaped and cut as the text's
 //! are (`callgate_gate::approvals::shown_arguments`).
 
-use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments};
+use callgate_gate::approvals::{
+    BoundArgs, Taint, shown_arguments, shown_arguments_within, shown_key,
+};
 use callgate_journal::ApprovalRow;
 use serde_json::{Map, Value, json};
 
 use super::answer::offer;
+
+/// Most bytes of compact JSON a listed plan site's `arguments`, and its
+/// `offer`, take in the body (ruling 9 of the review of #288).
+pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 
 /// `row`'s body: `id`, `kind`, `run_id`, `expires_at` (RFC 3339 UTC),
 /// `items` and `text`. Each item has `item`, `tool`, `arguments`, the
 /// binding (`args_hash`, or `args_mac` when anything in the arguments is
 /// redacted: R7.2 on #241), `labels`, `rule`, `reason`, `why` and `offer`,
 /// and a call's item its `seq`.
+///
+/// A plan's (APP-001; data.md, the `approval` record) also has
+/// `sites_total`, `sites_shown` and `unresolved`, and each item its
+/// `verdict`, `rules`, `site` (`line`, `column`), `context`, `depends`,
+/// `bound`, `dynamic` (the names of the arguments it shows that are known
+/// only when it runs, as `arguments` names them) and `literal`. Only a site
+/// the plan binds has a binding (finding 10 of the review of #288). A site it does not bind is listed on one line, so its
+/// `arguments` and `offer` are shown in at most [`LISTED_ARGUMENT_BYTES`]
+/// each, keys in sorted order, with `more_arguments` counting the keys
+/// left out (ruling 9): the body stays under the callback's 1 MiB.
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
+    let plan = row.kind == "plan";
     let items: Vec<Value> = row
         .items
         .iter()
@@ -28,8 +45,24 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 fields.insert("seq".into(), json!(seq));
             }
             fields.insert("tool".into(), json!(item.tool));
-            fields.insert("arguments".into(), shown_arguments(arguments));
-            match item.args.parse::<BoundArgs>() {
+            // A plan's site that it does not bind: a dynamic one, one in a
+            // loop, one not asked about, or one past the plan's bounds.
+            let listed = plan && detail["bound"] != json!(true);
+            if listed {
+                let (shown, more) = shown_arguments_within(arguments, LISTED_ARGUMENT_BYTES);
+                fields.insert("arguments".into(), shown);
+                if more > 0 {
+                    fields.insert("more_arguments".into(), json!(more));
+                }
+            } else {
+                fields.insert("arguments".into(), shown_arguments(arguments));
+            }
+            let bound = if listed {
+                Err(())
+            } else {
+                item.args.parse::<BoundArgs>().map_err(|_| ())
+            };
+            match bound {
                 Ok(BoundArgs::Hash(hash)) => {
                     fields.insert("args_hash".into(), json!(hash.to_string()));
                 }
@@ -43,43 +76,66 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
-            fields.insert("why".into(), why_text(&detail["why"], &row.run_id));
-            fields.insert(
-                "offer".into(),
-                shown_arguments(&Value::Object(offer(detail))),
-            );
+            fields.insert("why".into(), why_text(&detail["why"], &row.run_id, plan));
+            let offered = Value::Object(offer(detail));
+            let offered = if listed {
+                shown_arguments_within(&offered, LISTED_ARGUMENT_BYTES).0
+            } else {
+                shown_arguments(&offered)
+            };
+            fields.insert("offer".into(), offered);
+            if plan {
+                for key in [
+                    "verdict", "rules", "site", "context", "depends", "bound", "literal",
+                ] {
+                    fields.insert(key.into(), detail[key].clone());
+                }
+                // `dynamic` and `literal` tell a dynamic argument from a
+                // literal string of its form (N4 of the re-check of #288).
+                // Each dynamic argument is named as `arguments` names it,
+                // and only one it shows: a listed site's are bounded.
+                let shown = fields.get("arguments").and_then(Value::as_object);
+                let dynamic: Vec<Value> = detail["dynamic"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(shown_key)
+                    .filter(|name| shown.is_some_and(|shown| shown.contains_key(name)))
+                    .map(Value::String)
+                    .collect();
+                fields.insert("dynamic".into(), Value::Array(dynamic));
+            }
             Value::Object(fields)
         })
         .collect();
-    json!({
+    let mut body = json!({
         "id": row.approval_id,
         "kind": row.kind,
         "run_id": row.run_id,
         "expires_at": crate::runs::rfc3339(row.expires_at_ms),
         "items": items,
         "text": row.text,
-    })
+    });
+    if plan && let Some(first) = row.items.first() {
+        for key in ["sites_total", "sites_shown", "unresolved"] {
+            body[key] = first.detail["plan"][key].clone();
+        }
+    }
+    body
 }
 
 /// `why` as one line: the call that first added each label, as the text
-/// says it.
-fn why_text(why: &Value, run_id: &str) -> Value {
+/// says it; for a plan's item, what the script may read (APP-001).
+fn why_text(why: &Value, run_id: &str, plan: bool) -> Value {
     let taints: Vec<Taint> = why
         .as_array()
-        .map(|why| {
-            why.iter()
-                .filter_map(|taint| {
-                    Some(Taint {
-                        label: taint["label"].as_str()?.to_owned(),
-                        tool: taint["tool"].as_str()?.to_owned(),
-                        run_id: taint["run_id"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect()
-        })
+        .map(|why| why.iter().filter_map(Taint::from_json).collect())
         .unwrap_or_default();
     if taints.is_empty() {
         Value::Null
+    } else if plan {
+        Value::String(callgate_gate::approvals::plan_why_text(&taints, run_id))
     } else {
         Value::String(callgate_gate::approvals::why_text(&taints, run_id))
     }

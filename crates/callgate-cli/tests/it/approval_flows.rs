@@ -193,6 +193,12 @@ impl Setup {
         listed.as_array().cloned().expect("a JSON array")
     }
 
+    /// Approves the plan request that comes before a script runs (APP-001,
+    /// ruling on #288): its id and run id.
+    pub(crate) async fn approve_plan(&self) -> (String, String) {
+        crate::support::approve_plan(|args| self.callgate(args)).await
+    }
+
     /// Waits until exactly one approval is pending, and gives it.
     pub(crate) async fn one_pending(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -449,10 +455,13 @@ async fn app_005_a_call_nobody_answers_expires_at_the_timeout() {
 async fn app_005_a_script_waits_for_its_call_approval() {
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
+    // The refund's argument is dynamic, so the plan, approved first, does
+    // not approve it, and it asks when it runs (APP-001, ruling on #288).
     let script = script_in_background(
         &client,
-        "print(svc.ping())\nprint(svc.refund(order='o-1'))\n",
+        "print(svc.ping())\nprint(svc.refund(order='o-' + '1'))\n",
     );
+    setup.approve_plan().await;
     let id = id_of(&setup.one_pending().await);
     assert_eq!(
         setup.received("ping"),
@@ -471,6 +480,42 @@ async fn app_005_a_script_waits_for_its_call_approval() {
         text(&answer)
     );
     assert_eq!(setup.received("refund"), 1);
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_waits_for_its_plans_approval_before_any_call() {
+    // The plan path (APP-001): the script's plan is the one request, listed
+    // as `kind: "plan"` before any call is made; approved on the terminal,
+    // it approves the literal refund too, so the script runs to its end
+    // with no second request.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let script = script_in_background(
+        &client,
+        "print(svc.ping())\nprint(svc.refund(order='o-1'))\n",
+    );
+    let pending = setup.one_pending().await;
+    assert_eq!(pending["kind"], "plan", "{pending}");
+    assert_eq!(setup.received("ping"), 0, "a call before the plan's answer");
+    assert_eq!(
+        setup
+            .callgate(&["approvals", "approve", &id_of(&pending)])
+            .code,
+        Some(0)
+    );
+    let answer = script.await.expect("task");
+    let output = answer
+        .value()
+        .and_then(|v| v["output"].as_str().map(str::to_owned));
+    assert_eq!(
+        output.as_deref(),
+        Some("pong\nrefunded\n"),
+        "{}",
+        text(&answer)
+    );
+    assert_eq!(setup.received("refund"), 1);
+    assert!(setup.pending().is_empty(), "a second request");
     stop(child, client).await;
 }
 
@@ -1262,4 +1307,63 @@ fn app_005_the_answer_parser_has_a_fuzz_target() {
         !found.is_empty(),
         "no fuzz target says it fuzzes an approval answer (`//! fuzzes: …Answer`)"
     );
+}
+
+// --- #272 (TRU-003 for APP-003 and APP-005): the token, key-ring and requestState parsers ---
+
+#[test]
+fn tru_003_the_approval_parsers_have_fuzz_targets_with_seeds() {
+    // #272: the approval token parser (`v1.<key id>.<base64url tag>`), the
+    // key-ring parser (1 to 8 lines, strict RFC 3339 expiries) and the MCP
+    // channel's `requestState` parser (`Approver::verified`) read untrusted
+    // or external input. Each has a target that says what it fuzzes (so
+    // `cargo xtask check-fuzz` holds its type marked `UntrustedParser`),
+    // bounds what one input may allocate, has seeds of every class the
+    // issue names, and is in testing.md's Fuzzing table.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let testing =
+        std::fs::read_to_string(root.join("docs/engineering/testing.md")).expect("testing.md");
+    let mut wrong = Vec::new();
+    for (target, seeds) in [
+        // A valid token, and #241's malformed classes: no version, another
+        // version, a missing or empty part, bad base64url, a tag too short
+        // or too long.
+        ("approval_token", 6),
+        // Rings of one and of 8 lines, a 9th line, each expiry form (none,
+        // `Z`, an offset) and a time that is not RFC 3339.
+        ("key_ring", 5),
+        // Valid, tampered, expired, oversized and of the wrong purpose.
+        ("request_state", 5),
+    ] {
+        let file = root.join(format!("fuzz/fuzz_targets/{target}.rs"));
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            wrong.push(format!("{target}: no fuzz/fuzz_targets/{target}.rs"));
+            continue;
+        };
+        if !text
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .any(|line| line.starts_with("//! fuzzes: "))
+        {
+            wrong.push(format!("{target}: no `//! fuzzes:` line"));
+        }
+        if !text.contains("#[global_allocator]") {
+            wrong.push(format!(
+                "{target}: no allocation bound (`#[global_allocator]`)"
+            ));
+        }
+        let found = std::fs::read_dir(root.join(format!("fuzz/seeds/{target}")))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        if found < seeds {
+            wrong.push(format!("{target}: {found} seeds, fewer than {seeds}"));
+        }
+        if !testing
+            .lines()
+            .any(|line| line.starts_with(&format!("| `{target}` |")))
+        {
+            wrong.push(format!("{target}: not in testing.md's Fuzzing table"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

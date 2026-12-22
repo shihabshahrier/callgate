@@ -4,6 +4,8 @@ mod compile_fail;
 mod connect;
 mod dispatch;
 mod headers;
+mod listing_hints;
 mod manager;
 mod reaping;
+mod repeated_keys;
 mod support;

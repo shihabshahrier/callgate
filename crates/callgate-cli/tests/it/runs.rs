@@ -384,8 +384,22 @@ async fn jrn_002_runs_list_json_has_the_documented_fields_newest_first() {
             entry["client"].as_str().is_some_and(|c| !c.is_empty()),
             "{id}: the client's name: {entry}"
         );
-        assert_eq!(entry["conversation_id"], Value::Null, "{id}: {entry}");
+        // GAT-005 (#209): a run is in the conversation of the session that
+        // served it, when the client names none: a minted `conv_` id.
+        let conversation = entry["conversation_id"].as_str().unwrap_or_default();
+        assert!(
+            conversation
+                .strip_prefix("conv_")
+                .is_some_and(|rest| rest.len() == 26),
+            "{id}: {entry}"
+        );
     }
+    // The passthrough run came from a second `serve`, another session; the
+    // other three share the first one's conversation.
+    let conversations: Vec<&Value> = entries.iter().map(|r| &r["conversation_id"]).collect();
+    assert_ne!(conversations[0], conversations[1], "{document}");
+    assert_eq!(conversations[1], conversations[2], "{document}");
+    assert_eq!(conversations[2], conversations[3], "{document}");
     let started: Vec<&str> = entries
         .iter()
         .filter_map(|r| r["started_at"].as_str())
@@ -554,6 +568,11 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         "script",
         "script_hash",
         "output_size",
+        // Phase 2 (cli.md, "runs show"): the run's state now, and, with no
+        // approval channel here, the note that its plan preview was skipped
+        // (APP-001, ruling on #213).
+        "state",
+        "plan",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it
@@ -655,6 +674,7 @@ fn assert_call_fields(call: &Value) {
             "rules",
             "labels",
             "run_taint",
+            "conversation_taint",
             "policy_hash"
         ]),
         "{call}"
@@ -903,9 +923,11 @@ async fn jrn_002_runs_reads_the_journal_read_only_while_serve_writes() {
         use std::os::unix::fs::PermissionsExt;
         let journal = setup.journal();
         let before = std::fs::read(&journal).expect("the journal");
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        // Read-only to its owner alone: a store file others can read is
+        // refused (#299).
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o400)).expect("chmod");
         let listed = setup.callgate(&["runs", "list", "--json"]);
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(!listed_ids(&listed).is_empty(), "{}", listed.stderr);
         assert_eq!(
             std::fs::read(&journal).expect("the journal"),
@@ -1864,6 +1886,13 @@ async fn crafted_copy(
         .expect("insert");
     }
     out.close().await;
+    // A store file is the user's alone, or `runs` refuses it (#299).
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        copy,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .expect("chmod 600");
 }
 
 /// The lines of `text` that a forged value started.

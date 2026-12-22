@@ -143,7 +143,38 @@ pub fn assert_valid(run: &Run, file: &str) {
         "a valid config prints a line naming {file} on stdout; stdout:\n{}",
         run.stdout
     );
-    assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
+    assert_eq!(
+        without_protected_notes(&run.stderr),
+        "",
+        "a valid config prints nothing on stderr but the protected paths"
+    );
+}
+
+/// `stderr` without `check`'s notes on the protected paths (#297, criterion
+/// 3): each `note:` line and the indented paths under it; and without its
+/// warnings of protected files with short names, each with its hint (rule 7
+/// of the ruling on #309), which `protected_paths.rs` tests.
+pub fn without_protected_notes(stderr: &str) -> String {
+    let mut out = String::new();
+    let mut in_note = false;
+    for line in stderr.lines() {
+        if (line.contains(": note: ") && line.contains("protected")) || is_short_name_warning(line)
+        {
+            in_note = true;
+        } else if !(in_note && line.starts_with("  ")) {
+            in_note = false;
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A `check` warning of a protected file whose name is short (rule 7 of the
+/// ruling on #309): `protected_paths.rs` tests it, so the other `check`
+/// tests set it aside, as they do the notes on the protected paths.
+pub fn is_short_name_warning(line: &str) -> bool {
+    line.contains(": warning: the protected file") && line.contains("has a short name")
 }
 
 /// A valid config with exactly one warning per `(file, line, text)` in
@@ -171,7 +202,7 @@ pub fn assert_valid_with_warnings_saying(run: &Run, file: &str, warnings: &[(&st
     let warning_lines: Vec<&str> = run
         .stderr
         .lines()
-        .filter(|l| l.contains(": warning:"))
+        .filter(|l| l.contains(": warning:") && !is_short_name_warning(l))
         .collect();
     assert_eq!(
         warning_lines.len(),
@@ -282,4 +313,40 @@ pub async fn journal_entries(dir: &Path) -> Vec<callgate_journal::Entry> {
         entries.extend(store.entries(&id).await.expect("a run's entries"));
     }
     entries
+}
+
+/// APP-001 (ruling on #288): approves the plan request a script raises
+/// before it runs, through `callgate approvals`, once it is pending, and
+/// gives its id and its run's id. `callgate` runs a `callgate` command in
+/// the test's project, with its keys. Waits up to 30 s.
+pub async fn approve_plan(callgate: impl Fn(&[&str]) -> Run) -> (String, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = callgate(&["approvals", "list", "--json"]);
+        assert_eq!(listed.code, Some(0), "approvals list: {}", listed.stderr);
+        let pending: serde_json::Value =
+            serde_json::from_str(&listed.stdout).expect("approvals list --json");
+        let plan = pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|request| request["kind"] == "plan");
+        if let Some(plan) = plan {
+            let id = plan["id"].as_str().expect("id").to_owned();
+            let run_id = plan["run_id"].as_str().expect("run_id").to_owned();
+            let approved = callgate(&["approvals", "approve", &id]);
+            assert_eq!(
+                approved.code,
+                Some(0),
+                "approve the plan: {}",
+                approved.stderr
+            );
+            return (id, run_id);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no plan request: {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

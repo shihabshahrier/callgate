@@ -15,7 +15,9 @@
 //!   "process"`. `gate_overhead_fsync`, the same with `durability = "fsync"`,
 //!   is reported with no budget, so a disk sync's price stays visible
 //!   (decision on #122). `gate_overhead_telemetry`, the same with telemetry
-//!   on, has the gate's budget (JRN-006, criterion 6).
+//!   on, has the gate's budget (JRN-006, criterion 6), and so does
+//!   `gate_check_presets`, `Gate::check` with all four presets loaded beside
+//!   the 200 rules (GAT-006, criterion 9).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -27,7 +29,7 @@
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
 //!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
 //!               | "label_resolution" | "gate_overhead_budgeted" | "gate_overhead_budgeted_fsync"
-//!               | "gate_overhead_telemetry",
+//!               | "gate_overhead_telemetry" | "gate_check_presets",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -148,6 +150,18 @@ pub const BUDGETS: &[Budget] = &[
         limits: Some(Limits {
             p50_ms: 1.0,
             p99_ms: Some(5.0),
+        }),
+    },
+    // GAT-006 criterion 9: the gate's budget holds with all four presets
+    // loaded beside the 200 rules.
+    Budget {
+        name: "gate_check_presets",
+        group: "gate_check",
+        measured: "check_presets",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 0.1,
+            p99_ms: Some(0.1),
         }),
     },
 ];
@@ -554,6 +568,28 @@ mod tests {
         assert_eq!(labels.judge(&decided(0.01, 0.02)).pass, Some(true));
         assert_eq!(labels.judge(&decided(0.01, 0.06)).pass, Some(false));
         assert_eq!(groups(), ["gate_overhead", "tier0_latency", "gate_check"]);
+    }
+
+    #[test]
+    fn gat_006_the_gate_budget_holds_with_the_presets() {
+        // Criterion 9: `Gate::check` with all four presets and the 200
+        // rules, held to the gate's budget, p50 and p99 under 100 µs.
+        let presets = BUDGETS
+            .iter()
+            .find(|budget| budget.name == "gate_check_presets")
+            .expect("a budget for the presets bench");
+        assert_eq!(
+            (presets.group, presets.measured, presets.baseline),
+            ("gate_check", "check_presets", "noop")
+        );
+        let decided = |median_ms: f64, p99_ms: f64| Measured {
+            median_ms,
+            baseline_median_ms: 0.000_02,
+            p99_ms,
+            samples: 20_000,
+        };
+        assert_eq!(presets.judge(&decided(0.02, 0.09)).pass, Some(true));
+        assert_eq!(presets.judge(&decided(0.02, 0.11)).pass, Some(false));
     }
 
     #[test]

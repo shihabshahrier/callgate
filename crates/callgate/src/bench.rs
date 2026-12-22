@@ -27,6 +27,7 @@ use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::script::Scripts;
 use crate::serve::{Parts, Redaction, open};
+use crate::sizes::Shaped;
 
 /// The calls of a loaded config, as `serve` makes them, without a front end.
 pub struct Bench {
@@ -52,6 +53,13 @@ impl Bench {
         let (calls, parts) = open(loaded, Redaction::default())
             .await
             .map_err(|error| error.to_string())?;
+        // Each call reads a conversation with a row in the store, so the
+        // lookup is part of what is timed (criterion 14 of #209; F4 of the
+        // review of #281). The label is one no rule reads.
+        calls
+            .seed_conversation(&bench_conversation(), &["bench-seed".to_owned()])
+            .await
+            .map_err(|error| format!("cannot seed the bench's conversation: {error}"))?;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
@@ -73,13 +81,15 @@ impl Bench {
             .await
             .map_err(|error| error.to_string())?
         {
-            crate::listing::Lookup::Offered(found) => Ok(found),
+            crate::listing::Lookup::Offered(found, _) => Ok(found),
             _ => Err(format!("`{server}` offers no tool `{tool}`")),
         }
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
-    /// run of its own, and how long `Calls::call` took. A call that is not
+    /// run of its own, and how long the run's start and `Calls::call` took.
+    /// The start is timed because a direct call's conversation is read
+    /// there (#373; S2 of the design review of #376). A call that is not
     /// answered, or answered with an error, is an `Err`.
     pub async fn call(
         &self,
@@ -87,7 +97,34 @@ impl Bench {
         tool: &Tool,
         arguments: Value,
     ) -> Result<Duration, String> {
-        let run_id = self.calls.start("direct", &CallContext::new(), None).await;
+        self.call_with(bench_conversation(), server, tool, arguments)
+            .await
+    }
+
+    /// [`call`](Self::call) in conversation `conversation`, a client's id,
+    /// in place of the bench's own (the counted bench's `new` mode, #373).
+    pub async fn call_in(
+        &self,
+        conversation: &str,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let conversation = callgate_mcp::Conversation::named(conversation)
+            .ok_or_else(|| format!("{conversation:?} is not a conversation id"))?;
+        self.call_with(conversation, server, tool, arguments).await
+    }
+
+    async fn call_with(
+        &self,
+        conversation: callgate_mcp::Conversation,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let from = CallContext::new().with_conversation(conversation);
+        let begun = Instant::now();
+        let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
             run_id: &run_id,
@@ -95,18 +132,19 @@ impl Bench {
             name: &name,
             server,
             tool,
+            listed_at: None,
             caller: Caller::Direct,
             progress: None,
             pause: None,
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
-        let begun = Instant::now();
-        let end = self.calls.call(dispatch, arguments).await;
+        let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
         let took = begun.elapsed();
         let (answer, end) = match end {
-            CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
@@ -117,7 +155,7 @@ impl Bench {
                 return Err(format!("{name}: suspended waiting for {approval_id}"));
             }
         };
-        self.calls.finish(&run_id, end, &answer).await;
+        let answer = self.calls.finish(&run_id, end, &answer).await;
         answered(&name, &answer)?;
         Ok(took)
     }
@@ -189,6 +227,11 @@ fn answered(name: &str, answer: &CallToolResult) -> Result<(), String> {
     Ok(())
 }
 
+/// The conversation every bench call is made in.
+fn bench_conversation() -> callgate_mcp::Conversation {
+    callgate_mcp::Conversation::named("bench").expect("a conversation id")
+}
+
 #[cfg(test)]
 mod tests {
     use callgate_proto::errors::ErrorCode;
@@ -251,14 +294,16 @@ mod tests {
             name: "svc.ping",
             server: "svc",
             tool: &ping,
+            listed_at: None,
             caller: Caller::Code,
             progress: None,
             pause: None,
             client: None,
             suspend: None,
             resume: None,
+            recorded: None,
         };
-        match bench.calls.call(dispatch, json!({})).await {
+        match bench.calls.call(dispatch, json!({}), Shaped::whole).await {
             CallEnd::Rejected(error) => {
                 assert_eq!(error.code(), ErrorCode::NotCallableFromCode, "{error}");
             }

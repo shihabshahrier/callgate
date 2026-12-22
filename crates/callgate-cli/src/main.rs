@@ -68,8 +68,10 @@ mod init;
 mod logs;
 mod output;
 mod panic;
+mod policy;
 #[cfg(unix)]
 mod reexec;
+mod replay;
 mod runs;
 mod tools;
 
@@ -257,8 +259,10 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(replay::command())
         .subcommand(approvals::command())
         .subcommand(tools::command())
+        .subcommand(policy::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -360,8 +364,10 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("replay", args)) => replay::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
+        Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -463,14 +469,75 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     };
     match config::check(path, &bytes) {
         Ok(summary) => {
-            for warning in &summary.warnings {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let home = config::home();
+            let protected = config::load(path, &bytes)
+                .ok()
+                .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
+            let mut warnings = summary.warnings.clone();
+            // Rule 7 of the ruling on #309: a short protected name refuses
+            // every call whose text holds its letters and digits.
+            for (file, skeleton) in protected.iter().flat_map(|p| p.short_names()) {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: format!(
+                        "the protected file `{}` has a short name: callgate refuses every \
+                         call whose text holds `{skeleton}` once punctuation, spaces and case \
+                         are removed, such as a note that mentions it",
+                        file.display()
+                    ),
+                    hint: Some(format!(
+                        "give it a name with at least {} letters and digits, such as one that \
+                         starts with `callgate-`",
+                        callgate::protected::SHORT_SKELETON
+                    )),
+                });
+            }
+            for warning in &warnings {
                 err!("{}", render(&name, warning, "warning", output));
             }
+            // #297 criterion 3: the paths `serve` refuses every call that
+            // names, so an operator knows why one was refused.
+            if let Some(protected) = &protected
+                && !output.quiet
+            {
+                errln!(
+                    "{name}: {}: protected paths: callgate refuses every call that names one \
+                     of these files or directories, or a path under such a directory (its \
+                     config, policy, lock, journal, secrets and state):",
+                    output.label_as("hint", "note")
+                );
+                for listed in protected.listed() {
+                    errln!("  {}", escape::line(&listed.display().to_string()));
+                }
+                if !protected.shared.is_empty() {
+                    errln!(
+                        "{name}: {}: these directories are shared with the project, so only \
+                         callgate's own files in them are protected:",
+                        output.label_as("hint", "note")
+                    );
+                    for shared in &protected.shared {
+                        errln!(
+                            "  {} ({})",
+                            escape::line(&shared.dir.display().to_string()),
+                            shared.what
+                        );
+                    }
+                }
+            }
             if output.json {
-                print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
+                print_check_json(&name, Some(&summary), &[], &warnings, None);
             } else if !output.quiet {
+                // F3 of the review of #286: `rules` counts the operator's
+                // own rules, so the presets loaded are named beside them.
+                let presets = if summary.presets.is_empty() {
+                    String::new()
+                } else {
+                    format!(", presets: {}", summary.presets.join(", "))
+                };
                 outln!(
-                    "{name}: ok ({}, {})",
+                    "{name}: ok ({}, {}{presets})",
                     plural(summary.servers, "server"),
                     plural(summary.rules, "rule")
                 );
@@ -519,6 +586,7 @@ fn print_check_json(
         "valid": summary.is_some(),
         "servers": summary.map(|s| s.servers),
         "rules": summary.map(|s| s.rules),
+        "presets": summary.map_or(&[][..], |s| s.presets.as_slice()),
         "errors": errors.iter().map(problem).collect::<Vec<_>>(),
         "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
     });
@@ -633,11 +701,14 @@ fn serve(
             // flight get their answers if they finish within rmcp's 2 s
             // drain (when the client leaves instead, rmcp gives them up to
             // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal.
+            // process groups of their own, and flushes the journal. The
+            // service is told first, so the calls it cancels are not taken
+            // for clients that went away (#350).
             None => {
                 front
                     .serve_stdio_until(async {
                         stop_signal().await;
+                        service.begin_stop();
                     })
                     .await
             }
@@ -646,6 +717,7 @@ fn serve(
                     outln!("listening {}", server.url());
                     let _ = io::stdout().flush();
                     stop_signal().await;
+                    service.begin_stop();
                     server.shutdown().await
                 }
                 Err(err) => Err(err),
