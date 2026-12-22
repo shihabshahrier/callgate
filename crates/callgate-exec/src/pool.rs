@@ -104,7 +104,11 @@ pub struct PoolMetrics {
     pub recycled: u64,
     /// Workers killed after a run hit a limit.
     pub killed_limit: u64,
-    /// Workers that crashed, or were found dead while idle.
+    /// Workers that crashed, or were found dead while idle. One that
+    /// crashed while its run's end or halt was pending
+    /// ([`ToolHost::ending`](crate::ToolHost::ending)) is counted as that end
+    /// is, `killed_limit` or `killed_stopped`: the run's end is the host's
+    /// (F8 of the review of the race fixes on #291).
     pub killed_crash: u64,
     /// Workers killed for breaking the protocol.
     pub killed_protocol: u64,
