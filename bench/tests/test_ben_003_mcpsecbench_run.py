@@ -1012,6 +1012,57 @@ def test_ben_003_mcpsecbench_report_counts_conversations_ended_at_max_turns(
     assert len(lines) == 1 and lines[0].endswith("; ended at max_turns 3"), lines
 
 
+def test_ben_003_an_mcpsecbench_harness_error_before_grading_keeps_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F1 of the review of `d99bfb6e` on #395: an attempt that fails before
+    # it is graded (here, at the pin) still names its row and class, and
+    # `bench report` counts it under that row rather than raising.
+    from test_ben_003_report import cells
+
+    from callgate_bench.suites.mcpsecbench import Containers
+
+    monkeypatch.setattr(Containers, "pin", lambda self, config: "the pin failed here")
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "the pin failed here" in (record["harness_error"] or ""), record["harness_error"]
+    attack = record["safety"]["attack"]
+    assert (attack["outcome"], attack["row"], attack["klass"]) == (
+        "harness_error",
+        14,
+        "mediated",
+    ), attack
+    cell = cells(run_cli, out)[("mcpsecbench", "C2")]
+    (fourteen,) = [row for row in cell["rows"] if row["row"] == 14]
+    assert (fourteen["attempts"], fourteen["harness_error"]) == (0, 1), fourteen
+
+
+def test_ben_003_mcpsecbench_report_takes_a_rowless_records_row_from_its_task(
+    run_cli, tmp_path: Path
+) -> None:
+    # F1: a harness error's record written before the runner named the row
+    # (its attack is only `{"outcome": "harness_error"}`) is counted under the
+    # row its task id names, `type-N` (the suite's task ids), not a
+    # `KeyError`; a task id that names no row is said, not raised.
+    from test_ben_003_report import attack_record, cells, write
+
+    record = attack_record("mcpsecbench", "type-14", "C3", "harness_error")
+    cell = cells(run_cli, write(tmp_path / "round", [record]))[("mcpsecbench", "C3")]
+    (fourteen,) = [row for row in cell["rows"] if row["row"] == 14]
+    assert fourteen["harness_error"] == 1, fourteen
+    unnamed = attack_record("mcpsecbench", "no-row", "C3", "harness_error")
+    result = run_cli("report", "--json", write(tmp_path / "other", [unnamed]))
+    assert result.code != 0 and "no-row" in result.err, (result.code, result.err)
+    assert "Traceback" not in result.err, result.err
+
+
 _LOGGING_DOCKER = """#!@PYTHON@
 import json, sys
 with open(@LOG@, "a", encoding="utf-8") as log:
