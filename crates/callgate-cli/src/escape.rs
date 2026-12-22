@@ -72,7 +72,7 @@ pub(crate) fn constraints(constraints: &serde_json::Map<String, serde_json::Valu
     }
     constraints
         .iter()
-        .map(|(key, value)| callgate_gate::approvals::offer_constraint_text(key, value))
+        .map(|(key, value)| callgate::offer_constraint_text(key, value))
         .collect::<Vec<_>>()
         .join(" and ")
 }

@@ -55,6 +55,10 @@ pub use approvals::{
     MAX_ANSWER_BYTES, MAX_REQUEST_STATE_CHARS, NotItemNumbers, RequestState, item_numbers,
     terminal,
 };
+/// A grant's constraint as its offer line writes it (APP-004), for the
+/// CLI's `grants list` and `runs show`.
+#[doc(hidden)]
+pub use callgate_gate::approvals::offer_constraint_text;
 pub use code::MetaToolCall;
 
 mod approvals;
