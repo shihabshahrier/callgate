@@ -1352,6 +1352,10 @@ async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_dea
     let (child, client) = setup.serve(&[]).await;
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    // The plan (APP-001) is approved first. Its refund site's argument is
+    // dynamic, so it binds nothing, and the refund asks when it runs: the
+    // per-call ask stored within the short wait that this test is about.
+    setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     kill(child, client).await;
     started.abort();
