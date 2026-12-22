@@ -15,8 +15,11 @@ const TRUNCATED: &str = " … [truncated]";
 /// The message of an error result that has no text.
 const NO_MESSAGE: &str = "the tool reported an error without a message";
 /// Largest compiled `pattern` regex a tool's schema may use (input or
-/// output).
-pub(crate) const MAX_PATTERN_BYTES: usize = 1024 * 1024;
+/// output), and the most its lazy DFA may cache: 256 KiB (#340, the
+/// architect's ruling of 05:06, point 3). Every realistic pattern measured
+/// compiles at half that; 256 of the largest that fit compile in about
+/// 0.3 s and 125 MiB.
+pub(crate) const MAX_PATTERN_BYTES: usize = 256 * 1024;
 
 /// A normalized tool result.
 #[derive(Debug, Clone, PartialEq)]
