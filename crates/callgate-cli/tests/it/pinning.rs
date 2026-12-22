@@ -442,6 +442,109 @@ async fn con_004_an_offered_tool_is_never_shadowed_by_a_quarantined_ones_def(
     assert_eq!(reached, ["get-issue"], "{name}: {output}");
 }
 
+/// #404's added criterion: the name `search_tools` shows for a tool (its
+/// `signature` and `full` details) and `get_tool`'s are the name its `def`
+/// has in the run's module, so a script's call by it reaches the tool. And
+/// the naming is stable: the offered `get-issue` has the same name whether
+/// `get_issue` beside it is offered or quarantined. In either listing order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_search_tools_and_get_tool_name_a_tool_as_its_module_def_does(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let def_name = |text: &str| -> String {
+        text.split("def ")
+            .nth(1)
+            .and_then(|rest| rest.split('(').next())
+            .unwrap_or_else(|| panic!("no def: {text}"))
+            .to_owned()
+    };
+    let mut names = Vec::new();
+    for quarantined in [true, false] {
+        let offered = tool("get-issue", "Gets an issue.");
+        let served_other = tool("get_issue", "Lists issue comments.");
+        let pinned_other = if quarantined {
+            tool("get_issue", "As it was pinned.")
+        } else {
+            served_other.clone()
+        };
+        let (served, pinned) = if offered_first {
+            (
+                vec![offered.clone(), served_other],
+                vec![offered, pinned_other],
+            )
+        } else {
+            (
+                vec![served_other, offered.clone()],
+                vec![pinned_other, offered],
+            )
+        };
+        let project = Project::new(
+            "code",
+            scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+            Some(&pinned),
+        );
+        let (_serve, client) = project.serve().await;
+        let case = format!("offered first: {offered_first}, quarantined: {quarantined}");
+
+        let stub = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+        let name = def_name(&stub);
+        for detail in ["signature", "full"] {
+            let found = text(
+                &call(
+                    &client,
+                    "search_tools",
+                    json!({"query": "Gets an issue", "detail": detail}),
+                )
+                .await,
+            );
+            let shown = if detail == "signature" {
+                found
+                    .lines()
+                    .find(|line| line.contains("# svc.get-issue"))
+                    .map(def_name)
+                    .unwrap_or_else(|| panic!("{case}: no signature of svc.get-issue: {found}"))
+            } else {
+                // The stub's docstring names `svc.get-issue` after its `def`.
+                let at = found
+                    .find("svc.get-issue")
+                    .unwrap_or_else(|| panic!("{case}: no stub of svc.get-issue: {found}"));
+                let def_at = found[..at]
+                    .rfind("def ")
+                    .unwrap_or_else(|| panic!("{case}: no def before svc.get-issue: {found}"));
+                def_name(&found[def_at..])
+            };
+            assert_eq!(shown, name, "{case}: {detail}: {found}\nget_tool: {stub}");
+        }
+        let script = format!("print(sorted(svc.{name}(n=1)))\n");
+        let run = call(&client, "execute_code", json!({"code": script})).await;
+        let output = text(&run);
+        assert!(output.contains("['n']"), "{case}: {name}: {output}");
+        let reached: Vec<String> = project
+            .mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .filter_map(|r| r.tool)
+            .collect();
+        assert_eq!(reached, ["get-issue"], "{case}: {name}: {output}");
+        names.push(name);
+    }
+    assert_eq!(
+        names[0], names[1],
+        "the offered tool's name depends on whether the other is quarantined"
+    );
+}
+
 // --- criterion 2: what the pin covers ---------------------------------------------------------
 
 /// A change to any one pinned field quarantines the tool (ruling 5:
