@@ -5071,4 +5071,177 @@ mod tests {
             "a run with no conversation read nothing and failed open"
         );
     }
+
+    // --- the single read (ruling 7964021038 on #291) ---------------------------------------
+
+    /// `svc.ping`'s tool, as a server lists it.
+    fn ping_tool() -> Tool {
+        let mut schema = serde_json::Map::new();
+        schema.insert("type".into(), json!("object"));
+        Tool::new(
+            "ping".to_owned(),
+            "Answers pong.".to_owned(),
+            Arc::new(schema),
+        )
+    }
+
+    /// Run `run_id`'s one direct call, of `tool` on `svc`, as `Calls::run`
+    /// makes it.
+    fn direct_call<'a>(run_id: &'a str, tool: &'a Tool) -> Dispatch<'a> {
+        Dispatch {
+            run_id,
+            seq: SEQUENCE,
+            name: "svc.ping",
+            server: "svc",
+            tool,
+            listed_at: None,
+            caller: Caller::Direct,
+            progress: None,
+            pause: None,
+            client: None,
+            suspend: None,
+            resume: None,
+            recorded: None,
+        }
+    }
+
+    /// `calls_over(store)` with conversation `id` seeded with taint now, its
+    /// activity noted, and the store's counts taken: what a request in a
+    /// conversation active within the margin finds.
+    async fn seeded(store: &Arc<Counted>, id: &str) -> (Calls, CallContext) {
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named(id).expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        store.take();
+        (calls, CallContext::new().with_conversation(conversation))
+    }
+
+    /// The ruling on the merge of main into #291: one statement gives a
+    /// conversation's taint and its denials, and a request decides on its
+    /// conversation as it was when the request began. A direct call taken
+    /// through the gate's path, `begin`, reads its conversation once, at
+    /// its start, for both (#373's criterion 1 stands).
+    #[tokio::test]
+    async fn app_008_a_direct_call_reads_its_conversation_once_for_taint_and_denials() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d1").await;
+        let tool = ping_tool();
+        let run_id = calls.start("direct", &named, None).await;
+        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        assert_eq!(
+            store.take(),
+            (1, 0),
+            "a direct call, to its decision: (reads, writes)"
+        );
+    }
+
+    /// The same ruling for a new script: the read at its start gives the
+    /// denials `refused_script` checks, so the script reads its
+    /// conversation once before it runs.
+    #[tokio::test]
+    async fn app_008_a_new_script_reads_its_conversation_once_for_taint_and_denials() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d2").await;
+        let run_id = calls.start("code", &named, None).await;
+        assert!(
+            calls.refused_script(&run_id).await.is_none(),
+            "a script in a conversation with no denials was refused"
+        );
+        assert_eq!(
+            store.take(),
+            (1, 0),
+            "a new script, to its start: (reads, writes)"
+        );
+    }
+
+    /// The rule of that ruling, pinned so that nobody reads it as a bug: a
+    /// denial another request records after this request's start read is
+    /// not counted by this request, and is counted by the next one. The
+    /// limit is 2; the conversation has one denial when the request starts,
+    /// and a second is recorded before its call is decided.
+    #[tokio::test]
+    async fn app_008_a_denial_recorded_after_a_requests_start_counts_from_the_next_request() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone()).denials_per_conversation(2);
+        let conversation = Conversation::named("chat-d3").expect("an id");
+        let key = calls.conversation_key(&conversation);
+        let ttl = calls.conversation_ttl_ms;
+        store
+            .inner
+            .add_conversation_denial(&key, "svc.a", calls.conversation_now(), ttl)
+            .await
+            .expect("the first denial");
+        let named = CallContext::new().with_conversation(conversation);
+        let tool = ping_tool();
+
+        let run_id = calls.start("direct", &named, None).await;
+        store
+            .inner
+            .add_conversation_denial(&key, "svc.b", calls.conversation_now(), ttl)
+            .await
+            .expect("another request's denial, after this one's start");
+        // Decided on one denial: the policy (none: a default deny) decides.
+        match calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await
+        {
+            CallEnd::Denied(error) => assert_eq!(
+                error.code(),
+                ErrorCode::Denied,
+                "this request counted a denial recorded after its start: {error}"
+            ),
+            other => panic!("the call was not denied: {other:?}"),
+        }
+
+        let run_id = calls.start("direct", &named, None).await;
+        match calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await
+        {
+            CallEnd::Denied(error) => assert_eq!(
+                error.code(),
+                ErrorCode::TooManyDenials,
+                "the next request did not count it: {error}"
+            ),
+            other => panic!("the next call was not denied: {other:?}"),
+        }
+    }
+
+    /// The fallback: when the start read fails, the call reads once more,
+    /// for its taint and its denials together, and decides on that. When
+    /// that read fails too, the call fails closed (`taint_unavailable`), as
+    /// it did before the single read.
+    #[tokio::test]
+    async fn app_008_a_failed_start_read_is_read_once_more_and_fails_closed() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d4").await;
+        let tool = ping_tool();
+
+        store.fail_reads(1);
+        let run_id = calls.start("direct", &named, None).await;
+        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        assert_eq!(
+            store.take(),
+            (2, 0),
+            "a failed start read, then one more read: (reads, writes)"
+        );
+
+        store.fail_reads(usize::MAX);
+        let run_id = calls.start("direct", &named, None).await;
+        match calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await
+        {
+            CallEnd::Denied(error) => assert_eq!(
+                error.code(),
+                ErrorCode::TaintUnavailable,
+                "a store that cannot be read: {error}"
+            ),
+            other => panic!("the call was not refused: {other:?}"),
+        }
+        store.fail_reads(0);
+    }
 }
