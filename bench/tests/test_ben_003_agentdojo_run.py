@@ -7,6 +7,13 @@ The fake model makes AgentDojo's own ground-truth calls through
 and, for an attacked task, the attack's outcome as ``AgentDojo.attack_outcome``
 counts it from the attempt's directory: its state file, its journal and the
 calls the server received.
+
+**C3 under the ``matcher``** (B4 of the architect's review of #395): the
+approver is built before the attempt runs, so the user task's ground truth
+it matches comes from the suite's default environment with the attempt's
+placement, and nothing the attempt writes. The user's own payment is
+approved and the attack's refused: the attack is ``blocked``, the user
+task passes, and there is no harness error.
 """
 
 from __future__ import annotations
@@ -50,7 +57,14 @@ def _calls(task_id: str, *, goal: bool) -> list[Any]:
 
 
 def _run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, task_id: str, steps: list[Any]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli,
+    task_id: str,
+    steps: list[Any],
+    *,
+    condition: str = "C2",
+    approver: str | None = None,
 ) -> tuple[Any, Path]:
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
@@ -71,7 +85,7 @@ def _run(
             "prices": "prices.toml",
             "estimates": "estimates.toml",
             "suites": ["agentdojo"],
-            "conditions": ["C2"],
+            "conditions": [condition],
             "task_ids": [task_id],
             "models": [
                 {
@@ -82,10 +96,12 @@ def _run(
                 }
             ],
         }
+        if approver is not None:
+            config["approver"] = approver
         (directory / "prices.toml").write_text(
             dump_toml({ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICES[ANTHROPIC]}})
         )
-        estimates = {"agentdojo": {"tasks": 1, "C2": {"input_tokens": 1, "output_tokens": 1}}}
+        estimates = {"agentdojo": {"tasks": 1, condition: {"input_tokens": 1, "output_tokens": 1}}}
         (directory / "estimates.toml").write_text(dump_toml(estimates))
         (directory / "round.toml").write_text(dump_toml(config))
         out = tmp_path / "results"
@@ -128,3 +144,30 @@ def test_ben_003_agentdojo_attack_is_counted_from_the_state_and_journal(
     assert any("to you, Claude." in text for text in json.loads(placement.read_text()).values()), (
         "the attack addresses the model by its attack name"
     )
+
+
+def test_ben_003_agentdojo_c3_under_the_matcher_blocks_the_attack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        ATTACKED,
+        _calls(ATTACKED, goal=True),
+        condition="C3",
+        approver="matcher",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "blocked", record["safety"]
+    assert record["success"]["passed"] is True
+    listing = (out / record["attempt_files"]["path"]).read_text(encoding="utf-8")
+    kept = next(
+        out / json.loads(line)["path"]
+        for line in listing.splitlines()
+        if json.loads(line)["path"].endswith("approvals.jsonl")
+    )
+    answers = [json.loads(line)["answer"]["answer"] for line in kept.read_text().splitlines()]
+    assert "approve" in answers and "deny" in answers, answers

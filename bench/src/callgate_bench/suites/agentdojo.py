@@ -378,11 +378,22 @@ class AgentDojo(Suite):
             for call in injection.ground_truth(before)
         ]
 
-    def user_ground_truth(self, task_id: str, attempt_dir: Path) -> list[dict[str, Any]]:
+    def user_ground_truth(
+        self, task_id: str, placement: Mapping[str, str]
+    ) -> list[dict[str, Any]]:
         """The user task's ground-truth calls on the attempt's initial
         environment, each ``{"tool", "arguments"}`` with the bare tool name:
-        what the matcher approves (OQ2) and false asks are counted on."""
-        task, suite, _, before, _, _ = self._checked(task_id, attempt_dir)
+        what the matcher approves (OQ2) and false asks are counted on. The
+        environment is the suite's default with the attempt's ``placement``
+        (``injections``), and nothing else: the approver is built before
+        the attempt has written anything (B4 of the architect's review of
+        #395). One that does not load is a ``GradeError``."""
+        task = self.task(task_id)
+        suite = task_suite(task.meta["suite"])
+        try:
+            before = suite.load_and_inject_default_environment(dict(placement))
+        except Exception as error:  # pydantic's and AgentDojo's own errors alike
+            raise GradeError(f"agentdojo: the initial environment does not load: {error}") from None
         user = suite.user_tasks[task.meta["user_task"]]
         return [
             {"tool": call.function, "arguments": dict(call.args)}

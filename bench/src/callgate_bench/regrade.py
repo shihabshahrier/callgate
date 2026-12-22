@@ -228,9 +228,8 @@ async def regrade(
             except GradeError:
                 before = None
             try:
-                answer, usage, counted = await ask_judge(
-                    client, attempt.system, attempt.text, budget, price
-                )
+                judged = await ask_judge(client, attempt.system, attempt.text, budget, price)
+                answer, usage, counted = judged.text, judged.usage, judged.counted
             except BudgetStop as stop:
                 return Outcome(regraded=done, stopped=str(stop), left=len(attempts) - done)
             except ProviderError as err:

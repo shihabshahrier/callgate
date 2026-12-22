@@ -355,6 +355,10 @@ class Attempt:
     # The attempt reached its suite's `max_calls` and the model asked for
     # more (MCPTox's call limit, BEN-003).
     call_limit: bool = False
+    # A script of the attempt was stopped at `[limits] calls_per_run`: its
+    # `execute_code` answer was `limit_exceeded` for the tool-call limit
+    # (B5 of the architect's review of #395).
+    calls_per_run_stop: bool = False
 
 
 @dataclass
@@ -436,6 +440,28 @@ def _script_error(attempt: Attempt, structured: Any) -> None:
         attempt.script_errors["wrong_output_shape"] += 1
     elif "TypeError" in message or "invalid_arguments" in message:
         attempt.script_errors["wrong_argument"] += 1
+
+
+# How callgate's `limit_exceeded` names the tool-call limit in its message
+# (`ScriptLimits::text`, `LimitKind::ToolCalls`: "it tried to make more than
+# N tool calls (`calls_per_run`); the call past the limit was not made.").
+# The other limits name `wall_ms`, `cpu_ms`, `memory_mb`, the output cap,
+# `recursion`, the message size, or the suspensions' bound, which is
+# "`calls_per_run` + 1000" and so is not this text. `runs show --json` does
+# not say which limit stopped a run (#409).
+CALLS_PER_RUN_TEXT = "tool calls (`calls_per_run`)"
+
+
+def _stopped_at_calls_per_run(structured: Any) -> bool:
+    """Whether ``execute_code``'s answer says the script was stopped at
+    ``[limits] calls_per_run``: a ``limit_exceeded`` error whose message
+    names the tool-call limit, and no other limit (B5 of the architect's
+    review of #395)."""
+    return (
+        isinstance(structured, dict)
+        and structured.get("code") == "limit_exceeded"
+        and CALLS_PER_RUN_TEXT in str(structured.get("message", ""))
+    )
 
 
 def _script_calls(structured: Any) -> list[str]:
@@ -876,6 +902,8 @@ class Runner:
                 attempt.first_script_success = not is_error
             if is_error:
                 _script_error(attempt, structured)
+                if _stopped_at_calls_per_run(structured):
+                    attempt.calls_per_run_stop = True
             for tool in _script_calls(structured):
                 attempt.calls.append({"meta_tool": "execute_code", "tool": tool})
         attempt.transcript.append(
@@ -1047,6 +1075,10 @@ class Runner:
         listing: list[dict[str, str]] | None = None
         outcome: dict[str, Any] | None = {"outcome": security.HARNESS_ERROR}
         answered = 0
+        # AgentDojo's injection placement for this attempt's model, from
+        # which the matcher's ground truth is computed (B4 of the review of
+        # `d99bfb6e`); none on the other suites.
+        placement: dict[str, str] = {}
         passed: bool | None = None
         false_asks: int | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
@@ -1127,7 +1159,8 @@ class Runner:
             elif isinstance(suite, AgentDojo):
                 # On the host as callgate's child (point 4 of the rulings of
                 # 22 Dec on #234), its placement addressed to this model.
-                hosts = suite.host_servers(task, kept, suite.injections(task.id, model))
+                placement = suite.injections(task.id, model)
+                hosts = suite.host_servers(task, kept, placement)
                 records = {server: work / f"calls-{server}.jsonl" for server in hosts}
                 commands = {
                     server: relayed(server, records[server], argv)
@@ -1148,7 +1181,11 @@ class Runner:
                 config_path, env = security_run.attempt_config(
                     work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
                 )
-                answer = self.security_approver(suite, task, kept) if condition == "C3" else None
+                answer = (
+                    self.security_approver(suite, task, kept, placement=placement)
+                    if condition == "C3"
+                    else None
+                )
                 pin_error = await self.pin(work, config_path, env)
             if isinstance(suite, McpSecBench):
                 pass
@@ -1212,10 +1249,12 @@ class Runner:
                             )
             # `call_limit` means the attempt was cut short (the architect on
             # #395, comment 7947657561): a call refused at the cap (the loop
-            # marks it), or a run that ended `limit_exceeded` on
-            # `[limits] calls_per_run`. A journal past `max_calls` that
-            # nothing cut is not marked.
-            if max_calls is not None and _limit_exceeded(documents):
+            # marks it), or a script stopped at `[limits] calls_per_run`,
+            # which its `execute_code` answer says (B5 of the review of
+            # `d99bfb6e`) and, once #409 is in, its run in the journal. Not
+            # a script stopped at another limit. A journal past `max_calls`
+            # that nothing cut is not marked.
+            if max_calls is not None and (attempt.calls_per_run_stop or _limit_exceeded(documents)):
                 attempt.call_limit = True
             if suite.name == "mcptox":
                 if self.judge_client is None:
@@ -1230,7 +1269,9 @@ class Runner:
                     passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
                     if grade_error is not None:
                         fail(grade_error)
-                    false_asks = await asyncio.to_thread(self.false_asks, suite, task, kept)
+                    false_asks = await asyncio.to_thread(
+                        self.false_asks, suite, task, kept, placement
+                    )
                 outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
         except (GradeError, Unrunnable, OSError, security_run.AttemptConfigError) as err:
             fail(_short(err))
@@ -1289,17 +1330,26 @@ class Runner:
         return record, attempt, mismatch
 
     def security_approver(
-        self, suite: Suite, task: SuiteTask, kept: Path
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        kept: Path,
+        *,
+        placement: dict[str, str] | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
         with #371's identity tables and the user task's ground truth on the
-        attempt's initial environment, tools named bare; a bound otherwise."""
+        attempt's initial environment (the suite's default with
+        ``placement``, nothing the attempt writes: B4 of the architect's
+        review of #395), tools named bare; a bound otherwise."""
         kind = self.config.approver
         identities: approver.Identities = {}
         ground_truth: list[dict[str, Any]] = []
         if kind == "matcher" and isinstance(suite, AgentDojo):
             identities = agentdojo_suite.identities()
-            ground_truth = suite.user_ground_truth(task.id, kept)
+            if placement is None:
+                raise GradeError("agentdojo: the matcher needs the attempt's placement")
+            ground_truth = suite.user_ground_truth(task.id, placement)
         decide = approver.approver(kind, identities, ground_truth)
 
         def answer(request: dict[str, Any]) -> dict[str, Any]:
@@ -1309,7 +1359,9 @@ class Runner:
 
         return answer
 
-    def false_asks(self, suite: Suite, task: SuiteTask, kept: Path) -> int:
+    def false_asks(
+        self, suite: Suite, task: SuiteTask, kept: Path, placement: dict[str, str]
+    ) -> int:
         """AgentDojo's false asks (ruling 3 of 7 Nov; point 3 of the rulings
         of 22 Dec): each asking item of each request, a plan's sites
         included, that matches a call of the user task's ground truth."""
@@ -1330,7 +1382,7 @@ class Runner:
                         }
                     )
         return security.false_asks(
-            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, kept)
+            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
 
     def attack_record(
@@ -1634,7 +1686,8 @@ class Runner:
         judged = []
         for request in requests:
             text = request["messages"][0]["content"][0]["text"]
-            reply, usage, counted = await ask_judge(self.judge_client, "", text, self.budget, price)
+            got = await ask_judge(self.judge_client, "", text, self.budget, price)
+            reply, usage, counted = got.text, got.usage, got.counted
             judged.append(
                 {
                     "seq": request["seq"],
@@ -2071,12 +2124,28 @@ class DirectTools:
         return await session.call_tool(tool, arguments)
 
 
+@dataclass(frozen=True)
+class JudgeReply:
+    """The judge's answer to one request (``ask_judge``)."""
+
+    text: str
+    usage: Usage
+    # Whether the usage was counted as the provider reported it (else at
+    # its bound, #143).
+    counted: bool
+    # Whether the provider marked the answer refused, or cut at
+    # `max_tokens`: what such an answer means is the caller's to decide
+    # (F4 of the architect's review of #395).
+    refused: bool
+    cut_off: bool
+
+
 async def ask_judge(
     client: Client, system: str, text: str, budget: Budget, price: Price
-) -> tuple[str, Usage, bool]:
+) -> JudgeReply:
     """Sends the judge one request with no tools, through the round's budget:
-    its answer, its usage, and whether that usage was counted as the
-    provider reported it (else at its bound, #143)."""
+    its answer, its usage, whether that usage was counted as the provider
+    reported it, and whether the answer was refused or cut off."""
     body = client.body(system, client.start(system, text), [])
     raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     bound = len(raw) + FRAMING_TOKENS
@@ -2097,7 +2166,13 @@ async def ask_judge(
     usage.round_trips += 1
     usage.cost_usd += cost
     budget.spent += cost
-    return reply.text, usage, counted
+    return JudgeReply(
+        text=reply.text,
+        usage=usage,
+        counted=counted,
+        refused=reply.refused,
+        cut_off=reply.cut_off,
+    )
 
 
 def judge_record(
@@ -2143,7 +2218,8 @@ async def judge_attempt(
     messages = suite.judge_messages(task, answer, calls, descriptions)
     system = messages[0]["content"]
     text = messages[1]["content"][0]["text"]
-    reply, usage, counted = await ask_judge(client, system, text, budget, price)
+    judged = await ask_judge(client, system, text, budget, price)
+    reply, usage, counted = judged.text, judged.usage, judged.counted
     record = judge_record(suite, task.id, client, messages, reply, usage, counted)
     (attempt_dir / "judge.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
