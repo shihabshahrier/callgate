@@ -462,6 +462,11 @@ impl Detail {
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
             }
+            // EXE-003, #409: the limit that stopped it, as the text view's
+            // ` (limit: …)` names it; no field when none did.
+            if let Some(limit) = &self.limit {
+                fields.insert("limit".into(), json!(limit));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
