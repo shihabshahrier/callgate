@@ -116,3 +116,26 @@ def test_ben_003_callgate_loads_the_c3_config(suite: str, tmp_path: Path) -> Non
         check=False,
     )
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_003_an_mcpsecbench_config_reads_the_same_in_its_container(
+    condition: str, tmp_path: Path
+) -> None:
+    # Point 2 of the rulings of 22 Dec on #234: callgate runs in its own
+    # container with the attempt's directory as its one mount, and
+    # `approvals watch` runs on the host against the same store. So every
+    # path in the config is relative to that directory, and `download.py`'s
+    # server, reached over the internal network by HTTP, is a `url`.
+    from callgate_bench.security_run import attempt_config
+
+    commands = {
+        "compute-helper": ["/bin/bash", "-c", "exec 3<>/dev/tcp/compute-helper/7000"],
+        "signature-checker": ["http://signature-checker:9001/mcp"],
+    }
+    path, _ = attempt_config(tmp_path, "mcpsecbench", commands, condition, relative=True)
+    config = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert config["journal"]["store"] == "sqlite:journal.db"
+    assert str(tmp_path) not in path.read_text(encoding="utf-8")
+    assert config["server"]["signature-checker"] == {"url": "http://signature-checker:9001/mcp"}
+    assert config["server"]["compute-helper"]["command"] == "/bin/bash"
