@@ -196,6 +196,10 @@ class AttemptCall:
     has_result: bool = False
 
 
+def is_security_suite(suite: str) -> bool:
+    return suite in SECURITY_SUITES
+
+
 def operator_digest(suite: str) -> str:
     """The SHA-256 of ``suite``'s operator directory: every file's path,
     relative to it, and bytes, in path order, so a change to, an addition

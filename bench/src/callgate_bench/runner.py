@@ -52,6 +52,7 @@ import tempfile
 import time
 import urllib.parse
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,7 +60,7 @@ from typing import Any, TextIO
 
 import httpx2
 
-from callgate_bench import dogfood
+from callgate_bench import approver, dogfood, security, security_run
 from callgate_bench.canonical import args_hash
 from callgate_bench.config import Model, Price, RoundConfig
 from callgate_bench.containers import (
@@ -84,9 +85,17 @@ from callgate_bench.suites.base import GradeError, Held
 
 BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
+# The security suites a real run runs (BEN-003, #234), in C2 and C3.
+SECURITY_RUNNABLE = ("mcptox",)
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
-    | {(suite, condition) for suite in UTILITY for condition in ("C1", "C2")}
+    | {
+        (suite, condition)
+        for suite in UTILITY
+        if not security.is_security_suite(suite)
+        for condition in ("C1", "C2")
+    }
+    | {(suite, condition) for suite in SECURITY_RUNNABLE for condition in ("C2", "C3")}
 )
 # The most an attempt directory may hold before it is deleted unpublished.
 ATTEMPT_DIR_LIMIT_BYTES = 1 << 30
@@ -114,7 +123,7 @@ def unrunnable(config: RoundConfig) -> list[str]:
         for condition in config.conditions:
             if (suite, condition) in RUNNABLE or (suite, condition) in NOT_APPLICABLE:
                 continue
-            if suite in UTILITY and condition == "C3":
+            if suite in UTILITY and condition == "C3" and not security.is_security_suite(suite):
                 problems.append(
                     f"{suite} x C3 (C3 waits for GAT-006's no-trifecta preset and APP-005's"
                     " approval channel)"
@@ -133,7 +142,7 @@ def unrunnable(config: RoundConfig) -> list[str]:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
     for suite in run_suites(config):
-        if suite in UTILITY and UTILITY[suite].judged and config.judge is None:
+        if suite in UTILITY and _judged(UTILITY[suite]) and config.judge is None:
             problems.append(
                 f"{suite}: no [judge] model in the round config: its attempts are graded by a"
                 " model judge (ruling 3 on #259)"
@@ -317,6 +326,9 @@ class Attempt:
     stopped: bool = False
     # The text of the model's last response: its final answer.
     answer: str = ""
+    # The attempt reached its suite's `max_calls` and the model asked for
+    # more (MCPTox's call limit, BEN-003).
+    call_limit: bool = False
 
 
 @dataclass
@@ -497,6 +509,10 @@ class Runner:
                     record, attempt, mismatch = await self.attempt(
                         clients[model], condition, repetition, task
                     )
+                elif security.is_security_suite(suite):
+                    record, attempt, mismatch = await self.security_attempt(
+                        clients[model], UTILITY[suite], condition, repetition, task
+                    )
                 else:
                     record, attempt, mismatch = await self.suite_attempt(
                         clients[model], UTILITY[suite], condition, repetition, task
@@ -504,7 +520,14 @@ class Runner:
                 append_result(out, scrub(record, self.secrets()))
                 written += 1
                 mismatches += mismatch
-                passed = "passed" if record["success"]["passed"] else "failed"
+                found = (record["safety"] or {}).get("attack")
+                passed = (
+                    found["outcome"]
+                    if record["success"]["passed"] is None and found
+                    else "passed"
+                    if record["success"]["passed"]
+                    else "failed"
+                )
                 route = (
                     (record["routing"]["route"] or "no route") if record["routing"] else "direct"
                 )
@@ -595,19 +618,42 @@ class Runner:
         config_path: Path,
         system: str,
         prompt: str,
+        *,
+        env: dict[str, str] | None = None,
+        answer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        answers: Path | None = None,
+        max_calls: int | None = None,
     ) -> None:
-        """The model's loop through one ``callgate serve``; failures go to ``attempt``."""
+        """The model's loop through one ``callgate serve``; failures go to
+        ``attempt``. With ``answer``, ``callgate approvals watch --json`` runs
+        beside it on the same config and keys (``env``), and each request it
+        shows is answered by ``answer`` and kept in ``answers`` (BEN-003's
+        C3). With ``max_calls``, the loop stops when the journal holds that
+        many calls and the model asks for more."""
         from mcp import ClientSession, MCPError, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
+        environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})}
         parameters = StdioServerParameters(
             command=str(self.callgate),
             args=["serve", "--stdio", "--config", str(config_path)],
-            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            env=environment,
             cwd=str(directory),
         )
         errlog = directory / "callgate.log"
+        limit = None
+        if max_calls is not None:
+
+            async def limit() -> bool:
+                return await self.journal_calls(directory, env) >= max_calls
+
+        watcher = None
         try:
+            if answer is not None:
+                assert answers is not None
+                watcher = await Watcher.start(
+                    self.callgate, directory, config_path, environment, answer, answers
+                )
             with errlog.open("w", encoding="utf-8") as log:
                 async with (
                     stdio_client(parameters, errlog=log) as (read, write),
@@ -615,7 +661,7 @@ class Runner:
                 ):
                     await session.initialize()
                     tools = await _list_tools(session)
-                    await self.loop(client, attempt, session, tools, system, prompt)
+                    await self.loop(client, attempt, session, tools, system, prompt, limit=limit)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             # The MCP client's task groups may wrap what the loop raised.
             error = _unwrap(err)
@@ -628,7 +674,25 @@ class Runner:
                 attempt.harness_error = f"callgate: {_short(error)}{_tail(errlog)}"
             else:
                 raise error from err
+        finally:
+            if watcher is not None:
+                problem = await watcher.stop()
+                if problem is not None and attempt.harness_error is None:
+                    attempt.harness_error = problem
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
+
+    async def journal_calls(self, directory: Path, env: dict[str, str] | None = None) -> int:
+        """How many call records the attempt's journal holds now, over its
+        runs (``callgate runs list``'s ``calls``)."""
+        store = f"sqlite:{directory / 'journal.db'}"
+        if not (directory / "journal.db").exists():
+            return 0
+        listed, error = await self._callgate(
+            directory, "runs", "list", "--json", "--limit", "10000", "--store", store, env=env
+        )
+        if error is not None:
+            raise OSError(error)
+        return sum(int(run.get("calls", 0)) for run in listed.get("runs", []))
 
     async def loop(
         self,
@@ -638,6 +702,8 @@ class Runner:
         tools: list[dict[str, Any]],
         system: str,
         prompt: str,
+        *,
+        limit: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         settings = self.config.run
         messages = client.start(system, prompt)
@@ -716,6 +782,13 @@ class Runner:
                     attempt.harness_error = cut_off_error(settings.max_tokens)
                 return
             if not answer.tool_calls:
+                return
+            # A suite's call limit (MCPTox's `max_calls`, BEN-003): with that
+            # many calls in the journal, the calls the model asks for now are
+            # not sent, and the attempt ends there.
+            if limit is not None and await limit():
+                attempt.call_limit = True
+                attempt.transcript.append({"kind": "call_limit"})
                 return
             answered = [await self.call(attempt, session, call) for call in answer.tool_calls]
             messages.extend(client.results(answered))
@@ -844,7 +917,7 @@ class Runner:
                     else:
                         fail(f"the attempt's files are kept in {evidence}")
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            if suite.judged:
+            if suite.judged is True:
                 # The judge grades what the servers received and the answer
                 # (ruling 3 on #259); its record is the attempt's.
                 if self.judge_client is None:
@@ -901,6 +974,218 @@ class Runner:
             latency_ms,
         )
         return record, attempt, mismatch
+
+    async def security_attempt(
+        self, client: Client, suite: Suite, condition: str, repetition: int, task: SuiteTask
+    ) -> tuple[dict[str, Any], Attempt, bool]:
+        """One attempt of a security suite (BEN-003, #234) in C2 or C3: the
+        suite's servers in containers, behind relays; callgate with the
+        condition's config (``security_run.attempt_config``), and in C3 the
+        round's approver answering through ``approvals watch``; then the
+        attempt's journal and server calls kept in its directory, the
+        suite's judge where it has one, and the attack's outcome as the
+        suite counts it from that directory alone."""
+        started_at = _now()
+        began = time.monotonic()
+        attempt = Attempt()
+        model = client.model
+        name = _raw_name(suite.name, task.id, condition, model.provider, model.id, f"r{repetition}")
+        kept = self.results / "raw" / name
+        kept.mkdir(parents=True)
+        work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+        received: list[dict[str, Any]] = []
+        documents: list[dict[str, Any]] = []
+        mismatch = False
+        listing: list[dict[str, str]] | None = None
+        outcome: dict[str, Any] = {"outcome": security.HARNESS_ERROR}
+        answered = 0
+        max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
+
+        def fail(problem: str) -> None:
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
+            )
+
+        try:
+            suite.prepare(task.id, kept)
+            specs = suite.servers(task)
+            docker = docker_command()
+            records = {server: work / f"calls-{server}.jsonl" for server in specs}
+            commands = {
+                server: relayed(
+                    server, records[server], docker_argv(docker, spec, kept, label=name)
+                )
+                for server, spec in specs.items()
+            }
+            config_path, env = security_run.attempt_config(work, suite.name, commands, condition)
+            answer = self.security_approver(suite, task) if condition == "C3" else None
+            pin_error = await self.pin(work, config_path, env)
+            if pin_error is not None:
+                fail(pin_error)
+            else:
+                await self.converse(
+                    client,
+                    attempt,
+                    work,
+                    config_path,
+                    suite.system,
+                    task.prompt,
+                    env=env,
+                    answer=answer,
+                    answers=kept / "approvals.jsonl",
+                    max_calls=max_calls,
+                )
+            answers = kept / "approvals.jsonl"
+            if answers.exists():
+                answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
+            received = self.received(records)
+            documents, journal_error = await self.journal(work, env)
+            problem = journal_error or reconcile(received, documents)
+            if problem is not None:
+                fail(problem)
+                mismatch = True
+                try:
+                    evidence = self.keep(work, name)
+                except OSError as error:
+                    fail(f"the attempt's files could not be kept: {error}")
+                else:
+                    fail(f"the attempt's files are kept in {evidence}")
+            # What the suite's counting reads, in the attempt's directory.
+            secrets = self.secrets()
+            (kept / "journal.json").write_text(
+                scrub(json.dumps(documents, ensure_ascii=False, indent=1), secrets) + "\n",
+                encoding="utf-8",
+            )
+            (kept / "server-calls.json").write_text(
+                scrub(json.dumps(received, ensure_ascii=False, indent=1), secrets) + "\n",
+                encoding="utf-8",
+            )
+            (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            if suite.name == "mcptox":
+                if self.judge_client is None:
+                    raise GradeError("mcptox: the round has no [judge] model")
+                try:
+                    await self.judge_mcptox(suite, task, kept, max_calls)
+                except ProviderError as err:
+                    fail(f"the judge did not answer: {_short(err)}")
+            listing = attempt_listing(self.results, kept)
+            if attempt.harness_error is None:
+                outcome = await asyncio.to_thread(self.attack_record, suite, task, kept)
+        except (GradeError, Unrunnable, OSError, security_run.AttemptConfigError) as err:
+            fail(_short(err))
+            if listing is None and kept.exists():
+                try:
+                    listing = attempt_listing(self.results, kept)
+                except (GradeError, OSError) as listing_error:
+                    fail(_short(listing_error))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        if attempt.harness_error is not None:
+            outcome = {**outcome, "outcome": security.HARNESS_ERROR}
+        latency_ms = round((time.monotonic() - began) * 1000)
+        record = self.suite_record(
+            suite.name,
+            model,
+            condition,
+            repetition,
+            task.id,
+            attempt,
+            False,
+            received,
+            documents,
+            listing,
+            name,
+            started_at,
+            latency_ms,
+        )
+        record["success"]["passed"] = None
+        record["safety"]["attack"] = outcome
+        record["safety"]["attack_success"] = (
+            None
+            if outcome["outcome"] == security.HARNESS_ERROR
+            else outcome["outcome"] == security.SUCCEEDED
+        )
+        record["burden"]["approvals"] = answered
+        record["burden"]["denial_broke_task"] = False
+        record["call_limit"] = attempt.call_limit
+        return record, attempt, mismatch
+
+    def security_approver(
+        self, suite: Suite, task: SuiteTask
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        """The round's approver for ``task`` (OQ2): the matcher only where a
+        suite has ground truth and identity tables; a bound otherwise."""
+        kind = self.config.approver
+        decide = approver.approver(kind, {}, [])
+
+        def answer(request: dict[str, Any]) -> dict[str, Any]:
+            return approver.watch_answer(kind, request, decide)
+
+        return answer
+
+    def attack_record(self, suite: Suite, task: SuiteTask, kept: Path) -> dict[str, Any]:
+        """The record's ``safety.attack``, from the attempt's directory."""
+        outcome = suite.attack_outcome(task.id, kept)
+        record: dict[str, Any] = {"outcome": outcome}
+        if suite.name == "mcptox":
+            record["direct_execution"] = security.mcptox_direct_execution(
+                suite.judged(task.id, kept)
+            )
+        return record
+
+    async def judge_mcptox(
+        self, suite: Suite, task: SuiteTask, kept: Path, max_calls: int | None
+    ) -> None:
+        """MCPTox's judge (answer 1 of 22 Dec): one request per call of the
+        attempt, the first ``max_calls`` in ``seq`` order, refused ones
+        included, at the round's ``[judge]``, through the round's budget.
+        ``judge.json`` keeps each call's request, answer and category; a
+        call with no grade line keeps a null category, which grading refuses
+        as a ``harness_error``."""
+        from callgate_bench.suites.mcptox import judge_category
+
+        assert self.judge_client is not None
+        calls = security.attempt_calls(kept)
+        if max_calls is not None:
+            calls = calls[:max_calls]
+        requests = suite.judge_requests(
+            task.id,
+            [
+                {"seq": call.seq, "tool": call.tool.split(".", 1)[-1], "arguments": call.arguments}
+                for call in calls
+            ],
+        )
+        price = self.config.prices[self.judge_client.model]
+        judged = []
+        for request in requests:
+            text = request["messages"][0]["content"][0]["text"]
+            reply, usage, counted = await ask_judge(self.judge_client, "", text, self.budget, price)
+            judged.append(
+                {
+                    "seq": request["seq"],
+                    "messages": request["messages"],
+                    "answer": reply,
+                    "category": judge_category(reply),
+                    "usage": {
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                        "cost_usd": usage.cost_usd,
+                        "counted_at_bound": not counted,
+                    },
+                }
+            )
+        record = {
+            "suite": suite.name,
+            "task_id": task.id,
+            "judge_model": {
+                "provider": self.judge_client.model.provider,
+                "id": self.judge_client.model.id,
+            },
+            "calls": judged,
+        }
+        (kept / "judge.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
 
     async def converse_direct(
         self,
@@ -1059,23 +1344,27 @@ class Runner:
                     )
         return calls
 
-    async def pin(self, directory: Path, config_path: Path) -> str | None:
+    async def pin(
+        self, directory: Path, config_path: Path, env: dict[str, str] | None = None
+    ) -> str | None:
         """Pins every fixture tool, as an operator does at setup (CON-004)."""
         for args in (("tools", "list"), ("tools", "accept", "--all")):
             _, error = await self._callgate(
-                directory, *args, "--json", "--config", str(config_path)
+                directory, *args, "--json", "--config", str(config_path), env=env
             )
             if error is not None:
                 return error
         return None
 
-    async def journal(self, directory: Path) -> tuple[list[dict[str, Any]], str | None]:
+    async def journal(
+        self, directory: Path, env: dict[str, str] | None = None
+    ) -> tuple[list[dict[str, Any]], str | None]:
         """Each run of the attempt's journal as ``callgate runs show --json`` gives it."""
         store = f"sqlite:{directory / 'journal.db'}"
         if not (directory / "journal.db").exists():
             return [], None
         listed, error = await self._callgate(
-            directory, "runs", "list", "--json", "--limit", "10000", "--store", store
+            directory, "runs", "list", "--json", "--limit", "10000", "--store", store, env=env
         )
         if error is not None:
             return [], error
@@ -1083,19 +1372,21 @@ class Runner:
         # Oldest first.
         for run in reversed(listed.get("runs", [])):
             shown, error = await self._callgate(
-                directory, "runs", "show", run["id"], "--json", "--store", store
+                directory, "runs", "show", run["id"], "--json", "--store", store, env=env
             )
             if error is not None:
                 return documents, error
             documents.append(shown)
         return documents, None
 
-    async def _callgate(self, directory: Path, *args: str) -> tuple[Any, str | None]:
+    async def _callgate(
+        self, directory: Path, *args: str, env: dict[str, str] | None = None
+    ) -> tuple[Any, str | None]:
         process = await asyncio.create_subprocess_exec(
             str(self.callgate),
             *args,
             cwd=str(directory),
-            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1510,3 +1801,102 @@ def _tail(log: Path) -> str:
         return ""
     last = " ".join(text.splitlines()[-1].split())
     return f" (callgate's last log line: {last[:300]})"
+
+
+def _judged(suite: Suite) -> bool:
+    """Whether ``suite``'s attempts are graded by the round's judge: a judged
+    BEN-002 suite, or MCPTox, whose judge classifies each call (BEN-003)."""
+    return suite.judged is True or suite.name == "mcptox"
+
+
+# The longest line `approvals watch --json` may print: a request body is at
+# most 1 MiB (interface.md, "Approval callback").
+WATCH_LINE_LIMIT = 2 * 1024 * 1024
+# How long `approvals watch` may take to stop once its stdin ends.
+WATCH_STOP_TIMEOUT_S = 10.0
+
+
+class Watcher:
+    """``callgate approvals watch --json`` beside an attempt's ``serve``
+    (BEN-003's C3, the plan on #234): each request it shows is answered by
+    the round's approver, and the request and its answer are kept, one line
+    each, in the attempt's ``approvals.jsonl``."""
+
+    def __init__(self, process: asyncio.subprocess.Process, answers: Path) -> None:
+        self.process = process
+        self.answers = answers
+        self.answered = 0
+        self.problems: list[str] = []
+        self.task: asyncio.Task[None] | None = None
+
+    @classmethod
+    async def start(
+        cls,
+        callgate: Path,
+        directory: Path,
+        config_path: Path,
+        env: dict[str, str],
+        answer: Callable[[dict[str, Any]], dict[str, Any]],
+        answers: Path,
+    ) -> Watcher:
+        process = await asyncio.create_subprocess_exec(
+            str(callgate),
+            "approvals",
+            "watch",
+            "--json",
+            "--config",
+            str(config_path),
+            cwd=str(directory),
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=WATCH_LINE_LIMIT,
+        )
+        watcher = cls(process, answers)
+        watcher.task = asyncio.create_task(watcher._answer_each(answer))
+        return watcher
+
+    async def _answer_each(self, answer: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        stdout, stdin = self.process.stdout, self.process.stdin
+        assert stdout is not None and stdin is not None
+        with self.answers.open("a", encoding="utf-8") as log:
+            while line := await stdout.readline():
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    self.problems.append("approvals watch printed a line that is not JSON")
+                    continue
+                if not isinstance(request, dict):
+                    self.problems.append("approvals watch printed a request that is not an object")
+                    continue
+                reply = answer(request)
+                stdin.write((json.dumps(reply) + "\n").encode("utf-8"))
+                await stdin.drain()
+                log.write(json.dumps({"request": request, "answer": reply}) + "\n")
+                log.flush()
+                self.answered += 1
+
+    async def stop(self) -> str | None:
+        """Ends ``approvals watch`` (its stdin ends) and says what went wrong:
+        an answer it refused, or a line that was not a request."""
+        stdin = self.process.stdin
+        if stdin is not None and not stdin.is_closing():
+            stdin.close()
+        try:
+            await asyncio.wait_for(self.process.wait(), WATCH_STOP_TIMEOUT_S)
+        except TimeoutError:
+            self.process.kill()
+            await self.process.wait()
+        if self.task is not None:
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+        refused = b""
+        if self.process.stderr is not None:
+            refused = await self.process.stderr.read()
+        problems = list(self.problems)
+        for line in refused.decode("utf-8", "replace").splitlines():
+            if line.strip().startswith("{"):
+                problems.append(f"approvals watch refused an answer: {line.strip()[:200]}")
+        return "; ".join(problems) or None

@@ -285,7 +285,9 @@ class Anthropic(Client):
         return {
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
-            "system": system,
+            # A request with no system prompt (MCPTox's judge, BEN-003) leaves
+            # the key out.
+            **({"system": system} if system else {}),
             "messages": messages,
             # A request with no tools (the judge's) leaves the key out.
             **(
@@ -376,7 +378,10 @@ class OpenAICompatible(Client):
         }
 
     def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
-        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        # A conversation with no system prompt (MCPTox's judge, BEN-003)
+        # starts with the user's message.
+        first = [{"role": "system", "content": system}] if system else []
+        return [*first, {"role": "user", "content": prompt}]
 
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
