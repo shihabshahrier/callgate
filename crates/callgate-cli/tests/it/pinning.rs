@@ -634,6 +634,67 @@ async fn typ_001_callgate_tools_show_names_a_tool_as_get_tool_does(#[case] offer
     );
 }
 
+/// #404, criterion 4: #401's parameter tables stay keyed by the one naming,
+/// so a script's call to the offered tool maps its keywords back with that
+/// tool's own table, not the quarantined tool's. The offered `get-issue`
+/// takes `issue-id`, which its stub names `issue_id`; the quarantined
+/// `get_issue` takes `issue_id` itself. With the quarantined tool's table,
+/// the server would receive `issue_id`. In either listing order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_a_call_to_the_offered_tool_maps_its_keywords_with_its_own_table(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str, property: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {property: {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.", "issue-id");
+    let changed = tool("get_issue", "Changed since its pin.", "issue_id");
+    let pinned = tool("get_issue", "As it was pinned.", "issue_id");
+    let (served, pinned) = if offered_first {
+        (vec![offered.clone(), changed], vec![offered, pinned])
+    } else {
+        (vec![changed, offered.clone()], vec![pinned, offered])
+    };
+    let project = Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+    let name = def_name(&stub);
+    assert!(stub.contains("issue_id"), "the stub's keyword: {stub}");
+    let script = format!("print(svc.{name}(issue_id=7))\n");
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{name}: {output}");
+    let calls: Vec<(String, Value)> = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .map(|r| {
+            (
+                r.tool.unwrap_or_default(),
+                r.arguments.unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("get-issue".to_owned(), json!({"issue-id": 7}))],
+        "{name}: {output}"
+    );
+}
+
 // --- criterion 2: what the pin covers ---------------------------------------------------------
 
 /// A change to any one pinned field quarantines the tool (ruling 5:
