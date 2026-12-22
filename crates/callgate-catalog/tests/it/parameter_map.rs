@@ -2,9 +2,11 @@
 //! to the tool's property names.
 //!
 //! - It is the generator's own table: `python_module_stub` writes the stub
-//!   and gives, for each tool, the name each parameter has in the stub and
-//!   the property it is, from the one walk that wrote it. No second
-//!   implementation of the renaming.
+//!   and gives, for each tool, its function's name in the stub with the name
+//!   each parameter has in the stub and the property it is, from the one
+//!   walk that wrote it. No second implementation of the renaming, and no
+//!   pairing of a table with its function by position (item 1 of the review
+//!   of `ca192107` on #401).
 //! - It is one to one, and the stub's parameters are exactly its names.
 //! - Mapping a call's keywords with it (`map_keywords`) gives the properties
 //!   the script meant: a stub name becomes its property, any other keyword
@@ -61,7 +63,11 @@ fn typ_001_the_stub_says_which_property_each_renamed_parameter_is() {
         .to_vec();
     let stub = python_module_stub("svc", &[send(&properties, &[])], &[], None);
     assert_eq!(stub.parameters.len(), 1);
-    let table: BTreeMap<String, String> = stub.parameters[0].iter().cloned().collect();
+    assert_eq!(
+        stub.parameters[0].0, "send",
+        "the function's name in the stub"
+    );
+    let table: BTreeMap<String, String> = stub.parameters[0].1.iter().cloned().collect();
     assert_eq!(
         table,
         BTreeMap::from(
@@ -93,10 +99,10 @@ fn typ_001_a_stub_with_no_parameters_maps_nothing() {
         serde_json::from_value(json!({"name": "send", "inputSchema": {"type": "object"}}))
             .expect("a valid tool");
     let stub = python_module_stub("svc", &[tool], &[], None);
-    assert_eq!(stub.parameters, [Vec::<(String, String)>::new()]);
+    assert_eq!(stub.parameters, [("send".to_owned(), Vec::new())]);
     let arguments: Map<String, Value> = [("from_".to_owned(), json!(1))].into_iter().collect();
     assert_eq!(
-        map_keywords(&stub.parameters[0], arguments.clone()),
+        map_keywords(&stub.parameters[0].1, arguments.clone()),
         Ok(arguments)
     );
 }
@@ -178,7 +184,8 @@ proptest! {
             .collect();
         let stub = python_module_stub("svc", &[send(&properties, &required)], &[], None);
         prop_assert_eq!(stub.parameters.len(), 1);
-        let table = &stub.parameters[0];
+        prop_assert_eq!(&stub.parameters[0].0, "send");
+        let table = &stub.parameters[0].1;
 
         // One to one, every property once, and each name an identifier.
         let names: BTreeSet<&String> = table.iter().map(|(name, _)| name).collect();
@@ -229,4 +236,46 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn typ_001_each_table_names_its_function_as_the_stub_does() {
+    // Item 1 of the review of `ca192107` on #401: tools whose names the stub
+    // renames, and one whose name collides once renamed, each paired with
+    // the `def` the stub writes for it.
+    let tool = |name: &str, property: &str| -> rmcp::model::Tool {
+        serde_json::from_value(json!({
+            "name": name,
+            "inputSchema": {"type": "object", "properties": {property: {"type": "string"}}}
+        }))
+        .expect("a valid tool")
+    };
+    let tools = [
+        tool("get-issue", "from"),
+        tool("get_issue", "class"),
+        tool("lambda", "if"),
+    ];
+    let stub = python_module_stub("svc", &tools, &[], None);
+    let names: Vec<&str> = stub
+        .parameters
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let module = Stub::of(stub.text.clone());
+    let defs: Vec<String> = module
+        .module
+        .body
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::FunctionDef(function) => Some(function.name.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, defs, "{}", stub.text);
+    let properties: Vec<&str> = stub
+        .parameters
+        .iter()
+        .map(|(_, table)| table[0].1.as_str())
+        .collect();
+    assert_eq!(properties, ["from", "class", "if"]);
 }
