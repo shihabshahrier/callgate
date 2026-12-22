@@ -1078,27 +1078,42 @@ fn site_offer(
     out: &mut String,
     request: &Request,
     index: usize,
-    item: &Item,
     offers: &[Option<Offer>],
     listed: bool,
 ) {
-    if let Some(choice) = offers
+    if let Some(line) = offers
         .get(index)
         .and_then(Option::as_ref)
-        .and_then(|offer| offer_choice(request, index, item, offer))
+        .and_then(|offer| plan_offer_line(request, index, offer, listed))
     {
-        let labels = if listed && !item.labels.is_empty() {
-            format!(" with labels {}", plan_line_text(&item.labels.join(", ")))
-        } else {
-            String::new()
-        };
-        // Inside the choice's brackets, after `answering <rules>`.
-        let choice = match choice.strip_suffix(']') {
-            Some(open) => format!("{open}{labels}]"),
-            None => choice,
-        };
-        let _ = writeln!(out, "     {choice}");
+        out.push_str(&line);
     }
+}
+
+/// The line a plan's request gives item `index`'s `offer`, newline
+/// included, exactly as its text writes it ([`render_plan_with_offers`]):
+/// what an offer adds to the text, so a request can price its offers
+/// without writing the text again (item 3 of the review of `2d47678b` on
+/// #289). `None` for an offer with no scope.
+pub fn plan_offer_line(
+    request: &Request,
+    index: usize,
+    offer: &Offer,
+    listed: bool,
+) -> Option<String> {
+    let item = request.items.get(index)?;
+    let choice = offer_choice(request, index, item, offer)?;
+    let labels = if listed && !item.labels.is_empty() {
+        format!(" with labels {}", plan_line_text(&item.labels.join(", ")))
+    } else {
+        String::new()
+    };
+    // Inside the choice's brackets, after `answering <rules>`.
+    let choice = match choice.strip_suffix(']') {
+        Some(open) => format!("{open}{labels}]"),
+        None => choice,
+    };
+    Some(format!("     {choice}\n"))
 }
 
 /// Item `index`'s grant `offer` as a choice:
@@ -1233,7 +1248,7 @@ fn render_with(
                 arguments
             );
             let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
-            site_offer(&mut out, request, index, item, offers, true);
+            site_offer(&mut out, request, index, offers, true);
             continue;
         }
         let _ = writeln!(
@@ -1286,7 +1301,7 @@ fn render_with(
             }
         }
         if site.is_some() {
-            site_offer(&mut out, request, index, item, offers, false);
+            site_offer(&mut out, request, index, offers, false);
         }
     }
     if let Some(plan) = plan.map(|plan| &plan.summary) {

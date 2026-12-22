@@ -402,6 +402,51 @@ enum Used {
 /// call's request, and a plan's sites that bind their call (APP-001). The
 /// `bound` flag is in the item's sealed detail, so it cannot be changed in
 /// the store.
+/// A bound on what the size rule's line adds to the body (the architect's
+/// addition on #289, 15:30), escaped as JSON.
+const LEFT_OUT_LINE_BYTES: usize = 160;
+
+/// What item `index`'s offer adds to the request's body, in bytes, with
+/// some to spare: its line in the text, escaped as JSON in the body's
+/// `text`; its `offer`; and its `scopes`, which are empty without an offer
+/// (item 3 of the review of `2d47678b` on #289). The request is written
+/// again to check it.
+fn offer_cost(
+    request: &Request,
+    plan: Option<&PlanParts>,
+    asked: &Asked,
+    detail: &Value,
+    index: usize,
+) -> usize {
+    let mut whole = detail.clone();
+    if let Value::Object(fields) = &mut whole {
+        fields.remove("offer_left_out");
+    }
+    let Some(constraints) = answer::offer(&whole) else {
+        return 0;
+    };
+    let offer = callgate_gate::approvals::Offer {
+        constraints,
+        rules: asked.asking.clone(),
+        scopes: asked.scopes.clone(),
+    };
+    let listed = plan
+        .and_then(|plan| plan.sites.get(index))
+        .is_some_and(|site| !site.site.bound);
+    let line = callgate_gate::approvals::plan_offer_line(request, index, &offer, listed)
+        .unwrap_or_default();
+    let escaped = |value: &Value| value.to_string().len();
+    let shown = callgate_gate::approvals::shown_arguments(&Value::Object(offer.constraints));
+    let scopes: Vec<&str> = answer::offered_scopes(&whole)
+        .into_iter()
+        .map(|scope| match scope {
+            AnswerScope::Run => "run",
+            AnswerScope::Conversation => "conversation",
+        })
+        .collect();
+    escaped(&json!(line)) + r#","offer":"#.len() + escaped(&shown) + escaped(&json!(scopes)) + 16
+}
+
 fn binds(row: &ApprovalRow, item: &ApprovalItem) -> bool {
     row.kind != Kind::Plan.as_str() || item.detail["bound"] == json!(true)
 }
@@ -417,6 +462,7 @@ impl Spend for Spent {
 }
 
 /// The approval engine.
+#[derive(Clone)]
 pub(crate) struct Approvals {
     keys: Arc<KeyRing>,
     store: Arc<dyn ApprovalStore>,
@@ -677,7 +723,21 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
+        // Building the largest plan's request is a few renders of a 1 MiB
+        // body (item 3 of the review of `2d47678b` on #289): CPU work, off
+        // the async threads, as the plan's extraction is.
+        let engine = self.clone();
+        let run_id = run_id.to_owned();
+        let pending = tokio::task::spawn_blocking(move || {
+            engine.prepare_with(&run_id, Kind::Plan, asked, Some(plan), now_ms)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "a plan's approval request could not be built");
+            RequestError::Store(StoreError::new(
+                "the plan's approval request could not be built",
+            ))
+        })??;
         self.insert(&pending).await?;
         Ok(pending)
     }
@@ -838,13 +898,13 @@ impl Approvals {
             now_ms,
         );
         if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
-            // The most items, in order, whose offers the body holds: offers
-            // only add to it, so a binary search finds it.
-            let mut fits = 0;
-            let mut over = offering.len();
-            let mut best = None;
-            while fits < over {
-                let keep = (fits + over).div_ceil(2);
+            // The most items, in order, whose offers the body holds. Each
+            // offer adds its own bytes, so they are priced from the pieces
+            // the text and the body write (its line, escaped as JSON, its
+            // `offer` and its `scopes`) on top of the body with none, and the
+            // request is written again only to check the price: three
+            // writes, not a search's ten.
+            let set_left_out = |details: &mut [Value], keep: usize| {
                 for (rank, index) in offering.iter().enumerate() {
                     if let Value::Object(fields) = &mut details[*index] {
                         if rank < keep {
@@ -854,7 +914,42 @@ impl Approvals {
                         }
                     }
                 }
-                let (tried_text, tried_row) = self.request_row(
+            };
+            let costs: Vec<usize> = offering
+                .iter()
+                .map(|index| {
+                    offer_cost(
+                        &request,
+                        plan.as_ref(),
+                        &items[*index],
+                        &details[*index],
+                        *index,
+                    )
+                })
+                .collect();
+            set_left_out(&mut details, 0);
+            let (_, none) = self.request_row(
+                &request,
+                plan.as_ref(),
+                &items,
+                &details,
+                &args,
+                kind,
+                now_ms,
+            );
+            let base = body::request_body(&none).to_string().len();
+            let mut keep = 0;
+            let mut used = base + LEFT_OUT_LINE_BYTES;
+            for cost in &costs {
+                if used + cost > callback::MAX_REQUEST_BYTES {
+                    break;
+                }
+                used += cost;
+                keep += 1;
+            }
+            loop {
+                set_left_out(&mut details, keep);
+                (text, row) = self.request_row(
                     &request,
                     plan.as_ref(),
                     &items,
@@ -863,35 +958,14 @@ impl Approvals {
                     kind,
                     now_ms,
                 );
-                if body::request_body(&tried_row).to_string().len() <= callback::MAX_REQUEST_BYTES {
-                    fits = keep;
-                    best = Some((tried_text, tried_row));
-                } else {
-                    over = keep - 1;
+                if keep == 0
+                    || body::request_body(&row).to_string().len() <= callback::MAX_REQUEST_BYTES
+                {
+                    break;
                 }
+                // The price was short: one offer fewer.
+                keep -= 1;
             }
-            // `fits` items keep their offers; the rest leave theirs out.
-            for (rank, index) in offering.iter().enumerate() {
-                if let Value::Object(fields) = &mut details[*index] {
-                    if rank < fits {
-                        fields.remove("offer_left_out");
-                    } else {
-                        fields.insert("offer_left_out".into(), json!(true));
-                    }
-                }
-            }
-            (text, row) = match best {
-                Some(best) if fits > 0 => best,
-                _ => self.request_row(
-                    &request,
-                    plan.as_ref(),
-                    &items,
-                    &details,
-                    &args,
-                    kind,
-                    now_ms,
-                ),
-            };
         }
         Ok(Pending {
             approval_id,
