@@ -15,6 +15,7 @@ body, a message or an error.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import email.utils
 import json
 import time
@@ -120,6 +121,18 @@ class Client:
         self.settings = settings
         self._key = key
         self._http = http
+
+    def with_max_tokens(self, max_tokens: int) -> Client:
+        """This client, for a conversation whose output is bounded by
+        ``max_tokens`` rather than the round's ``[run] max_tokens``
+        (MCPSecBench's 1,000, point 1 of the rulings of 22 Dec on #234). The
+        round's client is unchanged."""
+        return type(self)(
+            self.model,
+            self._key,
+            dataclasses.replace(self.settings, max_tokens=max_tokens),
+            self._http,
+        )
 
     # --- what each provider defines ---------------------------------------------------
 

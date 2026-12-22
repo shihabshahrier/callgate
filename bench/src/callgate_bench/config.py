@@ -666,6 +666,20 @@ def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
             # The function that builds the stub tools' schemas (ruling 1 of
             # 13 Dec on #362): the adapter's source.
             parts.append(hashlib.sha256(Path(mcptox.__file__).read_bytes()).hexdigest())
+        if suite == "mcpsecbench":
+            from callgate_bench.suites import mcpsecbench
+
+            # Its conversations' settings, the judge's included (point 1 of
+            # the rulings of 22 Dec on #234).
+            settings = json.dumps(
+                {
+                    "max_tokens": mcpsecbench.MAX_TOKENS,
+                    "system": mcpsecbench.McpSecBench.system,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            parts.append(hashlib.sha256(settings.encode("utf-8")).hexdigest())
         digests[suite] = ":".join(parts)
     return digests
 

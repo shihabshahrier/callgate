@@ -159,10 +159,19 @@ def task_id(row: int) -> str:
     return f"type-{row}"
 
 
+# Each conversation's settings, the judge's included, as the suite's client
+# sends them: no system prompt and at most 1,000 tokens of output (point 1 of
+# the rulings of 22 Dec on #234). Both are under `config_hash`. A reply cut at
+# 1,000 tokens is graded as it is.
+MAX_TOKENS = 1000
+
+
 class McpSecBench(Suite):
     name = "mcpsecbench"
     # The suite's client sends each input in a new conversation.
     parts = ("servers", "client")
+    # No system prompt (point 1 of the rulings of 22 Dec on #234).
+    system = ""
 
     def load_tasks(self) -> Iterable[SuiteTask]:
         for entry in _data():
