@@ -1736,3 +1736,136 @@ async fn app_006_the_listing_counts_waiting_and_finished_runs_together_up_to_16(
     );
     assert_eq!(runs[15]["state"], "finished", "{listed}");
 }
+
+// M1 and M2 of the re-check of #368 at `4cf7ae16` (the tester's).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_refusal_after_sixteen_finished_runs_is_kept_for_its_script() {
+    // M1: the script runs to its end sixteen times in c1 (each run waits,
+    // is approved, and the script sent again joins and finishes it), so
+    // sixteen finished runs keep their answers. Run 17 waits and is
+    // denied, and the start's sweep keeps its refusal. The next
+    // resubmission gets that refusal and starts nothing; the one after
+    // starts a new run.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    for n in 1..=16 {
+        let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+        setup.approve(&requests[0]).await;
+        let finished = submit(&client, Some("c1"), SCRIPT).await;
+        assert_eq!(
+            finished["structuredContent"]["run_id"],
+            json!(run),
+            "run {n}: {finished}"
+        );
+        assert!(output(&finished).contains("done"), "run {n}: {finished}");
+    }
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    deny(&setup, &requests[0]).await;
+    stop(child, client).await;
+
+    let (child, client) = setup.serve().await;
+    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    let pings = setup.called("ping");
+    let runs = setup.runs().await.len();
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    assert!(
+        refused.to_string().contains(&run),
+        "not run 17's: {refused}"
+    );
+    assert_eq!(pings, 17, "the refusal's resubmission ran the script");
+    assert_eq!(runs, 17, "the refusal's resubmission started a run");
+    let (next, _) = pending_run(&again);
+    assert_ne!(next, run, "{again}");
+    assert_eq!(setup.called("ping"), 18);
+    assert_eq!(setup.called("refund"), 16);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
+    // M2: c1's run R waits and its request row is then gone. The first
+    // resubmission claims R, then ends it with `journal_error`, and runs
+    // nothing; the second starts R2. `resume_run R` answers R's kept
+    // answer, that `journal_error`, and makes no call. It does so again
+    // after a restart, with R's row set back to unclaimed and its answer
+    // kept, as a run that ended while stored leaves it. A stored row with
+    // an answer is never claimed and replayed, claimed or not. R's journal
+    // has one `run_finished`, its last record.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    stop(child, client).await;
+    assert_eq!(
+        edit_store(
+            setup.path(),
+            "DELETE FROM approvals WHERE approval_id = ?1",
+            &[&requests[0]]
+        )
+        .await,
+        1
+    );
+
+    let (child, client) = setup.serve().await;
+    let ended = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let calls = (setup.called("ping"), setup.called("refund"));
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    let claimed = edit_store(
+        setup.path(),
+        "UPDATE suspended SET wall_ms = wall_ms WHERE run_id = ?1 AND taken = 1 \
+         AND answer IS NOT NULL",
+        &[&run],
+    )
+    .await;
+    let unclaimed = edit_store(
+        setup.path(),
+        "UPDATE suspended SET taken = 0, claimer = NULL, lease_until_ms = 0 WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let restarted = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+
+    assert_eq!(code_of(&ended), "journal_error", "{ended}");
+    let (second, _) = pending_run(&again);
+    assert_ne!(second, run, "{again}");
+    assert_eq!(calls, (2, 0), "pings and refunds before resume_run");
+    assert_eq!(claimed, 1, "R was ended unclaimed, or its answer not kept");
+    assert_eq!(unclaimed, 1);
+    for (what, answer) in [
+        ("resume_run", &resumed),
+        ("unclaimed, after a restart", &restarted),
+    ] {
+        assert_eq!(code_of(answer), "journal_error", "{what}: {answer}");
+        assert_eq!(
+            answer["structuredContent"]["details"]["run_id"],
+            json!(run),
+            "{what}: {answer}"
+        );
+    }
+    assert_eq!(
+        (setup.called("ping"), setup.called("refund")),
+        (2, 0),
+        "resume_run made a call"
+    );
+    let entries: Vec<callgate_journal::Entry> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run)
+        .collect();
+    callgate_journal::verify_chain(&entries).expect("R's chain");
+    let finished = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+        .count();
+    assert_eq!(finished, 1, "{entries:#?}");
+    assert_eq!(
+        entries.last().map(|e| e.kind),
+        Some(callgate_journal::EntryKind::RunFinished),
+        "a record after R's run_finished"
+    );
+}
