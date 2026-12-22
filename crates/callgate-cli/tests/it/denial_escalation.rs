@@ -3750,3 +3750,158 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     )
     .await;
 }
+
+// --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
+
+/// A script with two literal asking sites: its plan (APP-001) is one request
+/// that lists both, asked before any worker runs it.
+const PLAN_TWO_ASKS: &str = "print(svc.refund(n=1))\nprint(svc.refund(n=2))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_a_person_denies_counts_once_and_five_spend_the_default() {
+    // Ruling 3: a plan is one request, so a plan a person denies counts
+    // once toward `denials_per_conversation`, however many sites it lists.
+    // Five such scripts, two asking sites each, spend the default of 5: the
+    // fifth is still asked (counted per site, the third would have ended
+    // the conversation), and the direct call after it is `too_many_denials`.
+    let setup = Setup::new("", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let mut answers = Vec::new();
+    for _ in 0..5 {
+        let running = send(
+            &client,
+            "c-1",
+            "execute_code",
+            json!({"code": PLAN_TWO_ASKS}),
+        );
+        let plan = watch.next().await;
+        assert_eq!(plan["kind"], "plan", "{plan}");
+        watch.answer(&plan, "deny").await;
+        answers.push(running.await.expect("task"));
+    }
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    for (n, answer) in answers.iter().enumerate() {
+        assert_eq!(
+            code_of(answer),
+            "approval_denied",
+            "script {}: {answer}",
+            n + 1
+        );
+    }
+    assert_eq!(code_of(&ping), "too_many_denials", "{ping}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_that_expires_counts_once() {
+    // Ruling 3: a plan's request that expires counts once. With a limit of
+    // 2, the second script's plan is still asked and expires (counted per
+    // site, the first would have reached the limit), and the direct call
+    // after it is `too_many_denials`.
+    let setup = Setup::new("denials_per_conversation = 2", "1s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let first = script(&client, "c-1", PLAN_TWO_ASKS).await;
+    let second = script(&client, "c-1", PLAN_TWO_ASKS).await;
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "approval_expired", "{first}");
+    assert_eq!(code_of(&second), "approval_expired", "{second}");
+    assert_eq!(code_of(&ping), "too_many_denials", "{ping}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_of_a_denied_plan_does_not_count_it_twice() {
+    // Ruling 3: a plan's refusal counts when it ends the run, and a
+    // repeated `requestState` retry of the same request does not count it
+    // again. On `serve`'s `mcp` channel, a 2026-07-28 client declines the
+    // plan by its retry, then sends that retry again. With a limit of 2 the
+    // conversation then holds one denial: a direct call still runs, and one
+    // more denial reaches the limit.
+    use crate::approval_mcp::{code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let (mut child, client) = serve_answering(&setup, &[]).await;
+    let plan = input_required(once(&client, execute(PLAN_TWO_ASKS)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let decline = json!({"action": "decline"});
+    let denied = complete(
+        once(
+            &client,
+            retry(execute(PLAN_TWO_ASKS), &state, decline.clone()),
+        )
+        .await,
+    );
+    let again = once(&client, retry(execute(PLAN_TWO_ASKS), &state, decline)).await;
+    let call = |tool: &str| {
+        CallToolRequestParams::new("call_tool").with_arguments(crate::approval_mcp::object(
+            json!({"tool": format!("svc.{tool}"), "arguments": {}}),
+        ))
+    };
+    let pong = complete(once(&client, call("ping")).await);
+    let blocked = complete(once(&client, call("blocked")).await);
+    let refused = complete(once(&client, call("ping")).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_eq!(
+        code(&denied).as_deref(),
+        Some("approval_denied"),
+        "{denied:?}"
+    );
+    assert_ne!(
+        code(&pong).as_deref(),
+        Some("too_many_denials"),
+        "the retry counted the plan's denial again (the second retry answered {again:?})"
+    );
+    assert_eq!(code(&blocked).as_deref(), Some("denied"), "{blocked:?}");
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("too_many_denials"),
+        "the plan's denial did not count: {refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approved_plan_resets_the_conversations_counter() {
+    // Ruling 3: an approved plan is an approved request, so it resets the
+    // conversation's counter to 0. With a limit of 2: a denial, an approved
+    // plan (its refund runs under it), a second denial, and the direct call
+    // after them still runs.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "blocked", json!({})).await;
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "print(svc.refund(n=1))\n"}),
+    );
+    let plan = watch.next().await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    watch.answer(&plan, "approve").await;
+    let refunded = running.await.expect("task");
+    let second = direct(&client, "c-1", "blocked", json!({})).await;
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "denied", "{first}");
+    assert!(
+        refunded["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("refunded")),
+        "{refunded}"
+    );
+    assert_eq!(code_of(&second), "denied", "{second}");
+    assert_ne!(
+        code_of(&ping),
+        "too_many_denials",
+        "the approved plan did not reset the counter: {ping}"
+    );
+    assert_eq!(setup.received("ping"), 1);
+}
