@@ -264,6 +264,7 @@ pub async fn replay(
     let request = facts.limits.apply(
         RunRequest::new(run_id, Language::Python, &facts.script)
             .tools(stubs.stubs, stubs.names)
+            .parameters(stubs.parameters)
             .seed(facts.seed)
             .clock_ms(facts.clock_ms),
     );
@@ -665,6 +666,10 @@ const RECORD_RESULTS_HINT: &str = "results are recorded for a code-mode run when
 struct Stubs {
     stubs: String,
     names: Vec<(String, String)>,
+    /// The renaming the stubs were written with (#399). A run recorded
+    /// before it was kept has none: it recorded its calls under the stub's
+    /// names, and its replay makes them so again.
+    parameters: BTreeMap<String, Vec<(String, String)>>,
 }
 
 /// Run `run_id`'s stubs row, opened with `key` and checked against the
@@ -705,10 +710,18 @@ async fn stubs(
     let stubs = value["stubs"].as_str().ok_or_else(unreadable)?.to_owned();
     let names: Vec<(String, String)> =
         serde_json::from_value(value["names"].clone()).map_err(|_| unreadable())?;
+    let parameters = match value.get("parameters") {
+        None => BTreeMap::new(),
+        Some(parameters) => serde_json::from_value(parameters.clone()).map_err(|_| unreadable())?,
+    };
     if crate::script::hex(&stubs_hash(&stubs)) != facts.stubs_hash {
         return Err(unreadable());
     }
-    Ok(Stubs { stubs, names })
+    Ok(Stubs {
+        stubs,
+        names,
+        parameters,
+    })
 }
 
 /// The calls the run ended before it answered (APP-008; F4 of the design

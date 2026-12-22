@@ -567,6 +567,8 @@ fn settled(outcome: CallOutcome) -> Result<MontyObject, MontyException> {
             let exc_type = match kind {
                 CallErrorKind::Denied | CallErrorKind::ApprovalExpired => ExcType::PermissionError,
                 CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
+                // Two keywords on one argument (#399), as Python says it.
+                CallErrorKind::TypeError => ExcType::TypeError,
             };
             Err(MontyException::new(exc_type, Some(message)))
         }

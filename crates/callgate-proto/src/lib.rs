@@ -30,8 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// The protocol version both sides must agree on. Version 2 added the
-/// `calls` message (EXE-006).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// `calls` message (EXE-006); version 3 the `type_error` call error kind
+/// (#399).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
 /// the worker refuses a gather of more before it sends anything, and the
@@ -369,6 +370,11 @@ pub enum CallErrorKind {
     Timeout,
     /// The approval the call needed expired.
     ApprovalExpired,
+    /// The call's arguments are not a call Python would make: two keywords
+    /// name one argument once the host maps them back to the tool's
+    /// property names (#399). The script sees a `TypeError`, and the call is
+    /// not made.
+    TypeError,
 }
 
 /// A frame or message the protocol does not allow.

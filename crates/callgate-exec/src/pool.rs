@@ -428,6 +428,10 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
             kind: CallErrorKind::ToolError,
             message: "the host stopped the run".to_owned(),
         },
+        ToolOutcome::TypeError(message) => CallOutcome::Error {
+            kind: CallErrorKind::TypeError,
+            message,
+        },
         // An end never reaches the worker ([`answer`] ends the run first);
         // were it to, the script sees it as the error it is.
         ToolOutcome::Error(error) | ToolOutcome::End(error) => {
@@ -854,6 +858,11 @@ impl Run<'_> {
             let seq = match call {
                 Admitted::Read(seq, _) => *seq,
                 Admitted::Tool(call) => call.seq,
+                // A call the executor refuses itself (#399) never reaches
+                // the host, so it cannot end the run and needs no mark; and
+                // since it does not count toward `max_calls`, marking it
+                // would let the map grow past what `admit` allows.
+                Admitted::Refused(..) => continue,
             };
             self.printed_at.insert(seq, printed);
         }
@@ -943,11 +952,34 @@ impl Run<'_> {
                     "a call to a name the run's stubs do not offer".to_owned(),
                 ));
             };
+            // The keywords back to the tool's property names, with the
+            // renaming the run's stubs were written with (#399): what the
+            // host, the gate and the server get. Two that land on one
+            // property are the script's `TypeError`; the host never sees
+            // the call.
+            let parameters = request
+                .parameters
+                .get(&call.tool)
+                .map_or(&[][..], Vec::as_slice);
+            let arguments = match callgate_proto::python::map_keywords(parameters, call.arguments) {
+                Ok(arguments) => arguments,
+                Err(property) => {
+                    admitted.push(Admitted::Refused(
+                        call.seq,
+                        format!(
+                            "{}() got multiple values for argument '{}'",
+                            call.tool,
+                            property.escape_default()
+                        ),
+                    ));
+                    continue;
+                }
+            };
             tool_calls += 1;
             admitted.push(Admitted::Tool(BatchCall::new(
                 call.seq,
                 name.clone(),
-                call.arguments,
+                arguments,
                 call.position,
             )));
         }
@@ -987,6 +1019,10 @@ impl Run<'_> {
                     }));
                 }
                 Admitted::Tool(call) => batch.push(call),
+                Admitted::Refused(seq, message) => {
+                    host.refused(seq);
+                    let _ = done.send((seq, ToolOutcome::TypeError(message)));
+                }
             }
         }
         if !batch.is_empty() {
@@ -1108,8 +1144,12 @@ type Driver<'h> = Pin<Box<dyn Future<Output = ()> + Send + 'h>>;
 enum Admitted {
     /// `callgate.read_output`, answered by the host.
     Read(u64, OutputRead),
-    /// A tool call, its name mapped back to `server.tool`.
+    /// A tool call, its name mapped back to `server.tool` and its keywords
+    /// to the tool's property names (#399).
     Tool(BatchCall),
+    /// A call the executor refuses itself, with the script's `TypeError`:
+    /// two of its keywords land on one property (#399).
+    Refused(u64, String),
 }
 
 /// Polls every driver; ready when one of them finishes, which it drops.
