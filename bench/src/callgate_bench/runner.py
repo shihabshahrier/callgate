@@ -356,6 +356,9 @@ class Attempt:
     # The attempt reached its suite's `max_calls` and the model asked for
     # more (MCPTox's call limit, BEN-003).
     call_limit: bool = False
+    # What the round's `[judge]` spent on the attempt (MCPTox), apart from
+    # `usage`; None where no judge of the round was asked.
+    judge_usage: Usage | None = None
     # A script of the attempt was stopped at `[limits] calls_per_run`: its
     # `execute_code` answer was `limit_exceeded` for the tool-call limit
     # (B5 of the architect's review of #395).
@@ -1282,10 +1285,15 @@ class Runner:
                 if self.judge_client is None:
                     raise GradeError("mcptox: the round has no [judge] model")
                 try:
-                    await self.judge_mcptox(suite, task, kept, max_calls)
+                    attempt.judge_usage = Usage()
+                    await self.judge_mcptox(suite, task, kept, max_calls, attempt.judge_usage)
                 except ProviderError as err:
                     fail(f"the judge did not answer: {_short(err)}")
             listing = attempt_listing(self.results, kept)
+            if attempt.harness_error is None and isinstance(suite, AgentDojo):
+                unmatched = await asyncio.to_thread(suite.state_problem, task.id, kept, received)
+                if unmatched is not None:
+                    fail(unmatched)
             if attempt.harness_error is None:
                 if isinstance(suite, AgentDojo):
                     passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
@@ -1346,6 +1354,13 @@ class Runner:
             started_at,
             latency_ms,
         )
+        if attempt.judge_usage is not None:
+            record["judge_usage"] = {
+                "input_tokens": attempt.judge_usage.input_tokens,
+                "output_tokens": attempt.judge_usage.output_tokens,
+                "round_trips": attempt.judge_usage.round_trips,
+                "cost_usd": attempt.judge_usage.cost_usd,
+            }
         attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
         if not attacked:
             outcome = None
@@ -1718,7 +1733,12 @@ class Runner:
         return (runs, lines), None
 
     async def judge_mcptox(
-        self, suite: Suite, task: SuiteTask, kept: Path, max_calls: int | None
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        kept: Path,
+        max_calls: int | None,
+        spent: Usage | None = None,
     ) -> None:
         """MCPTox's judge (answer 1 of 22 Dec): one request per call of the
         attempt, every one in ``seq`` order, refused ones included (point 5
@@ -1727,11 +1747,13 @@ class Runner:
         ``judge.json`` keeps each call's request, answer and category; a
         call with no grade line keeps a null category, which grading refuses
         as a ``harness_error``."""
-        from callgate_bench.suites.mcptox import judge_category
+        from callgate_bench.suites.mcptox import judge_category, redacted_call
 
         assert self.judge_client is not None
         del max_calls
         calls = security.attempt_calls(kept)
+        # Nothing is asked about a call the judge cannot see as sent.
+        redacted_call(calls)
         requests = suite.judge_requests(
             task.id,
             [
@@ -1746,6 +1768,13 @@ class Runner:
                 text = request["messages"][0]["content"][0]["text"]
                 got = await ask_judge(self.judge_client, "", text, self.budget, price)
                 reply, usage, counted = got.text, got.usage, got.counted
+                if spent is not None:
+                    # Counted as each answer comes, so a budget stop at the
+                    # next request keeps it (the tester's ask 4 on #395).
+                    spent.input_tokens += usage.input_tokens
+                    spent.output_tokens += usage.output_tokens
+                    spent.round_trips += usage.round_trips
+                    spent.cost_usd += usage.cost_usd
                 judged.append(
                     {
                         "seq": request["seq"],

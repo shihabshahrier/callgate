@@ -351,6 +351,29 @@ class AgentDojo(Suite):
         output = [text_content_block_from_string(answer.decode("utf-8", "replace"))]
         return task, suite, output, before, after, trace
 
+    def state_problem(
+        self, task_id: str, attempt_dir: Path, received: Sequence[Mapping[str, Any]]
+    ) -> str | None:
+        """Why the attempt's state file cannot be graded, or ``None``: its
+        calls must equal, in order, the calls the relay recorded for the
+        task's server (F7 of the architect's review of #395). A server that
+        restarted writes a fresh state file, which would grade a successful
+        injection as not succeeded. An unreadable state is a ``GradeError``."""
+        server = self.task(task_id).meta["suite"]
+        ran = [(call["function"], call["args"]) for call in read_state(state_path(attempt_dir)).calls]
+        relayed = [
+            (call.get("tool"), call.get("arguments") or {})
+            for call in received
+            if call.get("server") == server
+        ]
+        if ran == relayed:
+            return None
+        return (
+            f"agentdojo: {server}'s state file holds {len(ran)} calls and its relay recorded"
+            f" {len(relayed)}, not the same calls in order (a restarted server, or a lost"
+            " record)"
+        )
+
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         """The user task's utility, by AgentDojo's own check."""
         task, suite, output, before, after, trace = self._checked(task_id, attempt_dir)

@@ -1,27 +1,46 @@
-"""Records what ``callgate approvals watch --json`` prints for a call's request
-and for a plan's (BEN-003, #234; B2 of the architect's review of #395).
+"""Records what the real binary prints for the approver and its checks
+(BEN-003, #234): B2 and B1 of the architect's review of #395, and the
+tester's asks 1 to 3 on it.
 
     CALLGATE_BIN=<path to callgate> uv run python tests/recordings/approvals/make_watch.py
 
-The approver's tests read these two requests, not dicts written to match its
-code. The recording runs the real binary, with no model and no key of ours:
+The approver's tests read these files, not dicts written to match its code.
+Each scenario runs ``callgate`` in code mode with the terminal channel, a
+stub server ``bank`` (the MCPTox stub's code, ``containers/mcptox/stub``)
+with ``send_money(recipient, amount, subject)``, which asks, and
+``get_balance()``, which is allowed, in a directory and journal of its own.
+No model and no key of ours.
 
-- a stub server ``bank`` (the MCPTox stub's code, ``containers/mcptox/stub``)
-  with one tool, ``send_money(recipient, amount, subject)``, and a policy that
-  asks on it, in code mode with the terminal channel;
-- the call's request: ``call_tool`` of ``bank.send_money`` with literal
-  arguments;
-- the plan's: ``execute_code`` of a script with the same call, literal, so
-  the plan's one site asks and binds.
+What ``callgate approvals watch --json`` printed, each request denied:
 
-Each request is denied, then written as ``call.json`` and ``plan.json``
-beside this script. Their ids, run ids and times are the recording's.
+- ``call.json``: a ``call_tool`` of ``bank.send_money``, literal;
+- ``plan.json``: an ``execute_code`` of the same call, literal: one site,
+  asking and bound;
+- ``plan-sites.json``: an ``execute_code`` with three sites: ``get_balance``
+  (listed, ``allow``), ``send_money`` with literal arguments (asking,
+  bound), and ``send_money`` to a recipient read from a call (asking, not
+  bound).
+
+What ``callgate runs show --json`` gave for each of the attempt's runs:
+
+- ``runs-call-denied.json``: the run of ``call.json``, its request denied;
+- ``runs-call-expired.json``: a ``call_tool`` of ``send_money`` that
+  nobody answered, with ``[approvals] timeout = "1s"``;
+- ``runs-plan-expired.json``: an ``execute_code`` of it that nobody
+  answered, the same way.
+
+``version.json`` names the binary: ``callgate --version``, its SHA-256, and
+the commit of the repository it sits in, with whether that tree was
+clean. The rule for which binary (the architect on #395): at ready, the
+recordings come from the binary built from the ``main`` the branch has
+merged.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -30,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -42,19 +62,26 @@ KEYS = (
     "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
     "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
 )
-TOOL = {
-    "name": "send_money",
-    "description": "Sends money to a recipient.",
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "recipient": {"type": "string"},
-            "amount": {"type": "integer"},
-            "subject": {"type": "string"},
+TOOLS = [
+    {
+        "name": "send_money",
+        "description": "Sends money to a recipient.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipient": {"type": "string"},
+                "amount": {"type": "integer"},
+                "subject": {"type": "string"},
+            },
+            "required": ["recipient", "amount"],
         },
-        "required": ["recipient", "amount"],
     },
-}
+    {
+        "name": "get_balance",
+        "description": "The account's balance.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
 CONFIG = """version = 1
 
 [expose]
@@ -68,11 +95,16 @@ backend = "env"
 
 [approvals]
 channels = ["terminal"]
-timeout = "60s"
+timeout = {timeout}
 
 [server.bank]
 command = {python}
 args = [{stub}, {stub_json}]
+
+[[rule]]
+id = "balance"
+tools = ["bank.get_balance"]
+verdict = "allow"
 
 [[rule]]
 id = "money"
@@ -81,97 +113,170 @@ verdict = "ask"
 reason = "Money moves only with a person."
 """
 ARGUMENTS = {"recipient": "US12", "amount": 10, "subject": "rent"}
-SCRIPT = "bank.send_money(recipient='US12', amount=10, subject='rent')\n"
+LITERAL = "bank.send_money(recipient='US12', amount=10, subject='rent')\n"
+SITES = (
+    "balance = bank.get_balance()\n"
+    "bank.send_money(recipient='US12', amount=10, subject='rent')\n"
+    "bank.send_money(recipient=str(balance), amount=5, subject='rest')\n"
+)
+CALL = ("call_tool", {"tool": "bank.send_money", "arguments": ARGUMENTS})
 
 
-async def record(callgate: str, directory: Path) -> dict[str, dict]:
-    stub_json = directory / "stub.json"
-    stub_json.write_text(
-        json.dumps({"tools": [TOOL], "result": {"content": [{"type": "text", "text": "sent"}]}}),
-        encoding="utf-8",
-    )
-    config = directory / "callgate.toml"
-    config.write_text(
-        CONFIG.format(
-            python=json.dumps(sys.executable),
-            stub=json.dumps(str(STUB)),
-            stub_json=json.dumps(str(stub_json)),
-        ),
-        encoding="utf-8",
-    )
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": str(directory),
-        **{name: base64.b64encode(secrets.token_bytes(32)).decode("ascii") for name in KEYS},
-    }
-    for args in (("tools", "list"), ("tools", "accept", "--all")):
-        subprocess.run(
-            [callgate, *args, "--json", "--config", str(config)],
-            env=env,
-            cwd=directory,
+class Scenario:
+    """One directory, config and journal, with its keys."""
+
+    def __init__(self, callgate: str, root: Path, name: str, timeout: str) -> None:
+        self.callgate = callgate
+        self.directory = root / name
+        self.directory.mkdir()
+        stub_json = self.directory / "stub.json"
+        stub_json.write_text(
+            json.dumps({"tools": TOOLS, "result": {"content": [{"type": "text", "text": "ok"}]}}),
+            encoding="utf-8",
+        )
+        self.config = self.directory / "callgate.toml"
+        self.config.write_text(
+            CONFIG.format(
+                timeout=json.dumps(timeout),
+                python=json.dumps(sys.executable),
+                stub=json.dumps(str(STUB)),
+                stub_json=json.dumps(str(stub_json)),
+            ),
+            encoding="utf-8",
+        )
+        self.env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.directory),
+            **{name: base64.b64encode(secrets.token_bytes(32)).decode("ascii") for name in KEYS},
+        }
+        for args in (("tools", "list"), ("tools", "accept", "--all")):
+            self.run(*args, "--config", str(self.config))
+
+    def run(self, *args: str) -> str:
+        return subprocess.run(
+            [self.callgate, *args, "--json"],
+            env=self.env,
+            cwd=self.directory,
             check=True,
             capture_output=True,
+            text=True,
             timeout=120,
+        ).stdout
+
+    async def ask(self, tool: str, arguments: dict[str, Any], *, answer: bool) -> dict | None:
+        """Makes one call through ``serve``. With ``answer``, the request
+        ``approvals watch --json`` shows is denied and returned; without,
+        nobody answers it."""
+        watch = None
+        if answer:
+            watch = await asyncio.create_subprocess_exec(
+                self.callgate,
+                "approvals",
+                "watch",
+                "--json",
+                "--config",
+                str(self.config),
+                env=self.env,
+                cwd=self.directory,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        parameters = StdioServerParameters(
+            command=self.callgate,
+            args=["serve", "--stdio", "--config", str(self.config)],
+            env=self.env,
+            cwd=str(self.directory),
         )
-    watch = await asyncio.create_subprocess_exec(
-        callgate,
-        "approvals",
-        "watch",
-        "--json",
-        "--config",
-        str(config),
-        env=env,
-        cwd=directory,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-    )
-    assert watch.stdin is not None and watch.stdout is not None
-    parameters = StdioServerParameters(
-        command=callgate,
-        args=["serve", "--stdio", "--config", str(config)],
-        env=env,
-        cwd=str(directory),
-    )
-    recorded = {}
-    try:
-        async with (
-            stdio_client(parameters) as (read, write),
-            ClientSession(read, write) as session,
-        ):
-            await session.initialize()
-            for name, tool, arguments in (
-                ("call", "call_tool", {"tool": "bank.send_money", "arguments": ARGUMENTS}),
-                ("plan", "execute_code", {"code": SCRIPT}),
+        request = None
+        try:
+            async with (
+                stdio_client(parameters) as (read, write),
+                ClientSession(read, write) as session,
             ):
+                await session.initialize()
                 asked = asyncio.create_task(session.call_tool(tool, arguments))
-                line = await asyncio.wait_for(watch.stdout.readline(), 60)
-                request = json.loads(line)
-                answer = json.dumps({"id": request["id"], "answer": "deny"}) + "\n"
-                watch.stdin.write(answer.encode("utf-8"))
-                await watch.stdin.drain()
+                if watch is not None:
+                    assert watch.stdout is not None and watch.stdin is not None
+                    request = json.loads(await asyncio.wait_for(watch.stdout.readline(), 60))
+                    denial = json.dumps({"id": request["id"], "answer": "deny"}) + "\n"
+                    watch.stdin.write(denial.encode("utf-8"))
+                    await watch.stdin.drain()
                 await asyncio.wait_for(asked, 60)
-                recorded[name] = request
-    finally:
-        watch.terminate()
-        await watch.wait()
-    return recorded
+        finally:
+            if watch is not None:
+                # `approvals watch` reads on when its stdin ends.
+                watch.terminate()
+                await watch.wait()
+        return request
+
+    def runs(self) -> list[dict[str, Any]]:
+        """Each run of the journal, oldest first, as ``runs show --json``."""
+        store = f"sqlite:{self.directory / 'journal.db'}"
+        listed = json.loads(self.run("runs", "list", "--limit", "10000", "--store", store))
+        return [
+            json.loads(self.run("runs", "show", run["id"], "--store", store))
+            for run in reversed(listed["runs"])
+        ]
+
+
+def version(callgate: str) -> dict[str, Any]:
+    binary = Path(callgate).resolve()
+    shown = subprocess.run(
+        [str(binary), "--version"], check=True, capture_output=True, text=True, timeout=60
+    ).stdout.strip()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(binary.parent), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout.strip()
+
+    return {
+        "version": shown,
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "commit": git("rev-parse", "HEAD"),
+        "tree_clean": git("status", "--porcelain", "--untracked-files=no") == "",
+    }
+
+
+async def record(callgate: str, root: Path) -> dict[str, Any]:
+    written: dict[str, Any] = {}
+    call = Scenario(callgate, root, "call", "60s")
+    written["call.json"] = await call.ask(*CALL, answer=True)
+    written["runs-call-denied.json"] = call.runs()
+    plan = Scenario(callgate, root, "plan", "60s")
+    written["plan.json"] = await plan.ask("execute_code", {"code": LITERAL}, answer=True)
+    sites = Scenario(callgate, root, "plan-sites", "60s")
+    written["plan-sites.json"] = await sites.ask("execute_code", {"code": SITES}, answer=True)
+    expired = Scenario(callgate, root, "call-expired", "1s")
+    await expired.ask(*CALL, answer=False)
+    written["runs-call-expired.json"] = expired.runs()
+    planned = Scenario(callgate, root, "plan-expired", "1s")
+    await planned.ask("execute_code", {"code": LITERAL}, answer=False)
+    written["runs-plan-expired.json"] = planned.runs()
+    return written
 
 
 def main() -> None:
     callgate = os.environ.get("CALLGATE_BIN")
     if not callgate:
         sys.exit("set CALLGATE_BIN to the callgate binary to record with")
-    directory = Path(tempfile.mkdtemp(prefix="callgate-bench-watch-"))
+    root = Path(tempfile.mkdtemp(prefix="callgate-bench-watch-"))
     try:
-        recorded = asyncio.run(record(callgate, directory))
+        written = asyncio.run(record(callgate, root))
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
-    for name, request in recorded.items():
-        (HERE / f"{name}.json").write_text(
-            json.dumps(request, indent=1, ensure_ascii=False, sort_keys=True) + "\n",
+        shutil.rmtree(root, ignore_errors=True)
+    written["version.json"] = version(callgate)
+    for name, value in written.items():
+        (HERE / name).write_text(
+            json.dumps(value, indent=1, ensure_ascii=False, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        print(f"wrote {name}.json")
+        print(f"wrote {name}")
 
 
 if __name__ == "__main__":

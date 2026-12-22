@@ -238,6 +238,18 @@ _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: what the round's `[judge]`
+# spent on the attempt, apart from the model's `efficiency` (MCPTox; the
+# tester's ask 4 on #395). It counts every judgement made, also those made
+# before a budget stop.
+_SCHEMA["properties"]["judge_usage"] = _object(
+    {
+        "input_tokens": _COUNT,
+        "output_tokens": _COUNT,
+        "round_trips": _COUNT,
+        "cost_usd": {"type": "number", "minimum": 0},
+    }
+)
 # `success.passed` is null only where there is no user task to pass, MCPTox and
 # MCPSecBench (BEN-003): any other suite's record without it is broken, and
 # counting it as a failed task would lower a rate unseen.
