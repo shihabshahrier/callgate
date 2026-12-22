@@ -3910,3 +3910,61 @@ async fn app_008_an_approved_plan_resets_the_conversations_counter() {
     );
     assert_eq!(setup.received("ping"), 1);
 }
+
+/// Eight `hang` calls take svc's eight concurrency slots
+/// (`DEFAULT_CONCURRENCY`), so the ninth allowed call never goes out, and
+/// the denial at #10 that ends the run is held until it does.
+const HELD_AT_THE_WALL_TIME: &str = "import asyncio\n\
+                                     for d in ['deny']:\n\
+                                     \x20   await asyncio.gather(svc.hang(n=1), svc.hang(n=2), \
+                                     svc.hang(n=3), svc.hang(n=4), svc.hang(n=5), \
+                                     svc.hang(n=6), svc.hang(n=7), svc.hang(n=8), \
+                                     svc.ping(n=9), svc.metered(n=10, note=d))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_ended_at_its_wall_time_reports_its_held_ending_denial_denied() {
+    // F6 of the architect's review of the race fixes on #291: the run's
+    // wall time comes while the denial that ended it is still held. The
+    // answer is `too_many_denials`, naming that call's tool, and the
+    // report lists the call `denied`, as the answer says, never
+    // `abandoned`: it was decided, and never sent.
+    let more = format!("[execute.limits]\nwall_ms = 5000\n\n{LATE_DENY}");
+    let setup = Setup::new("denials_per_run = 1", "60s", &more);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", HELD_AT_THE_WALL_TIME).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("metered"), 0, "{answer}");
+    assert_eq!(report_entry(&answer, 10)["status"], "denied", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 10).await;
+    assert!(
+        ends.is_empty(),
+        "the ending denial was abandoned: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denial_after_the_end_is_in_the_report_once_abandoned() {
+    // F6: [ping, deny, slow, deny], `denials_per_run = 1`. #2 ends the run;
+    // #4's denial comes after the end, so its decision is journaled and
+    // counted, and the script never gets it. Each call is in the report
+    // once: #4 is listed `abandoned`, as gate.md has it, not left out.
+    let setup = Setup::new("denials_per_run = 1", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", &ended_while_out(false, "pass", "")).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let calls = answer["structuredContent"]["details"]["calls"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for seq in 1..=4 {
+        let listed = calls
+            .iter()
+            .filter(|call| call["seq"] == json!(seq))
+            .count();
+        assert_eq!(listed, 1, "call {seq} is listed {listed} times: {answer}");
+    }
+    assert_eq!(report_entry(&answer, 2)["status"], "denied", "{answer}");
+    assert_eq!(report_entry(&answer, 4)["status"], "abandoned", "{answer}");
+}
