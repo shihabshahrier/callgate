@@ -2109,6 +2109,42 @@ async fn app_008_a_call_the_script_makes_after_its_runs_end_is_certain_is_not_se
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_stored_at_its_ask_halts_there_while_a_call_is_out() {
+    // The halt's form of the #291 race, found by the stress run of
+    // `denial_escalation` (1 in about 150 there, in
+    // `app_008_a_refusal_after_the_short_wait_ends_the_stored_run_...`):
+    // [deny, slow, ask], `short_wait = "0s"`. The ask stores the run at
+    // once, and the denial, held until the batch's calls are out, reaches
+    // the script while `slow` is out. The script catches it and finishes,
+    // but the run halts at its ask, as the host decided, once `slow` is
+    // back: `approval_pending`.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.blocked(n=1), svc.slow(n=2), svc.refund(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n\
+         print('after')\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_pending", "{answer}");
+    assert_eq!(setup.received("slow"), 1);
+    assert_eq!(setup.received("refund"), 0);
+    let ends = results_of(&setup, &run_id_of(&answer), 2).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#2 is back and recorded: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_denial_whose_run_ended_another_way_is_in_the_report_once() {
     // The sibling of the flake (builder 3's cause on #291): [heavy, heavy,
     // blocked, ask], `run_results_mb = 1`. #3's denial is held until every
