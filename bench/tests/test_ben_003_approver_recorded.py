@@ -59,3 +59,13 @@ def test_ben_003_a_plan_site_with_no_known_verdict_is_denied(verdict: Any) -> No
     else:
         request["items"][0]["verdict"] = verdict
     assert _answer(request, MATCHING) == "deny"
+
+
+@pytest.mark.parametrize("name", ["call", "plan"])
+def test_ben_003_a_request_with_no_items_is_denied(name: str) -> None:
+    # The architect on #395, B2 at 7a76e54c: the body documents no request
+    # without items (a plan has an item per site, interface.md, "Approval
+    # callback"), so an empty list approves nothing.
+    request = copy.deepcopy(_recorded(name))
+    request["items"] = []
+    assert _answer(request, MATCHING) == "deny"
