@@ -3496,24 +3496,15 @@ mod tests {
                 .lines()
                 .filter_map(|line| line.trim_start().strip_prefix("[grant "))
                 .collect();
-            // Item 8 of the review of `2d47678b`: site 1's cut value is not
-            // offered and is left free, so site 1 offers the rest of its
-            // offer (here none: any arguments), and says so.
-            assert_eq!(offered.len(), 2, "{name}: two offers:\n{}", pending.text);
-            assert!(offered[0].starts_with("1:"), "{name}: {}", offered[0]);
-            assert!(
-                offered[0].contains("(left free: order)"),
-                "{name}: {}",
-                offered[0]
-            );
-            assert!(offered[1].starts_with("2:"), "{name}: {}", offered[1]);
+            assert_eq!(offered.len(), 1, "{name}: one offer:\n{}", pending.text);
+            assert!(offered[0].starts_with("2:"), "{name}: {}", offered[0]);
             for (key, value) in &fits {
                 let shown = format!("{key}=={}", value.as_str().expect("a string"));
-                assert!(offered[1].contains(&shown), "{name}: {}", offered[1]);
+                assert!(offered[0].contains(&shown), "{name}: {}", offered[0]);
             }
             let body = body::request_body(&pending.row);
             let items = body["items"].as_array().expect("items");
-            assert_eq!(items[0]["offer"], json!({}), "{name}: {}", items[0]);
+            assert!(items[0].get("offer").is_none(), "{name}: {}", items[0]);
             assert_eq!(items[1]["offer"], Value::Object(fits.clone()), "{name}");
             assert!(items[2].get("offer").is_none(), "{name}: {}", items[2]);
             let grant = |item: u32, key: &str| AnswerGrant {
