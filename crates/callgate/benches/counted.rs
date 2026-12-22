@@ -27,7 +27,11 @@
 //! is timed and written to `<file>` when the loop ends: a first line
 //! `# pid <pid> mode <mode> durability <durability> n <n>`, then one line
 //! per call, `<start> <end>`, in microseconds since 1970 on the system's
-//! wall clock, so they line up with `strace -ttt` (#378).
+//! wall clock, so they line up with `strace -ttt` (#378). With
+//! `COUNTED_LOG=<filter>` (a `tracing` filter such as
+//! `callgate_journal=debug`), callgate's log goes to stderr, so the
+//! checkpoint task's closes and how long each held the write turn can be
+//! read.
 //!
 //! With `COUNTED_GATE` set, the process prints `ready <pid>` after the
 //! warm-up, lets any process of the user trace it (Yama's
@@ -126,6 +130,13 @@ mod linux {
             "COUNTED_DURABILITY is process or fsync, not {durability}"
         );
         let times_to = std::env::var_os("COUNTED_TIMES").map(std::path::PathBuf::from);
+        if let Ok(filter) = std::env::var("COUNTED_LOG") {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+        }
 
         let runtime = support::runtime();
         let fixture = if fresh {
