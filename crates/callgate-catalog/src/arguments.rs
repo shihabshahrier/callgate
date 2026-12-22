@@ -552,6 +552,41 @@ mod tests {
         );
     }
 
+    /// Item 5 of the architect's re-check on #372 (N3), beside F11: on the
+    /// result path, why a check could not be made is logged, and it can
+    /// quote text the schema worker chose (a protocol error keeps part of
+    /// the decode error). It is escaped as untrusted text is, as the
+    /// arguments path's is: a bidirectional control and an invisible
+    /// character are written as escapes.
+    #[test]
+    fn gat_002_why_a_result_could_not_be_checked_is_escaped_as_untrusted_text() {
+        let chosen = "the schema worker broke the protocol: \u{202e}dilav\u{200b}";
+        for outcome in [
+            SchemaOutcome::CheckFailed(Failure {
+                limit: false,
+                what: chosen.to_owned(),
+            }),
+            SchemaOutcome::CompileFailed(Failure {
+                limit: false,
+                what: chosen.to_owned(),
+            }),
+        ] {
+            let outputs = crate::normalize::OutputSchemas::new(fixed(outcome.clone()));
+            let vouch = now(outputs.vouch_for("svc", &json!({"type": "object"}), &json!({})));
+            let crate::normalize::Vouch::Unchecked(reason) = vouch else {
+                panic!("{outcome:?}: not unchecked: {vouch:?}");
+            };
+            assert!(
+                !reason.contains('\u{202e}') && !reason.contains('\u{200b}'),
+                "{outcome:?}: {reason:?}"
+            );
+            assert!(
+                reason.contains("\\u{202e}") && reason.contains("\\u{200b}"),
+                "{outcome:?}: {reason:?}"
+            );
+        }
+    }
+
     /// A pointer of 4,000 characters, as a schema worker cuts one.
     fn cut(pointer: &str) -> String {
         callgate_proto::schema::cut_schema_text(pointer)

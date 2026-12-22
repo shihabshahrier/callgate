@@ -381,6 +381,13 @@ impl SchemaPool {
         }
     }
 
+    /// Retires each worker by its age against `lifetime` (item 3 of the
+    /// architect's re-check on #372). Not yet built: the test comes first.
+    #[must_use]
+    pub fn lifetime(self, _lifetime: Duration) -> Self {
+        self
+    }
+
     /// Starts one worker and keeps it: `serve` does not start when this
     /// fails (criterion 11), and the error says why.
     ///

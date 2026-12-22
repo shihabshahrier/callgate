@@ -810,3 +810,134 @@ async fn gat_002_serve_refuses_a_schema_worker_of_another_version_and_doctor_say
         "no failing check names both versions: {report}"
     );
 }
+
+// --- builder 1's test for the architect's re-check of `ac024fd1` on #372 ---------------------
+
+/// `serve --stdio` in `setup`'s directory with `worker` as its schema
+/// worker (`CALLGATE_SCHEMA_WORKER`).
+#[cfg(target_os = "linux")]
+async fn serve_on(setup: &Setup, worker: &Path) -> (Child, Client) {
+    let dir = setup.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"))
+        .env("CALLGATE_SCHEMA_WORKER", worker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        DEADLINE,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+/// Item 6 of the re-check (A1 through the pool): on Linux, where CPU time
+/// is the bound, a compile that passes only its wall time was starved, not
+/// stopped by its schema. A compile that passed a limit is sent once more
+/// to a fresh worker (F3), so the first two schema workers `serve` starts
+/// are stand-ins that answer a check `unknown` and never answer a compile;
+/// every later one is the real worker. `serve` refuses the call once both
+/// have starved, says the next call tries again, and does not remember the
+/// schema: the next call sends it to a worker again, and is made. Slow:
+/// two compiles of 50 s of wall time each.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_compile_starved_past_its_wall_time_is_not_remembered_and_the_next_call_is_made()
+{
+    use std::os::unix::fs::PermissionsExt as _;
+    let setup = Setup::new(
+        "passthrough",
+        &json!({"type": "object"}),
+        &json!({"type": "object"}),
+    );
+    let real = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-schema-worker");
+    let stand_in = setup.path().join("callgate-schema-worker-starved");
+    std::fs::write(
+        &stand_in,
+        format!(
+            r#"#!{python}
+import json, os, struct, sys
+REAL, DIR = {real:?}, {dir:?}
+for name in ("first", "second"):
+    try:
+        os.close(os.open(os.path.join(DIR, name), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        break
+    except FileExistsError:
+        pass
+else:
+    os.execv(REAL, [REAL])
+out, inp = sys.stdout.buffer, sys.stdin.buffer
+def answer(**fields):
+    body = json.dumps(fields).encode()
+    out.write(struct.pack(">I", len(body)) + body)
+    out.flush()
+def read():
+    head = inp.read(4)
+    if len(head) < 4:
+        sys.exit(0)
+    return json.loads(inp.read(struct.unpack(">I", head)[0]))
+answer(type="ready", protocol={protocol}, version={version:?})
+while True:
+    request = read()
+    if request["type"] != "check":
+        inp.read()
+        sys.exit(0)
+    answer(type="unknown", id=request["id"], hash=request["hash"])
+"#,
+            python = python3().display(),
+            real = real.display().to_string(),
+            dir = setup.path().display().to_string(),
+            protocol = callgate_proto::schema::SCHEMA_PROTOCOL_VERSION,
+            version = env!("CARGO_PKG_VERSION"),
+        ),
+    )
+    .expect("write the stand-in worker");
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (child, client) = serve_on(&setup, &stand_in).await;
+    let (ping, arguments) = direct("passthrough", "ping", json!({}));
+    let starved = tokio::time::timeout(
+        Duration::from_secs(150),
+        client.call_tool(params(&ping, arguments.clone())),
+    )
+    .await
+    .expect("an answer within 150 s")
+    .expect("a tool result");
+    let starved = serde_json::to_value(starved).expect("json");
+    let again = call(&client, &ping, arguments).await;
+    drop(client);
+    drop(child);
+
+    assert_eq!(starved["isError"], json!(true), "{starved}");
+    assert_eq!(
+        starved["structuredContent"]["code"], "tool_schema_invalid",
+        "{starved}"
+    );
+    let text = starved.to_string();
+    assert!(
+        text.contains("50 s") && text.contains("the next call tries again"),
+        "{starved}"
+    );
+    let again = again.unwrap_or_else(|why| panic!("the next call: {why}"));
+    assert!(
+        again.to_string().contains("pong"),
+        "the schema was remembered as refused: {again}"
+    );
+    assert_eq!(setup.called("ping"), 1, "the server's calls");
+}

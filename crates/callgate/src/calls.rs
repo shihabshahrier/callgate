@@ -2994,6 +2994,15 @@ mod tests {
 
     /// [`calls_over`], its schemas checked by `checker`.
     fn calls_checked_by(store: Arc<dyn Conversations>, checker: Arc<dyn SchemaCheck>) -> Calls {
+        calls_checked_on(store, checker, Arc::new(crate::clock::SystemClock))
+    }
+
+    /// [`calls_checked_by`], on `clock`.
+    fn calls_checked_on(
+        store: Arc<dyn Conversations>,
+        checker: Arc<dyn SchemaCheck>,
+        clock: Arc<dyn crate::clock::Clock>,
+    ) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
@@ -3013,7 +3022,7 @@ mod tests {
             gate,
             journal,
             Vec::new(),
-            RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+            RunIds::new(clock).expect("run ids"),
             Arc::new(secrets),
             Arc::new(
                 Pins::load(
@@ -3636,6 +3645,134 @@ mod tests {
         assert!(
             text.contains("passed the limit of 1 s of CPU time"),
             "{text}"
+        );
+    }
+
+    /// A clock a test moves.
+    #[derive(Debug)]
+    struct Moved(Mutex<std::time::SystemTime>);
+
+    impl crate::clock::Clock for Moved {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(*lock(&self.0))
+        }
+    }
+
+    impl Moved {
+        fn on(&self, by: Duration) {
+            *lock(&self.0) += by;
+        }
+    }
+
+    /// A checker that answers every check: the schema does not compile,
+    /// with `reason`.
+    #[derive(Debug)]
+    struct RefusesIt(&'static str);
+
+    impl SchemaCheck for RefusesIt {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: bool,
+            _: &'a str,
+            _: callgate_catalog::CheckPath,
+        ) -> callgate_catalog::CheckFuture<'a> {
+            Box::pin(std::future::ready(
+                callgate_catalog::SchemaOutcome::Refused(self.0.to_owned()),
+            ))
+        }
+    }
+
+    /// Item 4 of the architect's re-check on #372 (F9): every result whose
+    /// tool's output schema is refused loses its `structuredContent`. Each is
+    /// counted, and said at most once a minute per tool: the first at once,
+    /// then one line a minute with the count since the last, never a line
+    /// per result (a server could flood the log). Logged: four results of
+    /// `svc.get` over 61 s give two lines (1, then 3 since), and `svc.other`'s
+    /// first is said at once.
+    fn a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+        checker: Arc<dyn SchemaCheck>,
+        schema: Value,
+        reason: &str,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let clock = Arc::new(Moved(Mutex::new(
+            std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )));
+        let calls = calls_checked_on(Arc::new(MemoryStore::new()), checker, clock.clone());
+        let Value::Object(schema) = schema else {
+            panic!("a schema object")
+        };
+        let result = || {
+            let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("{}")]);
+            result.structured_content = Some(json!({"n": 1}));
+            result
+        };
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let lines = |tool: &str| -> Vec<String> {
+            String::from_utf8(lock(&logged.0).clone())
+                .expect("UTF-8")
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(tool))
+                .map(str::to_owned)
+                .collect()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    let vetted = calls.vetted("svc.get", result(), Some(&schema)).await;
+                    assert_eq!(vetted.structured_content, None);
+                }
+                let said = lines("svc.get");
+                assert_eq!(said.len(), 1, "{said:#?}");
+                assert!(said[0].contains("results=1"), "{said:#?}");
+                assert!(said[0].contains(reason), "{said:#?}");
+                clock.on(Duration::from_secs(30));
+                calls.vetted("svc.get", result(), Some(&schema)).await;
+                assert_eq!(lines("svc.get").len(), 1, "a second line within the minute");
+                clock.on(Duration::from_secs(31));
+                let vetted = calls.vetted("svc.get", result(), Some(&schema)).await;
+                assert_eq!(vetted.structured_content, None);
+                let said = lines("svc.get");
+                assert_eq!(said.len(), 2, "{said:#?}");
+                assert!(said[1].contains("results=4"), "{said:#?}");
+                calls.vetted("svc.other", result(), Some(&schema)).await;
+                let other = lines("svc.other");
+                assert_eq!(other.len(), 1, "{other:#?}");
+                assert!(other[0].contains("results=1"), "{other:#?}");
+            });
+        });
+    }
+
+    #[test]
+    fn gat_002_a_result_of_a_schema_that_does_not_compile_is_counted_and_said_once_a_minute() {
+        a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+            Arc::new(RefusesIt("the library's reason")),
+            json!({"type": "object"}),
+            "the library's reason",
+        );
+    }
+
+    #[test]
+    fn gat_002_a_result_of_a_schema_past_the_pattern_count_is_counted_and_said_once_a_minute() {
+        let properties: Map<String, Value> = (0..300)
+            .map(|i| (format!("p{i}"), json!({"type": "string", "pattern": "^a$"})))
+            .collect();
+        a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+            Arc::new(callgate_schema::InProcess::new()),
+            json!({"type": "object", "properties": properties}),
+            "300 patterns",
         );
     }
 

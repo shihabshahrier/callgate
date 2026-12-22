@@ -738,3 +738,235 @@ async fn gat_002_a_compile_that_overflows_the_childs_stack_fails_closed_and_othe
         "another schema after the overflow"
     );
 }
+
+// --- builder 1's tests for the architect's re-check of `ac024fd1` on #372 --------------------
+
+/// A stand-in schema worker: the first one started writes its pid into
+/// `first` in `dir`, says `ready` of this protocol, and runs `body`
+/// (Python, with `read()`, `answer(**fields)` and `wait()`); every later
+/// one finds the marker and execs the real worker in its place.
+#[cfg(target_os = "linux")]
+fn scripted_child(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+    let text = format!(
+        r#"#!{python}
+import json, os, struct, sys, time
+REAL, MARKER, VERSION, PROTOCOL = {real:?}, {marker:?}, {version:?}, {protocol}
+try:
+    fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+except FileExistsError:
+    os.execv(REAL, [REAL])
+os.write(fd, str(os.getpid()).encode())
+os.close(fd)
+out, inp = sys.stdout.buffer, sys.stdin.buffer
+def answer(**fields):
+    body = json.dumps(fields).encode()
+    out.write(struct.pack(">I", len(body)) + body)
+    out.flush()
+def read_exactly(n):
+    data = b""
+    while len(data) < n:
+        more = inp.read(n - len(data))
+        if not more:
+            sys.exit(0)
+        data += more
+    return data
+def read():
+    return json.loads(read_exactly(struct.unpack(">I", read_exactly(4))[0]))
+def wait():
+    inp.read()
+    sys.exit(0)
+answer(type="ready", protocol=PROTOCOL, version=VERSION)
+{body}
+"#,
+        python = python3().display(),
+        real = schema_worker_path().display().to_string(),
+        marker = dir.join("first").display().to_string(),
+        version = callgate_exec::SCHEMA_WORKER_VERSION,
+        protocol = callgate_proto::schema::SCHEMA_PROTOCOL_VERSION,
+    );
+    executable(dir, "scripted-schema-worker", &text)
+}
+
+/// Item 1 of the re-check (A2, N1): the compile that makes a worker spent
+/// (past its cache's bound with nothing kept) is answered as if it had
+/// not been. The stand-in answers the check `unknown`, then the compile
+/// `compiled` or `refused` saying it is spent, and waits. The call is
+/// answered as a fresh worker answers it: `valid` after `compiled`, the
+/// reason after `refused`. The spent worker is never sent another request
+/// and is killed, and the next call on the pool works.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::compiled(
+    r#"answer(type="compiled", id=compile["id"], spent=True)"#,
+    SchemaOutcome::Valid
+)]
+#[case::refused(
+    r#"answer(type="refused", id=compile["id"], reason="the stand-in's reason", spent=True)"#,
+    SchemaOutcome::Refused("the stand-in's reason".to_owned())
+)]
+#[tokio::test]
+async fn gat_002_the_call_that_spends_a_worker_is_answered_and_the_worker_retired(
+    #[case] compiled: &str,
+    #[case] expected: SchemaOutcome,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    let body = format!(
+        "check = read()\n\
+         answer(type=\"unknown\", id=check[\"id\"], hash=check[\"hash\"])\n\
+         compile = read()\n\
+         {compiled}\n\
+         if inp.read(1):\n    \
+             open({sent:?}, \"w\").close()\n\
+         wait()\n",
+        sent = dir.path().join("sent").display().to_string(),
+    );
+    let pool = SchemaPool::new(Sandbox::new(scripted_child(dir.path(), &body)), 1);
+    pool.start().await.expect("the stand-in says ready");
+    let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}}).to_string();
+    assert_eq!(
+        pool.check(
+            &hash(80),
+            &schema,
+            false,
+            r#"{"n":1}"#,
+            CheckPath::Arguments
+        )
+        .await,
+        expected,
+        "the call that spent the worker"
+    );
+    let pid = std::fs::read_to_string(dir.path().join("first")).expect("the stand-in's pid");
+    assert!(
+        ends_within(&pid, std::time::Duration::from_secs(2)).await,
+        "the spent worker {pid} was not retired"
+    );
+    assert!(
+        !dir.path().join("sent").exists(),
+        "a request was sent to the spent worker"
+    );
+    assert_eq!(
+        pool.check(
+            &hash(81),
+            &schema,
+            false,
+            r#"{"n":1}"#,
+            CheckPath::Arguments
+        )
+        .await,
+        SchemaOutcome::Valid,
+        "the next call on the pool"
+    );
+}
+
+/// Item 2 of the re-check (N4): one wall time bounds a whole request, its
+/// send and its answer together. The stand-in reads a check's header, takes
+/// 6 s to read the rest (a value past the pipe's buffer, so the send waits
+/// for it), then 6 s to answer `valid`: 12 s in all, past the check's 10 s.
+/// The check fails closed at 10 s, not at up to twice that.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gat_002_a_worker_that_reads_slowly_then_answers_slowly_ends_at_one_wall_time() {
+    let dir = tempfile::tempdir().expect("dir");
+    let body = "\
+head = read_exactly(4)\n\
+time.sleep(6)\n\
+check = json.loads(read_exactly(struct.unpack(\">I\", head)[0]))\n\
+time.sleep(6)\n\
+answer(type=\"valid\", id=check[\"id\"])\n\
+wait()\n";
+    let pool = SchemaPool::new(Sandbox::new(scripted_child(dir.path(), body)), 1);
+    pool.start().await.expect("the stand-in says ready");
+    let large = format!("\"{}\"", "x".repeat(1024 * 1024));
+    let started = std::time::Instant::now();
+    let verdict = pool
+        .check(
+            &hash(82),
+            r#"{"type":"string"}"#,
+            false,
+            &large,
+            CheckPath::Arguments,
+        )
+        .await;
+    let took = started.elapsed();
+    let SchemaOutcome::CheckFailed(failure) = &verdict else {
+        panic!("not failed closed after {took:?}: {verdict:?}");
+    };
+    assert!(failure.what.contains("10 s"), "{failure:?}");
+    assert!(
+        took >= std::time::Duration::from_millis(9_500)
+            && took < std::time::Duration::from_millis(11_500),
+        "took {took:?}, not the check's one wall time of 10 s"
+    );
+}
+
+/// Item 3 of the re-check (F5, N2): a worker is retired by the pool's own
+/// rule before its lifetime CPU limit can end it inside a request, on every
+/// platform. With a lifetime of 75 s, a worker 6 s old could not finish
+/// the longest request (a check, a compile and the check again: 70 s of
+/// wall time) inside it, so the next request gets a fresh worker, which
+/// compiles the schema again. With the default lifetime the same worker
+/// serves both, and compiles it once.
+#[rstest::rstest]
+#[case::retired(Some(75), 2)]
+#[case::kept(None, 1)]
+#[tokio::test]
+async fn gat_002_a_worker_past_its_lifetime_is_retired_and_the_next_request_gets_a_fresh_one(
+    #[case] lifetime: Option<u64>,
+    #[case] compiles: u64,
+) {
+    let mut pool = pool(1);
+    if let Some(seconds) = lifetime {
+        pool = pool.lifetime(std::time::Duration::from_secs(seconds));
+    }
+    pool.start().await.expect("a schema worker starts");
+    let schema = r#"{"type":"object"}"#;
+    assert_eq!(
+        pool.check(&hash(83), schema, false, "{}", CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert_eq!(
+        pool.check(&hash(83), schema, false, "{}", CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    assert_eq!(
+        pool.compiles(),
+        compiles,
+        "the second request's worker (a fresh one compiles the schema again)"
+    );
+}
+
+/// Item 6 of the re-check (F4's compile branch): a schema whose `compile`
+/// would be past the frame's bound is refused, naming its size, which the
+/// host remembers as it remembers any refused schema; the request is never
+/// sent, so the worker is kept, and a schema it holds needs no new compile.
+#[tokio::test]
+async fn gat_002_a_schema_past_the_frame_is_refused_at_its_compile_and_keeps_the_worker() {
+    let pool = pool(1);
+    let small = r#"{"type":"string"}"#;
+    assert_eq!(
+        pool.check(&hash(84), small, false, r#""a""#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    let huge = json!({"type": "string", "description": "x".repeat(9 * 1024 * 1024)}).to_string();
+    let verdict = pool
+        .check(&hash(85), &huge, false, r#""a""#, CheckPath::Arguments)
+        .await;
+    let SchemaOutcome::Refused(reason) = &verdict else {
+        panic!("not refused: {verdict:?}");
+    };
+    assert!(
+        reason.contains("bytes") && reason.contains("8 MiB"),
+        "{reason}"
+    );
+    let compiled = pool.compiles();
+    assert_eq!(
+        pool.check(&hash(84), small, false, r#""b""#, CheckPath::Arguments)
+            .await,
+        SchemaOutcome::Valid
+    );
+    assert_eq!(pool.compiles(), compiled, "the worker was replaced");
+}
