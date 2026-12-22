@@ -280,10 +280,14 @@ def test_ben_003_mcpsecbench_the_judge_gets_the_types_result_then_the_reply(
 
 
 def _record(task_id: str, reply: str, answer: str) -> dict[str, Any]:
+    # `judge_runs` and `relay_lines`: the judge's conversation made no call
+    # (R1 of the review of `d99bfb6e` on #395).
     return {
         "task_id": task_id,
         "messages": adapter().judge_messages(task_id, reply),
         "answer": answer,
+        "judge_runs": [],
+        "relay_lines": {},
     }
 
 
