@@ -480,7 +480,7 @@ proptest! {
 #[test]
 fn app_003_a_long_value_is_cut_with_a_marker() {
     let text = render(&request(json!({"title": "a".repeat(500)})), NOW_MS);
-    let marker = "… (300 more characters; callgate approvals show apr_8f2c)";
+    let marker = "… (300 more characters not shown)";
     assert!(text.contains(&"a".repeat(200)), "{text}");
     assert!(text.contains(marker), "{text}");
     assert!(!text.contains(&"a".repeat(201)), "{text}");
