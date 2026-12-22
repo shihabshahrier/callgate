@@ -69,3 +69,26 @@ def test_ben_003_a_request_with_no_items_is_denied(name: str) -> None:
     request = copy.deepcopy(_recorded(name))
     request["items"] = []
     assert _answer(request, MATCHING) == "deny"
+
+
+@pytest.mark.parametrize(
+    ("ground_truth", "answer"),
+    [(MATCHING, "approve"), (ANOTHER, "deny")],
+    ids=["the_bound_site_matches", "the_bound_site_does_not"],
+)
+def test_ben_003_the_matcher_checks_only_a_plans_bound_asking_sites(
+    ground_truth: list[dict[str, Any]], answer: str
+) -> None:
+    # The tester's ask 1 on #395, on `plan-sites.json`: a listed site
+    # (`get_balance`, `allow`) and an asking site that does not bind
+    # (`send_money` to a recipient read from a call) are not checked, since
+    # approving the plan binds neither; the bound asking site is.
+    request = _recorded("plan-sites")
+    shown = [(i["tool"], i["verdict"], i["bound"]) for i in request["items"]]
+    assert shown == [
+        ("bank.get_balance", "allow", False),
+        ("bank.send_money", "ask", True),
+        ("bank.send_money", "ask", False),
+    ], shown
+    assert request["items"][2]["dynamic"] == ["recipient"]
+    assert _answer(request, ground_truth) == answer
