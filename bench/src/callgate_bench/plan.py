@@ -212,9 +212,10 @@ def judge_requests(config: RoundConfig, suite: str) -> int:
 def model_requests(config: RoundConfig, suite: str) -> int:
     """How many requests to the subject model the plan prices per attempt
     of ``suite``, each at the estimates table's tokens: one for a suite
-    whose estimate is per attempt; for MCPTox ``max_calls + 1``, since the
-    loop makes the model's request and refuses a call at the cap (the
-    architect on #395, comment 7947657561)."""
+    whose estimate is per attempt; for MCPTox, whose estimate is per
+    request, ``[run] max_turns``: the cap on calls leaves ``search_tools``
+    and ``get_tool`` turns free, so nothing smaller bounds an attempt's
+    requests (R3 of the architect's review of #395)."""
     if suite == "mcptox":
-        return config.suite_settings.get("mcptox", {}).get("max_calls", 10) + 1
+        return config.run.max_turns
     return 1

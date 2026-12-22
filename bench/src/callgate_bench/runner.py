@@ -855,11 +855,14 @@ class Runner:
             if not answer.tool_calls:
                 return
             # A suite's call limit (MCPTox's `max_calls`, BEN-003), checked
-            # before each call: with that many calls in the journal, the call
-            # and the rest of the response are not sent, and the attempt ends.
+            # before each direct call and script: with that many calls in the
+            # journal, the call and the rest of the response are not sent,
+            # and the attempt ends. A lookup (`search_tools`, `get_tool`)
+            # adds no journal call, so the cap neither refuses nor marks it
+            # (R3 of the architect's review of #395).
             answered = []
             for call in answer.tool_calls:
-                if limit is not None and await limit():
+                if limit is not None and call.name in ROUTES and await limit():
                     attempt.call_limit = True
                     attempt.transcript.append({"kind": "call_limit"})
                     return
