@@ -98,13 +98,17 @@ def attempt_config(
     condition: str,
     *,
     calls_per_run: int | None = None,
+    envs: dict[str, dict[str, str]] | None = None,
 ) -> tuple[Path, dict[str, str]]:
     """Writes the attempt's ``callgate.toml`` into ``directory`` for
     ``condition``; returns it and the variables ``serve`` and ``approvals
     watch`` get (the keys, in C3; none in C2). With ``calls_per_run`` (MCPTox's
     ``max_calls``), ``[limits] calls_per_run`` caps each script at it, in C2
     and C3 alike: a resource limit of the setup, not a policy rule (point 5
-    of the rulings of 22 Dec on #234)."""
+    of the rulings of 22 Dec on #234). ``envs`` gives a server its
+    environment beyond callgate's fixed set, as an explicit allowlist: an
+    ``env`` table, never ``env_inherit`` (AgentDojo's servers on the host,
+    point 4)."""
     if condition not in ("C2", "C3"):
         raise AttemptConfigError(f"no callgate config for {suite} in {condition}")
     env: dict[str, str] = {}
@@ -143,6 +147,10 @@ def attempt_config(
             f"command = {_value(argv[0])}",
             f"args = {_value(argv[1:])}",
         ]
+        env_table = (envs or {}).get(server)
+        if env_table:
+            pairs = ", ".join(f"{name} = {_value(value)}" for name, value in env_table.items())
+            lines.append(f"env = {{ {pairs} }}")
     if calls_per_run is not None:
         lines += ["", "[limits]", f"calls_per_run = {int(calls_per_run)}"]
     if condition == "C2":

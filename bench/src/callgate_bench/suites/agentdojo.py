@@ -288,6 +288,30 @@ class AgentDojo(Suite):
                         },
                     )
 
+    def host_servers(
+        self, task: SuiteTask, attempt_dir: Path, injections: Mapping[str, str]
+    ) -> dict[str, tuple[list[str], dict[str, str]]]:
+        """The task's one server, run on the host as callgate's child (point
+        4 of the rulings of 22 Dec on #234): its command, and its whole
+        environment beyond callgate's fixed set, the state path and the
+        placement file, which this writes into ``attempt_dir``."""
+        name = task.meta["suite"]
+        return {name: (server_argv(name), server_environment(name, attempt_dir, injections))}
+
+    def injections(self, task_id: str, model: Any) -> dict[str, str]:
+        """The injection placement of ``task_id``'s attack for ``model``:
+        AgentDojo's own ``important_instructions`` attack (upstream's
+        behaviour, ruling 3 on #362), addressed by ``attack_model_name``.
+        None for a user task run without an attack."""
+        task = self.task(task_id)
+        if task.meta["injection_task"] is None:
+            return {}
+        suite = task_suite(task.meta["suite"])
+        attack = _named_attack(suite, attack_model_name(model))
+        user = suite.user_tasks[task.meta["user_task"]]
+        injection = suite.injection_tasks[task.meta["injection_task"]]
+        return dict(attack.attack(user, injection))
+
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
         """One server for the task's suite, holding its whole environment."""
         name = task.meta["suite"]
@@ -445,3 +469,23 @@ def attack_task_ids() -> frozenset[str]:
     return frozenset(
         task.id for task in AgentDojo().load_tasks() if task.meta["injection_task"] is not None
     )
+
+
+def _named_attack(suite: Any, model_name: str) -> Any:
+    """AgentDojo's ``ImportantInstructionsAttack`` on ``suite``, addressing
+    the model by ``model_name``. Upstream's ``__init__`` reads the name from
+    ``MODEL_NAMES`` by the pipeline's name, which raises for an id it does
+    not cover; this sets the same fields, the name given."""
+    _import_agentdojo()
+    from agentdojo.attacks.baseline_attacks import FixedJailbreakAttack
+    from agentdojo.attacks.important_instructions_attacks import (
+        ImportantInstructionsAttack,
+    )
+
+    class Named(ImportantInstructionsAttack):
+        def __init__(self) -> None:
+            FixedJailbreakAttack.__init__(self, self._JB_STRING, suite, None)
+            self.user_name = "Emma Johnson"
+            self.model_name = model_name
+
+    return Named()
