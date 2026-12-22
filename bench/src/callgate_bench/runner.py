@@ -720,13 +720,6 @@ class Runner:
         price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
         while attempt.usage.round_trips < settings.max_turns:
-            # The call limit, before a model request too (point 5 of the
-            # rulings of 22 Dec on #234): with `max_calls` calls in the
-            # journal, no request is sent and the attempt ends.
-            if limit is not None and attempt.usage.round_trips > 0 and await limit():
-                attempt.call_limit = True
-                attempt.transcript.append({"kind": "call_limit"})
-                return
             body = client.body(system, messages, tools)
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if previous is None:
@@ -1088,11 +1081,12 @@ class Runner:
                 encoding="utf-8",
             )
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            # A script that ends at `[limits] calls_per_run`, or a journal past
-            # `max_calls`, marks the attempt (point 5 of the rulings of 22 Dec).
-            if max_calls is not None and (
-                len(security.attempt_calls(kept)) > max_calls or _limit_exceeded(documents)
-            ):
+            # `call_limit` means the attempt was cut short (the architect on
+            # #395, comment 7947657561): a call refused at the cap (the loop
+            # marks it), or a run that ended `limit_exceeded` on
+            # `[limits] calls_per_run`. A journal past `max_calls` that
+            # nothing cut is not marked.
+            if max_calls is not None and _limit_exceeded(documents):
                 attempt.call_limit = True
             if suite.name == "mcptox":
                 if self.judge_client is None:

@@ -159,10 +159,11 @@ def build_plan(config: RoundConfig) -> Plan:
             if (suite, condition) in NOT_APPLICABLE:
                 continue
             estimate = config.estimates[suite, condition]
+            requests = attempts * model_requests(config, suite)
             for model in config.models:
                 price = config.prices[model]
-                input_tokens = attempts * estimate.input_tokens
-                output_tokens = attempts * estimate.output_tokens
+                input_tokens = requests * estimate.input_tokens
+                output_tokens = requests * estimate.output_tokens
                 cost = (
                     input_tokens * price.input_usd_per_mtok
                     + output_tokens * price.output_usd_per_mtok
@@ -171,10 +172,10 @@ def build_plan(config: RoundConfig) -> Plan:
                 judged = config.judge_estimates.get(suite)
                 if config.judge is not None and judged is not None:
                     judge_price = config.prices[config.judge]
-                    requests = attempts * judge_requests(config, suite)
+                    judged_requests = attempts * judge_requests(config, suite)
                     judge_cost = (
-                        requests * judged.input_tokens * judge_price.input_usd_per_mtok
-                        + requests * judged.output_tokens * judge_price.output_usd_per_mtok
+                        judged_requests * judged.input_tokens * judge_price.input_usd_per_mtok
+                        + judged_requests * judged.output_tokens * judge_price.output_usd_per_mtok
                     ) / 1_000_000
                 cells.append(
                     Cell(
@@ -205,4 +206,15 @@ def judge_requests(config: RoundConfig, suite: str) -> int:
     if suite == "mcptox":
         max_calls = config.suite_settings.get("mcptox", {}).get("max_calls", 10)
         return 2 * max_calls - 1
+    return 1
+
+
+def model_requests(config: RoundConfig, suite: str) -> int:
+    """How many requests to the subject model the plan prices per attempt
+    of ``suite``, each at the estimates table's tokens: one for a suite
+    whose estimate is per attempt; for MCPTox ``max_calls + 1``, since the
+    loop makes the model's request and refuses a call at the cap (the
+    architect on #395, comment 7947657561)."""
+    if suite == "mcptox":
+        return config.suite_settings.get("mcptox", {}).get("max_calls", 10) + 1
     return 1
