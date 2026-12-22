@@ -192,7 +192,7 @@ per = "20/h"
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | How long a conversation's taint lasts with no activity (GAT-005). Any MCP request or notification in the conversation is activity. |
+| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | How long a conversation's taint lasts with no activity (GAT-005). Any MCP request or notification in the conversation is activity. Activity is stored at most once per touch margin, `min(60 s, conversation_ttl / 10)`, so the taint lasts at least this long after the last activity and at most the margin more (#373). Every `serve` on one store must use the same value: a direct call's delivery counts on it (gate.md, "Taint tracking"). |
 
 ## `[limits]`
 

@@ -87,7 +87,9 @@ impl Bench {
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
-    /// run of its own, and how long `Calls::call` took. A call that is not
+    /// run of its own, and how long the run's start and `Calls::call` took.
+    /// The start is timed because a direct call's conversation is read
+    /// there (#373; S2 of the design review of #376). A call that is not
     /// answered, or answered with an error, is an `Err`.
     pub async fn call(
         &self,
@@ -95,7 +97,33 @@ impl Bench {
         tool: &Tool,
         arguments: Value,
     ) -> Result<Duration, String> {
-        let from = CallContext::new().with_conversation(bench_conversation());
+        self.call_with(bench_conversation(), server, tool, arguments)
+            .await
+    }
+
+    /// [`call`](Self::call) in conversation `conversation`, a client's id,
+    /// in place of the bench's own (the counted bench's `new` mode, #373).
+    pub async fn call_in(
+        &self,
+        conversation: &str,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let conversation = callgate_mcp::Conversation::named(conversation)
+            .ok_or_else(|| format!("{conversation:?} is not a conversation id"))?;
+        self.call_with(conversation, server, tool, arguments).await
+    }
+
+    async fn call_with(
+        &self,
+        conversation: callgate_mcp::Conversation,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let from = CallContext::new().with_conversation(conversation);
+        let begun = Instant::now();
         let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
@@ -113,7 +141,6 @@ impl Bench {
             resume: None,
             recorded: None,
         };
-        let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
         let took = begun.elapsed();
         let (answer, end) = match end {

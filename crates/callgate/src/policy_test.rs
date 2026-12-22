@@ -1338,7 +1338,8 @@ pub struct Decided {
     pub conversation_taint: Vec<String>,
     /// Every budget that applied to the call, sorted by id.
     pub budgets: Vec<ShownBudget>,
-    /// What allowed an allow that was not a rule's own: `approval`.
+    /// What allowed an allow, as the gate records it: `rule`, or
+    /// `approval` for an ask the fixture's `approved` allowed.
     pub allowed_by: Option<String>,
     /// What the fixture's `approved` did, when it gave one.
     pub approved: Option<Approved>,
@@ -1835,7 +1836,8 @@ per   = "20/h"
             .await
             .expect("decided");
         assert_eq!(allowed.approved, Some(Approved::NotUsed(Verdict::Allow)));
-        assert_eq!(allowed.allowed_by, None);
+        // The policy's rules allowed it, not the approval (ruling 3 on #214).
+        assert_eq!(allowed.allowed_by.as_deref(), Some("rule"));
 
         // A spent budget refuses the call before anyone is asked: the
         // approval is not used.

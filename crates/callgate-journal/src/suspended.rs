@@ -436,6 +436,7 @@ impl SqliteStore {
 #[async_trait]
 impl SuspendedStore for SqliteStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
@@ -522,6 +523,7 @@ impl SuspendedStore for SqliteStore {
         approval_id: &str,
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
+        let _turn = self.write_turn().await?;
         // One statement: only one claim finds the row free, with no answer,
         // and unclaimed or past its lease.
         let row = sqlx::query(
@@ -547,6 +549,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
@@ -563,6 +566,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
             .bind(run_id)
             .execute(self.pool())
@@ -572,6 +576,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
             .bind(run_id)
