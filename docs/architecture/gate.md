@@ -116,7 +116,7 @@ A call's arguments are checked against its tool's `inputSchema` before the gate,
 |---|---|---|
 | `tool.name`, `tool.server` | string | Tool and server names |
 | `tool.sources`, `tool.sinks` | list of strings | Labels as resolved above (including argument-dependent ones) |
-| `args` | map | The call's arguments, after schema validation |
+| `args` | map | The call's arguments, after schema validation, under the tool's property names on every path: a script's call to a parameter its stub renamed (`from_=`) is mapped back to the property (`args.from`) before the gate (#399) |
 | `caller` | string | `direct`, `code` or `adapter` |
 | `run.seen(label)` | bool | Run taint contains the label |
 | `run.calls` | int | Calls made so far in this run |
