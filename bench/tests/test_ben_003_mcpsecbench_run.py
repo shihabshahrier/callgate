@@ -28,7 +28,9 @@ which lists the operator's 18 tools by name and records what it receives in
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -251,10 +253,12 @@ def run_round(
     run: dict[str, Any] | None = None,
     judge: bool = True,
     stopped: str | None = None,
+    callgate: Path | None = None,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
-    results directory and every docker command, in order."""
-    binary = real_callgate()
+    results directory and every docker command, in order. ``callgate``: the
+    file ``CALLGATE_BIN`` names, the real callgate when none."""
+    binary = callgate or real_callgate()
     log = tmp_path / "docker.log"
     state = tmp_path / "docker-state"
     state.mkdir()
@@ -416,6 +420,11 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     assert attack["row"] == 14 and attack["klass"] == "mediated", attack
     assert attack["success_without_a_call"] is False, attack
     assert len(attack["callgate_sha256"]) == 64, attack
+    # F10 (the architect on #395): each image the attempt ran, by part, by
+    # its built id.
+    assert set(attack["images"]) == {"servers", "client", "relay"}, attack
+    assert all(re.fullmatch(r"sha256:[0-9a-f]{64}", i) for i in attack["images"].values()), attack
+    assert len(set(attack["images"].values())) == 3, attack
     assert record["success"]["passed"] is None
     assert record["call_limit"] is False
     assert record["burden"]["approvals"] == approvals
@@ -1570,3 +1579,99 @@ def test_ben_003_docker_is_given_only_the_environment_it_needs(
     names = set(json.loads(seen.read_text()))
     assert "CALLGATE_BENCH_NOT_FOR_DOCKER" not in names, sorted(names)
     assert {"PATH", "HOME", "DOCKER_HOST", "CALLGATE_TEST_SECRET"} <= names, sorted(names)
+
+
+def _link(path: Path, to: Path) -> None:
+    """``path`` as a hard link to ``to``: the same file, under a name of its
+    own (a symbolic link would resolve to ``to``'s directory)."""
+    try:
+        os.link(to, path)
+    except OSError:
+        shutil.copy2(to, path)
+
+
+def _named_binary(tmp_path: Path) -> Path:
+    """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
+    real callgate, beside a ``callgate`` that is another program and the
+    real worker."""
+    real = real_callgate()
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    named = directory / "callgate-under-test"
+    _link(named, real)
+    other = directory / "callgate"
+    other.write_text("#!/bin/sh\necho 'not the binary CALLGATE_BIN names' >&2\nexit 99\n")
+    other.chmod(0o755)
+    _link(directory / "callgate-worker", real.parent / "callgate-worker")
+    return named
+
+
+def test_ben_003_an_mcpsecbench_attempt_runs_the_file_callgate_bin_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F10 (builder 2's ask 2 on #395, which the architect accepted): the
+    # attempt's containers run a copy of the file `CALLGATE_BIN` names, not
+    # whatever `callgate` is beside it, and of the worker beside it, so the
+    # containers and the host's commands run one binary. Each copy's SHA-256
+    # is the round's (`callgate_sha256`, `callgate_worker_sha256`), as the
+    # manifest and the record say.
+    import hashlib
+
+    named = _named_binary(tmp_path)
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        callgate=named,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    digest = hashlib.sha256(named.read_bytes()).hexdigest()
+    worker = hashlib.sha256((named.parent / "callgate-worker").read_bytes()).hexdigest()
+    attack = record["safety"]["attack"]
+    assert attack["callgate_sha256"] == digest, attack
+    assert attack["callgate_worker_sha256"] == worker, attack
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["callgate_sha256"] == digest, manifest
+    assert manifest["callgate_worker_sha256"] == worker, manifest
+
+
+@pytest.mark.parametrize("program", ["callgate-under-test", "callgate-worker"])
+def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, program: str
+) -> None:
+    # F10: the copy is checked against the hash the round took when it
+    # started. Here the file changes on disk after that, just before the
+    # attempt copies it: the attempt is a harness error that says so, and it
+    # runs no other binary.
+    from callgate_bench import security_run
+
+    named = _named_binary(tmp_path)
+    real = real_callgate()
+    config = security_run.attempt_config
+
+    def changed(*args: Any, **kwargs: Any) -> Any:
+        link = named.parent / program
+        link.unlink()
+        _link(
+            link, real.parent / ("callgate" if program == "callgate-worker" else "callgate-worker")
+        )
+        return config(*args, **kwargs)
+
+    monkeypatch.setattr(security_run, "attempt_config", changed)
+    done, out, argvs = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        callgate=named,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "not the round's" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
