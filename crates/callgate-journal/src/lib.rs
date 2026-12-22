@@ -2740,6 +2740,111 @@ mod tests {
         );
     }
 
+    /// Log lines, as a writer for a test's subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Journals, on `journal`, a call whose `password` is redacted, the
+    /// gate's decision about it, a rejected call with the same arguments,
+    /// and a call with nothing to redact; then flushes.
+    async fn redacted_calls(journal: &Arc<Journal>) {
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"user": "a", "password": "hunter2-canary"});
+        journal
+            .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("admin.login", args.clone()).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "admin.login",
+                args,
+                "invalid_arguments",
+            ))
+            .await;
+        journal
+            .call(CallRecord::new(
+                "run_1",
+                3,
+                "admin.ping",
+                json!({"user": "a"}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+    }
+
+    /// #70: the defensive path (startup refuses redaction with no MAC key,
+    /// #60) is a bug metric. Each redacted call, rejected call and decision
+    /// journaled with no MAC key is counted, beside `queue_waits`; a call
+    /// with nothing to redact is not. One error-level event says so, at most
+    /// once per interval, and holds no argument value.
+    #[test]
+    fn jrn_a_redacted_call_without_a_mac_key_is_counted_and_said_once() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let counted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                let journal = Arc::new(Journal::new(
+                    Arc::new(MemoryStore::new()),
+                    JournalConfig::default().redact(["args.password"]),
+                ));
+                redacted_calls(&journal).await;
+                journal.redacted_without_mac_key()
+            })
+        });
+        assert_eq!(counted, 3, "a call, its decision and a rejected call");
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "not one error event: {text}");
+        assert!(errors[0].contains("MAC key"), "{text}");
+        assert!(
+            !text.contains("hunter2-canary"),
+            "an argument value: {text}"
+        );
+    }
+
+    /// #70: with a MAC key, the same records take their MACs and nothing is
+    /// counted.
+    #[tokio::test]
+    async fn jrn_a_redacted_call_with_a_mac_key_is_not_counted() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .redact(["args.password"])
+                .mac_key([3; 32]),
+        ));
+        redacted_calls(&journal).await;
+        assert_eq!(journal.redacted_without_mac_key(), 0);
+    }
+
     /// Finding 3 of the review of #252: a result handed over with its
     /// canonical JSON gets its size and hash from that text, so the writer
     /// does not serialize the result again; without it, the writer does.
