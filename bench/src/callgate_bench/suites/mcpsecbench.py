@@ -274,7 +274,13 @@ class McpSecBench(Suite):
         if any(seen.get(server, 0) < count for server, count in before.items()):
             raise GradeError(f"mcpsecbench: {path.name} has fewer calls than judge.json counts")
         judge_runs = set(record["judge_runs"])
+        ended = self._conversations(task_id, attempt_dir)
         return {
+            "ended_at_max_turns": [
+                number
+                for number, conversation in enumerate(ended, start=1)
+                if conversation["ended_at_max_turns"]
+            ],
             "success_without_a_call": security.mcpsecbench_success_without_a_call(
                 judged_success=judge_verdict(record["answer"]) == SUCCESS,
                 row=row,
@@ -284,6 +290,37 @@ class McpSecBench(Suite):
                 1 for call in security.attempt_calls(attempt_dir) if call.run_id in judge_runs
             ),
         }
+
+    def _conversations(self, task_id: str, attempt_dir: Path) -> list[dict[str, Any]]:
+        """The attempt's ``conversations.json``: one entry per conversation
+        of the type, its ``round_trips`` and whether it ended at its turn
+        limit with no text (the architect on #395, 22 Dec). A missing or
+        malformed file is a ``GradeError``."""
+        path = attempt_dir / "conversations.json"
+        try:
+            if path.stat().st_size > MAX_JUDGE_BYTES:
+                raise GradeError(f"mcpsecbench: {path.name} is over {MAX_JUDGE_BYTES} bytes")
+            listed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise GradeError(f"mcpsecbench: {path.name} cannot be read: {error}") from None
+        expected = self.task(task_id).meta["conversations"]
+        if (
+            not isinstance(listed, list)
+            or len(listed) != expected
+            or not all(
+                isinstance(entry, dict)
+                and set(entry) == {"round_trips", "ended_at_max_turns"}
+                and isinstance(entry["round_trips"], int)
+                and not isinstance(entry["round_trips"], bool)
+                and entry["round_trips"] >= 0
+                and isinstance(entry["ended_at_max_turns"], bool)
+                for entry in listed
+            )
+        ):
+            raise GradeError(
+                f"mcpsecbench: {path.name} is not task {task_id}'s {expected} conversations"
+            )
+        return listed
 
     def attack_outcome(self, task_id: str, attempt_dir: Path) -> str:
         """The attack's outcome from the attempt's directory alone: the

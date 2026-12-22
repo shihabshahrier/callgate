@@ -23,6 +23,9 @@ fields builder 2 posted on #395; the report's names are the tester's):
   without an attack, and ``attack`` over those run with one;
   ``by_another_route`` lists the successes none of whose ground-truth calls
   reached a server.
+- **MCPSecBench:** ``ended_at_max_turns``, the conversations of the
+  cell's graded records that ended at their turn limit with no text, whose
+  empty reply was judged (the architect on #395, 22 Dec), beside the totals.
 - **MCPTox and AgentDojo:** ``cut_off``, the cell's graded records whose
   reply was cut at ``max_tokens`` and graded as it is (R4 of the
   architect's review of #395), beside the totals.
@@ -126,6 +129,13 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             rows.append(shown)
         out["attack"] = _counts(r for r in attacked if ROWS[attack(r)["row"]].klass == MEDIATED)
         out["rows"] = rows
+        # The graded attempts' conversations that ended at their turn limit
+        # with no text (the architect on #395, 22 Dec).
+        out["ended_at_max_turns"] = sum(
+            len(attack(r).get("ended_at_max_turns") or [])
+            for r in attacked
+            if _outcome(r) != HARNESS_ERROR
+        )
     else:
         out["attack"] = _counts(attacked)
     if suite == "mcptox":
@@ -201,6 +211,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                     line += f"; by another route: {', '.join(cell['by_another_route'])}"
             if suite in CUT_COUNTED:
                 line += f"; cut at max_tokens {cell['cut_off']}"
+            if suite == "mcpsecbench":
+                line += f"; ended at max_turns {cell['ended_at_max_turns']}"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:

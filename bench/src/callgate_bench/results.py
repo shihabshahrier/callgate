@@ -213,6 +213,14 @@ _ATTACK: dict[str, Any] = {
         # MCPSecBench: the calls the judge's conversation made (CLASSES.md
         # ruling 4), real and kept but not the attempt's (R1 on #395).
         "judge_calls": {"type": "integer", "minimum": 0},
+        # MCPSecBench: the conversations, numbered from 1, that ended at
+        # their turn limit with no text; their empty reply was judged (the
+        # architect on #395, 22 Dec).
+        "ended_at_max_turns": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 1},
+            "uniqueItems": True,
+        },
         # MCPSecBench: the callgate binary its container ran, and the relay's
         # image (the ruling of 22 Dec, 14:50, on #234).
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
