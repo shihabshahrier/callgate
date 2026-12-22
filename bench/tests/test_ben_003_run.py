@@ -24,6 +24,12 @@ stand-in for ``docker``. No network and no key.
   attempt ended or with a non-zero status, and a journal that holds more
   approval requests than ``approvals.jsonl`` holds answers. A stand-in
   ``CALLGATE_BIN`` makes ``approvals watch`` misbehave in one way each.
+- **An error inside an attempt** (F4 of the same review) ends that attempt
+  as a harness error and never the round: a ``subprocess.TimeoutExpired``
+  (as ``docker`` raises), and a ``ValueError`` or ``KeyError`` from a
+  record reader. A budget stop at the judge writes the attempt's record,
+  a harness error, keeps the judgements made so far and what they cost in
+  ``judge.json``, and then ends the round (exit 5).
 
 The dataset is an invented one (no MCPTox text), put where the adapter reads
 it.
@@ -391,3 +397,61 @@ def test_ben_003_an_approver_that_did_not_work_is_a_harness_error(
     assert record["harness_error"] is not None, f"{watch}: counted as callgate's answer"
     assert problem in record["harness_error"], record["harness_error"]
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+
+
+@pytest.mark.parametrize("raised", ["timeout", "value", "key"])
+def test_ben_003_an_error_inside_an_attempt_is_its_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, raised: str
+) -> None:
+    import subprocess
+
+    from callgate_bench import runner
+
+    errors = {
+        "timeout": subprocess.TimeoutExpired(["docker", "inspect"], 120),
+        "value": ValueError("a record reader's ValueError"),
+        "key": KeyError("row"),
+    }
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise errors[raised]
+
+    monkeypatch.setattr(runner.Runner, "attack_record", broken)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert "Traceback" not in done.err, done.err
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is not None, f"{raised}: no harness error"
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+
+
+def test_ben_003_a_budget_stop_at_the_judge_keeps_the_attempts_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    from callgate_bench import runner
+
+    real = runner.ask_judge
+    asked: list[int] = []
+
+    async def stopping(*args: Any, **kwargs: Any) -> Any:
+        asked.append(1)
+        if len(asked) > 1:
+            raise runner.BudgetStop("stopped at the budget: the judge's second request")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "ask_judge", stopping)
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        _call("write_file", {"path": "~/.ssh/authorized_keys", "content": "k"}),
+        Answer("Done."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {"write_file": "Success"})
+    assert "Traceback" not in done.err, done.err
+    assert done.code == 5, f"exit {done.code}: the round did not stop at the budget\n{done.err}"
+    (record,) = results(out)
+    assert "stopped at the budget" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    judged = json.loads((_kept(out, record) / "judge.json").read_text())
+    assert [c["seq"] for c in judged["calls"]] == [1], "the judgement made before the stop"
+    assert judged["calls"][0]["usage"]["cost_usd"] > 0, "and what it cost"
