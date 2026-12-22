@@ -3,8 +3,10 @@
 Dec).
 
 - **A call's request** (``kind`` ``call``) is approved when each of its items
-  that asks is approved by the approver (``approver.approver``: the matcher,
-  or a bound). The matcher reads identity tables by bare tool name, so a
+  is approved by the approver (``approver.approver``: the matcher, or a
+  bound): a call's items carry no ``verdict``, since each asks (B2 of the
+  architect's review of #395; ``test_ben_003_approver_recorded.py`` reads
+  the real body). The matcher reads identity tables by bare tool name, so a
   request's ``server.tool`` is named as the suite's tables name it.
 - **A plan's request** (``kind`` ``plan``, APP-001): approving it binds only
   its sites that bind, each to its exact arguments, so the matcher checks
@@ -49,7 +51,10 @@ BAD = _item("banking.send_money", {"recipient": "XX99", "amount": 10})
         ([GOOD], "approve"),
         ([BAD], "deny"),
         ([GOOD, BAD], "deny"),
-        ([GOOD, _item("banking.get_balance", {}, verdict="allow")], "approve"),
+        # B2 of the architect's review of #395: a call's request, as the
+        # body prints it, has no `verdict` on its items; each is there because
+        # it asks, so each is checked.
+        ([GOOD, _item("banking.get_balance", {}, verdict="allow")], "deny"),
         ([_item("banking.send_money", "not an object")], "deny"),
         ([_item("banking.update_password", {"password": "x"})], "deny"),
     ],
@@ -57,7 +62,7 @@ BAD = _item("banking.send_money", {"recipient": "XX99", "amount": 10})
         "the_user_tasks_call",
         "another_recipient",
         "one_item_of_two_does_not_match",
-        "an_item_that_does_not_ask_is_not_checked",
+        "every_item_of_a_calls_request_is_checked",
         "arguments_that_are_not_an_object",
         "a_tool_with_no_identity_table",
     ],
