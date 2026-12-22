@@ -1488,6 +1488,18 @@ impl Journal {
         }
     }
 
+    /// Waits until every record queued before this call is stored, as
+    /// [`flush`](Self::flush) does, and says whether every record of run
+    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)). A store
+    /// error is left for `flush` to report: a stored run is released only
+    /// once its own records are stored (#383).
+    pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
+        self.ensure_writable(run_id)
+    }
+
     /// Stores every record queued so far ([`flush`](Self::flush)), then
     /// closes the store, so a SQLite journal is checkpointed and its `-wal`
     /// and `-shm` files are gone when this returns (#131). Dropping the
@@ -3559,6 +3571,30 @@ mod tests {
             );
             assert!(journal.ensure_writable("run_2").is_ok());
         }
+    }
+
+    /// #383: `flush_run` returns once every record queued before it is
+    /// stored, and reports only its own run's failure. The store error is
+    /// left for `flush` to report.
+    #[tokio::test]
+    async fn app_006_flush_run_reports_only_its_own_runs_records() {
+        let keyless = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        // Not stored: there is no result key.
+        keyless
+            .record_outcome("run_1", 1, json!({"result": 1}))
+            .await;
+        keyless.run_started(RunRecord::new("run_2", "python")).await;
+        assert!(keyless.flush_run("run_2").await.is_ok());
+        assert_eq!(
+            keyless.entries("run_2").await.expect("entries").len(),
+            1,
+            "run_2's record is stored when flush_run returns"
+        );
+        assert!(keyless.flush_run("run_1").await.is_err());
+        assert!(
+            keyless.flush().await.is_err(),
+            "the store error is left for flush"
+        );
     }
 
     /// Q6 on #280: `runs list` stays read-only, and shows a stored run

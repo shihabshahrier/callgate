@@ -42,7 +42,7 @@ use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
 use super::{Approvals, Asked, Called, Kind, Pending, PermitError};
-use crate::suspend::{Open, Suspend, Waits};
+use crate::suspend::{LiveWait, Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
 /// process stored.
@@ -305,16 +305,19 @@ impl Approver {
         // `serve` of the store.
         let (delivery, elicitation) =
             self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
-        let short_wait = ask
-            .suspend
-            .as_ref()
-            .map(|suspend| Instant::now() + suspend.short_wait());
-        let end = self.waited(&approval_id, short_wait).await;
+        let live = ask.suspend.as_ref().map(Suspend::live_wait);
+        let end = self.waited(&approval_id, live.as_ref()).await;
+        let stopping = live.as_ref().is_some_and(LiveWait::stopped);
+        drop(live);
         let waited = match end {
             WaitEnd::ShortWaitOver => {
                 // The callback keeps delivering the request while it is
-                // pending, after the run gives its worker back.
-                if let Some(delivery) = delivery {
+                // pending, after the run gives its worker back. Not once
+                // `serve` stops: the run is released then, and this process
+                // journals nothing more of it (#383).
+                if let Some(delivery) = delivery
+                    && !stopping
+                {
                     delivery.detach();
                 }
                 drop(elicitation);
@@ -450,7 +453,7 @@ impl Approver {
             .enumerate()
             .map(|(index, pending)| self.send_out(pending, client, true, index == 0))
             .collect();
-        let short_wait = Instant::now() + suspend.short_wait();
+        let live = suspend.live_wait();
         let mut ends = Vec::with_capacity(pendings.len());
         for (index, pending) in pendings.iter().enumerate() {
             // A client that holds one request at a time is handed the next
@@ -462,8 +465,10 @@ impl Approver {
             {
                 self.ask_input(pending, client, true);
             }
-            ends.push(self.waited(&pending.approval_id, Some(short_wait)).await);
+            ends.push(self.waited(&pending.approval_id, Some(&live)).await);
         }
+        let stopping = live.stopped();
+        drop(live);
         let each: Vec<(String, u64)> = pendings
             .iter()
             .map(|pending| (pending.approval_id.clone(), pending.row.expires_at_ms))
@@ -481,9 +486,12 @@ impl Approver {
             .collect();
         if !open.is_empty() {
             // The callback keeps delivering each request while it is
-            // pending, after the run gives its worker back.
+            // pending, after the run gives its worker back. Not once `serve`
+            // stops (#383), as for one call.
             for (delivery, elicitation) in sent {
-                if let Some(delivery) = delivery {
+                if let Some(delivery) = delivery
+                    && !stopping
+                {
                     delivery.detach();
                 }
                 drop(elicitation);
@@ -599,10 +607,10 @@ impl Approver {
 
     /// [`wait`](Self::wait), where an answer taken in this process wakes it
     /// at once.
-    async fn waited(&self, approval_id: &str, short_wait: Option<Instant>) -> WaitEnd {
+    async fn waited(&self, approval_id: &str, live: Option<&LiveWait<'_>>) -> WaitEnd {
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
-        let end = self.wait(approval_id, &woken, short_wait).await;
+        let end = self.wait(approval_id, &woken, live).await;
         lock(&self.waiting).remove(approval_id);
         end
     }
@@ -782,15 +790,22 @@ impl Approver {
         }
     }
 
-    /// Waits for request `approval_id`'s answer, or its expiry, or until
-    /// `short_wait` when one is given.
+    /// Waits for request `approval_id`'s answer, or its expiry, or, for a
+    /// stored run's `live` wait, until its short wait passes or `serve`
+    /// stops (#383).
     async fn wait(
         &self,
         approval_id: &str,
         woken: &Notify,
-        short_wait: Option<Instant>,
+        live: Option<&LiveWait<'_>>,
     ) -> WaitEnd {
         loop {
+            // `serve` stops: the stored run stops waiting, as at the end of
+            // its short wait, even if the request was just answered. The
+            // next `serve` resumes it with that answer (#383).
+            if live.is_some_and(LiveWait::stopped) {
+                return WaitEnd::ShortWaitOver;
+            }
             let now = self.engine.now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
@@ -821,8 +836,8 @@ impl Approver {
                 _ => return WaitEnd::Decided(Box::new(row)),
             }
             let mut left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));
-            if let Some(until) = short_wait {
-                let short = until.saturating_duration_since(Instant::now());
+            if let Some(live) = live {
+                let short = live.until.saturating_duration_since(Instant::now());
                 if short.is_zero() {
                     return WaitEnd::ShortWaitOver;
                 }
@@ -831,8 +846,18 @@ impl Approver {
             tokio::select! {
                 () = woken.notified() => {}
                 () = tokio::time::sleep(POLL.min(left)) => {}
+                () = stops(live) => {}
             }
         }
+    }
+}
+
+/// Resolves once `serve` stops, for a stored run's `live` wait; never
+/// without one.
+async fn stops(live: Option<&LiveWait<'_>>) {
+    match live {
+        Some(live) => live.stop().await,
+        None => std::future::pending().await,
     }
 }
 

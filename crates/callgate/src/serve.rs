@@ -43,6 +43,10 @@ pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
 /// How long `stop` waits for observed types' queued samples to be stored
 /// (TYP-004).
 const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `stop` waits for the stored runs that waited live for a person
+/// to stop running and be released (#383).
+const STOP_RUNS: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -322,8 +326,11 @@ impl Service {
         }
     }
 
-    /// Stops the downstream servers, then waits until the journal has
-    /// stored every record, and closes it (its WAL checkpointed).
+    /// Stops the downstream servers. Then each stored run that waits live
+    /// for a person stops waiting and is released, once its records are
+    /// stored, so the next `serve` resumes it at once (#383). Then waits
+    /// until the journal has stored every record, and closes it (its WAL
+    /// checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         self.begin_stop();
         let Some(mut parts) = self.parts else {
@@ -336,6 +343,12 @@ impl Service {
             listener.abort();
         }
         parts.dispatcher.shutdown().await;
+        // Released only now (#383, criterion 3): the front end has stopped
+        // and the dispatcher has shut down, so the run sends nothing more,
+        // and a call it had in flight has ended with its record.
+        if let Some(suspensions) = &parts.suspensions {
+            suspensions.stop_waits(STOP_RUNS).await;
+        }
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
         // Samples queued before the stop are kept for the next start; a

@@ -197,6 +197,14 @@ pub(crate) struct Suspensions {
     /// The runs this process runs now, each counted once per run of it:
     /// no sweep here ends one (N2 of the re-check of #291).
     running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// Woken each time a run stops running here (#383).
+    left: tokio::sync::Notify,
+    /// The runs that wait live here for a person now, each counted once per
+    /// wait ([`Suspensions::live_wait`]). When `serve` stops, each stops
+    /// waiting and is released (#383).
+    waiting: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// Set once `serve` stops (#383): every live wait ends then.
+    stopping: tokio::sync::watch::Sender<bool>,
     /// The rows that did not open, already warned of (N3 of the re-check
     /// of #291), at most [`UNOPENED_KEPT`].
     unopened: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -236,6 +244,47 @@ impl Drop for Running<'_> {
                 running.remove(&self.1);
             }
         }
+        drop(running);
+        self.0.left.notify_waiters();
+    }
+}
+
+/// A stored run's live wait for a person ([`Suspensions::live_wait`]): it
+/// lasts until its short wait passes, or until `serve` stops (#383).
+pub(crate) struct LiveWait<'a> {
+    suspensions: &'a Suspensions,
+    run_id: String,
+    /// When the short wait passes.
+    pub(crate) until: std::time::Instant,
+    stopping: tokio::sync::watch::Receiver<bool>,
+}
+
+impl LiveWait<'_> {
+    /// Whether `serve` stops, which ends the wait.
+    pub(crate) fn stopped(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Resolves once `serve` stops.
+    pub(crate) async fn stop(&self) {
+        let mut stopping = self.stopping.clone();
+        let stopped = stopping.wait_for(|stopped| *stopped).await.is_ok();
+        if !stopped {
+            // The sender is gone: `serve` never says it stops.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for LiveWait<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.suspensions.waiting();
+        if let Some(count) = waiting.get_mut(&self.run_id) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.run_id);
+            }
+        }
     }
 }
 
@@ -265,6 +314,9 @@ impl Suspensions {
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
             running: std::sync::Mutex::default(),
+            left: tokio::sync::Notify::new(),
+            waiting: std::sync::Mutex::default(),
+            stopping: tokio::sync::watch::Sender::new(false),
             unopened: std::sync::Mutex::default(),
             unremembered: std::sync::atomic::AtomicU64::new(0),
         }
@@ -310,6 +362,66 @@ impl Suspensions {
         Running(self, run_id.to_owned())
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A live wait of stored run `run_id` for a person, until `until`, the
+    /// end of its short wait. The wait ends sooner if `serve` stops (#383).
+    pub(crate) fn live_wait(&self, run_id: &str, until: std::time::Instant) -> LiveWait<'_> {
+        *self.waiting().entry(run_id.to_owned()).or_default() += 1;
+        LiveWait {
+            suspensions: self,
+            run_id: run_id.to_owned(),
+            until,
+            stopping: self.stopping.subscribe(),
+        }
+    }
+
+    /// `serve` stops (#383): every live wait ends now, as at the end of its
+    /// short wait. Each run that waited is stored already, so it stops
+    /// running here and is released once its records are stored, and the
+    /// next `serve` resumes it at once. Waits at most `bound` for those
+    /// runs. One still running then is left to its deadline, as after a
+    /// kill.
+    pub(crate) async fn stop_waits(&self, bound: Duration) {
+        let waited: Vec<String> = {
+            // Under the lock a wait counts itself in: a wait counted after
+            // this finds `stopping` set, and ends at once.
+            let waiting = self.waiting();
+            self.stopping.send_replace(true);
+            waiting.keys().cloned().collect()
+        };
+        let all_stopped = async {
+            loop {
+                let left = self.left.notified();
+                tokio::pin!(left);
+                left.as_mut().enable();
+                let stopped = {
+                    let running = self.running();
+                    waited.iter().all(|run_id| !running.contains_key(run_id))
+                };
+                if stopped {
+                    return;
+                }
+                left.await;
+            }
+        };
+        if tokio::time::timeout(bound, all_stopped).await.is_err() {
+            let running = self.running();
+            let runs = waited
+                .iter()
+                .filter(|run_id| running.contains_key(*run_id))
+                .count();
+            tracing::warn!(
+                runs,
+                "stored runs did not stop in time as serve stopped: each is free at its deadline",
+            );
+        }
+    }
+
     /// Whether some process may still run stored run `row` at `now_ms`, so
     /// no sweep may end it (N2 of the re-check of #291): this one runs it,
     /// or the row says its run may run until later (another process's, or
@@ -318,12 +430,17 @@ impl Suspensions {
         now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
     }
 
-    /// Run `run_id` no longer runs: it suspended or ended, so a sweep on any
-    /// process may end its row at once. A failure leaves the row to its
-    /// wall-time deadline.
+    /// Run `run_id` no longer runs: it suspended or ended, so it is
+    /// released. A sweep on any process may end its row at once, and a
+    /// resume anywhere may claim it (#383). A failure leaves the row to its
+    /// wall-time deadline, and is logged.
     pub(crate) async fn not_running(&self, run_id: &str) {
         if let Err(error) = self.store.not_running(run_id).await {
-            tracing::warn!(run_id, error = %error, "a stored run could not be marked as no longer running");
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a stored run could not be released: it is free at its deadline",
+            );
         }
     }
 
@@ -610,6 +727,15 @@ impl<'a> Suspend<'a> {
     pub(crate) fn short_wait(&self) -> Duration {
         self.suspensions.short_wait()
     }
+
+    /// The run's live wait for a person, from now: its short wait, or
+    /// until `serve` stops (#383).
+    pub(crate) fn live_wait(&self) -> LiveWait<'a> {
+        self.suspensions.live_wait(
+            &self.snapshot.run_id,
+            std::time::Instant::now() + self.short_wait(),
+        )
+    }
 }
 
 /// `journal_error`: the run could not be stored before its request, so no
@@ -827,16 +953,20 @@ pub(crate) fn waiting_all(run_id: &str, open: &[Open]) -> CallToolResult {
     callgate_mcp::error_result(&pending_all(run_id, open))
 }
 
-/// `CALLGATE_TEST_STORE=fail:put_suspended` (test-hooks builds only; #206
-/// ruling 2): `store` whose `put_suspended` always fails, so a test sees a
-/// run that cannot be stored.
+/// `store`, with the write a test names failing (test-hooks builds only).
+/// `CALLGATE_TEST_STORE=fail:put_suspended` (#206 ruling 2): every
+/// `put_suspended` fails, so a test sees a run that cannot be stored.
+/// `CALLGATE_TEST_STORE=fail:release` (#383, criterion 4): every
+/// `not_running` fails, so a test sees a run that cannot be released.
 #[cfg(feature = "test-hooks")]
 fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     let named = std::env::var("CALLGATE_TEST_STORE").ok();
-    match named.as_deref() {
-        Some("fail:put_suspended") => Arc::new(FailingPut(store)),
-        _ => store,
-    }
+    let fault = match named.as_deref() {
+        Some("fail:put_suspended") => Fault::Put,
+        Some("fail:release") => Fault::Release,
+        _ => return store,
+    };
+    Arc::new(Failing(store, fault))
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -844,15 +974,28 @@ fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     store
 }
 
-/// A store whose `put_suspended` fails (test-hooks builds only).
+/// The write a [`Failing`] store fails (test-hooks builds only).
 #[cfg(feature = "test-hooks")]
-struct FailingPut(Arc<dyn SuspendedStore>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// `put_suspended`.
+    Put,
+    /// `not_running`: the release.
+    Release,
+}
+
+/// A store whose write `.1` fails (test-hooks builds only).
+#[cfg(feature = "test-hooks")]
+struct Failing(Arc<dyn SuspendedStore>, Fault);
 
 #[cfg(feature = "test-hooks")]
 #[async_trait::async_trait]
-impl SuspendedStore for FailingPut {
-    async fn put_suspended(&self, _: &SuspendedRow) -> Result<(), StoreError> {
-        Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
+impl SuspendedStore for Failing {
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        if self.1 == Fault::Put {
+            return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
+        }
+        self.0.put_suspended(row).await
     }
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
@@ -868,6 +1011,9 @@ impl SuspendedStore for FailingPut {
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        if self.1 == Fault::Release {
+            return Err(StoreError::new("not_running fails (CALLGATE_TEST_STORE)"));
+        }
         self.0.not_running(run_id).await
     }
 

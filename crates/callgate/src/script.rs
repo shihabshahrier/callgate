@@ -322,10 +322,14 @@ impl Scripts {
     }
 
     /// Run `run_id` stopped running here, suspended or ended (N2 of the
-    /// re-check of #291). A stored run's row is marked as run by no process
-    /// and `running` is dropped, so a sweep may end it at once; then the
-    /// sweep is woken, since a request the run waits on may have been
-    /// refused while it still ran, which the sweep left to it.
+    /// re-check of #291). A stored run is released once every record of it
+    /// is stored (#383, criterion 3): its row is marked as run by no
+    /// process, so a sweep may end it at once and a resume anywhere may
+    /// claim it, and that resume reads every record this process made of
+    /// it. A run whose records were not all stored is left to its
+    /// deadline. Then `running` is dropped, and the sweep is woken, since a
+    /// request the run waits on may have been refused while it still ran,
+    /// which the sweep left to it.
     async fn stopped_running(
         &self,
         calls: &Calls,
@@ -339,7 +343,14 @@ impl Scripts {
         if !stored.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        suspensions.not_running(run_id).await;
+        match calls.journal().flush_run(run_id).await {
+            Ok(()) => suspensions.not_running(run_id).await,
+            Err(error) => tracing::warn!(
+                run_id,
+                error = %error,
+                "a stored run was not released, as its records were not all stored: it is free at its deadline",
+            ),
+        }
         drop(running);
         if let Some(approver) = calls.approver() {
             approver.engine().refused().notify_one();
