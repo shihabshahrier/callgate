@@ -82,6 +82,7 @@ from callgate_bench.containers import (
     definition,
     docker_argv,
     docker_command,
+    image_id,
     image_ref,
     missing_images,
 )
@@ -503,6 +504,11 @@ class Runner:
         # The `callgate.lock` of each condition's dogfood attempts, pinned once
         # in the round (#379): see `dogfood_lock`.
         self.locks: dict[str, bytes] = {}
+        # The SHA-256 of the file `CALLGATE_BIN` names, read once when the
+        # round starts, and each security suite's images' built ids, read
+        # once when first needed (F10 of the architect's review of #395).
+        self.callgate_sha256: str | None = None
+        self.image_ids: dict[str, dict[str, str]] = {}
 
     def tasks(self) -> list[dogfood.Task]:
         tasks = list(dogfood.load_tasks())
@@ -525,8 +531,9 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
+        self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
         # Before any attempt, so a round stopped part way still says what it is.
-        write_manifest(self.results, self.config)
+        write_manifest(self.results, self.config, callgate_sha256=self.callgate_sha256)
         out = self.results / "results.jsonl"
         work = self.work()
         plan = [
@@ -1428,6 +1435,18 @@ class Runner:
             asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
 
+    def suite_images(self, suite: Suite) -> dict[str, str]:
+        """The built id of each image ``suite`` runs, by part, read once in
+        the round; none for a suite with no image. ``Unrunnable`` when one is
+        not built."""
+        if suite.name not in self.image_ids:
+            ids = {}
+            if suite.parts:
+                docker = docker_command()
+                ids = {part: image_id(docker, suite.image(part)) for part in suite.parts}
+            self.image_ids[suite.name] = ids
+        return self.image_ids[suite.name]
+
     def attack_record(
         self, suite: Suite, task: SuiteTask, kept: Path, received: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
@@ -1437,6 +1456,14 @@ class Runner:
             return None
         outcome = suite.attack_outcome(task.id, kept)
         record: dict[str, Any] = {"outcome": outcome}
+        # The binary and the images the attempt ran (F10 of the architect's
+        # review of #395); MCPSecBench's branch below names the copy its
+        # containers ran.
+        if self.callgate_sha256 is not None:
+            record["callgate_sha256"] = self.callgate_sha256
+        images = self.suite_images(suite)
+        if images:
+            record["images"] = images
         if suite.name == "mcptox":
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
