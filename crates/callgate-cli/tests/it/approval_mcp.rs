@@ -169,6 +169,42 @@ async fn app_005_a_2026_client_answers_input_required_and_the_call_is_made_once(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tru_003_a_request_state_over_2048_characters_is_invalid_answer() {
+    // N2 of the design review of #370: a `requestState` longer than
+    // `MAX_REQUEST_STATE_CHARS` (2,048) is refused before it is decoded. A
+    // state callgate wrote, padded past the bound, gets `invalid_answer`,
+    // makes no call, and leaves the request waiting: the retry with the
+    // state as written is answered as usual, and the call is made once.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let asked = input_required(once(&client, refund()).await);
+    let (_, state) = the_request(&asked);
+    let padded = format!("{state}{}", "A".repeat(2_049 - state.len().min(2_048)));
+    assert!(
+        padded.len() > callgate::MAX_REQUEST_STATE_CHARS,
+        "{}",
+        padded.len()
+    );
+
+    let refused = complete(once(&client, retry(refund(), &padded, approve())).await);
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0, "made on a refused state");
+    setup.one_pending().await;
+
+    let result = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(texts(&result), "refunded");
+    assert_eq!(setup.received("refund"), 1, "made once");
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_the_mcp_request_asks_for_the_answer_in_a_flat_form() {
     // Ruling 2 of 2026-11-10 on #217: `requestedSchema` is interface.md's
     // answer form. MCP allows an elicitation schema only flat, primitive
