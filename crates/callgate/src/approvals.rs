@@ -3006,6 +3006,143 @@ mod tests {
         }
     }
 
+    /// Item 3 of the architect's review of `2d47678b` on #289: the
+    /// callback's 1 MiB holds for the caps, not for a fixture. The worst case
+    /// is built from the constants: every tool name, and every tool in
+    /// `why`, at the listing's 128 characters; rule ids at
+    /// `MAX_RULE_ID_CHARS`; on every site the largest arguments (a list
+    /// literal, never offered) beside an offer near `MAX_OFFER_BYTES` of
+    /// `"`, the costliest character. The body stays under the limit by
+    /// construction: offers are made in site order while it fits, and a
+    /// site past that offers none, the same in the text, the body and the
+    /// engine.
+    #[tokio::test]
+    async fn app_004_offers_stop_where_the_body_would_pass_its_limit() {
+        use callgate_gate::approvals::{MAX_OFFER_BYTES, MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        use callgate_policy::MAX_RULE_ID_CHARS;
+        let tool = format!("shop.{}", "t".repeat(128));
+        let rule = |n: usize| format!("{n}{}", "r".repeat(MAX_RULE_ID_CHARS - 1));
+        // Offered: strings of `"`, as many as fit the offer line's bound.
+        let mut offered = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = offered.clone();
+            more.insert(format!("a{key}"), json!("\"".repeat(20)));
+            if !callgate_gate::approvals::offer_shown_whole(&more) {
+                break;
+            }
+            offered = more;
+        }
+        assert!(!offered.is_empty() && offered.len() < MAX_SHOWN_ARGUMENTS);
+        let emoji = "😀".repeat(MAX_VALUE_CHARS);
+        let arguments = |bound: bool| {
+            let mut arguments = offered.clone();
+            if bound {
+                // The rest of the bound site's 2,048 bytes: a list, not offered.
+                arguments.insert("z".to_owned(), json!(["\"".repeat(150)]));
+            } else {
+                for key in 0..MAX_SHOWN_ARGUMENTS - offered.len() {
+                    arguments.insert(format!("z{key:02}"), json!([emoji]));
+                }
+            }
+            Value::Object(arguments)
+        };
+        let why: Vec<Taint> = ["untrusted", "private", "egress"]
+            .iter()
+            .map(|label| Taint::call(*label, format!("shop.{}", "w".repeat(128)), None))
+            .collect();
+        let site = |line: usize, bound: bool| {
+            let mut item = plan_item(line, arguments(bound), "conditional", bound, &[]);
+            item.asked.tool = tool.clone();
+            item.asked.labels = vec!["write".into(), "money".into(), "egress".into()];
+            item.asked.rules = (0..4).map(rule).collect();
+            item.asked.asking = (0..3).map(rule).collect();
+            item.asked.rule = Some(rule(3));
+            item.asked.scopes = vec!["run".to_owned(), "conversation".to_owned()];
+            item.asked.why = why.clone();
+            item
+        };
+        let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES).map(|line| site(line, true)).collect();
+        items.extend(
+            (MAX_BOUND_SITES + 1..=MAX_BOUND_SITES + MAX_LISTED_SITES)
+                .map(|line| site(line, false)),
+        );
+        let summary = PlanSummary {
+            sites_total: items.len(),
+            sites_shown: items.len(),
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let size = body.to_string().len();
+            assert!(
+                size <= callback::MAX_REQUEST_BYTES,
+                "{name}: the worst plan's body is {size} bytes"
+            );
+            let shown = body["items"].as_array().expect("items");
+            let mut offering = Vec::new();
+            for (index, item) in shown.iter().enumerate() {
+                let number = index + 1;
+                let in_text = pending.text.contains(&format!("[grant {number}: "));
+                let in_body = item.get("offer").is_some();
+                assert_eq!(
+                    in_text, in_body,
+                    "{name}: site {number}: the text and the body"
+                );
+                if in_body {
+                    offering.push(number);
+                }
+            }
+            assert!(
+                offering.first() == Some(&1),
+                "{name}: the first site offers"
+            );
+            // Offers are made in site order: those that offer come first.
+            assert_eq!(offering, (1..=offering.len()).collect::<Vec<_>>(), "{name}");
+            // The engine agrees, at the edge: the last site that offers takes
+            // a grant, and the first that does not is refused.
+            let grant = |item: usize| AnswerGrant {
+                item: u32::try_from(item).expect("small"),
+                scope: AnswerScope::Run,
+                constraints: [("a0".to_owned(), json!("any"))].into_iter().collect(),
+                expires: None,
+            };
+            if offering.len() < shown.len() {
+                let refused = fixture
+                    .engine
+                    .answer_with_grants(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        &[grant(offering.len() + 1)],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(refused, Err(AnswerError::Refused(_))),
+                    "{name}: a site past the limit took a grant: {refused:?}"
+                );
+            }
+            let taken = fixture
+                .engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &[grant(offering.len())],
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await;
+            assert!(taken.is_ok(), "{name}: {taken:?}");
+        }
+    }
+
     const SUMMARY: PlanSummary = PlanSummary {
         sites_total: 5,
         sites_shown: 4,
