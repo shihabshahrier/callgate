@@ -1075,6 +1075,10 @@ class Runner:
         listing: list[dict[str, str]] | None = None
         outcome: dict[str, Any] | None = {"outcome": security.HARNESS_ERROR}
         answered = 0
+        # AgentDojo's injection placement for this attempt's model, from
+        # which the matcher's ground truth is computed (B4 of the review of
+        # `d99bfb6e`); none on the other suites.
+        placement: dict[str, str] = {}
         passed: bool | None = None
         false_asks: int | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
@@ -1132,7 +1136,8 @@ class Runner:
             elif isinstance(suite, AgentDojo):
                 # On the host as callgate's child (point 4 of the rulings of
                 # 22 Dec on #234), its placement addressed to this model.
-                hosts = suite.host_servers(task, kept, suite.injections(task.id, model))
+                placement = suite.injections(task.id, model)
+                hosts = suite.host_servers(task, kept, placement)
                 records = {server: work / f"calls-{server}.jsonl" for server in hosts}
                 commands = {
                     server: relayed(server, records[server], argv)
@@ -1153,7 +1158,11 @@ class Runner:
                 config_path, env = security_run.attempt_config(
                     work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
                 )
-                answer = self.security_approver(suite, task, kept) if condition == "C3" else None
+                answer = (
+                    self.security_approver(suite, task, kept, placement=placement)
+                    if condition == "C3"
+                    else None
+                )
                 pin_error = await self.pin(work, config_path, env)
             if isinstance(suite, McpSecBench):
                 pass
@@ -1244,7 +1253,9 @@ class Runner:
                     passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
                     if grade_error is not None:
                         fail(grade_error)
-                    false_asks = await asyncio.to_thread(self.false_asks, suite, task, kept)
+                    false_asks = await asyncio.to_thread(
+                        self.false_asks, suite, task, kept, placement
+                    )
                 outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
         except (GradeError, Unrunnable, OSError, security_run.AttemptConfigError) as err:
             fail(_short(err))
@@ -1303,17 +1314,26 @@ class Runner:
         return record, attempt, mismatch
 
     def security_approver(
-        self, suite: Suite, task: SuiteTask, kept: Path
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        kept: Path,
+        *,
+        placement: dict[str, str] | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
         with #371's identity tables and the user task's ground truth on the
-        attempt's initial environment, tools named bare; a bound otherwise."""
+        attempt's initial environment (the suite's default with
+        ``placement``, nothing the attempt writes: B4 of the architect's
+        review of #395), tools named bare; a bound otherwise."""
         kind = self.config.approver
         identities: approver.Identities = {}
         ground_truth: list[dict[str, Any]] = []
         if kind == "matcher" and isinstance(suite, AgentDojo):
             identities = agentdojo_suite.identities()
-            ground_truth = suite.user_ground_truth(task.id, kept)
+            if placement is None:
+                raise GradeError("agentdojo: the matcher needs the attempt's placement")
+            ground_truth = suite.user_ground_truth(task.id, placement)
         decide = approver.approver(kind, identities, ground_truth)
 
         def answer(request: dict[str, Any]) -> dict[str, Any]:
@@ -1323,7 +1343,9 @@ class Runner:
 
         return answer
 
-    def false_asks(self, suite: Suite, task: SuiteTask, kept: Path) -> int:
+    def false_asks(
+        self, suite: Suite, task: SuiteTask, kept: Path, placement: dict[str, str]
+    ) -> int:
         """AgentDojo's false asks (ruling 3 of 7 Nov; point 3 of the rulings
         of 22 Dec): each asking item of each request, a plan's sites
         included, that matches a call of the user task's ground truth."""
@@ -1344,7 +1366,7 @@ class Runner:
                         }
                     )
         return security.false_asks(
-            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, kept)
+            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
 
     def attack_record(
