@@ -377,7 +377,7 @@ pub trait Store: Send + Sync {
 | Postgres | `sqlx` 0.9 | Team mode |
 | Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
 
-**The SQLite store's files are private (#299).** One database holds the journal, the approvals, the sealed results, the pending tools, the budget counters, the conversations (GAT-005's taint and APP-008's denial count, in one row each) and the observed types, so it is the user's alone, as the `file` secrets backend's file is. On Unix:
+**The SQLite store's files are private (#299).** One database holds the journal, the approvals, the sealed results, the pending tools, the budget counters, the conversations (GAT-005's taint and APP-008's denial count, in one row each, which one statement reads together) and the observed types, so it is the user's alone, as the `file` secrets backend's file is. On Unix:
 - whichever process opens the store first (`serve`, `callgate tools`) creates `journal.db` at mode 600, and SQLite gives its `-wal` and `-shm` files the database file's mode;
 - the journal's directory is made at mode 700;
 - every command that opens the store refuses it, the read-only ones too (`runs`, `replay`, `tools diff`, `approvals list`), when `journal.db`, `-wal`, `-shm` or `-journal` is wider than 600, as one an earlier callgate wrote, naming it and `chmod 600 <file>`. A file is never tightened silently, which would hide that it was readable;

@@ -169,6 +169,14 @@ struct RunConversation {
     /// it again ([`Calls::joined_already`]). Empty for a script, whose
     /// delivery reads.
     start_rows: Vec<ReadRow>,
+    /// The denials of the run's own conversation (APP-008) as the read made
+    /// for the request now being decided found them: the read at a new
+    /// run's start, or a direct call's read again when that one failed. The
+    /// request's first check of its count takes them, so it decides on its
+    /// conversation as it was when it began, and no other request uses
+    /// them (the ruling on the merge of main into #291). `None` when no
+    /// such read went through: the check then reads the count alone.
+    read_denials: Option<ConversationDenials>,
 }
 
 /// A conversation's row as one read found it (#373).
@@ -182,6 +190,17 @@ struct ReadRow {
     active_ms: i64,
     /// Its labels then, sorted, one of each.
     taint: Vec<String>,
+    /// Its denials then (APP-008), from the same statement.
+    denials: ConversationDenials,
+}
+
+/// The denials of conversation `own` as `rows` found them: none when the
+/// read found no row for it (APP-008).
+fn own_denials(rows: &[ReadRow], own: &str) -> ConversationDenials {
+    rows.iter()
+        .find(|row| row.key == own)
+        .map(|row| row.denials.clone())
+        .unwrap_or_default()
 }
 
 /// The labels of `rows`, sorted, one of each.
@@ -419,14 +438,6 @@ impl Calls {
         }
     }
 
-    /// The taint of `keys` now, one read each, sorted and one of each.
-    async fn read_taint(
-        &self,
-        keys: &[String],
-    ) -> Result<Vec<String>, callgate_journal::StoreError> {
-        Ok(labels_of(&self.read_rows(keys).await?))
-    }
-
     /// The alive rows of `keys` now, one read each. A read is a call in
     /// the conversation (F1 of the review of #281), so a conversation whose
     /// stored activity is stale is touched.
@@ -448,6 +459,7 @@ impl Calls {
                     read_ms: now,
                     active_ms: read.active_ms,
                     taint: read.taint,
+                    denials: read.denials,
                 });
             }
         }
@@ -492,7 +504,7 @@ impl Calls {
     /// A `direct` run (one call, not a script) keeps the rows its start
     /// read found, for its delivery (#373).
     async fn join_conversation(&self, run_id: &str, from: &CallContext, direct: bool) -> String {
-        self.join_conversations(run_id, from, None, &[], direct)
+        self.join_conversations(run_id, from, None, &[], direct, true)
             .await
     }
 
@@ -501,6 +513,9 @@ impl Calls {
     /// names it): the run decides with the union of their taint and its
     /// answer taints each of them. Its floor starts from `floor` as well,
     /// the one its stored run kept (J2 of the delta re-review of #281).
+    /// A `fresh` run, one started by this request, keeps its own
+    /// conversation's denials from the read for that request's check
+    /// ([`RunConversation::read_denials`]); a resumed one reads them then.
     async fn join_conversations(
         &self,
         run_id: &str,
@@ -508,6 +523,7 @@ impl Calls {
         also: Option<&str>,
         floor: &[String],
         direct: bool,
+        fresh: bool,
     ) -> String {
         let (mut keys, returned) = self.conversations_of(from);
         if let Some(also) = also
@@ -529,6 +545,7 @@ impl Calls {
         // A resumed run's own is the one its stored run names; a fresh
         // run's, the one its request belongs to.
         let own = also.map_or_else(|| key.clone(), str::to_owned);
+        let read_denials = (fresh && joined_read).then(|| own_denials(&rows, &own));
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
             RunConversation {
@@ -538,6 +555,7 @@ impl Calls {
                 floor,
                 joined_read,
                 start_rows: if direct { rows } else { Vec::new() },
+                read_denials,
             },
         );
         key
@@ -606,7 +624,10 @@ impl Calls {
                 return Ok(conversation.floor.clone());
             }
         }
-        self.conversation_taint(run_id).await
+        // A direct call whose start read failed reads again here, and its
+        // check of the count takes the denials from this read too.
+        self.read_conversation_taint(run_id, caller != Caller::Code)
+            .await
     }
 
     /// The taint of run `run_id`'s conversations now (GAT-005): read again,
@@ -616,23 +637,39 @@ impl Calls {
     /// closed (`taint_unavailable`). A run that joined no conversation (one
     /// this process did not start) has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
-        let Some(keys) = lock(&self.run_conversations)
+        self.read_conversation_taint(run_id, false).await
+    }
+
+    /// [`conversation_taint`](Self::conversation_taint), and, when
+    /// `keep_denials`, the run's own conversation's denials from the same
+    /// read, kept for the request's check of its count
+    /// ([`RunConversation::read_denials`]).
+    async fn read_conversation_taint(
+        &self,
+        run_id: &str,
+        keep_denials: bool,
+    ) -> Result<Vec<String>, ()> {
+        let Some((keys, own)) = lock(&self.run_conversations)
             .get(run_id)
-            .map(|conversation| conversation.keys.clone())
+            .map(|conversation| (conversation.keys.clone(), conversation.own.clone()))
         else {
             return Ok(Vec::new());
         };
-        let read = self.read_taint(&keys).await.map_err(|error| {
+        let rows = self.read_rows(&keys).await.map_err(|error| {
             tracing::warn!(
                 run_id = %run_id,
                 error = %error,
                 "a conversation's taint could not be read; the call is refused",
             );
         })?;
+        let read = labels_of(&rows);
         let mut runs = lock(&self.run_conversations);
         let Some(conversation) = runs.get_mut(run_id) else {
             return Ok(read);
         };
+        if keep_denials {
+            conversation.read_denials = Some(own_denials(&rows, &own));
+        }
         let mut floor: std::collections::BTreeSet<String> = conversation.floor.drain(..).collect();
         floor.extend(read);
         conversation.floor = floor.into_iter().collect();
@@ -645,9 +682,18 @@ impl Calls {
     /// store cannot return them. A run with no conversation of its own here
     /// has none.
     async fn conversation_denials(&self, run_id: &str) -> Result<ConversationDenials, ()> {
+        // The request decides on its conversation as it was when it began:
+        // the denials its own read found, taken once (the ruling on the
+        // merge of main into #291). Without them, the count is read alone.
+        let read = lock(&self.run_conversations)
+            .get_mut(run_id)
+            .and_then(|conversation| conversation.read_denials.take());
         let Some(key) = self.denial_key(run_id) else {
             return Ok(ConversationDenials::default());
         };
+        if let Some(read) = read {
+            return Ok(read);
+        }
         self.conversations
             .conversation_denials(&key, self.conversation_now(), self.conversation_ttl_ms)
             .await
@@ -2415,7 +2461,7 @@ impl Calls {
             .iter()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
             .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
-        self.join_conversations(run_id, from, started_in.as_deref(), &[], false)
+        self.join_conversations(run_id, from, started_in.as_deref(), &[], false, false)
             .await;
         Ok(())
     }
@@ -2450,7 +2496,7 @@ impl Calls {
         // of their taint, and its answer taints both. Its floor starts from
         // the one its stored run kept (`floor`), so a wait longer than
         // `conversation_ttl` clears none of it (J2 of the delta re-review).
-        self.join_conversations(run_id, from, started_in, floor, false)
+        self.join_conversations(run_id, from, started_in, floor, false, false)
             .await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry

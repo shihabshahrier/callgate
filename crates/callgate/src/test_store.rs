@@ -10,7 +10,9 @@
 //! `add_conversation_denial` and `reset_conversation_denials`.
 //! `conversation_taint`, the name #206 proposed for the read, names
 //! `conversation` too: since #373 one read gives a conversation's taint
-//! with its stored activity.
+//! with its stored activity. `conversation_denials` fails `conversation`
+//! as well as itself: since the single read on #291 that read gives the
+//! denials too, so a store that cannot return the count cannot return it.
 
 use std::sync::Arc;
 
@@ -98,6 +100,8 @@ impl Conversations for Failing {
     ) -> Result<Option<ConversationRead>, StoreError> {
         self.check("conversation")?;
         self.check("conversation_taint")?;
+        // The one read gives the denials as well (the single read on #291).
+        self.check("conversation_denials")?;
         self.inner.conversation(key, now_ms, ttl_ms).await
     }
 

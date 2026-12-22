@@ -147,13 +147,16 @@ pub fn touch_margin_ms(ttl_ms: i64) -> i64 {
     (ttl_ms / 10).clamp(0, 60_000)
 }
 
-/// A conversation's row as read: its taint and its stored activity.
+/// A conversation's row as read: its taint, its stored activity and its
+/// denials, in one statement (the ruling on the merge of main into #291).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRead {
     /// Its labels, sorted, one of each.
     pub taint: Vec<String>,
     /// Its last stored activity, in ms on the host's clock.
     pub active_ms: i64,
+    /// Its denials since its last approved request (APP-008).
+    pub denials: ConversationDenials,
 }
 
 /// Conversation taint, kept per conversation key (GAT-005).
@@ -172,10 +175,10 @@ pub trait Conversations: Send + Sync {
         ttl_ms: i64,
     ) -> Result<bool, StoreError>;
 
-    /// Conversation `key` at `now_ms`, its taint and stored activity, in one
-    /// read: `None` when it expired or has no row (no taint and, since
-    /// APP-008, no denials; a row with denials only reads with no taint).
-    /// Reading is not activity.
+    /// Conversation `key` at `now_ms`, its taint, stored activity and
+    /// denials, in one read: `None` when it expired or has no row (no taint
+    /// and, since APP-008, no denials; a row with denials only reads with
+    /// no taint). Reading is not activity.
     async fn conversation(
         &self,
         key: &str,
@@ -212,6 +215,12 @@ pub trait Conversations: Send + Sync {
 
     /// Conversation `key`'s denials at `now_ms` (APP-008): none when it
     /// expired or has none. Reading is not activity.
+    ///
+    /// For the fallback only: a request decides on the denials that
+    /// [`conversation`](Self::conversation) gave its start read, with the
+    /// taint, in one statement. This reads them alone when that read
+    /// failed, or for a request that made none (the ruling on the merge of
+    /// main into #291).
     async fn conversation_denials(
         &self,
         key: &str,
@@ -329,6 +338,7 @@ impl Conversations for MemoryStore {
             .map(|row| ConversationRead {
                 taint: row.taint.clone(),
                 active_ms: row.active,
+                denials: row.denials.clone(),
             }))
     }
 
@@ -419,7 +429,8 @@ impl Conversations for SqliteStore {
         ttl_ms: i64,
     ) -> Result<Option<ConversationRead>, StoreError> {
         let row = sqlx::query(
-            "SELECT taint, active_ms FROM conversations WHERE key = ? AND active_ms > ?",
+            "SELECT taint, active_ms, denials, refused FROM conversations
+             WHERE key = ? AND active_ms > ?",
         )
         .bind(key)
         .bind(alive_after(now_ms, ttl_ms))
@@ -431,6 +442,7 @@ impl Conversations for SqliteStore {
             Some(row) => Ok(Some(ConversationRead {
                 taint: labels_of(&row.try_get::<String, _>("taint").map_err(sql)?)?,
                 active_ms: row.try_get("active_ms").map_err(sql)?,
+                denials: denials_of(&row)?,
             })),
         }
     }
