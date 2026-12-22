@@ -67,6 +67,38 @@ mod tests {
 
     use super::*;
 
+    /// Item 10 of the architect's review of `2d47678b` on #289: `grants
+    /// list` and `runs show` print a grant's constraints as its offer line
+    /// does, by the plan's rule. G1's forged value reads as one quoted value,
+    /// and a key such as `a==1 and b` is quoted, not printed bare.
+    #[test]
+    fn app_004_a_grants_constraints_print_as_its_offer_line() {
+        let forged = "o-1\u{201d} and amount==5 for this run, answering refunds] [\u{201c}";
+        let mut constraints = serde_json::Map::new();
+        constraints.insert("order".to_owned(), serde_json::json!(forged));
+        constraints.insert("a==1 and b".to_owned(), serde_json::json!(2));
+        let printed = super::constraints(&constraints);
+        assert!(
+            printed.chars().all(|c| matches!(c, ' '..='~')),
+            "a raw character outside printable ASCII: {printed}"
+        );
+        assert!(printed.contains("\"a==1 and b\"==2"), "{printed}");
+        let mut unquoted = String::new();
+        let (mut quoted, mut escaped) = (false, false);
+        for c in printed.chars() {
+            match (quoted, escaped, c) {
+                (true, true, _) => escaped = false,
+                (true, false, '\\') => escaped = true,
+                (true, false, '"') => quoted = false,
+                (true, false, _) => {}
+                (false, _, '"') => quoted = true,
+                (false, _, c) => unquoted.push(c),
+            }
+        }
+        assert_eq!(unquoted.matches("==").count(), 2, "{printed}");
+        assert_eq!(super::constraints(&serde_json::Map::new()), "any arguments");
+    }
+
     #[test]
     fn dx_001_text_escapes_controls_and_invisible_characters_but_newlines() {
         assert_eq!(text("a\nb"), "a\nb");
