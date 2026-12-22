@@ -984,11 +984,20 @@ fn elicitation(row: &ApprovalRow) -> Value {
 /// The answer form, flat, as MCP allows an elicitation schema (ruling 2
 /// on #217, the tester's proposal of 2026-11-10): `answer`, required, one
 /// of `approve`, `deny` and `grant`; for a grant, `scope` (of `run` and
-/// `conversation`, those the first item offers) and `expires`; and a
-/// boolean per offered constraint, true by default, to keep it. When the
-/// first item offers no grant (F5 to F7 of the review of #289), the form
-/// has no `grant`, `scope` or `expires`. `grants`, several in one answer,
-/// is the terminal's and the callback's.
+/// `conversation`, those an item offers) and `expires`.
+///
+/// - A request of one item: a boolean per offered constraint, true by
+///   default, to keep it.
+/// - A request of several items, a plan's or a batch's (G4 of the review of
+///   `8d148ea7` on #289): `items`, the numbers of the items to grant as the
+///   message labels them (`2,5`), parsed strictly; the scope applies to
+///   each, and each takes its whole offer. A grant names its items: a
+///   person never takes an offer that is not labelled, and never one the
+///   channel cannot take.
+///
+/// When no item offers a grant (F5 to F7 of the review of #289), the form
+/// has no `grant`, `scope` or `expires`. `grants`, several in one answer
+/// with scopes of their own, is the terminal's and the callback's.
 pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
     let mut properties = Map::new();
     let scopes = form_scopes(row);
@@ -1012,6 +1021,14 @@ pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
         "expires".into(),
         json!({"type": "string", "title": "For a grant: when it ends, such as 1h"}),
     );
+    if row.items.len() > 1 {
+        properties.insert(
+            FORM_ITEMS.into(),
+            json!({"type": "string",
+                   "title": "For a grant: the numbers of the items it grants, as the message \
+                             labels them, such as 2,5"}),
+        );
+    }
     for (key, value) in form_offer(row) {
         properties.insert(
             format!("keep.{key}"),
@@ -1023,25 +1040,31 @@ pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
     json!({"type": "object", "properties": properties, "required": ["answer"]})
 }
 
-/// The scopes the flat form offers a grant of: those of the first item,
-/// when it offers a grant at all.
+/// The flat form's field naming the items a grant grants, for a request of
+/// several items (G4 of the review of `8d148ea7` on #289).
+const FORM_ITEMS: &str = "items";
+
+/// The scopes the flat form offers a grant of: those any item of the
+/// request offers, `run` first. Each item named takes the scope only if it
+/// offers it; the engine refuses one that does not.
 fn form_scopes(row: &ApprovalRow) -> Vec<&'static str> {
-    let Some(item) = row.items.first() else {
-        return Vec::new();
-    };
-    offered_scopes(&item.detail)
+    let offered: Vec<Scope> = row
+        .items
+        .iter()
+        .flat_map(|item| offered_scopes(&item.detail))
+        .collect();
+    [(Scope::Run, "run"), (Scope::Conversation, "conversation")]
         .into_iter()
-        .map(|scope| match scope {
-            Scope::Run => "run",
-            Scope::Conversation => "conversation",
-        })
+        .filter(|(scope, _)| offered.contains(scope))
+        .map(|(_, name)| name)
         .collect()
 }
 
-/// The constraints the flat form offers: those of the first item whose key
-/// is a plain word.
+/// The constraints the flat form offers to keep or drop: those of a
+/// request of one item whose key is a plain word. A request of several
+/// items grants each item's whole offer ([`FORM_ITEMS`]).
 fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
-    let Some(item) = row.items.first() else {
+    let [item] = row.items.as_slice() else {
         return Vec::new();
     };
     offer(&item.detail)
@@ -1073,6 +1096,7 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
         .first()
         .and_then(|item| offer(&item.detail))
         .unwrap_or_default();
+    let several = row.items.len() > 1;
     for (key, value) in content {
         match key.as_str() {
             "answer" if value.is_string() => {}
@@ -1080,6 +1104,7 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
             // a form with no grant ("a key the form does not have"): the
             // check after the match refuses them anyway.
             "scope" | "expires" if value.is_string() && !scopes.is_empty() => {}
+            FORM_ITEMS if value.is_string() && several && !scopes.is_empty() => {}
             name => match name.strip_prefix("keep.") {
                 Some(kept) if offered.iter().any(|(key, _)| key == kept) => {
                     let Value::Bool(keep) = value else {
@@ -1112,19 +1137,83 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
                         format!("`scope` is not one the form offers: {}", scopes.join(", "))
                     })?,
             };
-            json!({"id": row.approval_id, "answer": "grant", "item": 1,
-                   "scope": scope, "constraints": constraints})
+            if several {
+                let named = content
+                    .get(FORM_ITEMS)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        "a grant on a request of several items names them in `items`, as the \
+                         message labels them, such as 2,5"
+                            .to_owned()
+                    })?;
+                let grants: Vec<Value> = form_items(row, named)?
+                    .into_iter()
+                    .map(|(item, constraints)| {
+                        json!({"item": item, "scope": scope, "constraints": constraints})
+                    })
+                    .collect();
+                json!({"id": row.approval_id, "answer": "approve", "grants": grants})
+            } else {
+                json!({"id": row.approval_id, "answer": "grant", "item": 1,
+                       "scope": scope, "constraints": constraints})
+            }
         }
         _ => return Err("`answer` is not one of approve, deny and grant".to_owned()),
     };
     if answer == Some("grant") {
         if let Some(expires) = content.get("expires") {
-            value["expires"] = expires.clone();
+            match value.get_mut("grants").and_then(Value::as_array_mut) {
+                Some(grants) => {
+                    for grant in grants {
+                        grant["expires"] = expires.clone();
+                    }
+                }
+                None => value["expires"] = expires.clone(),
+            }
         }
-    } else if content.contains_key("scope") || content.contains_key("expires") {
-        return Err("`scope` and `expires` are for a grant".to_owned());
+    } else if content.contains_key("scope")
+        || content.contains_key("expires")
+        || content.contains_key(FORM_ITEMS)
+    {
+        return Err("`scope`, `expires` and `items` are for a grant".to_owned());
     }
     AnswerForm::from_value(&value).map_err(|refused| refused.message().to_owned())
+}
+
+/// An item a form's grant grants: its number and its whole offer.
+type Granted = (u32, Map<String, Value>);
+
+/// The items `named` grants, as the form's `items` field writes them (G4 of
+/// the review of `8d148ea7` on #289): item numbers as the message labels
+/// them, joined by `,`, nothing else, each an item of `row` that offers a
+/// grant, none twice. Each with its whole offer. Anything else is refused.
+fn form_items(row: &ApprovalRow, named: &str) -> Result<Vec<Granted>, String> {
+    let refused = || {
+        "`items` is not the numbers of items that offer a grant, as the message labels them, \
+         such as 2,5"
+            .to_owned()
+    };
+    let mut granted: Vec<Granted> = Vec::new();
+    for part in named.split(',') {
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(refused());
+        }
+        let number: u32 = part.parse().map_err(|_| refused())?;
+        if granted.iter().any(|(item, _)| *item == number) {
+            return Err(refused());
+        }
+        let item = row
+            .items
+            .iter()
+            .find(|item| item.item == number)
+            .ok_or_else(refused)?;
+        if offered_scopes(&item.detail).is_empty() {
+            return Err(refused());
+        }
+        let constraints = offer(&item.detail).ok_or_else(refused)?;
+        granted.push((number, constraints));
+    }
+    Ok(granted)
 }
 
 /// `invalid_answer`, as a tool result with `isError` (ruling 3).
