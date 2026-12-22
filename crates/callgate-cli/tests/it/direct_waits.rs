@@ -68,11 +68,12 @@ fn svc() -> Scenario {
     Scenario::from_json(
         &json!({
             "name": "svc",
-            "tools": [tool("ping"), tool("refund"), tool("send")],
+            "tools": [tool("ping"), tool("refund"), tool("send"), tool("transfer")],
             "responses": {
                 "ping": {"text": "pong"},
                 "refund": {"text": "refunded"},
-                "send": {"text": "sent"}
+                "send": {"text": "sent"},
+                "transfer": {"delayed": {"delay_ms": 5000, "then": {"text": "transferred"}}}
             }
         })
         .to_string(),
@@ -905,49 +906,60 @@ async fn app_002_a_stored_calls_key_and_arguments_hold_no_redacted_value() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_a_retry_and_resume_run_racing_on_two_serves_send_the_call_once() {
-    // Each round stores a refund on serve A; once approved, A's identical
-    // call and B's `resume_run` race. The server and the journal see one
-    // send; each answer is the result or `run_resuming`, and one of them is
-    // the result.
-    let setup = Setup::new("code", "0s");
+    // Each round stores a transfer on serve A; once approved, A's identical
+    // call and B's `resume_run` race. The server takes 5 s to answer, so
+    // whichever claims the run first is still sending when the other
+    // arrives: the two overlap, as the criterion's race does. The server
+    // and the journal see one send; each answer is the result or
+    // `run_resuming`, and one of them is the result.
+    let setup = Setup::with(
+        "code",
+        "0s",
+        "[[rule]]\nid = \"transfers\"\ntools = [\"svc.transfer\"]\nverdict = \"ask\"\n",
+    );
     let (a_child, a) = setup.serve().await;
     let (b_child, b) = setup.serve().await;
+    let transferred = |answer: &Value| {
+        answer["isError"] != json!(true) && answer.to_string().contains("transferred")
+    };
     let orders = ["o-1", "o-2", "o-3"];
     for (round, order) in orders.iter().enumerate() {
-        let (run, id) = waiting(&refund(&a, Some("c1"), order).await);
+        let arguments = json!({"order": order});
+        let (run, id) =
+            waiting(&call_tool(&a, Some("c1"), "svc.transfer", arguments.clone()).await);
         setup.approve(&id).await;
         let (retry, resumed) = tokio::join!(
-            refund(&a, Some("c1"), order),
+            call_tool(&a, Some("c1"), "svc.transfer", arguments.clone()),
             resume_run(&b, Some("c1"), &run)
         );
         for answer in [&retry, &resumed] {
             assert!(
-                refunded(answer) || code_of(answer) == "run_resuming",
+                transferred(answer) || code_of(answer) == "run_resuming",
                 "round {round}: {answer}"
             );
         }
         assert!(
-            refunded(&retry) || refunded(&resumed),
+            transferred(&retry) || transferred(&resumed),
             "round {round}: no result: {retry} {resumed}"
         );
-        assert_eq!(setup.called("refund"), round + 1, "round {round}");
+        assert_eq!(setup.called("transfer"), round + 1, "round {round}");
     }
     stop(a_child, a).await;
     stop(b_child, b).await;
     let entries = journal_entries(setup.path()).await;
-    let refunds: std::collections::BTreeSet<(String, u64)> = entries
+    let transfers: std::collections::BTreeSet<(String, u64)> = entries
         .iter()
-        .filter(|e| e.kind == callgate_journal::EntryKind::Call && e.data["tool"] == "svc.refund")
+        .filter(|e| e.kind == callgate_journal::EntryKind::Call && e.data["tool"] == "svc.transfer")
         .map(|e| (e.run_id.clone(), e.data["sequence"].as_u64().unwrap_or(0)))
         .collect();
     let results = entries
         .iter()
         .filter(|e| {
             e.kind == callgate_journal::EntryKind::Result
-                && refunds.contains(&(e.run_id.clone(), e.data["sequence"].as_u64().unwrap_or(0)))
+                && transfers.contains(&(e.run_id.clone(), e.data["sequence"].as_u64().unwrap_or(0)))
         })
         .count();
-    assert_eq!(results, orders.len(), "the journal's refund results");
+    assert_eq!(results, orders.len(), "the journal's transfer results");
 }
 
 // --- criterion 8: everything a stored run has applies ---------------------------------------
