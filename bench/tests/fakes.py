@@ -610,6 +610,11 @@ def callgate_wrapper(
     )
     wrapper.write_text(text)
     wrapper.chmod(0o755)
+    # A round needs `callgate-worker` beside `CALLGATE_BIN` (the architect's
+    # ruling on F10, #395): the real one, linked, never copied or written.
+    worker = Path(real).parent / "callgate-worker"
+    if worker.exists():
+        (directory / "callgate-worker").symlink_to(worker.resolve())
     return wrapper, log
 
 
