@@ -1192,6 +1192,10 @@ class Runner:
                     answer=answer,
                     answers=kept / "approvals.jsonl",
                     max_calls=max_calls,
+                    # A reply cut at `max_tokens` is graded as it is, and
+                    # the report counts it (R4 of the architect's review
+                    # of #395).
+                    as_is=True,
                 )
             answers = kept / "approvals.jsonl"
             if answers.exists():
