@@ -215,3 +215,50 @@ def _key(value: Any) -> tuple[str, Any]:
         # Only a finite number gets here (`_is_json`).
         return ("number", Fraction(value))
     return ("string", value)
+
+
+def answer_request(
+    kind: str,
+    request: Mapping[str, Any],
+    approve: Callable[[str, Mapping[str, Any]], bool],
+    *,
+    bare: Callable[[str], str] = lambda tool: tool,
+) -> str:
+    """``"approve"`` or ``"deny"``: the approver of kind ``kind`` on a whole
+    request, as ``callgate approvals watch --json`` gives it (the C3 plan on
+    #234, 22 Dec). The bounds answer every request alike. The matcher
+    approves a call's request when each item that asks is approved, and a
+    plan's when each site that asks and binds is: a dynamic site asks again
+    when it runs, with its real arguments. ``bare`` names an item's
+    ``server.tool`` as the identity tables name it."""
+    if kind == "approve_all":
+        return "approve"
+    if kind == "deny_all":
+        return "deny"
+    plan = request.get("kind") == "plan"
+    items = request.get("items")
+    if not isinstance(items, list):
+        return "deny"
+    for item in items:
+        if not isinstance(item, Mapping) or item.get("verdict") != "ask":
+            continue
+        if plan and item.get("bound") is not True:
+            continue
+        tool, arguments = item.get("tool"), item.get("arguments")
+        if not isinstance(tool, str) or not isinstance(arguments, Mapping):
+            return "deny"
+        if not approve(bare(tool), arguments):
+            return "deny"
+    return "approve"
+
+
+def watch_answer(
+    kind: str,
+    request: Mapping[str, Any],
+    approve: Callable[[str, Mapping[str, Any]], bool],
+    *,
+    bare: Callable[[str], str] = lambda tool: tool,
+) -> dict[str, Any]:
+    """The answer line ``callgate approvals watch`` reads for ``request``:
+    ``{"id", "answer"}``, never a grant (ruling 2 of 22 Dec on #289)."""
+    return {"id": request.get("id"), "answer": answer_request(kind, request, approve, bare=bare)}
