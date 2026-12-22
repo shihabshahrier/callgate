@@ -152,7 +152,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
+| `id` | string | required | non-empty, at most 64 characters, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |

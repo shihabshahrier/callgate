@@ -990,7 +990,8 @@ fn elicitation(row: &ApprovalRow) -> Value {
 ///
 /// - A request of one item: a boolean per offered constraint, true by
 ///   default, to keep it.
-/// - A request of several items, a plan's or a batch's (G4 of the review of
+/// - A request of several items, a plan's (a batch's calls each ask a
+///   request of their own) (G4 of the review of
 ///   `8d148ea7` on #289): `items`, the numbers of the items to grant as the
 ///   message labels them (`2,5`), parsed strictly; the scope applies to
 ///   each, and each takes its whole offer. A grant names its items: a
