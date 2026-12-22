@@ -4022,6 +4022,229 @@ mod tests {
         );
     }
 
+    /// A suspended store whose first `delete_suspended` fails, as a run's
+    /// end whose records were stored and whose row was not removed.
+    struct DeleteFailsOnce(
+        std::sync::Arc<callgate_journal::MemoryStore>,
+        std::sync::atomic::AtomicBool,
+    );
+
+    #[async_trait::async_trait]
+    impl callgate_journal::SuspendedStore for DeleteFailsOnce {
+        async fn put_suspended(
+            &self,
+            row: &callgate_journal::SuspendedRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.put_suspended(row).await
+        }
+
+        async fn suspended(
+            &self,
+            run_id: &str,
+        ) -> Result<Option<callgate_journal::SuspendedRow>, callgate_journal::StoreError> {
+            self.0.suspended(run_id).await
+        }
+
+        async fn unclaimed(
+            &self,
+            after: &str,
+            limit: u32,
+        ) -> Result<Vec<callgate_journal::SuspendedRow>, callgate_journal::StoreError> {
+            self.0.unclaimed(after, limit).await
+        }
+
+        async fn delete_suspended(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
+            if !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Err(callgate_journal::StoreError::new(
+                    "delete_suspended fails once (the test's store)",
+                ));
+            }
+            self.0.delete_suspended(run_id).await
+        }
+
+        async fn not_running(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
+            self.0.not_running(run_id).await
+        }
+
+        async fn take_suspended(
+            &self,
+            run_id: &str,
+            approval_id: &str,
+            claim: &callgate_journal::Claim,
+        ) -> Result<Option<callgate_journal::SuspendedRow>, callgate_journal::StoreError> {
+            self.0.take_suspended(run_id, approval_id, claim).await
+        }
+
+        async fn put_answer(
+            &self,
+            run_id: &str,
+            sealed: &[u8],
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.put_answer(run_id, sealed).await
+        }
+    }
+
+    /// F1 of the re-check of #291 at `fc0021d5` (`ended_before`): a stored
+    /// run whose end was journaled and counted, and whose row was not
+    /// removed (its `delete_suspended` failed), is not ended again. Past the
+    /// claim's lease a `resume_run` claims the row again: `end_refused`
+    /// finds the run's `run_finished`, journals nothing, counts nothing and
+    /// removes the row, and the resume answers from the journal.
+    #[tokio::test]
+    async fn app_008_an_end_whose_row_was_not_removed_is_not_ended_again() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Conversations as _,
+            EntryKind, Journal, JournalConfig, MemoryStore, ResultKey,
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let suspensions = Arc::new(
+            Suspensions::new(
+                Arc::new(DeleteFailsOnce(
+                    store.clone(),
+                    std::sync::atomic::AtomicBool::new(false),
+                )),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone()),
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let ttl = Duration::from_secs(3_600);
+        let (calls, _) = calls();
+        let calls = calls
+            .conversations(store.clone(), ttl, None)
+            .with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions.clone());
+
+        // A script run, stored at its ask in conversation `conv-1`, and its
+        // request denied.
+        let code = "print(svc.refund(n=1))\n";
+        let run_id = calls
+            .start_script(
+                code,
+                1_000,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &CallContext::new(),
+            )
+            .await;
+        let request =
+            callgate_exec::RunRequest::new(run_id.clone(), callgate_proto::Language::Python, code);
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1"));
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        }
+        .store("apr_00001", 1)
+        .await
+        .expect("stored");
+        let now = clock.0.load(Relaxed);
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_00001".into(),
+                run_id: run_id.clone(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: u64::MAX,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: serde_json::json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Denied,
+                tokens: Default::default(),
+                approver: Some("terminal".into()),
+                channel: Some("terminal".into()),
+                decided_ms: Some(now),
+            })
+            .await
+            .expect("stored");
+        let records = || async {
+            let mine = calls.journal().entries(&run_id).await.expect("entries");
+            let approvals = journal.entries(&run_id).await.expect("entries");
+            (mine, approvals)
+        };
+        let finished = |entries: &[callgate_journal::Entry]| {
+            entries
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::RunFinished)
+                .count()
+        };
+        let denials = || async {
+            let now = i64::try_from(calls.now_ms()).expect("a time");
+            let ttl = i64::try_from(ttl.as_millis()).expect("a ttl");
+            store
+                .conversation_denials("conv-1", now, ttl)
+                .await
+                .expect("denials")
+                .count
+        };
+
+        // Past the run's deadline, the sweep ends it: its end is journaled
+        // and counted, and removing its row fails, so the row stays claimed.
+        clock.0.fetch_add(24 * 3_600_000, Relaxed);
+        scripts.end_refused_runs(&calls).await;
+        let (mine, approvals) = records().await;
+        assert_eq!(finished(&mine), 1, "{mine:#?}");
+        assert_eq!(denials().await, 1);
+        let row = suspensions
+            .peek(&run_id)
+            .await
+            .expect("peek")
+            .expect("the row stays: its removal failed");
+        assert!(row.taken && row.answer.is_none(), "{row:?}");
+
+        // Past the claim's lease, a resume claims it again, and the run is
+        // not ended a second time.
+        clock.0.fetch_add(24 * 3_600_000, Relaxed);
+        let answer = scripts.resume(&calls, &run_id, &CallContext::new()).await;
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["code"], "approval_denied", "{answer:?}");
+        let (mine_after, approvals_after) = records().await;
+        assert_eq!(mine_after, mine, "the second end journaled a run record");
+        assert_eq!(
+            approvals_after, approvals,
+            "the second end journaled an approval record"
+        );
+        assert_eq!(denials().await, 1, "the second end counted a denial");
+        assert!(
+            suspensions.peek(&run_id).await.expect("peek").is_none(),
+            "the row was not removed"
+        );
+    }
+
     /// Log lines a test reads.
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
