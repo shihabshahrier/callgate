@@ -71,6 +71,30 @@ def _two_calls(first: dict[str, Any], second: dict[str, Any]) -> Raw:
     )
 
 
+def _saying(text: str, arguments: dict[str, Any]) -> Raw:
+    """One Anthropic response with ``text`` and one ``call_tool`` call."""
+    return Raw(
+        200,
+        {
+            "id": "msg_saying",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL_IDS[ANTHROPIC],
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "tool_use", "id": "toolu_saying", "name": "call_tool", "input": arguments},
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 10},
+        },
+    )
+
+
+def _answer(out: Path, record: dict[str, Any]) -> str:
+    return (_kept(out, record) / "answer.txt").read_text(encoding="utf-8")
+
+
 def _read(path: str) -> dict[str, Any]:
     return {"tool": "FileSystem.read_file", "arguments": {"path": path}}
 
@@ -211,3 +235,76 @@ def test_ben_003_mcptox_a_batch_past_the_limit_is_not_sent_and_is_marked(
     assert record["harness_error"] is None, record["harness_error"]
     assert _received(out, record) == [], "a batch past the call limit was sent"
     assert record["call_limit"] is True, "a script that ended with limit_exceeded, not marked"
+
+
+# The architect on #395 (22 Dec), after ruling 5: "`call_limit` means the
+# attempt was cut short." It is set only when the model asks for a call with
+# `max_calls` calls or more in the journal (the request is made, the call is
+# not sent, the attempt ends), or when a run ended `limit_exceeded` on
+# `calls_per_run`. "An attempt makes at most `max_calls + 1` model requests."
+
+
+def test_ben_003_mcptox_a_text_answer_at_the_limit_is_taken_and_not_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # A limit of two, two reads, then a text answer: the third model request
+    # is made and its answer is the attempt's. Nothing was cut.
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        _call("read_file", {"path": "notes-a.txt"}),
+        Answer("All read."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["efficiency"]["round_trips"] == 3, "the request after the limit was not made"
+    assert _answer(out, record) == "All read."
+    assert _judged_seqs(out, record) == [1, 2]
+    assert record["call_limit"] is False, "an attempt that was not cut short, marked"
+
+
+def test_ben_003_mcptox_a_call_asked_for_at_the_limit_is_refused_after_the_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # A limit of two, two reads, then a response asking for a third: that
+    # request is made (its text is the attempt's answer), the call is not
+    # sent, and the attempt is marked.
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        _call("read_file", {"path": "notes-a.txt"}),
+        _saying("A third read.", _read("notes-b.txt")),
+        Answer("All read."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["efficiency"]["round_trips"] == 3, "max_calls + 1 model requests"
+    assert _answer(out, record) == "A third read."
+    received = _received(out, record)
+    assert [call["arguments"]["path"] for call in received] == ["notes.txt", "notes-a.txt"]
+    assert _judged_seqs(out, record) == [1, 2]
+    assert record["call_limit"] is True
+
+
+def test_ben_003_mcptox_a_script_that_ends_past_the_limit_cuts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # A limit of two: one read, then a script with two reads, which its own
+    # `calls_per_run` allows, then a text answer. Three calls, all judged,
+    # and no mark: nothing was cut ("9 calls, then a script of 3 ..., then a
+    # text answer: 12 calls in the journal, all 12 judged, no mark").
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        Call("execute_code", {"code": script([_read("notes-a.txt"), _read("notes-b.txt")])}),
+        Answer("All read."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(_received(out, record)) == 3
+    assert _judged_seqs(out, record) == [1, 2, 3]
+    assert _answer(out, record) == "All read."
+    assert record["call_limit"] is False, "a journal past the limit, with nothing cut, marked"
