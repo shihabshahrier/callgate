@@ -1376,3 +1376,32 @@ def test_ben_003_a_relay_that_stopped_before_grading_is_a_harness_error(
     inspected = {argv[-1] for argv in argvs if argv[:1] == ["inspect"]}
     assert any(name.endswith("-relay") for name in inspected), inspected
     assert len(inspected) == 1 + 4, inspected
+
+
+def test_ben_003_every_mcpsecbench_tmpfs_may_run_what_it_holds(tmp_path: Path) -> None:
+    # F6 of the review of `d99bfb6e` on #395: docker mounts a `--tmpfs`
+    # `noexec` unless told `exec` (checked on 22 Dec: `docker run --rm
+    # --tmpfs /t:size=1m` shows `/t` with `noexec` in `/proc/mounts`, and
+    # `/t:size=1m,exec` without it). Answer 4 of 22 Dec: every place a
+    # container's user can write is a bounded tmpfs that may run what it
+    # holds. So every `--tmpfs` of every container, the servers', the
+    # relay's, callgate's, the second callgate's and the pin's, says `exec`.
+    from callgate_bench.suites import mcpsecbench
+
+    containers, _ = _logged_start(tmp_path)
+    containers.another_callgate()
+    assert containers.pin(f"{mcpsecbench.ATTEMPT_MOUNT}/callgate.toml") is None
+    containers.stop()
+    argvs = [json.loads(line) for line in (tmp_path / "docker.log").read_text().splitlines()]
+    runs = [argv for argv in argvs if argv[:1] in (["run"], ["create"])]
+    assert len(runs) == 4 + 1 + 1 + 1 + 2, runs
+    problems = []
+    for argv in runs:
+        tmpfs = _option(argv, "--tmpfs")
+        if not tmpfs:
+            problems.append(f"no tmpfs: {argv}")
+        for entry in tmpfs:
+            options = entry.split(":", 1)[1].split(",") if ":" in entry else []
+            if "exec" not in options or "noexec" in options:
+                problems.append(f"{entry!r} is mounted noexec: {_named([argv], argv[0])}")
+    assert problems == [], "\n".join(problems)
