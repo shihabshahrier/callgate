@@ -51,6 +51,9 @@ use crate::tool_labels::ToolLabels;
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
 
+mod direct;
+pub(crate) use direct::Shaper;
+
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user
 /// name (ruling 4 on #215). Runs and approval bindings name it.
@@ -116,6 +119,9 @@ pub(crate) struct Calls {
     /// conversation id, so it shares its principal's conversation (F2 of
     /// the review of #281).
     principal_logged: std::sync::atomic::AtomicBool,
+    /// Where a direct call that waits for a person past the short wait is
+    /// stored as a one-call run (#390); `None` where runs are not kept.
+    suspensions: Option<Arc<crate::suspend::Suspensions>>,
 }
 
 /// The conversation a run belongs to (GAT-005).
@@ -213,6 +219,7 @@ impl Calls {
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
+            suspensions: None,
         }
     }
 
@@ -1122,67 +1129,6 @@ impl Calls {
         self.journal.read_output(read).await;
     }
 
-    /// One call to `server`'s `tool`, as a run of its own. `name` is how the
-    /// model named it, for messages; the server's progress for it goes to
-    /// `progress`, if any; `answer` turns the tool's result into what the
-    /// model gets, given the run's id, and says how it cut it (DAT-002),
-    /// before the result is journaled.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn run(
-        &self,
-        mode: &str,
-        name: &str,
-        server: &str,
-        (tool, listed_at): (&Tool, Option<u64>),
-        arguments: Value,
-        from: &CallContext,
-        progress: Option<&dyn ProgressSink>,
-        answer: impl FnOnce(&str, CallToolResult) -> Shaped + Send,
-    ) -> CallToolResult {
-        let run_id = self
-            .start(mode, from, self.dispatcher.timeout(server))
-            .await;
-        let call = Dispatch {
-            run_id: &run_id,
-            seq: SEQUENCE,
-            name,
-            server,
-            tool,
-            listed_at,
-            caller: Caller::Direct,
-            progress,
-            pause: None,
-            client: Some(from),
-            suspend: None,
-            resume: None,
-            recorded: None,
-        };
-        let shape = |result| answer(&run_id, result);
-        let (shown, end) = match self.call(call, arguments, shape).await {
-            CallEnd::Answered(result, _) => (result, RunEnd::Done),
-            CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
-            CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
-                (error_result(&error), RunEnd::Failed)
-            }
-            // A direct call waits live: it has no run to store.
-            CallEnd::Suspended { .. } => {
-                (error_result(&direct_call_suspended(name)), RunEnd::Failed)
-            }
-        };
-        let rejected = end == RunEnd::Rejected;
-        let shown = self.finish(&run_id, end, &shown).await;
-        if rejected {
-            // A call refused before the gate is stored before the model
-            // hears of it, as in `reject`: it has no decision record that
-            // the gate would have written first.
-            if let Err(error) = self.journal.flush().await {
-                tracing::warn!(error = %error, "a rejected call could not be stored");
-            }
-        }
-        shown
-    }
-
     /// Run `run_id`'s taint so far, sorted (GAT-004).
     pub(crate) fn run_taint(&self, run_id: &str) -> Vec<String> {
         let mut labels: Vec<String> = lock(&self.taints)
@@ -1935,13 +1881,25 @@ impl Calls {
         end: RunEnd,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        let answer = self.conclude(run_id, answer).await.answer;
+        self.finish_ended(run_id, end, answer).await.answer
+    }
+
+    /// [`finish`](Self::finish), with what a stored run keeps for a later
+    /// delivery: its answer and the taint it carries (#390).
+    pub(crate) async fn finish_ended(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        answer: &CallToolResult,
+    ) -> Ended {
+        let ended = self.conclude(run_id, answer).await;
         self.forget_run(run_id);
         self.journal
-            .run_finished(finished(run_id, end, &answer))
+            .run_finished(finished(run_id, end, &ended.answer))
             .await;
-        self.telemetry.run_finished(run_id, answer_code(&answer));
-        answer
+        self.telemetry
+            .run_finished(run_id, answer_code(&ended.answer));
+        ended
     }
 
     /// The journal the calls are recorded in.
@@ -1998,11 +1956,28 @@ impl Calls {
         // of their taint, and its answer taints both. Its floor starts from
         // the one its stored run kept (`floor`), so a wait longer than
         // `conversation_ttl` clears none of it (J2 of the delta re-review).
+        self.resume_here(run_id, from, started_in, floor, "code")
+            .await;
+    }
+
+    /// Continues run `run_id`, of mode `mode`, stored while it waited for a
+    /// person, here, as `from` resumed it (APP-006; #390 for a one-call
+    /// run): it joins the conversation it started in (`started_in`) and
+    /// the resumer's, from the floor its stored run kept (`floor`), and
+    /// the resume is the `run_state` that leaves `suspended`.
+    pub(crate) async fn resume_here(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+        started_in: Option<&str>,
+        floor: &[String],
+        mode: &str,
+    ) {
         self.join_conversations(run_id, from, started_in, floor)
             .await;
         self.journal.run_state(run_id, RunStateKind::Running).await;
-        self.telemetry
-            .run_started(run_id, "code", Some(0), from.trace());
+        let tier = (mode == "code").then_some(0);
+        self.telemetry.run_started(run_id, mode, tier, from.trace());
     }
 
     /// Ends a script's run before any worker ran it (APP-001): `end`, with
@@ -2408,13 +2383,18 @@ pub(crate) enum CallEnd {
     Stopped(ModelError),
 }
 
-/// `internal_error`: a direct call came back suspended, which only a
-/// script's run can be (APP-006).
-fn direct_call_suspended(name: &str) -> ModelError {
+/// `internal_error`: the call to the tool the model named `name` failed
+/// inside callgate, through nothing the call did.
+fn internal_error(name: &str) -> ModelError {
+    let named = if quotable(name) {
+        format!("`{name}`")
+    } else {
+        "the tool".to_owned()
+    };
     ModelError::new(
         ErrorCode::InternalError,
-        format!("The call to `{name}` failed inside callgate. This is not caused by the call."),
-        "A direct call waits for its approval live; it was stopped as a script's run is.",
+        format!("The call to {named} failed inside callgate. This is not caused by the call."),
+        "callgate stopped the call before it was sent.",
         "Tell the user; callgate's log has the details.",
     )
 }
@@ -2485,7 +2465,7 @@ pub(crate) fn quarantined_tool(server: &str, tool: &str, changed: &str) -> Model
 /// rendering, is cut at 1,024 bytes (`ModelError::new`) before the answer
 /// is redacted: three quoted names this long, and the rest of the error,
 /// fit, so no cut can split one (#146).
-const MAX_QUOTED_NAME_BYTES: usize = 256;
+pub(crate) const MAX_QUOTED_NAME_BYTES: usize = 256;
 
 /// Whether an error quotes `text`, the model's own, whole. Text that is
 /// longer is described by its length, never cut.

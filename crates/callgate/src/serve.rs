@@ -261,7 +261,15 @@ impl Service {
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
-            ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
+            ExposeMode::Passthrough => {
+                // Stored one-call runs whose request was refused meanwhile
+                // end before `serve` answers anything (#390), as a script's
+                // run does below.
+                if let Some(suspensions) = &parts.suspensions {
+                    crate::script::end_refused_runs(&calls, suspensions).await;
+                }
+                Arc::new(Passthrough::new(calls))
+            }
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
@@ -619,6 +627,12 @@ pub(crate) async fn open(
     .observing(observations.clone());
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),
+        None => calls,
+    };
+    // A direct or passthrough call that waits for a person past the short
+    // wait is stored as a one-call run in the same store (#390).
+    let calls = match &suspensions {
+        Some(suspensions) => calls.storing(suspensions.clone()),
         None => calls,
     };
     Ok((

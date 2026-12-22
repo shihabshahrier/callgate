@@ -13,11 +13,12 @@ use serde_json::Value;
 
 use crate::calling::CallingMode;
 use crate::calls::{
-    Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
+    Calls, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
-use crate::sizes::{Keep, cut_blocks};
+use crate::sizes::{Keep, Shaped, cut_blocks};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -202,13 +203,6 @@ impl Passthrough {
         // server's progress, when the client asked for it (decision on #19).
         // Past it, the result is redacted, then cut block by block; only
         // `hybrid`, which offers scripts, keeps the whole (DAT-002).
-        let secrets = calls.secrets();
-        let max = calls.size_limits().result_bytes();
-        let outputs = self.outputs.as_deref();
-        let scope = Scope::of(from);
-        // D1 of the review of #271: a tool with an output schema must get its
-        // structured content.
-        let typed = found.output_schema.is_some();
         calls
             .run(
                 MODE,
@@ -218,18 +212,47 @@ impl Passthrough {
                 arguments,
                 from,
                 from.progress(),
-                |run_id, result| {
-                    // A kept result carries its run's taint, this call's
-                    // labels, and its conversation's floor, to a script that
-                    // reads it (GAT-004; #332).
-                    let taint = calls.output_why(run_id);
-                    let keep = outputs.map(|outputs| -> Keep<'_> {
-                        Box::new(move |text| outputs.store(scope, run_id, text, &taint))
-                    });
-                    cut_blocks(secrets.result(result), max, keep, typed)
-                },
+                self,
             )
             .await
+    }
+}
+
+/// A call's result as passthrough gives it: unchanged within `result_kb`;
+/// past it, redacted, then cut block by block; only `hybrid`, which offers
+/// scripts, keeps the whole (DAT-002). A tool with an output schema gets
+/// its structured content (D1 of the review of #271). A stored one-call
+/// run's result is given so when the same call resumes it (#390).
+impl Shaper for Passthrough {
+    fn shape(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        _name: &str,
+        tool: &Tool,
+        result: CallToolResult,
+        from: &CallContext,
+    ) -> Shaped {
+        let outputs = self.outputs.as_deref();
+        let scope = Scope::of(from);
+        // A kept result carries its run's taint, this call's labels, and its
+        // conversation's floor, to a script that reads it (GAT-004; #332).
+        let taint = calls.output_why(run_id);
+        let keep = outputs.map(|outputs| -> Keep<'_> {
+            Box::new(move |text| outputs.store(scope, run_id, text, &taint))
+        });
+        cut_blocks(
+            calls.secrets().result(result),
+            calls.size_limits().result_bytes(),
+            keep,
+            tool.output_schema.is_some(),
+        )
+    }
+
+    /// Passthrough offers no `resume_run`, so the same call resumes a
+    /// stored one; `hybrid` offers it with code mode's meta-tools.
+    fn offers_resume_run(&self) -> bool {
+        self.hybrid
     }
 }
 

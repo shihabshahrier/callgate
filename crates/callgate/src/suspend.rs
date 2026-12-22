@@ -90,6 +90,38 @@ pub(crate) struct Snapshot {
     /// decides `serve`'s log line.
     #[serde(skip)]
     pub(crate) minted: bool,
+    /// The call of a one-call run, a direct or passthrough call that waits
+    /// for a person (#390): what its resume decides again and sends, with
+    /// no script and no worker. `None` for a script's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) call: Option<StoredCall>,
+}
+
+/// The call of a one-call run (#390): a direct (`call_tool`) or passthrough
+/// call that waited for a person past the short wait, sealed with its run as
+/// a script's state is (data.md, "Hashes must not undo redaction"), so its
+/// arguments are never in the clear in the store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredCall {
+    /// The run's mode: `direct` or `passthrough`.
+    pub(crate) mode: String,
+    /// How the model named the tool, for messages.
+    pub(crate) name: String,
+    /// The tool's server.
+    pub(crate) server: String,
+    /// The tool, as its server names it.
+    pub(crate) tool: String,
+    /// The arguments the call was decided with.
+    pub(crate) arguments: serde_json::Value,
+}
+
+impl StoredCall {
+    /// The tool's full name, `server.tool`, as the gate and the journal
+    /// name it.
+    pub(crate) fn full_name(&self) -> String {
+        format!("{}.{}", self.server, self.tool)
+    }
 }
 
 impl Snapshot {
@@ -116,6 +148,44 @@ impl Snapshot {
             floor: Vec::new(),
             script_mac: None,
             minted: false,
+            call: None,
+        }
+    }
+
+    /// The snapshot of one-call run `run_id` of `user`, in `conversation`,
+    /// whose call is `call` (#390), with `wall_ms` as its server's timeout:
+    /// what a claim's lease is measured by. It has no script, so nothing of
+    /// a worker's is kept.
+    pub(crate) fn of_call(
+        run_id: &str,
+        user: &str,
+        conversation: Option<&str>,
+        call: StoredCall,
+        wall_ms: u64,
+    ) -> Self {
+        Self {
+            run_id: run_id.to_owned(),
+            user: user.to_owned(),
+            code: String::new(),
+            stubs: String::new(),
+            names: Vec::new(),
+            seed: 0,
+            clock_ms: 0,
+            limits: Limits {
+                memory_bytes: 0,
+                recursion_depth: 0,
+                duration_ms: wall_ms,
+                suspensions: 0,
+            },
+            max_calls: 1,
+            cpu_ms: 0,
+            run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
+            conversation: conversation.map(str::to_owned),
+            plan: None,
+            floor: Vec::new(),
+            script_mac: None,
+            minted: false,
+            call: Some(call),
         }
     }
 
@@ -300,6 +370,27 @@ impl Suspensions {
         mac.update(SCRIPT_TAG);
         mac.update(b"\0python\0");
         mac.update(code.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The MAC of a one-call run's call to `tool` (`server.tool`) with
+    /// `arguments` under the script key, lowercase hex (#390, criterion 6):
+    /// over a domain tag of its own, the tool and the arguments' canonical
+    /// JSON (data.md, "Canonical arguments"), so the same call sent with
+    /// its keys in another order, other spacing or other escapes is the
+    /// same call, and a call never matches a script. Never the arguments,
+    /// and keyed, so a guess at a redacted value cannot be checked against
+    /// it without the key.
+    pub(crate) fn call_mac(&self, tool: &str, arguments: &serde_json::Value) -> Option<String> {
+        let key = self.script_key?;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&key)
+            .expect("HMAC takes any key length");
+        mac.update(CALL_TAG);
+        mac.update(b"\0");
+        mac.update(tool.as_bytes());
+        mac.update(b"\0");
+        mac.update(callgate_gate::canonical_json(arguments).as_bytes());
         let bytes = mac.finalize().into_bytes();
         Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
@@ -653,6 +744,10 @@ impl Suspensions {
 /// The domain tag of a stored run's script MAC (#341).
 const SCRIPT_TAG: &[u8] = b"callgate.script.v1";
 
+/// The domain tag of a one-call run's call MAC (#390), so a call's key and
+/// a script's never match.
+const CALL_TAG: &[u8] = b"callgate.call.v1";
+
 /// The label the script key is derived under (#341).
 const SCRIPT_KEY_LABEL: &[u8] = b"callgate.script-key.v1";
 
@@ -882,6 +977,56 @@ pub(crate) fn pending(run_id: &str, approval_id: &str, expires_at_ms: u64) -> Mo
             "Ask the user to answer it (`callgate approvals approve {approval_id}` or \
              `callgate approvals deny {approval_id}`), then call `resume_run` with run_id \
              \"{run_id}\"; calls the run already made are not made again."
+        ),
+    )
+    .details(json!({
+        "approval_id": approval_id,
+        "run_id": run_id,
+        "expires_at": expires_at,
+    }))
+}
+
+/// `approval_pending` for one-call run `run_id`, a direct or passthrough
+/// call to the tool the model named `name` that waits for a person past
+/// the short wait (#390): as [`pending`], with the same three `details`.
+/// `next` names how to resume it on the surface that answers: `resume_run`
+/// where it is offered (`resume_run`), else the same call again, which the
+/// passthrough surface resumes it by. Either way the call is sent once.
+pub(crate) fn pending_call(
+    run_id: &str,
+    approval_id: &str,
+    expires_at_ms: u64,
+    name: &str,
+    resume_run: bool,
+) -> ModelError {
+    let expires_at = crate::runs::rfc3339(expires_at_ms).unwrap_or_default();
+    // The model's own name, quoted only when it is whole, as a refusal
+    // quotes it (#147 review).
+    let named = if crate::calls::quotable(name) {
+        format!("`{name}`")
+    } else {
+        "the tool".to_owned()
+    };
+    let then = if resume_run {
+        format!(
+            "call `resume_run` with run_id \"{run_id}\", or make the same call again in this \
+             conversation"
+        )
+    } else {
+        format!("call {named} again with the same arguments in this conversation")
+    };
+    ModelError::new(
+        ErrorCode::ApprovalPending,
+        format!(
+            "The call to {named} is waiting for a person to approve it (approval \
+             {approval_id}, run {run_id}), and it was not sent."
+        ),
+        "The policy asks a person before this call and nobody has answered yet, so the call \
+         is stored until the request is answered or expires.",
+        format!(
+            "Ask the user to answer it (`callgate approvals approve {approval_id}` or \
+             `callgate approvals deny {approval_id}`), then {then}; it is sent once, when it \
+             is approved."
         ),
     )
     .details(json!({
@@ -1412,6 +1557,91 @@ mod tests {
         assert!(suspensions.open(&swapped).is_err());
     }
 
+    /// #390, criterion 6: a call's key is keyed (another result key gives
+    /// another), is the same for the same tool with the same canonical
+    /// arguments however they were written, differs for another tool or
+    /// other arguments, never matches a script's MAC over the same text,
+    /// and is neither the arguments nor their plain hash.
+    #[tokio::test]
+    async fn app_002_a_calls_key_is_keyed_canonical_and_never_its_arguments() {
+        let (_, one) = keyed([3; 32]);
+        let (_, two) = keyed([4; 32]);
+        let arguments = json!({"order": "o-1", "pin": "4928"});
+        let key = one.call_mac("svc.refund", &arguments).expect("a key");
+        assert_eq!(key.len(), 64);
+        let reordered: serde_json::Value =
+            serde_json::from_str(r#"{ "pin" : "4928", "order":"o\u002d1" }"#).expect("json");
+        assert_eq!(one.call_mac("svc.refund", &reordered), Some(key.clone()));
+        assert_ne!(two.call_mac("svc.refund", &arguments), Some(key.clone()));
+        assert_ne!(one.call_mac("svc.send", &arguments), Some(key.clone()));
+        assert_ne!(
+            one.call_mac("svc.refund", &json!({"order": "o-1", "pin": "4929"})),
+            Some(key.clone())
+        );
+        let canonical = callgate_gate::canonical_json(&arguments);
+        assert_ne!(one.script_mac(&canonical), Some(key.clone()));
+        let plain: String = <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(key, plain);
+        assert!(!key.contains("4928"));
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let unkeyed = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        assert_eq!(unkeyed.call_mac("svc.refund", &arguments), None);
+    }
+
+    /// #390: a one-call run is stored with its call sealed in its state,
+    /// and opens to the same call; its row holds neither its arguments nor
+    /// its tool's name in the clear. A script's state, which has no call,
+    /// is written without the field, so a run stored before #390 opens.
+    #[tokio::test]
+    async fn app_002_a_one_call_run_opens_to_its_call() {
+        let (_, suspensions) = keyed([3; 32]);
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1", "pin": "4928"}),
+        };
+        let key = suspensions.call_mac(&call.full_name(), &call.arguments);
+        let one_call = Snapshot::of_call("run_01", "local", Some("conv-1"), call.clone(), 30_000)
+            .script(key.clone(), false);
+        let stored = AtomicBool::new(false);
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &one_call,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend
+            .store("apr_1", 1, &request("apr_1", "run_01"))
+            .await
+            .expect("stored");
+        let row = suspensions
+            .peek("run_01")
+            .await
+            .expect("peek")
+            .expect("row");
+        let shown = format!("{row:?}");
+        assert!(!shown.contains("4928"), "{shown}");
+        assert!(!shown.contains("refund"), "{shown}");
+        let opened = suspensions.open(&row).expect("opens");
+        assert_eq!(opened.snapshot.call, Some(call));
+        assert_eq!(opened.snapshot.script_mac, key);
+        assert_eq!(opened.snapshot.limits.duration_ms, 30_000);
+        let script = serde_json::to_value(snapshot()).expect("json");
+        assert!(script.get("call").is_none(), "{script}");
+    }
+
     /// F7 of the re-check of #285: a resumed run whose call finds its
     /// request still open is stored again waiting on every request it
     /// waited on, never on that one alone; a run not resumed, on the one.
@@ -1547,6 +1777,38 @@ mod tests {
             .and_then(|example| example.split("\n```").next())
             .expect("an example");
         assert_eq!(text, golden);
+    }
+
+    /// #390: a direct or passthrough call waiting past the short wait
+    /// answers `approval_pending` with the same three details as a script's
+    /// run. Its `next` names `resume_run` where it is offered and the same
+    /// call where it is not, and passthrough's text is errors.md's golden.
+    #[test]
+    fn app_002_a_waiting_call_answers_approval_pending_with_errors_md_golden() {
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let approval_id = "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P";
+        let details = json!({
+            "approval_id": approval_id,
+            "run_id": run_id,
+            "expires_at": "2026-11-24T12:40:00.000Z",
+        });
+        let passthrough =
+            pending_call(run_id, approval_id, 1_795_524_000_000, "svc__refund", false);
+        assert_eq!(passthrough.code(), ErrorCode::ApprovalPending);
+        assert_eq!(passthrough.details_value(), Some(&details));
+        assert_eq!(passthrough.text(), errors_md_example("approval_pending", 3));
+        let direct = pending_call(run_id, approval_id, 1_795_524_000_000, "svc.refund", true);
+        assert_eq!(direct.details_value(), Some(&details));
+        let next = direct.text();
+        assert!(
+            next.contains(&format!("call `resume_run` with run_id \"{run_id}\"")),
+            "{next}"
+        );
+        // A name too long to quote whole is not quoted.
+        let long = "x".repeat(crate::calls::MAX_QUOTED_NAME_BYTES + 1);
+        let unquotable = pending_call(run_id, approval_id, 0, &long, false).text();
+        assert!(!unquotable.contains(&long), "{unquotable}");
+        assert!(unquotable.contains("call the tool again"), "{unquotable}");
     }
 
     /// Point 2 of the re-check of #368: a stop decides from the row and

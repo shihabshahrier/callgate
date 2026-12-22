@@ -1,0 +1,497 @@
+//! One-call runs that wait for a person (#390; gate.md, "Suspension"). A
+//! direct call (`call_tool`) or a passthrough call is a run of its own. When
+//! it asks a person and nobody answers within `[approvals] short_wait`, the
+//! run is stored, as a script's run is, and the call answers
+//! `approval_pending`.
+//!
+//! - **Stored first.** The run and its request are written together, all
+//!   or none ([`Suspend::store`]), with the call sealed in its state
+//!   ([`StoredCall`]) and found again by the call's key, a MAC over its tool
+//!   and its canonical arguments ([`Suspensions::call_mac`]), never the
+//!   arguments or an unkeyed hash of them.
+//! - **Joined by the same call.** The same tool with the same canonical
+//!   arguments, from the same user in the same conversation, joins the
+//!   waiting run by the rules a resubmitted script joins by (#368): while
+//!   the request is open it is told so again; once approved, the call is
+//!   sent once and its result answers; once refused, the refusal answers
+//!   the first such call and is gone.
+//! - **Resumed with no worker.** `resume_run(run_id)`, the same call or a
+//!   `requestState` retry claims the run once and sends its call
+//!   ([`Calls::send_claimed`]): decided again with its request, as a
+//!   replay's pending call is, so the gate's verdict, the call's budget and
+//!   its result's taint are what they would have been had it not waited.
+//!   The answer is kept on the run's row for every later resume.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use callgate_journal::{RunEnd, SuspendedRow};
+use callgate_mcp::{CallContext, error_result};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use rmcp::model::{CallToolResult, Tool};
+use serde_json::{Value, json};
+
+use super::{
+    CallEnd, Caller, Calls, Dispatch, LOCAL_USER, SEQUENCE, dispatch_error, not_listed,
+    quarantined_tool, unknown_tool,
+};
+use crate::listing::Lookup;
+use crate::recorded::{Recorded, Served};
+use crate::script::{BeforeClaim, before_claim, claimed, joined, kept_refusal, take, waiting_run};
+use crate::sizes::Shaped;
+use crate::suspend::{
+    AtStop, Kept, Snapshot, StoredCall, Suspend, Suspensions, pending_call, state_unreadable,
+};
+
+/// What a surface makes of a direct call's result, and how it says a
+/// stored one is resumed (#390).
+pub(crate) trait Shaper: Send + Sync {
+    /// What the model gets for `tool`'s `result`, called as `name` in run
+    /// `run_id`, for the call from `from`.
+    fn shape(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        name: &str,
+        tool: &Tool,
+        result: CallToolResult,
+        from: &CallContext,
+    ) -> Shaped;
+
+    /// Whether the surface offers `resume_run`: a waiting one-call run's
+    /// `approval_pending` names it, or else the same call again.
+    fn offers_resume_run(&self) -> bool;
+}
+
+/// How long a claim on a one-call run lasts when its server names no
+/// timeout: what a claim's lease is measured by.
+const DEFAULT_WALL_MS: u64 = 60_000;
+
+/// The stored-run parts a one-call run is decided with, when runs are kept.
+struct Storing<'a> {
+    suspensions: &'a Suspensions,
+    snapshot: &'a Snapshot,
+    /// Whether the run has a row: set once it is stored, or from the start
+    /// for a resumed run.
+    stored: &'a AtomicBool,
+}
+
+impl Calls {
+    /// These calls, storing a direct call that waits for a person past the
+    /// short wait in `suspensions` (#390).
+    pub(crate) fn storing(mut self, suspensions: std::sync::Arc<Suspensions>) -> Self {
+        self.suspensions = Some(suspensions);
+        self
+    }
+
+    /// One call to `server`'s `tool`, as a run of its own (`mode` is
+    /// `direct` or `passthrough`). `name` is how the model named it, for
+    /// messages; the server's progress for it goes to `progress`, if any;
+    /// `shaper` turns the tool's result into what the model gets, given the
+    /// run's id, before the result is journaled (DAT-002).
+    ///
+    /// The same call in the same conversation as a run that waits for a
+    /// person joins that run instead (#390). A call that asks is stored
+    /// before its request goes out, when runs are kept, and answers
+    /// `approval_pending` past the short wait.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run(
+        &self,
+        mode: &str,
+        name: &str,
+        server: &str,
+        (tool, listed_at): (&Tool, Option<u64>),
+        arguments: Value,
+        from: &CallContext,
+        progress: Option<&dyn super::ProgressSink>,
+        shaper: &dyn Shaper,
+    ) -> CallToolResult {
+        let call = StoredCall {
+            mode: mode.to_owned(),
+            name: name.to_owned(),
+            server: server.to_owned(),
+            tool: tool.name.to_string(),
+            arguments,
+        };
+        if let Some(answer) = self.join_call(&call, from, progress, shaper).await {
+            return answer;
+        }
+        let wall = self.dispatcher.timeout(server);
+        let run_id = self.start(mode, from, wall).await;
+        let run_id = run_id.as_str();
+        // What a resume needs to send the same call (#390), when runs that
+        // ask can be stored: the call itself, sealed, and its key.
+        let snapshot = self.suspensions.as_deref().map(|suspensions| {
+            let wall_ms = wall.map_or(DEFAULT_WALL_MS, |wall| {
+                u64::try_from(wall.as_millis()).unwrap_or(u64::MAX)
+            });
+            let key = suspensions.call_mac(&call.full_name(), &call.arguments);
+            let conversation = self.run_conversation_key(run_id);
+            Snapshot::of_call(
+                run_id,
+                LOCAL_USER,
+                conversation.as_deref(),
+                call.clone(),
+                wall_ms,
+            )
+            .script(key, self.minted(from))
+        });
+        let stored = AtomicBool::new(false);
+        let storing = match (self.suspensions.as_deref(), &snapshot) {
+            (Some(suspensions), Some(snapshot)) => Some(Storing {
+                suspensions,
+                snapshot,
+                stored: &stored,
+            }),
+            _ => None,
+        };
+        let dispatch = Dispatch {
+            run_id,
+            seq: SEQUENCE,
+            name,
+            server,
+            tool,
+            listed_at,
+            caller: Caller::Direct,
+            progress,
+            pause: None,
+            client: Some(from),
+            suspend: storing.as_ref().map(|storing| Suspend {
+                suspensions: storing.suspensions,
+                snapshot: storing.snapshot,
+                stored: storing.stored,
+                waited: &[],
+                floor: &[],
+            }),
+            resume: None,
+            recorded: None,
+        };
+        let end = self
+            .call(dispatch, call.arguments.clone(), |result| {
+                shaper.shape(self, run_id, name, tool, result, from)
+            })
+            .await;
+        self.end_call(run_id, end, name, from, shaper, storing.as_ref())
+            .await
+    }
+
+    /// The answer to `call` from `from` when a one-call run of the same call
+    /// waits in `from`'s own conversation (#390, criterion 2): what
+    /// resuming that run gives now, so no run starts and no request is
+    /// raised; or the refusal a sweep kept for it. `None` when there is
+    /// none, and the call is a new run. A call with no conversation of its
+    /// own joins nothing (criterion 3).
+    async fn join_call(
+        &self,
+        call: &StoredCall,
+        from: &CallContext,
+        progress: Option<&dyn super::ProgressSink>,
+        shaper: &dyn Shaper,
+    ) -> Option<CallToolResult> {
+        // As a resubmitted script joins, whether or not the policy can ask
+        // now: a run stored while it asked gets the new verdict (Q4 on
+        // #280).
+        let suspensions = self.suspensions.as_deref()?;
+        let conversation = self.own_conversation_key(from)?;
+        let key = suspensions.call_mac(&call.full_name(), &call.arguments)?;
+        let canonical = callgate_gate::canonical_json(&call.arguments);
+        let matches = |snapshot: &Snapshot| {
+            snapshot.call.as_ref().is_some_and(|stored| {
+                stored.server == call.server
+                    && stored.tool == call.tool
+                    && callgate_gate::canonical_json(&stored.arguments) == canonical
+            })
+        };
+        let run_id = match waiting_run(self, suspensions, &conversation, &key, &matches).await {
+            Ok(Some(run_id)) => run_id,
+            Ok(None) => {
+                return kept_refusal(self, suspensions, &conversation, &key, &matches, from).await;
+            }
+            Err(answer) => return Some(answer),
+        };
+        tracing::info!(
+            run_id,
+            "the same call in its conversation joined its waiting run"
+        );
+        let answer = match before_claim(self, suspensions, &run_id, from, shaper).await {
+            BeforeClaim::Answer(answer) => answer,
+            BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
+                Ok(row) => {
+                    self.send_claimed(suspensions, row, from, progress, shaper)
+                        .await
+                }
+                Err(answer) => answer,
+            },
+        };
+        joined(suspensions, &run_id, &conversation, &answer).await;
+        Some(answer)
+    }
+
+    /// Sends the call of one-call run `row`, claimed for a resume from
+    /// `from` (#390): from its sealed state, decided again with the request
+    /// it waited on, as a replay decides its pending call (rulings 5 to 8
+    /// on #218). Its journal's chain is checked first, and a call it shows
+    /// as sent is never sent again. The run ends here, and its answer,
+    /// shaped by `shaper`, is kept on its row for every later resume.
+    pub(crate) async fn send_claimed(
+        &self,
+        suspensions: &Suspensions,
+        row: SuspendedRow,
+        from: &CallContext,
+        progress: Option<&dyn super::ProgressSink>,
+        shaper: &dyn Shaper,
+    ) -> CallToolResult {
+        let run_id = row.run_id.as_str();
+        let stored = match suspensions.open(&row) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored call does not open; it is not sent");
+                return self
+                    .end_unsent(suspensions, &row, &state_unreadable(run_id), false)
+                    .await;
+            }
+        };
+        let Some(call) = stored.snapshot.call.clone() else {
+            tracing::warn!(
+                run_id,
+                "a stored run claimed as a call is a script's; it is not sent"
+            );
+            return self
+                .end_unsent(suspensions, &row, &state_unreadable(run_id), false)
+                .await;
+        };
+        // What was sent is decided from the journal, so its chain is checked
+        // first: a broken one refuses the resume, and nothing is sent.
+        let recorded = match Recorded::read(&self.journal, run_id).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                let kept = Kept {
+                    answer: error_result(&error),
+                    taint: Vec::new(),
+                    refused_until_ms: None,
+                };
+                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                return kept.answer;
+            }
+        };
+        let full = call.full_name();
+        match recorded
+            .serve(&self.journal, SEQUENCE, &full, &call.arguments)
+            .await
+        {
+            Served::Send => {}
+            Served::Stop(error) => {
+                return self.end_unsent(suspensions, &row, &error, true).await;
+            }
+            // A claimer that stopped after the call was sent and its result
+            // recorded, before it kept the answer: the call is not sent
+            // again, and its answer is not rebuilt from the record.
+            Served::Answer(_) => {
+                let error = sent_before(run_id, &call.name);
+                return self.end_unsent(suspensions, &row, &error, true).await;
+            }
+        }
+        // The run goes on here, in the conversation it started in and the
+        // resumer's (GAT-005, the ruling on #281), from the floor its stored
+        // run kept.
+        self.resume_here(
+            run_id,
+            from,
+            stored.snapshot.conversation.as_deref(),
+            &stored.snapshot.floor,
+            &call.mode,
+        )
+        .await;
+        // The tool as its server lists it now: the listing the call was
+        // decided with went with the process that stored it (Q2 on #275).
+        let looked_up = match self.lookup(&call.server, &call.tool).await {
+            Ok(Lookup::Offered(found, epoch)) => Ok((found, epoch)),
+            Ok(Lookup::Quarantined(changed)) => {
+                Err(quarantined_tool(&call.server, &call.tool, &changed))
+            }
+            Ok(Lookup::NotListed) => Err(unknown_tool(
+                &call.name,
+                &not_listed(&call.name, &call.server, &call.tool),
+                "Call a tool its server lists now; `search_tools` finds them.",
+            )),
+            Err(error) => Err(dispatch_error(&call.name, &error)),
+        };
+        let (found, epoch) = match looked_up {
+            Ok(found) => found,
+            Err(error) => {
+                let answer = error_result(&error);
+                let ended = self.finish_ended(run_id, RunEnd::Failed, &answer).await;
+                suspensions
+                    .keep_answer(run_id, &row.user, &ended.kept)
+                    .await;
+                return ended.answer;
+            }
+        };
+        let waits = stored.waits();
+        let resumed = AtomicBool::new(true);
+        let storing = Storing {
+            suspensions,
+            snapshot: &stored.snapshot,
+            stored: &resumed,
+        };
+        let dispatch = Dispatch {
+            run_id,
+            seq: SEQUENCE,
+            name: &call.name,
+            server: &call.server,
+            tool: &found,
+            listed_at: Some(epoch),
+            caller: Caller::Direct,
+            progress,
+            pause: None,
+            client: Some(from),
+            suspend: Some(Suspend {
+                suspensions,
+                snapshot: &stored.snapshot,
+                stored: &resumed,
+                waited: &waits,
+                floor: &[],
+            }),
+            resume: Some(&stored.approval_id),
+            recorded: None,
+        };
+        let end = self
+            .call(dispatch, call.arguments.clone(), |result| {
+                shaper.shape(self, run_id, &call.name, &found, result, from)
+            })
+            .await;
+        self.end_call(run_id, end, &call.name, from, shaper, Some(&storing))
+            .await
+    }
+
+    /// What the model gets when one-call run `run_id`'s call ended with
+    /// `end`, called as `name`, for the call from `from`: the run ends,
+    /// and a run that has a row keeps its answer there; or, waiting past
+    /// the short wait, it stays stored and answers `approval_pending`.
+    async fn end_call(
+        &self,
+        run_id: &str,
+        end: CallEnd,
+        name: &str,
+        from: &CallContext,
+        shaper: &dyn Shaper,
+        storing: Option<&Storing<'_>>,
+    ) -> CallToolResult {
+        let (shown, end) = match end {
+            CallEnd::Answered(result, _) => (result, RunEnd::Done),
+            CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
+            CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (error_result(&error), RunEnd::Failed)
+            }
+            CallEnd::Suspended {
+                approval_id,
+                expires_at_ms,
+            } => {
+                // Only a call with a way to be stored is ever suspended.
+                let Some(storing) = storing else {
+                    tracing::warn!(run_id, "a call was suspended with no store");
+                    let answer = error_result(&super::internal_error(name));
+                    return self.finish(run_id, RunEnd::Failed, &answer).await;
+                };
+                // Its answer came, and a resume elsewhere claimed the run
+                // first: the call goes on there, and nothing is journaled
+                // here (A2 of the review of #280). A run a join ended
+                // meanwhile is not journaled `suspended` after its end
+                // (point 2 of the re-check of #368).
+                let suspensions = storing.suspensions;
+                // The run is not forgotten here: its claimer may be a resume
+                // in this process, which goes on with it.
+                if let AtStop::Claimed(row) = suspensions.at_stop(run_id).await {
+                    return claimed(self, suspensions, &row, suspensions.now_ms(), from).await;
+                }
+                let answer = error_result(&pending_call(
+                    run_id,
+                    &approval_id,
+                    expires_at_ms,
+                    name,
+                    shaper.offers_resume_run(),
+                ));
+                // Its conversation's taint so far joins now (GAT-005), as a
+                // script's does when it is stored.
+                return self.suspend_script(run_id, &answer).await;
+            }
+        };
+        let rejected = end == RunEnd::Rejected;
+        let ended = self.finish_ended(run_id, end, &shown).await;
+        if rejected {
+            // A call refused before the gate is stored before the model
+            // hears of it, as in `reject`: it has no decision record that
+            // the gate would have written first.
+            if let Err(error) = self.journal.flush().await {
+                tracing::warn!(error = %error, "a rejected call could not be stored");
+            }
+        }
+        // A run that was stored keeps its answer for every later resume, so
+        // the same call after it is a new call (an approval permits once,
+        // I3).
+        if let Some(storing) = storing
+            && storing.stored.load(Ordering::Relaxed)
+        {
+            storing
+                .suspensions
+                .keep_answer(run_id, &storing.snapshot.user, &ended.kept)
+                .await;
+        }
+        ended.answer
+    }
+
+    /// Ends one-call run `row`, claimed, with `error`, its call not sent:
+    /// journaled as failed with `error`'s code, at its call when `at_call`
+    /// (with the cause `error` names, such as `replay_diverged`), and kept
+    /// on its row.
+    async fn end_unsent(
+        &self,
+        suspensions: &Suspensions,
+        row: &SuspendedRow,
+        error: &ModelError,
+        at_call: bool,
+    ) -> CallToolResult {
+        let answer = error_result(error);
+        let cause = error
+            .details_value()
+            .and_then(|details| details["cause"].as_str())
+            .map(str::to_owned);
+        let ended = self
+            .stop_script(
+                &row.run_id,
+                &answer,
+                error.code().as_str(),
+                at_call.then_some((SEQUENCE, cause)),
+            )
+            .await;
+        suspensions
+            .keep_answer(&row.run_id, &row.user, &ended.kept)
+            .await;
+        ended.answer
+    }
+}
+
+/// `unknown_outcome`: one-call run `run_id`'s call, to the tool the model
+/// named `name`, was sent by a resume that stopped before it kept the
+/// answer, so it is not sent again (#390).
+fn sent_before(run_id: &str, name: &str) -> ModelError {
+    let named = if super::quotable(name) {
+        format!("`{name}`")
+    } else {
+        "the tool".to_owned()
+    };
+    ModelError::new(
+        ErrorCode::UnknownOutcome,
+        format!(
+            "The call to {named} (run {run_id}) was sent before callgate stopped, so it is not \
+             sent again."
+        ),
+        "callgate never sends a call twice; its result is in the journal, but this answer \
+         does not carry it.",
+        format!(
+            "Ask the user to check whether the call took effect (`callgate runs show {run_id}`) \
+             before you make it again."
+        ),
+    )
+    .details(json!({"run_id": run_id, "seq": SEQUENCE}))
+}

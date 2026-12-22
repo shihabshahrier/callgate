@@ -309,7 +309,7 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
 /// why; `None` when there are none, or when the journal does not exist yet
 /// or cannot be read, which `serve` reports itself.
 async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
-    if loaded.keeps_suspended_runs() {
+    if loaded.offers_resume_run() {
         return None;
     }
     let path = loaded.journal.path.as_deref()?;
