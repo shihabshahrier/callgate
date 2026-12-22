@@ -931,7 +931,7 @@ impl Approvals {
                 })
             })
             .collect();
-        let text = match plan {
+        let mut text = match plan {
             Some(plan) => render_plan_with_offers(
                 request,
                 &PlanView {
@@ -943,6 +943,23 @@ impl Approvals {
             ),
             None => render_with_offers(request, &offers, now_ms),
         };
+        // Said once when the size rule left offers out (the architect's
+        // addition on #289, 15:30), so an approver who sees offers stop
+        // knows it was the request's size, not the sites.
+        let left_out = details
+            .iter()
+            .filter(|detail| detail["offer_left_out"] == Value::Bool(true))
+            .count();
+        if left_out > 0 {
+            let last = offers
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |index| index + 1);
+            text.push_str(&format!(
+                "  Sites after {last} offer no grant: the request is at its size limit \
+                 ({left_out} left out)\n"
+            ));
+        }
         let mut row = ApprovalRow {
             approval_id: request.approval_id.clone(),
             run_id: request.run_id.clone(),

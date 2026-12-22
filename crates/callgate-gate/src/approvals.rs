@@ -921,6 +921,29 @@ fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
         .collect()
 }
 
+/// Whether an offer on `arguments` would leave a literal free only because
+/// the offer line cannot show it whole: a string among the first
+/// [`MAX_SHOWN_ARGUMENTS`] keys, not in `redacted` (which holds a plan's
+/// dynamic keys), not a position or `**`, whose value would be cut. A plan's
+/// site with one makes no offer at all (the architect's answer 1 on #289,
+/// 15:30): its offer is taken whole, by number. A single request leaves it
+/// free instead, and says so.
+pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
+    let Value::Object(map) = arguments else {
+        return false;
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter().any(|key| {
+        !redacted.contains(key.as_str())
+            && !key.starts_with('#')
+            && key.as_str() != "**"
+            && matches!(map[key.as_str()], Value::String(_))
+            && !shown_whole(&map[key.as_str()])
+    })
+}
+
 /// A key as the request's text shows it.
 fn key_shown(key: &str) -> String {
     cut(key, !is_word(key))

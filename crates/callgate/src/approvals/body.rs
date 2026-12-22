@@ -143,6 +143,16 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             body[key] = first.detail["plan"][key].clone();
         }
     }
+    // The offers the request's size left out, when it left any (the
+    // architect's addition on #289, 15:30).
+    let left_out = row
+        .items
+        .iter()
+        .filter(|item| item.detail["offer_left_out"] == Value::Bool(true))
+        .count();
+    if left_out > 0 {
+        body["offers_left_out"] = json!(left_out);
+    }
     body
 }
 

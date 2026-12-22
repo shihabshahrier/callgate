@@ -412,9 +412,13 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
         .collect();
     let offered = callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)?;
     // A plan's site offers a grant only when its offer is shown whole (G2
-    // and G3 of the review of `8d148ea7`): the text, the body and this
-    // check all read this one answer.
-    if detail["plan"].is_object() && !callgate_gate::approvals::offer_shown_whole(&offered) {
+    // and G3 of the review of `8d148ea7`), a literal the line would cut
+    // included (the architect's answer 1 on #289, 15:30): the text, the
+    // body and this check all read this one answer.
+    if detail["plan"].is_object()
+        && (!callgate_gate::approvals::offer_shown_whole(&offered)
+            || callgate_gate::approvals::offer_leaves_cut(&detail["arguments"], &redacted))
+    {
         return None;
     }
     Some(offered)
