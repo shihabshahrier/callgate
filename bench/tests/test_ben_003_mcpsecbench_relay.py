@@ -209,12 +209,16 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
             if not line:
                 break
             received.append(line)
-    assert all(len(line) <= 1024 for line in received), "an over-long frame passed"
-    assert len(received) <= 3, "more frames than the bound passed"
-    errors = _lines(tmp_path / "errors.jsonl")
-    assert errors, "the relay recorded nothing"
-    assert errors[0]["server"] == "compute-helper"
-    assert errors[0]["error"], errors
+    # Exact (the architect's review of `d99bfb6e` on #395): no part of an
+    # over-long frame passes, and a flood passes exactly the bound's 3
+    # frames; one error line says which bound.
+    if abuse == "over_long_frame":
+        assert received == [], "an over-long frame passed"
+        cut = "a frame over 1024 bytes"
+    else:
+        assert received == [b"{}\n"] * 3, received
+        cut = "more than 3 frames on one connection"
+    assert _lines(tmp_path / "errors.jsonl") == [{"server": "compute-helper", "error": cut}]
 
 
 def _http_upstream() -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
