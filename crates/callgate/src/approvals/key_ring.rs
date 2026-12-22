@@ -7,10 +7,34 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use callgate_gate::approvals::{KeyLine, KeyRing, KeyRingError, MAX_KEYS};
 
+/// The text of a key ring secret, `callgate.approval-key` or
+/// `callgate.resume-key`, as the host reads it (APP-003; TRU-003, #272):
+/// the type its parse is marked on. The text is the operator's, but it comes
+/// from a file or the environment, so any text is parsed strictly, within a
+/// bound, and refused cleanly.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyRingText;
+
+// Read from a secrets backend: fuzzed by `key_ring`.
+impl callgate_proto::UntrustedParser for KeyRingText {}
+
+impl KeyRingText {
+    /// The ring `text` holds ([`parse_key_ring`]).
+    pub fn parse(text: &str) -> Result<KeyRing, KeyRingError> {
+        parse_key_ring(text)
+    }
+}
+
+/// The base64 characters of a 32-byte key, padded: a longer field is
+/// refused before it is decoded, so a line's length allocates nothing.
+const KEY_CHARS: usize = 44;
+
 /// The secret's value: 1 to [`MAX_KEYS`] lines, each a base64 key of
 /// exactly 32 bytes, then optionally its expiry as an RFC 3339 time with an
 /// offset. Surrounding whitespace is ignored; anything else is refused,
-/// naming the line and never quoting it.
+/// naming the line and never quoting it. What it allocates does not grow
+/// with the text: at most [`MAX_KEYS`] lines are read, and no field is
+/// decoded unless it has a key's length.
 pub(crate) fn parse_key_ring(text: &str) -> Result<KeyRing, KeyRingError> {
     let whole = |message: &str| KeyRingError {
         line: 0,
@@ -20,15 +44,14 @@ pub(crate) fn parse_key_ring(text: &str) -> Result<KeyRing, KeyRingError> {
     if text.is_empty() {
         return Err(whole("the key ring is empty: it needs a base64 key"));
     }
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() > MAX_KEYS {
+    if text.lines().nth(MAX_KEYS).is_some() {
         return Err(whole(&format!(
-            "the key ring holds {} lines, and at most {MAX_KEYS} keys are allowed",
-            lines.len()
+            "the key ring holds more than {MAX_KEYS} lines, and at most {MAX_KEYS} keys are \
+             allowed"
         )));
     }
-    let mut keys = Vec::with_capacity(lines.len());
-    for (index, line) in lines.iter().enumerate() {
+    let mut keys = Vec::with_capacity(MAX_KEYS);
+    for (index, line) in text.lines().enumerate() {
         let at = index + 1;
         let error = |message: &str| KeyRingError {
             line: at,
@@ -44,9 +67,9 @@ pub(crate) fn parse_key_ring(text: &str) -> Result<KeyRing, KeyRingError> {
                 "the line holds more than a key and its expiry, separated by a space",
             ));
         }
-        let secret: [u8; 32] = STANDARD
-            .decode(encoded)
-            .ok()
+        let secret: [u8; 32] = Some(encoded)
+            .filter(|encoded| encoded.len() == KEY_CHARS)
+            .and_then(|encoded| STANDARD.decode(encoded).ok())
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| error("the key is not exactly 32 bytes in base64"))?;
         let expires_at_ms = match expiry {
