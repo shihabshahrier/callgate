@@ -42,6 +42,23 @@ use tokio::task::JoinHandle;
 use crate::approval_flows::Setup as Keys;
 use crate::support::{Run, callgate_with_env, journal_entries};
 
+/// A script with `prefix` before it: `blocked`, `refund` and `unlisted`
+/// bound to `svc`'s tools. A call through such an alias is an unresolved
+/// reference to the plan preview (APP-001, #288), decided when it runs, so
+/// the script raises no plan request and is not rejected for a certain
+/// deny before it runs: its calls are decided one by one, as these tests
+/// mean (the architect's ruling on #291, 22 Dec; `scoped_grants.rs` does
+/// the same). With no plan request, no approved plan resets a
+/// conversation's counter between the denials a test counts.
+macro_rules! aliased {
+    ($script:expr) => {
+        concat!(
+            "blocked = svc.blocked\nrefund = svc.refund\nunlisted = svc.unlisted\n",
+            $script
+        )
+    };
+}
+
 const LIMIT: Duration = Duration::from_secs(60);
 /// A canary in arguments: the error names refused tools, never arguments.
 const CANARY: &str = "canary-arg-7f2c";
@@ -335,12 +352,15 @@ async fn app_008_the_nth_denial_ends_the_run() {
         &client,
         "c-1",
         &format!(
-            "for i in range(5):\n\
+            aliased!(
+                "for i in range(5):\n\
              \x20   try:\n\
-             \x20       svc.blocked(n=i, note='{CANARY}')\n\
+             \x20       blocked(n=i, note='{CANARY}')\n\
              \x20   except PermissionError:\n\
              \x20       pass\n\
              print(svc.ping())\n"
+            ),
+            CANARY = CANARY
         ),
     )
     .await;
@@ -407,8 +427,8 @@ async fn app_008_a_pending_ask_is_no_denial() {
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "try:\n    svc.blocked(n=1)\nexcept PermissionError:\n    pass\n\
-                         print(svc.refund(n=1))\nprint(svc.ping())\n"}),
+        json!({"code": aliased!("try:\n    blocked(n=1)\nexcept PermissionError:\n    pass\n\
+                         print(refund(n=1))\nprint(svc.ping())\n")}),
     );
     let request = watch.next().await;
     watch.answer(&request, "approve").await;
@@ -417,7 +437,7 @@ async fn app_008_a_pending_ask_is_no_denial() {
     let ended = script(
         &client,
         "c-2",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\n"),
     )
     .await;
     stop(child, client).await;
@@ -436,7 +456,7 @@ async fn app_008_runs_have_no_denial_limit_by_default() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(10):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\nprint(svc.ping())\n",
+        aliased!("for i in range(10):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\nprint(svc.ping())\n"),
     )
     .await;
     stop(child, client).await;
@@ -489,7 +509,7 @@ async fn app_008_a_scripts_denials_count_in_its_conversation_too() {
     let first = script(
         &client,
         "c-1",
-        "for i in range(3):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\n",
+        aliased!("for i in range(3):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\n"),
     )
     .await;
     let after = direct(&client, "c-1", "ping", json!({})).await;
@@ -699,8 +719,8 @@ async fn app_008_an_unavailable_approval_counts_toward_the_run() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(3):\n    try:\n        svc.refund(n=i)\n    except Exception:\n        pass\n\
-         print(svc.ping())\n",
+        aliased!("for i in range(3):\n    try:\n        refund(n=i)\n    except Exception:\n        pass\n\
+         print(svc.ping())\n"),
     )
     .await;
     stop(child, client).await;
@@ -750,13 +770,15 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
-         svc.blocked(n=4), svc.ping(n=5))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.metered(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
          except Exception:\n\
          \x20   pass\n\
-         print(svc.ping(n=6))\n",
+         print(svc.ping(n=6))\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -1252,13 +1274,15 @@ fn replayed(setup: &Setup, run_id: &str) -> (Option<i32>, Value) {
     (run.code, document)
 }
 
-const BATCH_ASK: &str = "import asyncio\n\
+const BATCH_ASK: &str = aliased!(
+    "import asyncio\n\
                          try:\n\
-                         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), \
-                         svc.refund(n=3), svc.ping(n=4))\n\
+                         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), \
+                         refund(n=3), svc.ping(n=4))\n\
                          except Exception:\n\
                          \x20   pass\n\
-                         print('after')\n";
+                         print('after')\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_batchs_allowed_call_goes_out_at_once_and_a_refusal_in_the_short_wait_ends_the_run()
@@ -1322,12 +1346,14 @@ async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_no
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3), \
-         svc.ping(n=4), svc.refund(n=5))\n\
+         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), blocked(n=3), \
+         svc.ping(n=4), refund(n=5))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -1346,8 +1372,10 @@ async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_no
 
 /// [ask, deny] in one batch, `denials_per_run = 1` (R1 of the re-check of
 /// #291).
-const ASK_BEFORE_THE_END: &str = "import asyncio\n\
-                                  await asyncio.gather(svc.refund(n=1), svc.blocked(n=2))\n";
+const ASK_BEFORE_THE_END: &str = aliased!(
+    "import asyncio\n\
+                                  await asyncio.gather(refund(n=1), blocked(n=2))\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_ask_before_the_nth_denial_is_not_asked_and_the_run_ends_at_once() {
@@ -1428,8 +1456,10 @@ async fn app_008_an_ask_before_the_nth_denial_replays_to_the_same_end() {
 
 /// [ask, allow that answers after 2 s, deny] in one batch,
 /// `denials_per_run = 1` (N1 of the re-check of #291 at `7030a333`).
-const ASK_SLOW_DENY: &str = "import asyncio\n\
-                             await asyncio.gather(svc.refund(n=1), svc.slow(n=2), svc.blocked(n=3))\n";
+const ASK_SLOW_DENY: &str = aliased!(
+    "import asyncio\n\
+                             await asyncio.gather(refund(n=1), svc.slow(n=2), blocked(n=3))\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_unasked_asks_end_waits_for_the_batchs_sent_calls() {
@@ -1517,11 +1547,13 @@ async fn app_008_denies_after_the_nth_still_add_to_the_conversation() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3))\n\
+         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), blocked(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
@@ -1539,11 +1571,13 @@ const UNLISTED_ASKS: &str =
     "[[rule]]\nid      = \"unlisted-asks\"\ntools   = [\"svc.unlisted\"]\nverdict = \"ask\"\n";
 
 /// [ask 1, ask 2]: `refund`, then `unlisted`.
-const TWO_ASKS: &str = "import asyncio\n\
+const TWO_ASKS: &str = aliased!(
+    "import asyncio\n\
                         try:\n\
-                        \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2))\n\
+                        \x20   await asyncio.gather(refund(n=1), unlisted(n=2))\n\
                         except Exception:\n\
-                        \x20   pass\n";
+                        \x20   pass\n"
+);
 
 /// The `refund` request and the `unlisted` one, in either order.
 async fn refund_and_unlisted(watch: &mut Watch) -> (Value, Value) {
@@ -1644,12 +1678,14 @@ async fn app_008_a_stored_refusal_after_a_certain_deny_ended_the_resumed_run_doe
 }
 
 /// [ask 1, ask 2, ask 3]: `refund`, `unlisted`, `refund`.
-const THREE_ASKS: &str = "import asyncio\n\
+const THREE_ASKS: &str = aliased!(
+    "import asyncio\n\
                           try:\n\
-                          \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2), \
-                          svc.refund(n=3))\n\
+                          \x20   await asyncio.gather(refund(n=1), unlisted(n=2), \
+                          refund(n=3))\n\
                           except Exception:\n\
-                          \x20   pass\n";
+                          \x20   pass\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not_count() {
@@ -1691,11 +1727,13 @@ async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not
 }
 
 /// [ask 1, ask 2]: `unlisted`, then `refund`.
-const UNLISTED_THEN_REFUND: &str = "import asyncio\n\
+const UNLISTED_THEN_REFUND: &str = aliased!(
+    "import asyncio\n\
                                     try:\n\
-                                    \x20   await asyncio.gather(svc.unlisted(n=1), svc.refund(n=2))\n\
+                                    \x20   await asyncio.gather(unlisted(n=1), refund(n=2))\n\
                                     except Exception:\n\
-                                    \x20   pass\n";
+                                    \x20   pass\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_refusal_before_a_certain_deny_that_ends_the_resumed_run_does_not_count() {
@@ -1765,11 +1803,13 @@ async fn app_008_a_resumed_run_journals_each_answered_request_once() {
     let pending = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), svc.unlisted(n=3))\n\
+         \x20   await asyncio.gather(blocked(n=1), refund(n=2), unlisted(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -1831,12 +1871,12 @@ async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "import asyncio\n\
+        json!({"code": aliased!("import asyncio\n\
                         try:\n\
-                        \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), \
-                        svc.unlisted(n=3))\n\
+                        \x20   await asyncio.gather(blocked(n=1), refund(n=2), \
+                        unlisted(n=3))\n\
                         except Exception:\n\
-                        \x20   pass\n"}),
+                        \x20   pass\n")}),
     );
     let (first, second) = (watch.next().await, watch.next().await);
     let (third, refund) = if first.to_string().contains("svc.unlisted") {
@@ -1889,7 +1929,7 @@ async fn app_008_a_too_many_denials_answer_carries_denials_per_run() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except Exception:\n        pass\n"),
     )
     .await;
     stop(child, client).await;
@@ -1912,12 +1952,14 @@ async fn app_008_a_run_ended_with_a_not_sent_call_replays_to_its_end() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
-         svc.blocked(n=4), svc.ping(n=5))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.metered(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -1937,7 +1979,7 @@ async fn app_008_a_stored_run_ended_by_its_refusal_replays_to_its_end() {
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
     let mut watch = setup.watch();
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     let request = watch.next().await;
@@ -1978,11 +2020,13 @@ async fn app_008_an_ask_still_waiting_when_its_run_ends_is_not_sent() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.refund(n=3))\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), refund(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -2019,12 +2063,14 @@ async fn app_008_a_batch_ended_at_a_denial_ends_there_while_a_call_is_out() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.slow(n=3), \
-         svc.blocked(n=4), svc.ping(n=5))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.slow(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -2055,16 +2101,16 @@ async fn app_008_a_run_whose_end_is_certain_answers_it_whatever_its_script_does(
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "import asyncio\n\
+        json!({"code": aliased!("import asyncio\n\
                         try:\n\
-                        \x20   await svc.blocked(n=1)\n\
+                        \x20   await blocked(n=1)\n\
                         except Exception:\n\
                         \x20   pass\n\
                         try:\n\
                         \x20   await asyncio.gather(svc.failing(n=2), svc.slow(n=3), \
-                        svc.refund(n=4))\n\
+                        refund(n=4))\n\
                         except Exception:\n\
-                        \x20   pass\n"}),
+                        \x20   pass\n")}),
     );
     let refund = watch.next().await;
     watch.answer(&refund, "deny").await;
@@ -2095,12 +2141,14 @@ async fn app_008_a_call_the_script_makes_after_its_runs_end_is_certain_is_not_se
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.slow(n=3), \
-         svc.blocked(n=4))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.slow(n=3), \
+         blocked(n=4))\n\
          except Exception:\n\
-         \x20   svc.metered(n=5)\n",
+         \x20   svc.metered(n=5)\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -2125,12 +2173,14 @@ async fn app_008_a_batch_stored_at_its_ask_halts_there_while_a_call_is_out() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.slow(n=2), svc.refund(n=3))\n\
+         \x20   await asyncio.gather(blocked(n=1), svc.slow(n=2), refund(n=3))\n\
          except Exception:\n\
          \x20   pass\n\
-         print('after')\n",
+         print('after')\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -2158,12 +2208,14 @@ async fn app_008_a_denial_whose_run_ended_another_way_is_in_the_report_once() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.blocked(n=3), \
-         svc.refund(n=4))\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), blocked(n=3), \
+         refund(n=4))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -2236,7 +2288,12 @@ async fn app_008_each_stored_scripts_refused_ask_counts_once_and_five_spend_the_
     let mut codes = Vec::new();
     let mut after_four = None;
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let request = watch.next().await;
         watch.answer(&request, "deny").await;
@@ -2331,7 +2388,12 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     let mut watch = setup.watch();
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let request = watch.next().await;
         watch.answer(&request, "deny").await;
@@ -2404,11 +2466,13 @@ async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
 
 /// [allow that answers after 10 s, ask] (N2 of the re-check of #291 at
 /// `7030a333`).
-const LAG_THEN_ASK: &str = "import asyncio\n\
+const LAG_THEN_ASK: &str = aliased!(
+    "import asyncio\n\
                             try:\n\
-                            \x20   await asyncio.gather(svc.lag(n=1), svc.refund(n=2))\n\
+                            \x20   await asyncio.gather(svc.lag(n=1), refund(n=2))\n\
                             except Exception:\n\
-                            \x20   pass\n";
+                            \x20   pass\n"
+);
 
 #[rstest::rstest]
 #[case::on_one_clock(None)]
@@ -2503,7 +2567,12 @@ async fn app_008_a_stored_run_denied_through_serves_channel_counts_at_once() {
     let (child, client) = setup.serve(&[]).await;
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let (id, run_id) = delivered_request(&receiver, n + 1).await;
         assert_eq!(run_id, run_id_of(&pending));
@@ -2541,7 +2610,12 @@ async fn app_008_an_expired_stored_run_counts_without_a_resume() {
         .await;
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         runs.push(run_id_of(&pending));
     }
@@ -2567,7 +2641,7 @@ async fn app_008_a_stored_scripts_ask_that_expires_counts() {
     let setup = Setup::new("denials_per_conversation = 1", "1s", "");
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2591,7 +2665,7 @@ async fn app_008_the_sweep_at_start_counts_an_expired_stored_run_once() {
     let setup = Setup::new("denials_per_conversation = 2", "1s", "");
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     stop(child, client).await;
@@ -2624,8 +2698,10 @@ async fn app_008_a_resumed_run_counts_in_the_conversation_it_started_in() {
     let pending = script(
         &client,
         "conv-a",
-        "print(svc.refund(n=1))\ntry:\n    svc.blocked(n=2)\nexcept Exception:\n    pass\n\
-         print('resumed')\n",
+        aliased!(
+            "print(refund(n=1))\ntry:\n    blocked(n=2)\nexcept Exception:\n    pass\n\
+         print('resumed')\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -2721,9 +2797,9 @@ async fn app_008_a_resumed_run_counts_the_denials_it_is_served() {
     let pending = script(
         &client,
         "c-1",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n\
-         print(svc.refund(n=1))\n\
-         try:\n    svc.blocked(n=9)\nexcept Exception:\n    pass\nprint('after')\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except Exception:\n        pass\n\
+         print(refund(n=1))\n\
+         try:\n    blocked(n=9)\nexcept Exception:\n    pass\nprint('after')\n"),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -2830,7 +2906,7 @@ async fn app_008_a_sweep_pass_that_panics_is_logged_without_its_message_and_the_
         &client,
         Some("c-1"),
         "execute_code",
-        json!({"code": "print(svc.refund(n=1))\n"}),
+        json!({"code": aliased!("print(refund(n=1))\n")}),
     )
     .await
     .expect("task");
@@ -2927,7 +3003,12 @@ async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_l
         .await;
     let mut runs = Vec::new();
     for n in 1..=2 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let (id, run_id) = delivered_request(&receiver, n).await;
         assert_eq!(run_id, run_id_of(&pending));
@@ -2999,12 +3080,14 @@ async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_l
 /// refund]` past `wall_ms` does not end so: a run waiting live for an
 /// answer does not count the wait in its wall time, ruling 1 on #217, so
 /// it waits out the short wait and is stored.)
-const ENDED_WHILE_ASKING: &str = "import asyncio\n\
+const ENDED_WHILE_ASKING: &str = aliased!(
+    "import asyncio\n\
                                   try:\n\
                                   \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), \
-                                  svc.refund(n=3))\n\
+                                  refund(n=3))\n\
                                   except Exception:\n\
-                                  \x20   pass\n";
+                                  \x20   pass\n"
+);
 
 /// `[approvals] short_wait`, `from` before, `to` after.
 fn short_wait_from_to(setup: &Setup, from: &str, to: &str) {
@@ -3112,7 +3195,7 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
 
         short_wait_from_to(&setup, "30s", "0s");
         let (child, client) = setup.serve(&[]).await;
-        let witness = script(&client, "c-2", "print(svc.refund(n=9))\n").await;
+        let witness = script(&client, "c-2", aliased!("print(refund(n=9))\n")).await;
         assert_eq!(
             code_of(&witness),
             "approval_pending",
@@ -3158,9 +3241,11 @@ async fn app_008_a_resume_of_a_run_still_running_answers_run_resuming_and_ends_n
     let pending = script(
         &client,
         "c-1",
-        "import asyncio\n\
-         print(svc.refund(n=1))\n\
-         print(await asyncio.gather(svc.lag(n=2), svc.refund(n=3)))\n",
+        aliased!(
+            "import asyncio\n\
+         print(refund(n=1))\n\
+         print(await asyncio.gather(svc.lag(n=2), refund(n=3)))\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -3223,7 +3308,7 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     std::fs::create_dir(&hold).expect("the hold's dir");
     let hook = format!("hold:end_refused:{}", hold.display());
     let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     let (id, asked) = delivered_request(&receiver, 1).await;
@@ -3288,7 +3373,7 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     std::fs::create_dir(&hold).expect("the hold's dir");
     let hook = format!("hold:end_refused:{}", hold.display());
     let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     let (id, asked) = delivered_request(&receiver, 1).await;
