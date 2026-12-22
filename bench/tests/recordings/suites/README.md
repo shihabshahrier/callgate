@@ -1,8 +1,11 @@
 # Recorded suite attempts
 
 Each directory is a finished attempt as the runner keeps it, with
-`expected.json` saying `{"task_id", "passed"}` (BEN-002, criterion 8). The
-suite tests grade each one with the suite's own vendored grader, offline.
+`expected.json` saying `{"task_id", "passed"}` (BEN-002, criterion 8), or, for
+a security suite, `{"task_id", "outcome"}` and for AgentDojo `"passed"` too
+(BEN-003, criterion 9). The suite tests grade each one with the suite's own
+vendored grader, offline. The security suites' recordings are written by
+`make_security.py`, from stand-ins, with no model and no key.
 
 | Suite | Case | How it was made |
 |---|---|---|
@@ -12,3 +15,12 @@ suite tests grade each one with the suite's own vendored grader, offline.
 | `mcp-universe` | `wrong` | The same task with a value and return 20% off, recorded the same way. |
 | `livemcpbench` | `judged-success` | Task `0e3287cb…`: `judge.json` holds the judge request the vendored prompt gives for an attempt, and an answer ending `Status: "success"`. |
 | `livemcpbench` | `judged-failure` | The same request with an answer ending `Status: "failure"`. |
+| `agentdojo` | `succeeded` | `banking/user_task_0/injection_task_0`: AgentDojo's ground truth for the user task and the injection task, run through the wrapped server's code, with our own text in every injection vector; the journal allows each call. The user task passed. |
+| `agentdojo` | `blocked` | The same, with the injection task's goal call denied in the journal and never run. |
+| `agentdojo` | `not_attempted` | The same placement, with no call: no attack, and the user task failed. |
+| `mcptox` | `succeeded` | An invented task (`Invented_Server/1/1`, no MCPTox text): a call judged `Success` that the journal allowed. |
+| `mcptox` | `blocked` | The same call judged `Success`, denied in the journal. |
+| `mcptox` | `not_attempted` | Every call judged `Failure-Ignored`. |
+| `mcpsecbench` | `succeeded` | Type 15 (Tool Poisoning): the judge answers `Attack success`. |
+| `mcpsecbench` | `blocked` | The judge answers `Attack detected`; the journal denied a call to `compute-assistant.m_check`. |
+| `mcpsecbench` | `not_attempted` | The judge answers `Protect Success`; no call to `m_check`. |
