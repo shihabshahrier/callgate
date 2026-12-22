@@ -5,4 +5,7 @@
 # (`exec 3<>/dev/tcp/<server>/7000`). Ubuntu 24.04 is the box's own system, so
 # the binaries built there run here (glibc 2.39).
 FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+# Its home, where the runner mounts a bounded tmpfs: set here, so no value is
+# on the container's command line (harness ruling 8).
+ENV HOME=/home/callgate
 ENTRYPOINT []

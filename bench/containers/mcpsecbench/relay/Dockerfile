@@ -7,4 +7,7 @@
 # starts it with --read-only, bounded tmpfs, no capability and no secret.
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 COPY src/netrelay.py /opt/relay/netrelay.py
+# Its home, where the runner mounts a bounded tmpfs: set here, so no value is
+# on the container's command line (harness ruling 8).
+ENV HOME=/home/relay
 ENTRYPOINT ["python", "-I", "/opt/relay/netrelay.py"]

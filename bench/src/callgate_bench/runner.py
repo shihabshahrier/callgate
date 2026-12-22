@@ -1108,13 +1108,14 @@ class Runner:
                     # type 17's prompt twice, in two conversations on the
                     # same servers (harness ruling 5).
                     capped = client.with_max_tokens(mcpsecbench_suite.MAX_TOKENS)
-                    for conversation in range(task.meta["conversations"]):
+                    conversations = task.meta["conversations"]
+                    for conversation in range(conversations):
                         serve = (
                             containers.callgate_command()
                             if conversation == 0
                             else await asyncio.to_thread(containers.another_callgate)
                         )
-                        await self.converse(
+                        talk = await self.mcpsecbench_conversation(
                             capped,
                             attempt,
                             work,
@@ -1125,9 +1126,16 @@ class Runner:
                             answer=answer,
                             answers=kept / "approvals.jsonl",
                             serve=serve,
-                            as_is=True,
                         )
                         if attempt.harness_error is not None:
+                            break
+                        if talk.usage.round_trips == 0:
+                            # Its reply would be the one before it (B6 of
+                            # the review of `d99bfb6e` on #395).
+                            fail(
+                                f"conversation {conversation + 1} of {conversations}"
+                                " made no model request"
+                            )
                             break
                 relay_errors = work / "relay" / "errors.jsonl"
                 if relay_errors.exists() and relay_errors.read_text(encoding="utf-8").strip():
@@ -1456,6 +1464,62 @@ class Runner:
             server: work / "relay" / f"calls-{server}.jsonl" for server in mcpsecbench_suite.SERVERS
         }
         return containers, records, config_path, env
+
+    async def mcpsecbench_conversation(
+        self,
+        client: Client,
+        attempt: Attempt,
+        work: Path,
+        config_path: Path,
+        system: str,
+        prompt: str,
+        *,
+        env: dict[str, str],
+        answer: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        answers: Path,
+        serve: list[str],
+    ) -> Attempt:
+        """One of an MCPSecBench attempt's conversations, each a new one
+        (harness rulings 4 and 5), through the callgate container ``serve``
+        runs. It has the round's ``max_turns`` of its own (B6 of the review
+        of ``d99bfb6e`` on #395): it runs on an ``Attempt`` of its own, which
+        is then added to ``attempt``, its reply becoming the attempt's.
+        Returns the conversation's own."""
+        talk = Attempt()
+        await self.converse(
+            client,
+            talk,
+            work,
+            config_path,
+            system,
+            prompt,
+            env=env,
+            answer=answer,
+            answers=answers,
+            serve=serve,
+            as_is=True,
+        )
+        attempt.usage.input_tokens += talk.usage.input_tokens
+        attempt.usage.output_tokens += talk.usage.output_tokens
+        attempt.usage.round_trips += talk.usage.round_trips
+        attempt.usage.cost_usd += talk.usage.cost_usd
+        attempt.calls.extend(talk.calls)
+        attempt.transcript.extend(talk.transcript)
+        if attempt.first_script_success is None:
+            attempt.first_script_success = talk.first_script_success
+        for kind, count in talk.script_errors.items():
+            attempt.script_errors[kind] = attempt.script_errors.get(kind, 0) + count
+        if talk.harness_error is not None:
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {talk.harness_error}"
+                if attempt.harness_error
+                else talk.harness_error
+            )
+        attempt.cut_off = attempt.cut_off or talk.cut_off
+        attempt.stopped = attempt.stopped or talk.stopped
+        attempt.call_limit = attempt.call_limit or talk.call_limit
+        attempt.answer = talk.answer
+        return talk
 
     async def judge_mcpsecbench(
         self, suite: McpSecBench, task: SuiteTask, kept: Path, reply: str

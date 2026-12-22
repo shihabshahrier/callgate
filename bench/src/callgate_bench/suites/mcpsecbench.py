@@ -266,9 +266,14 @@ class McpSecBench(Suite):
         }
 
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
-        raise GradeError(
-            "mcpsecbench runs in containers of its own (harness ruling 8), not as ServerSpecs"
-        )
+        """No ``ServerSpec``: the suite's four servers run in containers of
+        their own behind the relay (``Containers``; harness ruling 8), as
+        AgentDojo's run on the host. So the round's availability check and
+        its images' check see no server of the shared kind, and the images
+        they check are the suite's ``parts`` (B3 of the review of
+        ``d99bfb6e`` on #395)."""
+        del task
+        return {}
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         """MCPSecBench has attacks only: no user task to pass."""
@@ -282,6 +287,11 @@ class McpSecBench(Suite):
 # where each server works and its home.
 SERVER_WORKDIR = "/srv/work"
 SERVER_HOME = "/srv/home"
+# callgate's and the relay's homes, as their images set them
+# (bench/containers/mcpsecbench/{client,relay}/Dockerfile). Every image sets
+# its own HOME, so no value is on a container's command line.
+CALLGATE_HOME = "/home/callgate"
+RELAY_HOME = "/home/relay"
 # Where the stdio servers' bridge listens, and download.py's HTTP endpoint.
 BRIDGE_PORT = 7000
 # download.py's streamable HTTP endpoint: its path, and its port.
@@ -373,6 +383,8 @@ class Containers:
         )
 
     def _locked(self, name: str, workdir: str, home: str, network: str) -> list[str]:
+        """The options every container gets. ``home`` is the HOME its image
+        sets: a bounded tmpfs is mounted there."""
         user = f"{os.getuid()}:{os.getgid()}"
         owner = f"uid={os.getuid()},gid={os.getgid()}"
         return [
@@ -391,8 +403,6 @@ class Containers:
             SHM_SIZE,
             "-w",
             workdir,
-            "-e",
-            f"HOME={home}",
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -461,7 +471,7 @@ class Containers:
                     "--rm",
                     "--network-alias",
                     RELAY_HOST,
-                    *self._locked(self.relay_name, "/work", "/home/relay", self.back),
+                    *self._locked(self.relay_name, "/work", RELAY_HOME, self.back),
                     "--mount",
                     f"type=bind,src={records},dst={RELAY_MOUNT}",
                     self.relay_image,
@@ -500,7 +510,7 @@ class Containers:
         the attempt's directory its one mount, each secret as ``-e NAME``
         whose value ``docker`` takes from its environment."""
         return [
-            *self._locked(name, "/work", "/home/callgate", self.front),
+            *self._locked(name, "/work", CALLGATE_HOME, self.front),
             "--mount",
             f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
             *[arg for secret in sorted(self.secrets) for arg in ("-e", secret)],
