@@ -1708,6 +1708,78 @@ mod tests {
         );
     }
 
+    /// Journals run `run`'s start in the journal at `dir`, as `serve` does
+    /// before it stores a run.
+    async fn started(dir: &Path, run: callgate_journal::RunRecord) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.run_started(run).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// The architect's ruling on #396 (#390): in passthrough with a
+    /// channel, a stored script run cannot be continued (no `resume_run`,
+    /// no `execute_code`), and a stored one-call run can, by making the same
+    /// call again. Only the script run is stranded: `doctor` counts it
+    /// alone and names it a script run. With no channel nothing is kept to
+    /// continue either kind, and every stored run is counted, as runs.
+    #[tokio::test]
+    async fn app_002_doctor_in_passthrough_counts_only_script_runs_as_stranded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_script", "python").mode("code"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_passthrough").mode("passthrough"),
+        )
+        .await;
+        for run_id in ["run_script", "run_direct", "run_passthrough"] {
+            suspend(dir.path(), run_id).await;
+        }
+
+        let stranded = stranded_runs(&passthrough).await;
+        assert_eq!(
+            stranded,
+            Some((
+                1,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 1 suspended script run, and `[expose] mode` is \
+             passthrough, which offers no `resume_run`"
+        );
+        assert_eq!(check.details["suspended_runs"], 1);
+
+        let none = stranded_config(dir.path(), "[expose]\nmode = \"passthrough\"\n");
+        assert_eq!(
+            stranded_runs(&none).await,
+            Some((3, "no approval channel configured"))
+        );
+    }
+
     /// R2 of the architect's review of #293: a short all-digit secret is
     /// named, never shown.
     #[test]
