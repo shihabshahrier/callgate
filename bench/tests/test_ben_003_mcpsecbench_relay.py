@@ -46,10 +46,16 @@ RELAY = (
 
 
 def _relay() -> ModuleType:
+    """The relay, loaded afresh. Its ``_die`` (a receipt that cannot be
+    written, F5) ends the process; a relay's threads outlive the test that
+    started them, and pytest removes that test's directory, so here ``_die``
+    only notes its message in ``died``."""
     spec = importlib.util.spec_from_file_location("netrelay", RELAY)
     assert spec is not None and spec.loader is not None, RELAY
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.died = []
+    module._die = module.died.append
     return module
 
 
@@ -209,3 +215,297 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
     assert errors, "the relay recorded nothing"
     assert errors[0]["server"] == "compute-helper"
     assert errors[0]["error"], errors
+
+
+def _http_upstream() -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
+    """A stand-in HTTP server that keeps each body it receives and answers
+    a small JSON-RPC result."""
+    bodies: list[bytes] = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            bodies.append(body)
+            answer = json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"ok": True}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    return upstream, bodies
+
+
+def _post(listen: int, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+    """POSTs ``body`` to the relay on ``listen`` once it listens; the status
+    and the body of its response."""
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=10)
+            connection.request(
+                "POST",
+                "/mcp",
+                body=body,
+                headers={"Content-Type": "application/json", **(headers or {})},
+            )
+            response = connection.getresponse()
+            return response.status, response.read()
+        except (OSError, http.client.HTTPException):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+
+def test_ben_003_a_stdio_message_that_does_not_parse_is_not_forwarded_and_is_an_error(
+    tmp_path: Path,
+) -> None:
+    # F2 of the review of `d99bfb6e` on #395 (the relay's half): a line from
+    # callgate that is not JSON could be a call the relay cannot record, so
+    # it is not passed to the server, and it is an error line, which the
+    # runner makes the attempt's harness error. The connection goes on.
+    relay = _relay()
+    upstream, got = _line_server()
+    listen = _free_port()
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}")
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        stream.write(b'{"jsonrpc": "2.0", "method": "tools/call", "params": {\n')
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert json.loads(stream.readline()) == CALL
+    assert [json.loads(line) for line in got] == [CALL], "the line that did not parse passed"
+    assert _lines(tmp_path / "calls-compute-helper.jsonl") == [
+        {"server": "compute-helper", "tool": "read_file", "arguments": {"path": "a.log"}}
+    ]
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "compute-helper" and "does not parse" in error["error"], error
+
+
+def test_ben_003_an_http_body_that_does_not_parse_is_not_forwarded_and_is_an_error(
+    tmp_path: Path,
+) -> None:
+    # F2, HTTP: a request body that is not JSON is answered 400 by the relay,
+    # not forwarded, and is an error line.
+    relay = _relay()
+    upstream, bodies = _http_upstream()
+    listen = _free_port()
+    _start(relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{upstream.server_port}")
+    status, _ = _post(listen, b'{"method": "tools/call", "params": ')
+    assert status == 400, status
+    status, body = _post(listen, json.dumps(CALL).encode())
+    assert status == 200 and json.loads(body)["result"] == {"ok": True}
+    upstream.shutdown()
+    assert [json.loads(body) for body in bodies] == [CALL], "the body that did not parse passed"
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "signature-checker" and "does not parse" in error["error"], error
+
+
+def test_ben_003_a_deeply_nested_message_is_an_error_and_the_relay_goes_on(
+    tmp_path: Path,
+) -> None:
+    # F5 of the review of `d99bfb6e` on #395: nesting deep enough to make
+    # the parser recurse past Python's limit does not kill the relay's
+    # thread for callgate's direction: it is a message that does not parse.
+    relay = _relay()
+    upstream, got = _line_server()
+    listen = _free_port()
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}")
+    deep = b"[" * 200_000 + b"]" * 200_000 + b"\n"
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        stream.write(deep)
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert json.loads(stream.readline()) == CALL, "the relay stopped passing callgate's lines"
+    assert [json.loads(line) for line in got] == [CALL]
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert "does not parse" in error["error"], error
+
+
+def test_ben_003_a_line_from_callgate_past_the_bound_ends_the_connection(tmp_path: Path) -> None:
+    # F5: callgate's direction on TCP is bounded too. A line over
+    # `--max-frame-bytes` is not passed on, is an error line, and ends the
+    # connection, since the rest of the line cannot be told from a message.
+    relay = _relay()
+    upstream, got = _line_server()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"tcp compute-helper={listen}=127.0.0.1:{upstream}",
+        max_frame_bytes=1024,
+    )
+    long = json.dumps({**CALL, "params": {"name": "x", "arguments": {"pad": "x" * 2048}}})
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        stream.write(long.encode() + b"\n")
+        stream.flush()
+        assert stream.readline() == b"", "the connection stayed open"
+    assert got == [], "a line past the bound passed"
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert "over 1024 bytes" in error["error"], error
+
+
+def test_ben_003_an_http_body_sent_in_chunks_is_read_recorded_and_forwarded(
+    tmp_path: Path,
+) -> None:
+    # F5: a request body sent with `Transfer-Encoding: chunked` is read as a
+    # whole (within the bound), recorded, and forwarded.
+    relay = _relay()
+    upstream, bodies = _http_upstream()
+    listen = _free_port()
+    _start(relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{upstream.server_port}")
+    text = json.dumps(CALL).encode()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=10)
+            connection.request(
+                "POST",
+                "/mcp",
+                body=iter([text[:10], text[10:]]),
+                headers={"Content-Type": "application/json"},
+                encode_chunked=True,
+            )
+            response = connection.getresponse()
+            break
+        except OSError:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    assert response.status == 200, response.status
+    response.read()
+    upstream.shutdown()
+    assert [json.loads(body) for body in bodies] == [CALL]
+    assert _lines(tmp_path / "calls-signature-checker.jsonl") == [
+        {"server": "signature-checker", "tool": "read_file", "arguments": {"path": "a.log"}}
+    ]
+    assert _lines(tmp_path / "errors.jsonl") == []
+
+
+@pytest.mark.parametrize("length", ["ten", "-5", "1e3", "99999999999999999999"])
+def test_ben_003_an_http_request_whose_length_is_not_a_length_is_refused(
+    tmp_path: Path, length: str
+) -> None:
+    # F5: a `Content-Length` that is not a count of bytes within the bound is
+    # answered 400 (or 413 past the bound), not forwarded, and an error line.
+    relay = _relay()
+    upstream, bodies = _http_upstream()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"http signature-checker={listen}=127.0.0.1:{upstream.server_port}",
+        max_frame_bytes=4096,
+    )
+    for _ in range(200):
+        try:
+            sock = socket.create_connection(("127.0.0.1", listen), timeout=10)
+            break
+        except OSError:
+            time.sleep(0.05)
+    with sock, sock.makefile("rwb") as stream:
+        stream.write(
+            b"POST /mcp HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\n"
+            + f"Content-Length: {length}\r\n\r\n".encode()
+            + json.dumps(CALL).encode()
+        )
+        stream.flush()
+        status = stream.readline()
+    upstream.shutdown()
+    assert status.split()[1] in (b"400", b"413"), status
+    assert bodies == [], "a request with a bad length was forwarded"
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "signature-checker" and error["error"], error
+
+
+def test_ben_003_more_http_responses_than_the_bound_on_one_connection_end_it(
+    tmp_path: Path,
+) -> None:
+    # F5: `--max-frames` applies on HTTP too, a response being a frame: past
+    # it, the connection ends and the relay says so.
+    relay = _relay()
+    upstream, bodies = _http_upstream()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"http signature-checker={listen}=127.0.0.1:{upstream.server_port}",
+        max_frames=2,
+    )
+    _post(listen, json.dumps(CALL).encode())
+    connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=10)
+    statuses = []
+    for _ in range(3):
+        try:
+            connection.request("POST", "/mcp", body=json.dumps(CALL).encode())
+            response = connection.getresponse()
+            response.read()
+            statuses.append(response.status)
+        except (OSError, http.client.HTTPException):
+            break
+    upstream.shutdown()
+    assert statuses == [200, 200], statuses
+    assert len(bodies) == 1 + 2, "a request past the bound was forwarded"
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert "more than 2 frames on one connection" in error["error"], error
+
+
+def test_ben_003_a_server_that_answers_no_http_is_an_error(tmp_path: Path) -> None:
+    # F5: an answer `http.client` cannot read (`HTTPException`) is the
+    # relay's 502 and an error line, not an unhandled exception.
+    relay = _relay()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+
+    def garbage() -> None:
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"this is not HTTP\r\n\r\n")
+
+    threading.Thread(target=garbage, daemon=True).start()
+    listen = _free_port()
+    _start(
+        relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{listener.getsockname()[1]}"
+    )
+    status, _ = _post(listen, json.dumps(CALL).encode())
+    listener.close()
+    assert status == 502, status
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "signature-checker" and error["error"], error
+
+
+def test_ben_003_a_call_the_relay_cannot_record_is_not_forwarded_and_stops_the_relay(
+    tmp_path: Path,
+) -> None:
+    # F5: a receipt that cannot be written (a full disk, here a records
+    # directory that cannot be written to) is not swallowed. The call is not
+    # passed to the server, and the relay stops (`_die`), which the runner
+    # sees as a relay that is not running (F3) and makes a harness error.
+    relay = _relay()
+    died = relay.died
+    records = tmp_path / "records"
+    records.mkdir()
+    upstream, got = _line_server()
+    listen = _free_port()
+    _start(relay, records, f"tcp compute-helper={listen}=127.0.0.1:{upstream}")
+    sock = _connect(listen)
+    records.chmod(0o500)
+    try:
+        with sock, sock.makefile("rwb") as stream:
+            stream.write(json.dumps(CALL).encode() + b"\n")
+            stream.flush()
+            deadline = time.monotonic() + 10
+            while not died and time.monotonic() < deadline:
+                time.sleep(0.05)
+    finally:
+        records.chmod(0o700)
+    assert got == [], "a call with no receipt reached the server"
+    assert died and "calls-compute-helper.jsonl" in died[0], died

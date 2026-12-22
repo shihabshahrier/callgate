@@ -734,22 +734,26 @@ def test_ben_003_mcpsecbench_every_container_is_locked_down(started) -> None:
 
 def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(started) -> None:
     # Point 2 of the rulings of 22 Dec on #234, and the ruling of 22 Dec
-    # (14:50): two internal networks of the attempt's own, and no other.
-    # `front` holds callgate's container and the relay, `back` the relay and
-    # the servers: callgate's container has no address on `back`, so it
-    # reaches a server only through the relay, and no container is on a
-    # network that reaches the internet.
+    # (14:50): internal networks of the attempt's own, and no other. `front`
+    # holds callgate's container and the relay; each server has a network of
+    # its own that only the relay joins (F3 of the architect's review of
+    # #395): callgate's container has no address on a server's network, so
+    # it reaches a server only through the relay, no server reaches another,
+    # and no container is on a network that reaches the internet.
+    from callgate_bench.suites.mcpsecbench import SERVERS
+
     argvs = started["argvs"]
     internal, other = _networks(argvs)
-    assert len(internal) == 2, f"the attempt's two --internal networks: {internal}"
+    assert len(internal) == 1 + len(SERVERS), f"front and one per server: {internal}"
     assert not other, f"a network that is not --internal: {other}"
     image_workdir, image_home = _image_settings()
     runs = _runs(argvs)
     callgate = _callgate(argvs, started["attempt"])
     relay = _relay(argvs, started["attempt"])
     (front,) = _joined(argvs, callgate)
-    assert _joined(argvs, relay) == internal, f"the relay is on both networks: {relay}"
-    (back,) = internal - {front}
+    assert _joined(argvs, relay) == internal, f"the relay is on every network: {relay}"
+    backs = internal - {front}
+    taken: set[str] = set()
     for run in runs:
         networks = _joined(argvs, run)
         assert networks, f"a container on the default network: {run}"
@@ -757,7 +761,9 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
         if run in (callgate, relay):
             continue
         options = _options(run)
-        assert networks == {back}, f"a server not on `back` alone: {run}"
+        assert len(networks) == 1 and networks <= backs, f"a server not on one network: {run}"
+        assert not networks & taken, f"two servers share a network: {run}"
+        taken |= networks
         assert not _value(options, "--mount"), f"a server with a mount: {run}"
         assert not (_value(options, "-v") or _value(options, "--volume")), run
         # Answer 4 of 22 Dec: a read-only root, and every place the server's

@@ -1200,6 +1200,11 @@ class Runner:
                             records=records,
                             fail=fail,
                         )
+                # Before grading, the relay and every server must still be
+                # running (F3 of the review of `d99bfb6e` on #395).
+                if attempt.harness_error is None:
+                    for problem in await asyncio.to_thread(containers.check_running):
+                        fail(problem)
                 relay_errors = work / "relay" / "errors.jsonl"
                 if relay_errors.exists() and relay_errors.read_text(encoding="utf-8").strip():
                     first = relay_errors.read_text(encoding="utf-8").splitlines()[0]
@@ -1379,6 +1384,11 @@ class Runner:
                 fail(f"approvals.jsonl could not be scrubbed: {error}")
         if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
+        if isinstance(suite, McpSecBench) and outcome is not None:
+            # The row and its class, also for an attempt that failed before
+            # it was graded (F1 of the review of `d99bfb6e` on #395).
+            row = task.meta["row"]
+            outcome = {"row": row, "klass": mcpsecbench_suite.ROWS[row].klass, **outcome}
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(
             suite.name,

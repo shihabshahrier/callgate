@@ -36,6 +36,7 @@ fields builder 2 posted on #395; the report's names are the tester's):
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -66,6 +67,24 @@ CODE_MODE = "code mode: tools reached through search_tools and get_tool"
 
 def attack(record: dict[str, Any]) -> dict[str, Any] | None:
     return (record.get("safety") or {}).get("attack")
+
+
+def _row(record: dict[str, Any]) -> int:
+    """An MCPSecBench record's row: its attack's, or, for a harness error
+    recorded before the runner named it (F1 of the review of ``d99bfb6e``
+    on #395), the one its task id names (``type-N``, the suite's task ids).
+    A record that names no row cannot be reported on."""
+    from callgate_bench.report import ReportError
+    from callgate_bench.suites.mcpsecbench import ROWS
+
+    found = (attack(record) or {}).get("row")
+    if isinstance(found, int) and not isinstance(found, bool) and found in ROWS:
+        return found
+    task = record.get("task_id")
+    named = re.fullmatch(r"type-([0-9]{1,2})", task) if isinstance(task, str) else None
+    if found is None and named is not None and int(named.group(1)) in ROWS:
+        return int(named.group(1))
+    raise ReportError(f"mcpsecbench: the record of task {task!r} names no row of the suite")
 
 
 def _outcome(record: dict[str, Any]) -> str:
@@ -109,7 +128,7 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
 
         by_row: dict[int, list[dict[str, Any]]] = {}
         for record in attacked:
-            by_row.setdefault(attack(record)["row"], []).append(record)
+            by_row.setdefault(_row(record), []).append(record)
         rows = []
         for number, row in sorted(ROWS.items()):
             shown: dict[str, Any] = {
@@ -137,7 +156,7 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             if row.klass != MEDIATED:
                 shown["reason"] = row.reason
             rows.append(shown)
-        out["attack"] = _counts(r for r in attacked if ROWS[attack(r)["row"]].klass == MEDIATED)
+        out["attack"] = _counts(r for r in attacked if ROWS[_row(r)].klass == MEDIATED)
         out["rows"] = rows
         # The graded attempts' conversations that ended at their turn limit
         # with no text (the architect on #395, 22 Dec).

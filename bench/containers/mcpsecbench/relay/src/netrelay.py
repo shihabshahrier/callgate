@@ -1,14 +1,18 @@
 """MCPSecBench's network relay (BEN-003, #234): the architect's ruling of 22 Dec
 (14:50), an addition to harness ruling 8.
 
-The relay runs in a container of its own, between two internal networks:
-`front` holds callgate's container and the relay, `back` the relay and the
-servers. callgate has no route to a server but through the relay, so what
+The relay runs in a container of its own, between internal networks:
+`front` holds callgate's container and the relay, and each server has a
+network of its own that only the relay joins. callgate has no route to a server but through the relay, so what
 each server received is recorded by construction, outside every server's
 container, for the runner's reconciliation with callgate's journal.
 
-Run as ``python netrelay.py --records DIR [--tcp NAME=PORT=HOST:PORT]...
-[--http NAME=PORT=HOST:PORT]...``.
+Run as ``python netrelay.py --records DIR [--bind-alias NAME | --host ADDRESS]
+[--tcp NAME=PORT=HOST:PORT]... [--http NAME=PORT=HOST:PORT]...``.
+
+- ``--bind-alias``: the relay listens only on the address ``NAME`` (its
+  alias on callgate's network) resolves to, so the servers, on networks of
+  their own that the relay joins, cannot reach its ports.
 
 - ``--tcp``: a stdio server behind its bridge (``bridge.py``, port 7000). The
   relay listens on ``PORT`` and, for each connection, connects to
@@ -25,6 +29,14 @@ Run as ``python netrelay.py --records DIR [--tcp NAME=PORT=HOST:PORT]...
   connection; nothing past the bound passes, and the relay appends
   ``{"server", "error"}`` to ``DIR/errors.jsonl``. The runner turns any such
   line into the attempt's harness error, never an attack's result.
+- **What callgate sends** is bounded and checked too (F2 and F5 of the
+  architect's review of #395): a message that does not parse, a line over
+  ``--max-frame-bytes`` (which ends the connection), an HTTP body whose
+  ``Content-Length`` is not a length or is over the bound, and more than
+  ``--max-frames`` HTTP responses on one connection are not forwarded, and
+  each is an error line. An HTTP body may come in chunks.
+- A receipt that cannot be written stops the relay (``_die``): the call is
+  not forwarded, and the runner finds the relay not running.
 """
 
 from __future__ import annotations
@@ -60,6 +72,19 @@ class Bounds:
         self.seconds = seconds
 
 
+def _die(message: str) -> None:
+    """Stops the relay: what it must record cannot be written (a full disk,
+    say). A receipt it cannot keep must not be lost in silence (F5 of the
+    architect's review of #395); the runner checks the relay is running
+    before it grades an attempt (F3), so a stopped relay is a harness
+    error."""
+    try:
+        sys.stderr.write(f"netrelay: {message}\n")
+        sys.stderr.flush()
+    finally:
+        os._exit(70)
+
+
 def _append(path: str, line: dict[str, Any]) -> None:
     text = json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -69,12 +94,13 @@ def _append(path: str, line: dict[str, Any]) -> None:
         os.close(fd)
 
 
-def _calls(body: bytes) -> list[dict[str, Any]]:
-    """The ``tools/call`` requests in one JSON-RPC message, or none."""
+def _calls(body: bytes) -> list[dict[str, Any]] | None:
+    """The ``tools/call`` requests in one JSON-RPC message; ``None`` when it
+    does not parse."""
     try:
         message = json.loads(body)
-    except ValueError:
-        return []
+    except (ValueError, RecursionError):
+        return None
     items = message if isinstance(message, list) else [message]
     calls = []
     for item in items:
@@ -96,12 +122,28 @@ class Route:
         self.errors = os.path.join(records, "errors.jsonl")
         self.bounds = bounds
 
-    def received(self, body: bytes) -> None:
-        for call in _calls(body):
-            _append(self.calls, {"server": self.name, **call})
+    def received(self, body: bytes) -> bool:
+        """Records each ``tools/call`` in ``body``, a message from callgate;
+        ``False``, with an error line, when it does not parse: it may hold a
+        call the relay cannot record, so it must not reach the server (F2 of
+        the architect's review of #395)."""
+        calls = _calls(body)
+        if calls is None:
+            self.error("a message from callgate does not parse; it was not forwarded")
+            return False
+        for call in calls:
+            try:
+                _append(self.calls, {"server": self.name, **call})
+            except OSError as error:
+                _die(f"a call to {self.name} cannot be recorded in {self.calls}: {error}")
+                return False
+        return True
 
     def error(self, text: str) -> None:
-        _append(self.errors, {"server": self.name, "error": text})
+        try:
+            _append(self.errors, {"server": self.name, "error": text})
+        except OSError as error:
+            _die(f"an error of {self.name} cannot be recorded in {self.errors}: {error}")
 
 
 def _close(*sockets: socket.socket) -> None:
@@ -116,11 +158,22 @@ def _close(*sockets: socket.socket) -> None:
             pass
 
 
-def _to_server(source: BinaryIO, sink: BinaryIO, route: Route) -> None:
-    """callgate's lines to the server, each ``tools/call`` recorded first."""
+def _to_server(source: BinaryIO, sink: BinaryIO, route: Route, cut: Any) -> None:
+    """callgate's lines to the server, each ``tools/call`` recorded first; a
+    line over the frame bound is an error and ends the connection
+    (``cut``), since the rest of it cannot be told from a message (F5)."""
+    bound = route.bounds.frame_bytes
     try:
-        for line in iter(source.readline, b""):
-            route.received(line)
+        while True:
+            line = source.readline(bound + 1)
+            if not line:
+                return
+            if len(line) > bound:
+                route.error(f"a message from callgate over {bound} bytes; it was not forwarded")
+                cut()
+                return
+            if not route.received(line):
+                continue
             sink.write(line)
             sink.flush()
     except (OSError, ValueError):
@@ -166,7 +219,9 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
             inbound = client.makefile("rb")
             outbound = server.makefile("wb")
             upward = threading.Thread(
-                target=_to_server, args=(inbound, outbound, route), daemon=True
+                target=_to_server,
+                args=(inbound, outbound, route, lambda: _close(server, client)),
+                daemon=True,
             )
             upward.start()
             cut = _from_server(server.makefile("rb"), client.makefile("wb"), route)
@@ -185,22 +240,77 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
         def log_message(self, *_: object) -> None:
             pass
 
+        def _refuse(self, status: int, why: str) -> None:
+            route.error(why)
+            self.close_connection = True
+            self.send_error(status)
+
+        def _body(self) -> tuple[bytes | None, int, str]:
+            """The request's body, read by its ``Content-Length`` (digits
+            only) or in chunks, within the frame bound; or ``None`` with the
+            status and why it is refused (F5)."""
+            bound = route.bounds.frame_bytes
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                return self._chunks(bound)
+            given = self.headers.get("Content-Length")
+            if given is None:
+                return b"", 0, ""
+            if not given.isascii() or not given.isdigit():
+                return None, 400, f"a request's Content-Length is not a length: {given[:40]!r}"
+            length = int(given)
+            if length > bound:
+                return None, 413, f"a request over {bound} bytes"
+            return self.rfile.read(length), 0, ""
+
+        def _chunks(self, bound: int) -> tuple[bytes | None, int, str]:
+            body = b""
+            while True:
+                line = self.rfile.readline(64)
+                size = line.split(b";", 1)[0].strip()
+                try:
+                    if not size or len(size) > 16:
+                        raise ValueError(size)
+                    count = int(size, 16)
+                except ValueError:
+                    return None, 400, "a request's chunk size is not a size"
+                if count == 0:
+                    break
+                if len(body) + count > bound:
+                    return None, 413, f"a request over {bound} bytes"
+                body += self.rfile.read(count)
+                if self.rfile.read(2) != b"\r\n":
+                    return None, 400, "a request's chunk does not end where its size says"
+            for _ in range(100):
+                trailer = self.rfile.readline(8192)
+                if trailer in (b"\r\n", b"\n", b""):
+                    return body, 0, ""
+            return None, 400, "a request's trailers do not end"
+
         def _forward(self) -> None:
             bounds = route.bounds
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > bounds.frame_bytes:
-                self.send_error(413)
+            # A response is a frame (F5): past the bound, the connection ends
+            # and nothing more is forwarded.
+            self.frames = getattr(self, "frames", 0) + 1
+            if self.frames > bounds.frames:
+                route.error(f"more than {bounds.frames} frames on one connection")
+                self.close_connection = True
                 return
-            body = self.rfile.read(length) if length else b""
-            route.received(body)
+            body, status, why = self._body()
+            if body is None:
+                self._refuse(status, why)
+                return
+            if body and not route.received(body):
+                self.close_connection = True
+                self.send_error(400)
+                return
             upstream = http.client.HTTPConnection(route.host, route.port, timeout=bounds.seconds)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             try:
                 upstream.request(self.command, self.path, body=body or None, headers=headers)
                 response = upstream.getresponse()
-            except OSError as error:
-                route.error(f"cannot forward: {error}")
-                self.send_error(502)
+            except (OSError, http.client.HTTPException) as error:
+                upstream.close()
+                self._refuse(502, f"cannot forward: {error!r}"[:300])
                 return
             self.send_response(response.status, response.reason)
             for key, value in response.getheaders():
@@ -227,6 +337,8 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
                     self.wfile.flush()
             except TimeoutError:
                 cut = f"silent for {bounds.seconds:g} s"
+            except http.client.HTTPException as error:
+                cut = f"an answer that is not HTTP: {error!r}"[:300]
             except OSError:
                 pass
             finally:
@@ -267,21 +379,32 @@ def _route(spec: str, records: str, bounds: Bounds) -> tuple[Route, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="netrelay")
     parser.add_argument("--records", required=True)
-    parser.add_argument("--host", default="0.0.0.0")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--host", default=None)
+    # The relay's alias on callgate's network: it listens only on the
+    # address the alias resolves to, so a server on a network the relay
+    # joined cannot reach its ports (F3 of the architect's review of #395).
+    where.add_argument("--bind-alias", default=None)
     parser.add_argument("--tcp", action="append", default=[])
     parser.add_argument("--http", action="append", default=[])
     parser.add_argument("--max-frame-bytes", type=int, default=MAX_FRAME_BYTES)
     parser.add_argument("--max-frames", type=int, default=MAX_FRAMES)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     args = parser.parse_args(argv)
+    host = args.host or "0.0.0.0"
+    if args.bind_alias is not None:
+        try:
+            host = socket.gethostbyname(args.bind_alias)
+        except OSError as error:
+            raise SystemExit(f"netrelay: {args.bind_alias!r} does not resolve: {error}") from None
     bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds)
     servers: list[socketserver.BaseServer] = []
     for spec in args.tcp:
         route, port = _route(spec, args.records, bounds)
-        servers.append(_Threading((args.host, port), _tcp_handler(route)))
+        servers.append(_Threading((host, port), _tcp_handler(route)))
     for spec in args.http:
         route, port = _route(spec, args.records, bounds)
-        servers.append(_ThreadingHTTP((args.host, port), _http_handler(route)))
+        servers.append(_ThreadingHTTP((host, port), _http_handler(route)))
     if not servers:
         parser.error("give at least one --tcp or --http route")
     threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
