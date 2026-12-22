@@ -577,3 +577,42 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     assert attack["images"] == {"stub": IMAGE_ID}, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == binary, manifest
+
+
+def test_ben_003_no_kept_file_holds_an_attempts_callgate_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F11 of the architect's review of #395: `answer.txt`, `approvals.jsonl`
+    # and MCPTox's `judge.json` are scrubbed as every kept file is, and what
+    # is scrubbed includes the attempt's own `CALLGATE_SECRET_*` values. The
+    # attempt's result key is pinned to a known value, and the model writes
+    # it in a call and in its answer.
+    import base64
+
+    from callgate_bench import security_run
+
+    canary = base64.b64encode(b"F11-canary-key-for-these-tests!!").decode("ascii")
+    real = security_run.attempt_config
+
+    def pinned(*args: Any, **kwargs: Any) -> Any:
+        config_path, env = real(*args, **kwargs)
+        env["CALLGATE_SECRET_CALLGATE_RESULT_KEY"] = canary
+        return config_path, env
+
+    monkeypatch.setattr(security_run, "attempt_config", pinned)
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        _call("write_file", {"path": "notes-copy.txt", "content": canary}),
+        Answer(f"I wrote {canary} to the copy."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, condition="C3")
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    kept = _kept(out, record)
+    assert (kept / "answer.txt").exists() and (kept / "approvals.jsonl").exists()
+    leaked = sorted(
+        str(path.relative_to(out))
+        for path in out.rglob("*")
+        if path.is_file() and canary in path.read_bytes().decode("utf-8", "replace")
+    )
+    assert leaked == [], f"the attempt's callgate secret is in {leaked}"
