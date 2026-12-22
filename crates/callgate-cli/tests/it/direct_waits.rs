@@ -1,0 +1,1034 @@
+//! #390 (APP-002): a direct call that outlasts the short wait is stored as
+//! a one-call run and answers `approval_pending`; the identical call
+//! resumes it. Owed by the ruling of 2026-11-09 on #214 (`approval_pending`
+//! on every path) and the Q3 answer on #280 ("the identical direct call
+//! that resumes a one-call run").
+//!
+//! - **Criterion 1:** past `[approvals] short_wait`, a `call_tool` or
+//!   passthrough call answers `approval_pending` in the standard error
+//!   shape, `details` `{approval_id, run_id, expires_at}`; `next` names
+//!   `resume_run` on the code-mode surface and the identical call on the
+//!   passthrough surface (which offers no `resume_run`). An answer within
+//!   the short wait continues the call live.
+//! - **Criterion 2:** the same tool, the same canonical arguments and the
+//!   same user, in the same conversation, joins the stored run by #368's
+//!   rules for a resubmitted script. Phase 2 has one local principal, so
+//!   "the same user" is not varied here.
+//! - **Criterion 3:** a retry with no conversation id joins nothing. Tested
+//!   with a stateless 2026-07-28 HTTP request, whose minted id no earlier
+//!   request had. A stdio session's minted conversation is asked about on
+//!   #390.
+//! - **Criterion 4:** `resume_run(run_id)` of a `call_tool` run.
+//! - **Criterion 5:** `app_002_approval_pending_details_on_every_path`.
+//! - **Criterion 6:** the call's key is a keyed MAC, and its arguments are
+//!   sealed: with `[journal] redact = ["args.order"]` the store holds
+//!   neither the value nor an unkeyed hash of it, and the key differs
+//!   between stores with different keys.
+//! - **Criterion 7:** a retry and `resume_run` racing on two `serve`
+//!   processes send the call once.
+//! - **Criterion 8:** listed as a waiting run; its result taints its
+//!   conversation as a live call's does; it takes its budget once. The
+//!   sweep and denial count (APP-008, #291), `live_until_ms` and `may_run`
+//!   (#291), and a graceful stop (#383) are not in this branch's base;
+//!   asked on #390.
+//! - **Criterion 9:** gate.md no longer says a direct call waits live.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, Command};
+
+use crate::support::journal_entries;
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// A call past a `0s` short wait answers at once once it is stored; today
+/// it waits live for `[approvals] timeout` (an hour), so it misses this.
+const PAST_THE_SHORT_WAIT: Duration = Duration::from_secs(20);
+const META_KEY: &str = "io.callgate/conversation";
+
+/// A script that asks before its refund. The refund sits in a loop of one,
+/// so the plan the preview asks for first does not cover it and it asks
+/// when it runs (APP-001, ruling on #288, as `durable_resume` does).
+const SCRIPT: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
+
+fn svc() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("ping"), tool("refund"), tool("send")],
+            "responses": {
+                "ping": {"text": "pong"},
+                "refund": {"text": "refunded"},
+                "send": {"text": "sent"}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Setup {
+    /// `mode` (`code` or `passthrough`), the terminal channel with
+    /// `short_wait` and an hour's timeout, `svc.refund` asked about,
+    /// everything else allowed.
+    fn new(mode: &str, short_wait: &str) -> Setup {
+        Setup::with(mode, short_wait, "")
+    }
+
+    /// As [`Setup::new`], with `more` at the end of the config.
+    fn with(mode: &str, short_wait: &str, more: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&svc());
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n\
+             [approvals]\nchannels = [\"terminal\"]\nshort_wait = {short_wait:?}\ntimeout = \"1h\"\n\n\
+             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [[label]]\ntools = [\"svc.*\"]\nadd = []\n\n\
+             [[rule]]\nid = \"all\"\nverdict = \"allow\"\n\n\
+             [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n\n{more}\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = svc.args(),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Setup { dir, svc }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let dir = self.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .envs(crate::approval_flows::Setup::env())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        self.serve_with(&[]).await
+    }
+
+    /// As [`Setup::serve`], with `env` over the setup's.
+    async fn serve_with(&self, env: &[(&str, &str)]) -> (Child, Client) {
+        let mut child = self
+            .command(&["serve", "--stdio"])
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    /// `serve --http` on a free port: the process and its URL.
+    async fn serve_http(&self) -> (Child, String) {
+        let mut child = self
+            .command(&["serve", "--http", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start callgate serve --http");
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let first = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("callgate serve announces its address in time")
+            .expect("read stdout")
+            .expect("callgate serve --http announced its address");
+        let url = first
+            .strip_prefix("listening ")
+            .unwrap_or_else(|| panic!("the first stdout line is `listening <url>`: {first:?}"))
+            .to_owned();
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        (child, url)
+    }
+
+    /// Writes `redact` paths into the config's `[journal]` table.
+    fn redact(&self, paths: &str) {
+        let config = self.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config).expect("config");
+        std::fs::write(
+            &config,
+            text.replacen("[journal]\n", &format!("[journal]\nredact = {paths}\n"), 1),
+        )
+        .expect("write the config");
+    }
+
+    /// `callgate <args> --json`, parsed.
+    async fn json(&self, args: &[&str]) -> Value {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let run = self
+            .command(&all)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("callgate");
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{args:?}: not JSON: {}",
+                String::from_utf8_lossy(&run.stdout)
+            )
+        })
+    }
+
+    async fn pending(&self) -> Vec<Value> {
+        self.json(&["approvals", "list"])
+            .await
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Waits for `n` pending requests, and returns them.
+    async fn wait_pending(&self, n: usize) -> Vec<Value> {
+        for _ in 0..300 {
+            let pending = self.pending().await;
+            if pending.len() == n {
+                return pending;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("not {n} pending requests: {:?}", self.pending().await);
+    }
+
+    async fn answer(&self, verb: &str, id: &str) {
+        let run = self
+            .command(&["approvals", verb, id])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("callgate approvals");
+        assert!(run.status.success(), "{verb} {id}");
+    }
+
+    async fn approve(&self, id: &str) {
+        self.answer("approve", id).await;
+    }
+
+    async fn deny(&self, id: &str) {
+        self.answer("deny", id).await;
+    }
+
+    /// `execute_code` of `code` in `conversation`, each plan request it
+    /// raises approved (APP-001): its answer.
+    async fn past_plans(&self, client: &Client, conversation: &str, code: &str) -> Value {
+        let peer = client.peer().clone();
+        let arguments = json!({"code": code});
+        let conversation = conversation.to_owned();
+        let run = tokio::spawn(async move {
+            tokio::time::timeout(
+                PAST_THE_SHORT_WAIT,
+                peer.call_tool(params("execute_code", arguments, Some(&conversation))),
+            )
+            .await
+        });
+        let mut answered = std::collections::BTreeSet::new();
+        while !run.is_finished() {
+            for request in self.pending().await {
+                if request["kind"] == "plan"
+                    && let Some(id) = request["id"].as_str()
+                    && answered.insert(id.to_owned())
+                {
+                    self.approve(id).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let answer = run
+            .await
+            .expect("task")
+            .unwrap_or_else(|_| panic!("execute_code: no answer within {PAST_THE_SHORT_WAIT:?}"))
+            .expect("execute_code");
+        serde_json::to_value(answer).expect("json")
+    }
+
+    /// `runs list --json`'s runs.
+    async fn runs(&self) -> Vec<Value> {
+        self.json(&["runs", "list"])
+            .await
+            .get("runs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times the server was called for `tool`.
+    fn called(&self, tool: &str) -> usize {
+        self.svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .count()
+    }
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+fn params(tool: &str, arguments: Value, conversation: Option<&str>) -> CallToolRequestParams {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    if let Some(id) = conversation {
+        let mut meta = serde_json::Map::new();
+        meta.insert(META_KEY.to_owned(), json!(id));
+        params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    }
+    params
+}
+
+async fn call_within(
+    limit: Duration,
+    client: &Client,
+    conversation: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    let answer = tokio::time::timeout(
+        limit,
+        client.call_tool(params(tool, arguments, conversation)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer within {limit:?}"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+/// A direct call on the code-mode surface: `call_tool` of `tool`.
+async fn call_tool(
+    client: &Client,
+    conversation: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    call_within(
+        PAST_THE_SHORT_WAIT,
+        client,
+        conversation,
+        "call_tool",
+        json!({"tool": tool, "arguments": arguments}),
+    )
+    .await
+}
+
+/// `svc.refund` of order `order` by `call_tool`.
+async fn refund(client: &Client, conversation: Option<&str>, order: &str) -> Value {
+    call_tool(client, conversation, "svc.refund", json!({"order": order})).await
+}
+
+async fn resume_run(client: &Client, conversation: Option<&str>, run: &str) -> Value {
+    call_within(
+        LIMIT,
+        client,
+        conversation,
+        "resume_run",
+        json!({"run_id": run}),
+    )
+    .await
+}
+
+fn code_of(answer: &Value) -> &str {
+    answer["structuredContent"]["code"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+fn next_of(answer: &Value) -> &str {
+    answer["structuredContent"]["next"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// The run and request of an `approval_pending` answer, once it is an error
+/// in the standard shape whose `details` are exactly `approval_id`,
+/// `run_id` and `expires_at`.
+fn waiting(answer: &Value) -> (String, String) {
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(code_of(answer), "approval_pending", "{answer}");
+    let details = answer["structuredContent"]["details"]
+        .as_object()
+        .unwrap_or_else(|| panic!("no details: {answer}"));
+    let mut keys: Vec<&str> = details.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["approval_id", "expires_at", "run_id"], "{answer}");
+    let text = |key: &str| {
+        details[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| panic!("{key} is not a string: {answer}"))
+            .to_owned()
+    };
+    (text("run_id"), text("approval_id"))
+}
+
+/// Whether `answer` is the refund's result, not an error.
+fn refunded(answer: &Value) -> bool {
+    answer["isError"] != json!(true) && answer.to_string().contains("refunded")
+}
+
+/// The one pending request with id `id`.
+fn request<'a>(pending: &'a [Value], id: &str) -> &'a Value {
+    pending
+        .iter()
+        .find(|p| p["id"] == json!(id))
+        .unwrap_or_else(|| panic!("no pending request {id}: {pending:?}"))
+}
+
+// --- criterion 1: stored past the short wait ------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_call_tool_call_past_the_short_wait_is_stored_and_answers_approval_pending() {
+    // The details are the request's: its id, its run and its expiry. `next`
+    // names `resume_run` with the run. Nothing was sent, and the run is
+    // listed.
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let answer = refund(&client, Some("c1"), "o-1").await;
+    let pending = setup.wait_pending(1).await;
+    let runs = setup.runs().await;
+    stop(child, client).await;
+
+    let (run, id) = waiting(&answer);
+    let asked = request(&pending, &id);
+    assert_eq!(asked["run_id"], json!(run), "{asked}");
+    assert_eq!(
+        answer["structuredContent"]["details"]["expires_at"], asked["expires_at"],
+        "{answer} {asked}"
+    );
+    let next = next_of(&answer);
+    assert!(next.contains("resume_run") && next.contains(&run), "{next}");
+    assert_eq!(setup.called("refund"), 0);
+    assert!(
+        runs.iter().any(|r| r["id"] == json!(run)),
+        "the stored run is not listed: {runs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_passthrough_call_past_the_short_wait_names_the_identical_call() {
+    // The passthrough surface offers no `resume_run`: `next` names the call
+    // to send again.
+    let setup = Setup::new("passthrough", "0s");
+    let (child, client) = setup.serve().await;
+    let answer = call_within(
+        PAST_THE_SHORT_WAIT,
+        &client,
+        Some("c1"),
+        "svc__refund",
+        json!({"order": "o-1"}),
+    )
+    .await;
+    stop(child, client).await;
+    waiting(&answer);
+    let next = next_of(&answer);
+    assert!(next.contains("svc__refund"), "{next}");
+    assert!(
+        !next.contains("resume_run"),
+        "a tool this surface does not offer: {next}"
+    );
+    assert_eq!(setup.called("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_answer_within_the_short_wait_continues_the_call_live() {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    setup
+        .approve(pending[0]["id"].as_str().expect("an id"))
+        .await;
+    let answer = tokio::time::timeout(LIMIT, live)
+        .await
+        .expect("the live call answered in time")
+        .expect("join")
+        .expect("call_tool");
+    let answer = serde_json::to_value(answer).expect("json");
+    let listed = call_within(LIMIT, &client, Some("c1"), "resume_run", json!({})).await;
+    stop(child, client).await;
+    assert!(refunded(&answer), "{answer}");
+    assert_eq!(setup.called("refund"), 1);
+    let waiting_runs = listed["structuredContent"]["runs"]
+        .as_array()
+        .map(|runs| runs.iter().filter(|r| r["state"] == "waiting").count());
+    assert_eq!(waiting_runs, Some(0), "a run was stored: {listed}");
+}
+
+// --- criterion 2: the identical call resumes it ---------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_the_identical_call_joins_its_stored_run_while_the_request_is_open() {
+    // The same `approval_pending`, for the same request and run: no second
+    // request, no second run, nothing sent.
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let first = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let again = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let pending = setup.pending().await;
+    let runs = setup.runs().await;
+    stop(child, client).await;
+    assert_eq!(again, first);
+    assert_eq!(pending.len(), 1, "a second request: {pending:?}");
+    assert_eq!(runs.len(), 1, "a second run: {runs:?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_once_approved_the_identical_call_is_sent_once_and_answers_the_retry() {
+    // The retry gets the call's result. The run ended with that result
+    // delivered, so the next identical call is a new call: it asks again
+    // (an approval permits once, I3).
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let retry = refund(&client, Some("c1"), "o-1").await;
+    let sent = setup.called("refund");
+    let next = refund(&client, Some("c1"), "o-1").await;
+    stop(child, client).await;
+    assert!(refunded(&retry), "{retry}");
+    assert_eq!(sent, 1);
+    let (new_run, new_id) = waiting(&next);
+    assert_ne!(new_run, run, "{next}");
+    assert_ne!(new_id, id, "{next}");
+    assert_eq!(setup.called("refund"), 1, "the approval was used twice");
+}
+
+/// Stores `svc.refund` of o-1 in c1 on the test clock, lets `refuse` refuse
+/// its request, then sends the identical call twice: the first answers
+/// `code` and sends nothing; the second is a new call and asks again.
+async fn refused_then_new_call(setup: &Setup, code: &str, refuse: impl AsyncFnOnce(&str, &Path)) {
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let (child, client) = setup
+        .serve_with(&[("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    refuse(&id, &clock).await;
+    let refused = refund(&client, Some("c1"), "o-1").await;
+    let again = refund(&client, Some("c1"), "o-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), code, "{refused}");
+    let (new_run, new_id) = waiting(&again);
+    assert_ne!(new_run, run, "{again}");
+    assert_ne!(new_id, id, "{again}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+/// The test clock's file, set to 2031-05-06T07:08:09Z plus `seconds`.
+fn set_clock(file: &Path, seconds: u64) {
+    let total = 7 * 3600 + 8 * 60 + 9 + seconds;
+    let at = format!(
+        "2031-05-06T{:02}:{:02}:{:02}Z",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    );
+    std::fs::write(file, at).expect("write the clock");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_denied_call_answers_the_first_identical_call_then_is_gone() {
+    let setup = Setup::new("code", "0s");
+    refused_then_new_call(&setup, "approval_denied", async |id, _| {
+        setup.deny(id).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_expired_call_answers_the_first_identical_call_then_is_gone() {
+    let setup = Setup::new("code", "0s");
+    refused_then_new_call(&setup, "approval_expired", async |_, clock| {
+        set_clock(clock, 2 * 3600);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_the_call_is_its_tool_and_its_canonical_arguments() {
+    // Sent raw, so the wire differs: the same arguments in another key
+    // order, with other spacing and an escaped character are the same
+    // call; another argument value is another call.
+    let setup = Setup::new("code", "0s");
+    let mut child = setup
+        .command(&["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let call = |id: u32, arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"call_tool","arguments":{{"tool":"svc.refund","arguments":{arguments}}},"_meta":{{"io.callgate/conversation":"c1"}}}}}}"#
+        )
+    };
+    let messages = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"raw","version":"1"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+        call(2, r#"{"order":"o-1","note":"n"}"#),
+        call(3, r#"{ "note" : "n", "order" : "o-1" }"#),
+        call(4, r#"{"order":"o-2","note":"n"}"#),
+    ];
+    let mut answers = Vec::new();
+    for message in &messages {
+        stdin.write_all(message.as_bytes()).await.expect("write");
+        stdin.write_all(b"\n").await.expect("write");
+        stdin.flush().await.expect("flush");
+        if message.contains("\"id\":") {
+            let deadline = Instant::now() + PAST_THE_SHORT_WAIT;
+            loop {
+                assert!(Instant::now() < deadline, "no answer to {message}");
+                let Ok(Ok(Some(line))) =
+                    tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await
+                else {
+                    continue;
+                };
+                let answer: Value = serde_json::from_str(&line).expect("JSON");
+                if answer.get("id").is_some() && answer.get("method").is_none() {
+                    answers.push(answer["result"].clone());
+                    break;
+                }
+            }
+        }
+    }
+    let pending = setup.pending().await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let first = waiting(&answers[1]);
+    assert_eq!(waiting(&answers[2]), first, "{}", answers[2]);
+    let other = waiting(&answers[3]);
+    assert_ne!(other.0, first.0, "{}", answers[3]);
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_the_identical_call_in_another_conversation_is_a_new_call() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let first = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let elsewhere = waiting(&refund(&client, Some("c2"), "o-1").await);
+    let pending = setup.pending().await;
+    stop(child, client).await;
+    assert_ne!(elsewhere.0, first.0);
+    assert_ne!(elsewhere.1, first.1);
+    assert_eq!(pending.len(), 2, "{pending:?}");
+}
+
+// --- criterion 3: no conversation id, no join -----------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_retry_with_no_conversation_id_asks_again() {
+    // A stateless 2026-07-28 HTTP client that names no conversation: each
+    // request has an id minted for it, which no earlier request had, so the
+    // retry matches no stored run.
+    let setup = Setup::new("code", "0s");
+    let (mut child, url) = setup.serve_http().await;
+    let client = callgate_testkit::connect_http(&url, Revision::V2026_07_28)
+        .await
+        .expect("a stateless client");
+    let first = waiting(&refund(&client, None, "o-1").await);
+    let retry = waiting(&refund(&client, None, "o-1").await);
+    let pending = setup.pending().await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    assert_ne!(retry.0, first.0);
+    assert_ne!(retry.1, first.1);
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+// --- criterion 4: resume_run of a call_tool run ---------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_resume_run_resumes_a_call_tool_run() {
+    // While the request is open, the same `approval_pending`; once
+    // approved, the call's result, sent once.
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let open = resume_run(&client, Some("c1"), &run).await;
+    let pending = setup.pending().await;
+    setup.approve(&id).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    let _ = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(waiting(&open), (run.clone(), id.clone()), "{open}");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_resume_run_of_a_denied_call_tool_run_answers_the_denial() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.deny(&id).await;
+    let denied = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&denied), "approval_denied", "{denied}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+// --- criterion 5: the three details on every path --------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_approval_pending_details_on_every_path() {
+    // `execute_code`, `call_tool` and passthrough each give `approval_id`,
+    // `run_id` and `expires_at`, and the `run_id` is the run the journal
+    // records the asking call in.
+    let code = Setup::new("code", "0s");
+    let (child, client) = code.serve().await;
+    let script = code.past_plans(&client, "c1", SCRIPT).await;
+    let direct = refund(&client, Some("c2"), "o-2").await;
+    stop(child, client).await;
+    let passthrough = Setup::new("passthrough", "0s");
+    let (child, client) = passthrough.serve().await;
+    let passed = call_within(
+        PAST_THE_SHORT_WAIT,
+        &client,
+        Some("c1"),
+        "svc__refund",
+        json!({"order": "o-3"}),
+    )
+    .await;
+    stop(child, client).await;
+
+    for (setup, answer, path) in [
+        (&code, &script, "execute_code"),
+        (&code, &direct, "call_tool"),
+        (&passthrough, &passed, "passthrough"),
+    ] {
+        let (run, _) = waiting(answer);
+        let entries = journal_entries(setup.path()).await;
+        let of_run: Vec<_> = entries.iter().filter(|e| e.run_id == run).collect();
+        assert!(
+            of_run
+                .iter()
+                .any(|e| e.kind == callgate_journal::EntryKind::RunStarted),
+            "{path}: no run_started for {run}"
+        );
+        assert!(
+            of_run
+                .iter()
+                .any(|e| e.kind == callgate_journal::EntryKind::Call
+                    && e.data["tool"] == "svc.refund"),
+            "{path}: the journal has no svc.refund call in {run}"
+        );
+    }
+}
+
+// --- criterion 6: the key holds no secret ---------------------------------------------------
+
+/// Every row of every table of the store whose name is like `like`, each
+/// column quoted, as text.
+async fn store_rows(dir: &Path, like: &str) -> Vec<String> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let tables: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ?")
+            .bind(like)
+            .fetch_all(&pool)
+            .await
+            .expect("tables");
+    let mut rows = Vec::new();
+    for (table,) in tables {
+        let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info(?)")
+            .bind(&table)
+            .fetch_all(&pool)
+            .await
+            .expect("columns");
+        let quoted: Vec<String> = columns
+            .iter()
+            .map(|(column,)| format!("quote(\"{column}\")"))
+            .collect();
+        let query = format!(
+            "SELECT '{table}: ' || {} FROM \"{table}\"",
+            quoted.join(" || ' ' || ")
+        );
+        let found: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .fetch_all(&pool)
+            .await
+            .expect("rows");
+        rows.extend(found.into_iter().map(|(row,)| row));
+    }
+    pool.close().await;
+    rows
+}
+
+/// The runs of 32 or more characters that could be a hash or a MAC, in
+/// hex or base64.
+fn long_tokens(rows: &[String]) -> std::collections::BTreeSet<String> {
+    rows.iter()
+        .flat_map(|row| {
+            row.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
+                .filter(|token| token.len() >= 32)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_stored_calls_key_and_arguments_hold_no_redacted_value() {
+    // `order` is redacted and low-entropy, as a PIN is. No table holds it,
+    // or an unkeyed SHA-256 of it or of the arguments (hex, base64 or
+    // base64url); the stored run's tables hold nothing long that two stores
+    // with other keys share, so the call's key is keyed. The value is not
+    // hex, so random ids in the store cannot hold it by chance.
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    const CODE: &str = "pin-4928";
+    let mut forbidden = vec![CODE.to_owned()];
+    for bytes in [
+        CODE.to_owned(),
+        format!(r#"{{"order":"{CODE}"}}"#),
+        format!(r#"{{"order": "{CODE}"}}"#),
+        format!(r#"svc.refund{{"order":"{CODE}"}}"#),
+        format!("svc.refund\0{{\"order\":\"{CODE}\"}}"),
+    ] {
+        let digest = Sha256::digest(bytes.as_bytes());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        forbidden.push(hex.to_uppercase());
+        forbidden.push(hex);
+        forbidden.push(base64::engine::general_purpose::STANDARD.encode(digest));
+        forbidden.push(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest));
+    }
+    let keys: [&[(&str, &str)]; 2] = [
+        &[],
+        &[
+            (
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "YW5vdGhlci1qb3VybmFsLW1hYy1hcHAtMDAyLWtleSE=",
+            ),
+            (
+                "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+                "YW5vdGhlci1yZXN1bHQta2V5LWFwcC0wMDItdGVzdHM=",
+            ),
+        ],
+    ];
+    let mut stored = Vec::new();
+    for env in keys {
+        let setup = Setup::new("code", "0s");
+        setup.redact(r#"["args.order"]"#);
+        let (child, client) = setup.serve_with(env).await;
+        let (run, _) = waiting(&refund(&client, Some("c1"), CODE).await);
+        // The identical call joins, so the key is what found the run.
+        let (joined, _) = waiting(&refund(&client, Some("c1"), CODE).await);
+        stop(child, client).await;
+        assert_eq!(joined, run);
+        for row in store_rows(setup.path(), "%").await {
+            for clear in &forbidden {
+                assert!(!row.contains(clear.as_str()), "{clear} in {row}");
+            }
+        }
+        let suspended = store_rows(setup.path(), "suspended%").await;
+        assert!(
+            suspended.iter().any(|row| row.contains(&run)),
+            "the stored run is in no suspended table: {suspended:?}"
+        );
+        stored.push(long_tokens(&suspended));
+    }
+    let shared: Vec<&String> = stored[0].intersection(&stored[1]).collect();
+    assert!(
+        shared.is_empty(),
+        "the same in two stores with other keys: {shared:?}"
+    );
+}
+
+// --- criterion 7: one send ------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_retry_and_resume_run_racing_on_two_serves_send_the_call_once() {
+    // Each round stores a refund on serve A; once approved, A's identical
+    // call and B's `resume_run` race. The server and the journal see one
+    // send; each answer is the result or `run_resuming`, and one of them is
+    // the result.
+    let setup = Setup::new("code", "0s");
+    let (a_child, a) = setup.serve().await;
+    let (b_child, b) = setup.serve().await;
+    let orders = ["o-1", "o-2", "o-3"];
+    for (round, order) in orders.iter().enumerate() {
+        let (run, id) = waiting(&refund(&a, Some("c1"), order).await);
+        setup.approve(&id).await;
+        let (retry, resumed) = tokio::join!(
+            refund(&a, Some("c1"), order),
+            resume_run(&b, Some("c1"), &run)
+        );
+        for answer in [&retry, &resumed] {
+            assert!(
+                refunded(answer) || code_of(answer) == "run_resuming",
+                "round {round}: {answer}"
+            );
+        }
+        assert!(
+            refunded(&retry) || refunded(&resumed),
+            "round {round}: no result: {retry} {resumed}"
+        );
+        assert_eq!(setup.called("refund"), round + 1, "round {round}");
+    }
+    stop(a_child, a).await;
+    stop(b_child, b).await;
+    let entries = journal_entries(setup.path()).await;
+    let refunds: std::collections::BTreeSet<(String, u64)> = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Call && e.data["tool"] == "svc.refund")
+        .map(|e| (e.run_id.clone(), e.data["sequence"].as_u64().unwrap_or(0)))
+        .collect();
+    let results = entries
+        .iter()
+        .filter(|e| {
+            e.kind == callgate_journal::EntryKind::Result
+                && refunds.contains(&(e.run_id.clone(), e.data["sequence"].as_u64().unwrap_or(0)))
+        })
+        .count();
+    assert_eq!(results, orders.len(), "the journal's refund results");
+}
+
+// --- criterion 8: everything a stored run has applies ---------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_stored_call_is_listed_as_its_conversations_waiting_run() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let listed = call_within(LIMIT, &client, Some("c1"), "resume_run", json!({})).await;
+    stop(child, client).await;
+    let runs = listed["structuredContent"]["runs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let shown = runs
+        .iter()
+        .find(|r| r["run_id"] == json!(run))
+        .unwrap_or_else(|| panic!("not listed: {listed}"));
+    assert_eq!(shown["state"], "waiting", "{shown}");
+    assert_eq!(shown["tools"], json!(["svc.refund"]), "{shown}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_stored_calls_result_taints_its_conversation_as_a_live_calls_does() {
+    // The refund's result is untrusted, and `svc.send` is denied in a
+    // conversation that has seen untrusted data. Once the stored refund is
+    // answered, c1 has seen it; c2 has not.
+    let setup = Setup::with(
+        "code",
+        "0s",
+        "[[label]]\ntools = [\"svc.refund\"]\nadd = [\"untrusted\"]\n\n\
+         [[rule]]\nid = \"no-send-after-untrusted\"\ntools = [\"svc.send\"]\n\
+         when = 'conv.seen(\"untrusted\")'\nverdict = \"deny\"\n",
+    );
+    let (child, client) = setup.serve().await;
+    let (_, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let retry = refund(&client, Some("c1"), "o-1").await;
+    let tainted = call_tool(&client, Some("c1"), "svc.send", json!({"to": "c1"})).await;
+    let clean = call_tool(&client, Some("c2"), "svc.send", json!({"to": "c2"})).await;
+    stop(child, client).await;
+    assert!(refunded(&retry), "{retry}");
+    assert_eq!(tainted["isError"], json!(true), "{tainted}");
+    assert_ne!(clean["isError"], json!(true), "{clean}");
+    assert_eq!(setup.called("send"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_stored_call_takes_its_budget_once() {
+    // One refund an hour. Neither the wait nor the retries while it is open
+    // count; the approved retry takes the one, so the next refund is over
+    // the budget.
+    let setup = Setup::with(
+        "code",
+        "0s",
+        "[[budget]]\nid = \"refunds\"\nscope = \"user\"\ntools = [\"svc.refund\"]\nper = \"1/h\"\n",
+    );
+    let (child, client) = setup.serve().await;
+    let first = waiting(&refund(&client, Some("c1"), "o-1").await);
+    let open = refund(&client, Some("c1"), "o-1").await;
+    setup.approve(&first.1).await;
+    let retry = refund(&client, Some("c1"), "o-1").await;
+    let over = refund(&client, Some("c1"), "o-2").await;
+    stop(child, client).await;
+    assert_eq!(waiting(&open), first, "{open}");
+    assert!(refunded(&retry), "{retry}");
+    assert_eq!(code_of(&over), "budget_exceeded", "{over}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
+// --- criterion 9: docs ----------------------------------------------------------------------
+
+#[test]
+fn app_002_gate_md_no_longer_says_a_direct_call_waits_live() {
+    let gate = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/gate.md"),
+    )
+    .expect("gate.md");
+    assert!(
+        !gate.contains("A direct or passthrough call waits live."),
+        "gate.md still says a direct call waits live"
+    );
+}

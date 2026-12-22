@@ -20,6 +20,7 @@ mod config_defaults;
 mod conventions;
 mod conversation_taint;
 mod decision_ids;
+mod direct_waits;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
