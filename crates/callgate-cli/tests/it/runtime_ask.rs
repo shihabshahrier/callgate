@@ -43,25 +43,32 @@ const LIMIT: Duration = Duration::from_secs(60);
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 
 fn shop() -> Scenario {
+    shop_with(&[])
+}
+
+/// [`shop`] with `more` tools, each answering `done`. No rule of
+/// [`POLICY`] names them.
+fn shop_with(more: &[&str]) -> Scenario {
     let tool = |name: &str| {
         json!({"name": name, "description": format!("The {name} tool."),
                "inputSchema": {"type": "object"}})
     };
     let tools: Vec<Value> = ["list_orders", "get_order", "refund", "delete_customer"]
-        .map(tool)
-        .to_vec();
+        .iter()
+        .chain(more)
+        .map(|name| tool(name))
+        .collect();
+    let mut responses = json!({
+        "list_orders": {"text": "o-1, o-2"},
+        "get_order": {"json": {"order": "o-2", "total": 40}},
+        "refund": {"text": "refunded"},
+        "delete_customer": {"text": "deleted"}
+    });
+    for name in more {
+        responses[*name] = json!({"text": "done"});
+    }
     Scenario::from_json(
-        &json!({
-            "name": "shop",
-            "tools": tools,
-            "responses": {
-                "list_orders": {"text": "o-1, o-2"},
-                "get_order": {"json": {"order": "o-2", "total": 40}},
-                "refund": {"text": "refunded"},
-                "delete_customer": {"text": "deleted"}
-            }
-        })
-        .to_string(),
+        &json!({"name": "shop", "tools": tools, "responses": responses}).to_string(),
     )
     .expect("a valid scenario")
 }
@@ -107,8 +114,13 @@ impl Setup {
     /// `shop` in code mode with [`POLICY`], the terminal channel, `timeout`
     /// and `short_wait`, and `more` config after the policy.
     fn new(timeout: &str, short_wait: &str, more: &str) -> Setup {
+        Setup::with_scenario(&shop(), timeout, short_wait, more)
+    }
+
+    /// [`Setup::new`], with `scenario` as `shop`.
+    fn with_scenario(scenario: &Scenario, timeout: &str, short_wait: &str, more: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let shop = StdioMock::new(&shop());
+        let shop = StdioMock::new(scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = [\"terminal\"]\n\
@@ -228,6 +240,33 @@ impl Setup {
                 )
             })
             .collect()
+    }
+
+    /// The `decision` records for `tool`, in journal order, each with its
+    /// entry's `run_id`.
+    async fn decisions_for(&self, tool: &str) -> Vec<Value> {
+        journal_entries(self.path())
+            .await
+            .into_iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::Decision && e.data["tool"] == tool)
+            .map(|e| {
+                let mut data = e.data;
+                data["run_id"] = json!(e.run_id);
+                data
+            })
+            .collect()
+    }
+
+    /// The config, served in passthrough rather than code mode.
+    fn passthrough(&self) {
+        let config = self.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config).expect("config");
+        assert!(text.contains("mode = \"code\""), "{text}");
+        std::fs::write(
+            &config,
+            text.replace("mode = \"code\"", "mode = \"passthrough\""),
+        )
+        .expect("write the config");
     }
 
     /// How many approval records `run_id`'s journal holds.
@@ -516,6 +555,112 @@ async fn app_002_no_plan_or_approval_turns_a_runtime_deny_into_an_allow() {
     );
 }
 
+/// For the `no_matching_rule` test: `read_message` is a source of
+/// `untrusted` that reads allow, and `reply` is an egress sink whose only
+/// rule asks after untrusted content. An untainted reply matches no rule.
+const TAINTED_REPLIES: &str = r#"
+[[label]]
+tools = ["shop.read_message"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["shop.reply"]
+add   = ["egress"]
+
+[[rule]]
+id      = "messages"
+tools   = ["shop.read_message"]
+verdict = "allow"
+
+[[rule]]
+id      = "tainted-replies"
+when    = '(run.seen("untrusted") || conv.seen("untrusted")) && "egress" in tool.sinks'
+verdict = "ask"
+reason  = "This conversation read untrusted content."
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_no_plan_or_approval_turns_no_matching_rule_into_an_allow() {
+    // The plan simulates taint (every source site before every sink), so
+    // its literal reply asks and the approved plan binds it. At runtime the
+    // untrusted read is in a branch that is not taken, so no rule matches the
+    // reply: `no_matching_rule`, a deny. The script's dynamic refund is
+    // approved at runtime first, so a plan item bound to this very call and
+    // another approval are both there. The reply raises no request, the
+    // script gets `PermissionError`, the server receives nothing for it, and
+    // its decision is a deny with `code: "no_matching_rule"` that no plan
+    // or approval allowed.
+    let setup = Setup::with_scenario(
+        &shop_with(&["read_message", "reply"]),
+        "60s",
+        "30s",
+        TAINTED_REPLIES,
+    );
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = script_in_background(
+        &client,
+        "if len('ab') > 5:\n\
+         \x20   print(shop.read_message(id='m-1'))\n\
+         order = 'o-' + str(1 + 1)\n\
+         shop.refund(order=order, amount=5)\n\
+         try:\n\
+         \x20   shop.reply(to='c-1', text='Hello')\n\
+         except PermissionError as error:\n\
+         \x20   print('reply:', error)\n",
+    );
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    setup.answer("approve", &plan);
+    let runtime = next_request(&mut lines).await;
+    assert_eq!(runtime["kind"], "call", "{runtime}");
+    assert_eq!(runtime["items"][0]["tool"], "shop.refund", "{runtime}");
+    setup.answer("approve", &runtime);
+    let answer = result_of(&script.await.expect("the script's task"));
+    let extra = no_request(&mut lines, Duration::from_secs(1)).await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    let reply = plan["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["site"]["line"] == 6))
+        .cloned()
+        .unwrap_or_else(|| panic!("the plan does not show the reply: {plan}"));
+    assert_eq!(reply["verdict"], "ask", "{reply}");
+    assert!(
+        reply["args_hash"].is_string() && reply["bound"] != json!(false),
+        "the approved plan does not bind the reply: {reply}"
+    );
+    assert_eq!(extra, None, "a request for a call no rule matches");
+    let printed = output(&answer);
+    assert!(
+        printed.contains("reply:"),
+        "the reply was not refused: {printed}"
+    );
+    assert!(
+        setup.received("reply").is_empty(),
+        "a call no rule matches reached the server"
+    );
+    assert!(setup.received("read_message").is_empty(), "the branch ran");
+    assert_eq!(setup.received("refund").len(), 1, "the approved refund");
+    let run = run_id(&answer);
+    let decisions: Vec<Value> = setup
+        .decisions_for("shop.reply")
+        .await
+        .into_iter()
+        .filter(|d| d["run_id"] == run.as_str())
+        .collect();
+    assert!(
+        !decisions.is_empty(),
+        "no decision for the reply: {printed}"
+    );
+    for decision in &decisions {
+        assert_eq!(decision["verdict"], "deny", "{decision}");
+        assert_eq!(decision["code"], "no_matching_rule", "{decision}");
+        assert!(decision["allowed_by"].is_null(), "{decision}");
+    }
+}
+
 // --- criterion 6: approve, deny and expire ---------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -754,5 +899,88 @@ async fn app_002_a_direct_ask_raises_a_request_for_that_one_call() {
     assert_eq!(
         setup.received("refund"),
         [json!({"order": "o-4", "amount": 5})]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_passthrough_ask_raises_a_request_for_that_one_call_on_the_terminal() {
+    // Passthrough: the client calls `shop__refund` itself. The ask raises a
+    // request for that one call on the terminal channel, and nothing reaches
+    // the server before it is approved; approved, the call goes out once and
+    // its decision names the request. A second call, denied, is an error
+    // with the `denied` message and never reaches the server.
+    let setup = Setup::plain();
+    setup.passthrough();
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let refund = |order: &str| {
+        let Value::Object(arguments) = json!({"order": order, "amount": 5}) else {
+            unreachable!()
+        };
+        CallToolRequestParams::new("shop__refund").with_arguments(arguments)
+    };
+    let send = |params: CallToolRequestParams| {
+        let peer = client.peer().clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool(params))
+                .await
+                .expect("an answer in time")
+                .expect("a tool result")
+        })
+    };
+
+    let approved = send(refund("o-5"));
+    let request = next_request(&mut lines).await;
+    let before = setup.received("refund");
+    setup.answer("approve", &request);
+    let approved = serde_json::to_value(approved.await.expect("the call's task")).expect("json");
+
+    let denied = send(refund("o-6"));
+    let refused = next_request(&mut lines).await;
+    setup.answer("deny", &refused);
+    let denied = serde_json::to_value(denied.await.expect("the call's task")).expect("json");
+    let extra = no_request(&mut lines, Duration::from_secs(1)).await;
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    for (what, asked, order) in [("approved", &request, "o-5"), ("denied", &refused, "o-6")] {
+        assert_eq!(asked["kind"], "call", "{what}: {asked}");
+        assert_eq!(
+            asked["items"].as_array().map(Vec::len),
+            Some(1),
+            "{what}: {asked}"
+        );
+        assert_eq!(asked["items"][0]["tool"], "shop.refund", "{what}: {asked}");
+        assert_eq!(
+            asked["items"][0]["arguments"]["order"], order,
+            "{what}: {asked}"
+        );
+    }
+    assert_eq!(extra, None, "a request past the two calls");
+    assert!(
+        before.is_empty(),
+        "the refund went out before its approval: {before:?}"
+    );
+    assert_ne!(approved["isError"], json!(true), "{approved}");
+    assert_eq!(denied["isError"], json!(true), "{denied}");
+    assert!(denied.to_string().contains("denied"), "{denied}");
+    assert_eq!(
+        setup.received("refund"),
+        [json!({"order": "o-5", "amount": 5})],
+        "not the approved refund alone, once"
+    );
+    let decisions = setup.decisions_for("shop.refund").await;
+    assert!(
+        decisions.iter().any(|d| d["verdict"] == "allow"
+            && d["allowed_by"] == "approval"
+            && d["approval_id"] == request["id"]),
+        "no decision names the approval {}: {decisions:#?}",
+        request["id"]
+    );
+    assert!(
+        !decisions
+            .iter()
+            .any(|d| d["verdict"] == "allow" && d["approval_id"] == refused["id"]),
+        "the denied request allowed a call: {decisions:#?}"
     );
 }
