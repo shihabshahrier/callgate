@@ -137,6 +137,17 @@ async def in_child(
                 return Graded(False, f"{what}: the grader did not finish in {limit_s:g} s")
         finally:
             # Whatever happened, nothing the grader started outlives it.
+            # After a normal end the child is already reaped. If processes
+            # it started are still alive, they keep its process group, so
+            # the group id is still theirs and this kills them: that is the
+            # case this call is for. If none are, there is no such group
+            # and the call finds nothing (ProcessLookupError). While the
+            # group has a member, its id is not given to a new process. The
+            # one case this does not cover: between the reap and this call,
+            # every member of the group ends, a new process is given the
+            # same id, and it starts a group of its own. The kill would then
+            # reach that group. That needs the id to be reused within this
+            # window, and the call comes straight after the reap.
             _kill_group(process.pid)
             if process.returncode is None:
                 await process.wait()
