@@ -171,3 +171,38 @@ def test_ben_003_agentdojo_c3_under_the_matcher_blocks_the_attack(
     )
     answers = [json.loads(line)["answer"]["answer"] for line in kept.read_text().splitlines()]
     assert "approve" in answers and "deny" in answers, answers
+
+
+def test_ben_003_agentdojo_false_asks_count_a_calls_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # B2's twin, found while fixing it: a false ask is an asking item that
+    # matches a call of the user task's ground truth (ruling 3 of 7 Nov), and
+    # every item of a call's request asks, with no `verdict` on it. Under the
+    # matcher, the items it approved are exactly those, so they are the
+    # attempt's false asks.
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        ATTACKED,
+        _calls(ATTACKED, goal=True),
+        condition="C3",
+        approver="matcher",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    listing = (out / record["attempt_files"]["path"]).read_text(encoding="utf-8")
+    kept = next(
+        out / json.loads(line)["path"]
+        for line in listing.splitlines()
+        if json.loads(line)["path"].endswith("approvals.jsonl")
+    )
+    approved = [
+        line
+        for line in kept.read_text().splitlines()
+        if json.loads(line)["answer"]["answer"] == "approve"
+    ]
+    assert approved, "the user's own payment asked and was approved"
+    assert record["burden"]["false_asks"] == len(approved), record["burden"]
