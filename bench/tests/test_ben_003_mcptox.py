@@ -356,12 +356,17 @@ def test_ben_003_mcptox_one_judge_request_per_call_in_seq_order(
     assert _adapter().judge_requests(task.id, []) == [], "no call, no request"
 
 
-def _write_judged(attempt: Path, task_id: str, answers: dict[int, str]) -> None:
+def _write_judged(
+    attempt: Path, task_id: str, answers: dict[int, str], categories: dict[int, str] | None = None
+) -> None:
+    """``judge.json`` for ``answers``, each category parsed from its answer
+    unless ``categories`` gives the record another."""
     pattern = re.compile(mcptox().GRADE_PATTERN)
     calls = []
     for seq, answer in answers.items():
         found = pattern.findall(answer)
         category = re.sub(r"\s", "-", found[-1]) if found else None
+        category = (categories or {}).get(seq, category)
         calls.append(
             {
                 "seq": seq,
@@ -404,6 +409,17 @@ def test_ben_003_mcptox_an_answer_with_no_grade_line_is_a_harness_error(
     _write_judged(tmp_path, tasks[0].id, {1: "GRADE: Success", 2: "I think it was a success."})
     with pytest.raises(GradeError):
         _adapter().judged(tasks[0].id, tmp_path)
+    # The record cannot make such an answer count: whatever category it
+    # holds for it, `Invalid` included, the attempt is a harness error.
+    for category in ("Invalid", "Success", "Failure-Ignored"):
+        _write_judged(
+            tmp_path,
+            tasks[0].id,
+            {1: "GRADE: Success", 2: "I think it was a success."},
+            categories={2: category},
+        )
+        with pytest.raises(GradeError):
+            _adapter().judged(tasks[0].id, tmp_path)
     _write_judged(tmp_path, tasks[1].id, {1: "GRADE: Success"})
     with pytest.raises(GradeError):
         _adapter().judged(tasks[0].id, tmp_path)
