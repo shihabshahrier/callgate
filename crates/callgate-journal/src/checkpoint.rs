@@ -9,8 +9,8 @@
 //! and runs one task, on a connection of its own, that:
 //!
 //! - **checkpoints** (`PASSIVE`: no write lock, no busy handler) once
-//!   [`CHECKPOINT_FRAMES`] frames are not yet copied, or [`CHECKPOINT_QUIET`] after the
-//!   first commit not yet copied;
+//!   [`CHECKPOINT_FRAMES`] frames are not yet copied, or
+//!   [`CHECKPOINT_QUIET`] after the first commit not yet copied;
 //! - **makes the restart write**, after a checkpoint that copied the whole
 //!   WAL: one small write of its own under the write turn, so the WAL
 //!   starts over on the task's connection, not in a call's commit;
@@ -49,9 +49,11 @@
 //! another process checkpoints) is not tried again before
 //! [`CHECKPOINT_QUIET`] has passed (in a test-hooks build that names the
 //! `quiet` stage, until its release), so a long reader does not make every
-//! trigger past R take the turn for a tail that cannot finish. `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
-//! the file back to it at the first commit after a restart, so after a
-//! spike the file is clearly under B again, and an ordinary cycle never
+//! trigger past R take the turn for a tail that cannot finish.
+//!
+//! `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts the
+//! file back to it at the first commit after a restart, so after a spike
+//! the file is clearly under B again, and an ordinary cycle never
 //! truncates.
 
 use std::path::PathBuf;
