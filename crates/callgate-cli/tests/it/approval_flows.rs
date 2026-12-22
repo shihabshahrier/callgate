@@ -825,35 +825,32 @@ async fn app_005_watch_json_applies_every_answer_it_read_before_its_stdin_ended(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_request_made_after_watch_json_ended_is_not_decided_by_it() {
-    // #412: stdin is closed first, so `watch --json` has ended, or is
-    // ending, before the request is made. The request is not printed, and
-    // the end of input does not decide it: it stays pending for another
-    // channel. This does not reach criterion 3's window, a read of the
-    // store in hand when stdin ends; `…prints_no_request_its_store_read_
-    // found_once_its_stdin_ended` does (the tester's review of #414).
+    // #412: stdin is closed and `watch --json` has exited before the request
+    // is made, as a program that needs "nothing more will be printed" waits
+    // for it to exit (criterion 3 as reworded on #414). The request is not
+    // printed, and the end of input does not decide it: it stays pending for
+    // another channel. What `watch` does between the end of its stdin and
+    // its reading of it is pinned by
+    // `…prints_no_request_its_store_read_found_once_its_stdin_ended` and
+    // `…started_with_its_stdin_at_its_end_exits_0_and_decides_nothing`.
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
     let mut watch = setup.watch(&["--json"]);
     let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     drop(watch.stdin.take().expect("stdin"));
+    let status = ended(&mut watch, "its stdin ended").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
 
     let call = call_in_background(&client, "refund");
     let id = id_of(&setup.one_pending().await);
-    // Eight of `watch`'s looks at the store (one each 250 ms).
-    match tokio::time::timeout(Duration::from_secs(2), printed.next_line()).await {
-        Ok(Ok(Some(line))) => {
-            panic!("watch --json printed a request after its stdin ended: {line}")
-        }
-        Ok(Ok(None)) | Err(_) => {}
-        Ok(Err(error)) => panic!("read: {error}"),
-    }
-    let status = ended(&mut watch, "its stdin ended").await;
-    assert_eq!(status.code(), Some(0), "watch --json: {status}");
     assert_eq!(
-        setup.pending().len(),
-        1,
-        "the end of input decided the request"
+        the_rest(&mut printed).await,
+        Vec::<String>::new(),
+        "watch --json printed a request after its stdin ended"
     );
+    let pending = setup.pending();
+    assert_eq!(pending.len(), 1, "the end of input decided the request");
+    assert_eq!(id_of(&pending[0]), id);
 
     assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
     let answer = call.await.expect("task");
