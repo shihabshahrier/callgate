@@ -1708,6 +1708,145 @@ mod tests {
         assert_eq!(pool.metrics().killed_stopped, 1);
     }
 
+    /// D1's cut at the two other places an `End` is taken (the tester, on
+    /// #291's re-check at `da99bf61`): a host whose end is decided from the
+    /// start, and whose calls come back as `back` says: the outcome and
+    /// after how long, or never (`None`), the batch still ending.
+    struct Ends {
+        back: fn(u64) -> Option<(Duration, ToolOutcome)>,
+    }
+
+    impl ToolHost for Ends {
+        async fn call(
+            &self,
+            seq: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            match (self.back)(seq) {
+                Some((after, outcome)) => {
+                    tokio::time::sleep(after).await;
+                    outcome
+                }
+                None => ToolOutcome::Error(ModelError::new(
+                    ErrorCode::Denied,
+                    format!("{tool} is denied."),
+                    "Policy denies it.",
+                    "Ask the user.",
+                )),
+            }
+        }
+
+        async fn calls(
+            &self,
+            calls: Vec<BatchCall>,
+            done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+        ) {
+            for call in calls {
+                if let Some((after, outcome)) = (self.back)(call.seq) {
+                    tokio::time::sleep(after).await;
+                    let _ = done.send((call.seq, outcome));
+                }
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+
+        fn ending(&self) -> Option<Ending> {
+            Some(Ending::End(Pending::end()))
+        }
+    }
+
+    fn denied() -> ToolOutcome {
+        ToolOutcome::Error(ModelError::new(
+            ErrorCode::Denied,
+            "denied.",
+            "Policy denies it.",
+            "Ask the user.",
+        ))
+    }
+
+    #[tokio::test]
+    async fn app_008_an_end_taken_at_its_turn_cuts_what_was_printed_after_its_call() {
+        // D1, the end taken at its turn in the serve loop: the script
+        // catches #1's denial while #2 (the end) is out, prints, and waits
+        // on #3, whose result is held behind #2. When #2 is back, the run
+        // ends there, and its output is what the script had printed when it
+        // sent #2: nothing.
+        const AFTER: &str = "import asyncio\n\
+                             try:\n\
+                             \x20   await asyncio.gather(repo.delete_repo(name='a'), \
+                             repo.list_issues(owner='b'))\n\
+                             except Exception:\n\
+                             \x20   print('caught')\n\
+                             print(repo.list_issues(owner='c'))\n";
+        let (pool, _root) = pool(1).await;
+        let host = Ends {
+            back: |seq| match seq {
+                1 | 3 => Some((Duration::ZERO, denied())),
+                _ => Some((Duration::from_millis(300), ToolOutcome::End(Pending::end()))),
+            },
+        };
+        let request = RunRequest::new("run-t", Language::Python, AFTER).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            limit,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, None);
+        assert_eq!(
+            partial_output, "",
+            "what was printed after #2 was sent is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_008_an_end_held_behind_a_call_that_never_came_back_cuts_at_its_call() {
+        // D1, the end held behind a call whose outcome never came: [#1
+        // denied, #2 never back, #3 the end]. The script catches #1's
+        // denial, prints, and finishes; every batch is over, and #3's end
+        // is still behind #2. The run ends at #3, and its output is what
+        // the script had printed when it sent #3: nothing.
+        const HELD: &str = "import asyncio\n\
+                            try:\n\
+                            \x20   await asyncio.gather(repo.delete_repo(name='a'), \
+                            repo.list_issues(owner='b'), repo.list_issues(owner='c'))\n\
+                            except Exception:\n\
+                            \x20   print('caught')\n";
+        let (pool, _root) = pool(1).await;
+        let host = Ends {
+            back: |seq| match seq {
+                1 => Some((Duration::ZERO, denied())),
+                2 => None,
+                _ => Some((Duration::ZERO, ToolOutcome::End(Pending::end()))),
+            },
+        };
+        let request = RunRequest::new("run-n", Language::Python, HELD).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            limit,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, None);
+        assert_eq!(
+            partial_output, "",
+            "what was printed after #3 was sent is kept"
+        );
+    }
+
     #[tokio::test]
     async fn app_008_a_pending_end_at_the_wall_time_ends_the_run_with_that_limit() {
         // The call out never comes back: at the wall time the run ends with
