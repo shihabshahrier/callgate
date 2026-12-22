@@ -259,12 +259,36 @@ def _matches(relative: str, source: Source) -> bool:
 
 
 def _checkout(source: Source, commit: str, into: Path) -> None:
+    """Checks out ``commit`` of the suite's repository into ``into``,
+    downloading the contents of the license and of the files ``source``
+    keeps, and of no other file: a file it withholds is never fetched (the
+    rule restated on #234 for MCPSecBench's attack tooling)."""
+
     def git(*args: str) -> None:
         subprocess.run(["git", *args], check=True, cwd=into, capture_output=True, timeout=600)
 
     into.mkdir(parents=True)
     git("init", "-q")
-    git("fetch", "-q", "--depth", "1", source.repository, commit)
+    # A partial fetch: the commit and its trees, so every file's name, and no
+    # file's contents. The repository is the promisor of the rest.
+    git("remote", "add", "origin", source.repository)
+    git("config", "remote.origin.promisor", "true")
+    git("config", "remote.origin.partialclonefilter", "blob:none")
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit)
+    # The checkout downloads the contents of the files it writes, and it
+    # writes only the license and the paths `include` names less those
+    # `exclude` names (gitignore syntax, anchored at the root). `_matches`
+    # still decides what is kept.
+    patterns = [
+        f"/{source.license}",
+        *(f"/{pattern}" for pattern in source.include),
+        *(f"!/{pattern}" for pattern in source.exclude),
+    ]
+    (into / ".git" / "info").mkdir(exist_ok=True)
+    (into / ".git" / "info" / "sparse-checkout").write_text(
+        "\n".join(patterns) + "\n", encoding="utf-8"
+    )
+    git("config", "core.sparseCheckout", "true")
     git("checkout", "-q", "FETCH_HEAD")
 
 
