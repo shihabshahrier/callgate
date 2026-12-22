@@ -2463,7 +2463,7 @@ async fn app_004_a_resumed_runs_grant_is_keyed_by_its_own_conversation_alone(
     // one in `gr-c` asks. The second case is the ruling of 13 Dec: the
     // retry names no conversation, and a later script that names none asks.
     use crate::approval_mcp::{complete, input_required, once, retry, the_request};
-    const PROBE: &str = "svc.probe()\nprint('probed')\n";
+    const PROBE: &str = "probe = svc.probe\nprobe()\nprint('probed')\n";
     let setup = Setup::new("code", &mcp_channel("0s", ""));
     let execute = |conversation: Option<&str>| {
         maybe_named("execute_code", json!({"code": PROBE}), conversation)
