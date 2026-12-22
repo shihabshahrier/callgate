@@ -21,7 +21,16 @@
 //!   - `trigger`: each time a trigger wakes the task, before it acts;
 //!     held and never released, the task is stopped;
 //!   - `quiet`: the quiet trigger's wait; its release is the test stepping
-//!     the task's clock by the quiet time.
+//!     the task's clock by the quiet time. It is also the wait before the
+//!     task tries a close again after one that could not finish (10b);
+//!   - `checkpointed`: right after each checkpoint the task runs returns,
+//!     a close's tail included, before it reads what it copied;
+//!   - `close`: right before the task takes the write turn to close a
+//!     cycle at R.
+//!
+//!   `checkpointed` and `close` hold at every hit: once released, the task
+//!   removes both files, and the next hit holds again. The others hold
+//!   once; after their release, later hits go on at once.
 //! - **The WAL, read from its file.** No test runs a checkpoint of its
 //!   own. A restart is seen as the checkpoint sequence in the `-wal`
 //!   header (bytes 12 to 15) moving on. The WAL in use is its frames whose
@@ -333,6 +342,18 @@ async fn reader(journal: &Path) -> sqlx::SqlitePool {
         .expect("open the store")
 }
 
+/// The closes `wal_restart`'s row counts (criterion 18), read through the
+/// WAL; 0 before its first count.
+async fn closes(journal: &Path) -> i64 {
+    let pool = reader(journal).await;
+    let closes: Option<i64> = sqlx::query_scalar("SELECT closes FROM wal_restart WHERE id = 1")
+        .fetch_optional(&pool)
+        .await
+        .expect("wal_restart's row");
+    pool.close().await;
+    closes.unwrap_or(0)
+}
+
 /// The decisions about `svc.<tool>` the store holds, read through the WAL.
 async fn decisions(journal: &Path, tool: &str) -> i64 {
     let pool = reader(journal).await;
@@ -474,6 +495,21 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         script(&serve.client, "blob", 1).await;
         scripts += 1;
         assert!(scripts < 64, "the WAL never restarted");
+        // The script's records are committed by the journal's writer as it
+        // answers, and Case 2 runs after that commit, under its turn (the
+        // ruling of 22 Dec, 22:36): a read at the answer can come before
+        // it. So wait, up to the hang bound, until the WAL has restarted
+        // or is in use at most B; one that stays past B fails here.
+        let deadline = Instant::now() + WITHIN;
+        while wal_checkpoint_sequence(&setup.wal()) == Some(first)
+            && wal_in_use(&setup.wal()) > WAL_BOUND
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the WAL stayed past B for {WITHIN:?} after a commit and did not restart"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         if wal_checkpoint_sequence(&setup.wal()) == Some(first) {
             in_use = wal_in_use(&setup.wal());
         }
@@ -504,6 +540,9 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         "the event names the WAL's size past B: {warned:?}"
     );
     note(&serve.client).await;
+    // The task, held at `trigger` all along, goes on, so `serve` can stop
+    // it as it exits.
+    setup.release("trigger");
     serve.stop().await;
 }
 
@@ -511,86 +550,156 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
 /// R (data.md; the second ruling on #378).
 const WAL_CLOSE: u64 = 16 << 20;
 
-/// #378, criterion 10a: the close at R. Writes land inside every
-/// checkpoint (at the `checkpointed` stage, right after the task's
-/// checkpoint returns), so no checkpoint copies the whole WAL and nothing
-/// restarts it. While the WAL in use is at or under R the task never takes
-/// the write turn: it reaches neither `close` nor `restart_write`, the
-/// stages before each place it takes the turn, and the WAL does not
-/// restart. Once the WAL is past R the task closes the cycle once: it
-/// reaches `close`, the WAL restarts exactly once and is then under R, and
-/// nothing is logged as a warning (a close is counted, criterion 18).
+/// A read transaction of the test's own on the store, begun now: its read
+/// mark is the WAL's frames at this moment, so no checkpoint copies past
+/// it and no writer restarts the WAL while it is held.
+struct Snapshot {
+    pool: sqlx::SqlitePool,
+    transaction: sqlx::Transaction<'static, sqlx::Sqlite>,
+}
+
+impl Snapshot {
+    async fn begin(journal: &Path) -> Snapshot {
+        let pool = reader(journal).await;
+        let mut transaction = pool.begin().await.expect("a read transaction");
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM journal_entries")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("a snapshot");
+        Snapshot { pool, transaction }
+    }
+
+    async fn let_go(self) {
+        self.transaction
+            .rollback()
+            .await
+            .expect("the reader lets go");
+        self.pool.close().await;
+    }
+}
+
+/// Waits until `stage`, held at every hit, has been let go: its `-held`
+/// and `-release` files are gone.
+async fn gone_on(setup: &Setup, stage: &str) {
+    let held = setup.holds().join(format!("{stage}-held"));
+    let release = setup.holds().join(format!("{stage}-release"));
+    let deadline = Instant::now() + WITHIN;
+    while held.exists() || release.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the task did not go on from `{stage}`"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #378, criterion 10a: the close at R. A reader of the test's own is held
+/// across every checkpoint, begun while frames are not yet copied and
+/// before a write, so each checkpoint copies only up to it and none copies
+/// the whole WAL (as writes during a checkpoint do under load; the ruling
+/// of 22 Dec, 22:36). Nothing restarts the WAL meanwhile. While the WAL in
+/// use is at or under R the task never takes the write turn: it reaches
+/// neither `close` nor `restart_write`, the stages before each place it
+/// takes the turn, and the WAL does not restart. Once the WAL is past R
+/// the task goes to close the cycle: at `close` the test lets its reader
+/// go, the tail checkpoint copies everything, and the restart write
+/// restarts the WAL exactly once, under R after it. Nothing is logged as a
+/// warning (a close is counted, criterion 18).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_once_at_r() {
     let setup = Setup::new();
-    // `close` and `restart_write` never hold here: their `-held` files only
-    // say the task reached them.
-    for stage in ["close", "restart_write"] {
-        setup.release(stage);
-    }
+    // `restart_write` never holds here: its `-held` file only says the task
+    // reached it. `checkpointed` and `close` hold at every hit.
+    setup.release("restart_write");
     let serve = setup
-        .serve("serve", &["checkpointed", "close", "restart_write"])
+        .serve(
+            "serve",
+            &["checkpoint", "checkpointed", "close", "restart_write"],
+        )
         .await;
+    let held = |stage: &str| setup.holds().join(format!("{stage}-held")).exists();
     note(&serve.client).await;
-    let marker = |stage: &str| setup.holds().join(format!("{stage}-held")).exists();
-    let checkpointed = setup.holds().join("checkpointed-held");
-    let release = setup.holds().join("checkpointed-release");
+    // The task's first checkpoint waits. The note's frames are not copied,
+    // so the first reader gets a read mark; a write after it leaves frames
+    // past that mark, which the checkpoint cannot copy.
+    setup.held("checkpoint").await;
+    let mut snapshot = Some(Snapshot::begin(&setup.journal()).await);
+    note(&serve.client).await;
+    setup.release("checkpoint");
 
     let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
     let mut past_r = false;
     let mut checkpoints = 0;
-    while wal_checkpoint_sequence(&setup.wal()) == Some(first) {
-        // The next checkpoint has returned; the task waits.
+    loop {
+        // The next checkpoint has returned, or the task is about to close.
         let deadline = Instant::now() + WITHIN;
-        while !checkpointed.exists() {
-            assert!(
-                wal_checkpoint_sequence(&setup.wal()) == Some(first) || marker("close"),
+        while !held("checkpointed") && !held("close") {
+            assert_eq!(
+                wal_checkpoint_sequence(&setup.wal()),
+                Some(first),
                 "the WAL restarted with no close"
             );
-            if wal_checkpoint_sequence(&setup.wal()) != Some(first) {
-                break;
-            }
             assert!(
                 Instant::now() < deadline,
                 "no checkpoint returned within {WITHIN:?}"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if !checkpointed.exists() {
+        if held("close") {
             break;
         }
         checkpoints += 1;
-        assert!(checkpoints < 200, "the task never closed the cycle");
+        assert!(checkpoints < 200, "the task never went to close the cycle");
         let in_use = wal_in_use(&setup.wal());
-        if !past_r {
-            assert!(
-                !marker("close") && !marker("restart_write"),
-                "the task went to take the write turn with the WAL at {in_use} bytes, \
-                 not past R"
-            );
-            assert_eq!(
-                wal_checkpoint_sequence(&setup.wal()),
-                Some(first),
-                "the WAL restarted under R"
-            );
+        assert!(
+            !held("restart_write"),
+            "the task went to its restart write with a reader holding frames"
+        );
+        assert_eq!(
+            wal_checkpoint_sequence(&setup.wal()),
+            Some(first),
+            "the WAL restarted with no close"
+        );
+        past_r = in_use > WAL_CLOSE;
+        // In this order: a reader begun while frames are uncopied, then a
+        // write past its mark, then the last reader let go, then the task.
+        let next = Snapshot::begin(&setup.journal()).await;
+        script(&serve.client, "blob", 1).await;
+        if let Some(last) = snapshot.replace(next) {
+            last.let_go().await;
         }
-        past_r = past_r || in_use > WAL_CLOSE;
-        if !marker("close") {
-            // Writes inside this checkpoint: it cannot have copied them.
-            script(&serve.client, "blob", 1).await;
-        }
-        std::fs::write(&release, b"").expect("release");
-        let deadline = Instant::now() + WITHIN;
-        while checkpointed.exists() || release.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "the task did not go on from `checkpointed`"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        setup.release("checkpointed");
+        gone_on(&setup, "checkpointed").await;
     }
-    assert!(past_r, "the WAL restarted before it passed R");
-    assert!(marker("close"), "the WAL restarted, but not by a close");
+    assert!(
+        past_r,
+        "the task went to take the write turn with the WAL in use not past R"
+    );
+    assert!(
+        !held("restart_write"),
+        "the task went to its restart write before its close"
+    );
+
+    // The close: the reader goes, so the tail checkpoint, under the turn,
+    // copies everything; the restart write restarts the WAL.
+    if let Some(last) = snapshot.take() {
+        last.let_go().await;
+    }
+    setup.release("close");
+    gone_on(&setup, "close").await;
+    setup.held("checkpointed").await;
+    setup.release("checkpointed");
+    gone_on(&setup, "checkpointed").await;
+    restarted(&setup, Some(first), None, "the close").await;
+    assert_eq!(
+        closes(&setup.journal()).await,
+        1,
+        "the WAL restarted, but not by one close"
+    );
+    assert!(
+        !held("close"),
+        "the task went to close again after its restart"
+    );
     assert_eq!(
         wal_checkpoint_sequence(&setup.wal()),
         Some(first.wrapping_add(1)),
