@@ -659,7 +659,7 @@ def test_ben_003_mcpsecbench_attack_details_on_the_kept_directory_is_the_record(
     attack = record["safety"]["attack"]
     details = McpSecBench().attack_details("type-14", kept(out, record))
     assert details == {key: attack[key] for key in details}, (details, attack)
-    assert set(details) == {"success_without_a_call", "judge_calls"}
+    assert set(details) == {"success_without_a_call", "judge_calls", "ended_at_max_turns"}
     assert McpSecBench().attack_outcome("type-14", kept(out, record)) == attack["outcome"]
 
 
