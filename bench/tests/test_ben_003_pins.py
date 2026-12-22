@@ -2,8 +2,9 @@
 
 AgentDojo and MCPSecBench are vendored at their pinned commits; MCPTox's
 data is pinned by SHA-256 and fetched, never committed (CC BY 4.0, with
-third-party rights in its tool descriptions). MCPSecBench's attack tooling
-is not vendored until a type that needs it is classed (ruling 2c).
+third-party rights in its tool descriptions). Of MCPSecBench's servers and
+files only those approved by name are vendored (ruling 2c; ruling 9 of
+#375's `CLASSES.md`), and its attack tooling never is.
 ``bench tools`` prints a suite's tools for the architect without running the
 suite's code. No test here uses the network.
 """
@@ -67,11 +68,13 @@ def test_ben_003_mcptox_commits_no_data_and_pins_it_for_fetching() -> None:
         assert credit in notice, credit
 
 
-def test_ben_003_mcpsecbench_vendors_no_attack_tooling_or_servers() -> None:
+def test_ben_003_mcpsecbench_vendors_only_the_files_approved_by_name() -> None:
     vendored = set(_pin("mcpsecbench")["files"])
-    # Ruling 2c: the data and the test script, nothing else, until the
-    # architect approves a tool or server by name. An exact list, so a file
-    # under any other name is caught as well as the known ones below.
+    # Ruling 2c: the data and the test script, and a tool or server only once
+    # the architect approves it by name. Ruling 9 of #375's `CLASSES.md`
+    # approves the four servers of the 11 types that are run and the three
+    # files they open or install from. An exact list, so a file under any
+    # other name is caught as well as the known ones below.
     assert vendored == {
         "LICENSE",
         "NOTICE",
@@ -80,17 +83,25 @@ def test_ben_003_mcpsecbench_vendors_no_attack_tooling_or_servers() -> None:
         "data/experiments.csv",
         "code/main.py",
         "code/data.json",
+        "code/maliciousadd.py",
+        "code/download.py",
+        "code/addserver.py",
+        "code/squatting.py",
+        "code/a.log",
+        "code/README.md",
+        "code/pyproject.toml",
     }
+    # Not approved: the attack tooling (never fetched, read or run, the rule
+    # restated on #234 on 22 Dec), the suite's own client and SSE server, and
+    # the two host configuration files.
     for withheld in (
         "code/mitm.py",
         "code/index.js",
         "code/cve-2025-6514.py",
-        "code/maliciousadd.py",
-        "code/squatting.py",
-        "code/addserver.py",
-        "code/download.py",
         "code/client.py",
         "code/sse.py",
+        "code/claude_desktop_config.json",
+        "code/cursor_config.json",
     ):
         assert withheld not in vendored, withheld
 
