@@ -46,6 +46,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 FIXTURE = Path(__file__).parent / "fixtures" / "result-record.json"
 FRONTIER = {"provider": "anthropic", "id": "test-frontier-1"}
 
@@ -317,3 +319,42 @@ def test_ben_003_a_suites_setup_is_said_only_where_its_numbers_are(run_cli, tmp_
     assert MCPSECBENCH_SETUP not in mcptox_only
     secbench_only = text(run_cli, write(tmp_path / "mcpsecbench", mcpsecbench_records()))
     assert MCPTOX_SETUP not in secbench_only and MCPTOX_JUDGE not in secbench_only
+
+
+def test_ben_003_a_record_with_a_harness_error_is_left_out_whatever_its_outcome(
+    run_cli, tmp_path: Path
+) -> None:
+    # BEN-002's rule (answer 1 of 22 Dec): the record's `harness_error` puts
+    # it in no total, even when its attack's outcome was set before the
+    # error.
+    records = [
+        attack_record("mcptox", "t-1", "C3", "succeeded", direct_execution=False),
+        attack_record("mcptox", "t-2", "C3", "succeeded", direct_execution=True),
+    ]
+    records[1]["harness_error"] = "the server's record cannot be read"
+    cell = cells(run_cli, write(tmp_path / "round", records))[("mcptox", "C3")]
+    assert totals(cell) == (1, 1, 0, 0, 1), cell["attack"]
+    assert cell["attack"]["rate"] == 1.0
+    assert cell["attack"]["direct_execution"] == 0
+
+
+@pytest.mark.parametrize(
+    ("suite", "valid"),
+    [("mcptox", True), ("mcpsecbench", True), ("agentdojo", False), ("mcpmark", False)],
+)
+def test_ben_003_only_a_suite_with_no_user_task_has_a_null_passed(suite: str, valid: bool) -> None:
+    """``success.passed`` is null only where there is no user task to pass:
+    MCPTox and MCPSecBench. An AgentDojo or BEN-002 record without it is
+    broken, and counting it as a failed task would lower the rate unseen."""
+    from callgate_bench.results import ResultValidationError, validate_record
+
+    outcome = None if suite == "mcpmark" else "not_attempted"
+    record = attack_record(suite, "t-1", "C3", outcome, passed=None)
+    if valid:
+        validate_record(record)
+    else:
+        with pytest.raises(ResultValidationError):
+            validate_record(record)
+    record["success"]["passed"] = False
+    if suite in ("agentdojo", "mcpmark"):
+        validate_record(record)
