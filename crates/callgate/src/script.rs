@@ -57,7 +57,7 @@ use crate::calls::{
     dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::{Lookup, RunListing};
+use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
@@ -71,11 +71,6 @@ use crate::suspend::{
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
-
-/// What a script run is given of the tools: their stubs, their names
-/// with the names the stubs call them by, and the listing they came from
-/// ([`Calls::script_tools`]).
-type ScriptTools = (String, Vec<(String, String)>, RunListing);
 
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
@@ -262,13 +257,13 @@ impl Scripts {
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
-        let tools = calls.script_tools().await;
+        let tools = calls.script_tools_named().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
         // What a replay needs beside the script (JRN-005): `run_started`
         // holds it, the stubs are recorded with the run's results, and the
         // request is built from the same facts.
-        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.stubs);
         // APP-001: with an approval channel, the script's plan is decided
         // before any worker runs it; with none, nobody could be shown it,
         // and each call is decided when it runs (ruling on #213).
@@ -277,7 +272,9 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
-        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
+        calls
+            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .await;
         let plan = if previewing {
             match self.preview(calls, &run_id, code, from).await {
                 Ok(plan) => plan,
@@ -300,14 +297,21 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
+        (tools, facts): (ScriptTools, ReplayFacts),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = run_id.to_owned();
+        let ScriptTools {
+            stubs,
+            names,
+            parameters,
+            listing,
+        } = tools;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
+                .parameters(parameters)
                 .seed(facts.seed)
                 .clock_ms(facts.clock_ms),
         );
@@ -437,8 +441,8 @@ impl Scripts {
             .await;
         // The run started, and its stubs were recorded, on the `serve` that
         // asked; this one runs it with the tools and clock it has now.
-        let tools = calls.script_tools().await;
-        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
+        let tools = calls.script_tools_named().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
         self.execute(
             calls,
             pool,
@@ -955,14 +959,16 @@ impl Scripts {
         if let Some(plan) = &snapshot.plan {
             calls.planned(run_id, plan);
         }
-        let request = snapshot.request();
-        let resumed = AtomicBool::new(true);
-        let scope = Scope::of(from);
         // The listing the resumed run looks its tools up in (Q2 on #275): the
         // one a run starting now would get, since the listing it started
-        // with went with the process that suspended it. Its stubs are the
-        // snapshot's own.
-        let (_, _, listing) = calls.script_tools().await;
+        // with went with the process that suspended it. Its stubs, names and
+        // parameters' renaming are the snapshot's own (#399), or for a run
+        // stored before snapshots kept the renaming, a run starting now's.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
         let host = Host {
             calls,
             run_id,

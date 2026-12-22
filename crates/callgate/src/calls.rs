@@ -752,13 +752,24 @@ impl Calls {
     /// Records `stubs` and `names`, what script run `run_id` binds its
     /// tools with, when this records results (JRN-005, OQ1 on #222): a
     /// replay binds the names the run had, whatever the catalog says since.
-    pub(crate) async fn record_stubs(&self, run_id: &str, stubs: &str, names: &[(String, String)]) {
+    /// With them `parameters`, the renaming the stubs were written with
+    /// (#399), when any parameter was renamed; a run whose stubs rename none
+    /// records what it recorded before.
+    pub(crate) async fn record_stubs(
+        &self,
+        run_id: &str,
+        stubs: &str,
+        names: &[(String, String)],
+        parameters: &BTreeMap<String, Vec<(String, String)>>,
+    ) {
         if !self.recording {
             return;
         }
-        self.journal
-            .record_stubs(run_id, &json!({"stubs": stubs, "names": names}))
-            .await;
+        let mut row = json!({"stubs": stubs, "names": names});
+        if !parameters.is_empty() {
+            row["parameters"] = json!(parameters);
+        }
+        self.journal.record_stubs(run_id, &row).await;
     }
 
     /// Records `outcome`, what call `seq` of script run `run_id` gave the
@@ -856,9 +867,10 @@ impl Calls {
         self.listings.catalog().await
     }
 
-    /// What a script may call ([`Listings::script_tools`]).
-    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
-        self.listings.script_tools().await
+    /// What a script may call, with the renaming its stubs were written
+    /// with ([`Listings::script_tools_named`]; #399).
+    pub(crate) async fn script_tools_named(&self) -> crate::listing::ScriptTools {
+        self.listings.script_tools_named().await
     }
 
     /// `server`'s tool `tool` for a script's call, from `run`, the listing

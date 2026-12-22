@@ -86,6 +86,34 @@ pub fn identifier(name: &str) -> String {
     out
 }
 
+/// A script call's `arguments`, its keywords mapped back to the tool's
+/// property names with `parameters`, the stub's own table of each
+/// parameter's name in the stub and the property it is (#399; interface.md,
+/// "names"). A keyword that is no parameter name of the stub stays as
+/// written (`**{"pull-request": 1}`). `Err` with the property when two
+/// keywords land on it (`from_=` and `**{"from": ...}`): Python's "multiple
+/// values for argument", never one of them silently.
+pub fn map_keywords(
+    parameters: &[(String, String)],
+    arguments: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if parameters.is_empty() {
+        return Ok(arguments);
+    }
+    let mut mapped = serde_json::Map::with_capacity(arguments.len());
+    for (keyword, value) in arguments {
+        let property = parameters
+            .iter()
+            .find(|(name, _)| *name == keyword)
+            .map_or(keyword, |(_, property)| property.clone());
+        if mapped.contains_key(&property) {
+            return Err(property);
+        }
+        mapped.insert(property, value);
+    }
+    Ok(mapped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use callgate_catalog::lock::{Lock, Pinning, definition};
-use callgate_catalog::{Catalog, Note, python_functions, python_stub_with};
+use callgate_catalog::{Catalog, Note, python_functions, python_module_stub};
 use callgate_journal::{PendingKind, PendingTool};
 use callgate_mcp::{DispatchError, Dispatcher, TtlHint};
 use rmcp::model::Tool;
@@ -124,6 +124,19 @@ pub(crate) struct RunListing {
     /// The hash of the `callgate.lock` its listings were checked against:
     /// when the lock changes during the run, they are checked again.
     lock_hash: Mutex<Option<String>>,
+}
+
+/// What a script run starts with ([`Listings::script_tools_named`]).
+pub(crate) struct ScriptTools {
+    /// The stubs of every server's offered tools.
+    pub(crate) stubs: String,
+    /// For each function in them (`module.function`), the tool it is.
+    pub(crate) names: Vec<(String, String)>,
+    /// For each function, its parameters' names in the stub and the
+    /// property each is (#399); a function that renames none is left out.
+    pub(crate) parameters: BTreeMap<String, Vec<(String, String)>>,
+    /// The listing the run looks its tools up in.
+    pub(crate) listing: RunListing,
 }
 
 /// A listing's place in [`Listings`]: the principal it was listed for, and
@@ -728,8 +741,20 @@ impl Listings {
     /// a call to it reaches the host and is refused (module docs). Servers
     /// whose listing is out of date, or not listed yet, are listed first.
     /// No two servers share an identifier: `callgate check` refuses such a
-    /// config.
+    /// config. The host takes [`script_tools_named`](Self::script_tools_named);
+    /// this is its tests' view.
+    #[cfg(test)]
     pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
+        let tools = self.script_tools_named().await;
+        (tools.stubs, tools.names, tools.listing)
+    }
+
+    /// [`script_tools`](Self::script_tools), with the renaming the stubs
+    /// were written with (#399): for each function (`module.function`), its
+    /// parameters' names in the stub and the property each is, from the
+    /// stub generator's own walk. A quarantined tool's bare `def` renames
+    /// nothing.
+    pub(crate) async fn script_tools_named(&self) -> ScriptTools {
         self.refresh().await;
         let listed: BTreeMap<String, Kept> = self
             .snapshot(LOCAL_USER)
@@ -745,6 +770,7 @@ impl Listings {
         let hash = self.pins.hash();
         let mut stubs = String::new();
         let mut names = Vec::new();
+        let mut parameters = BTreeMap::new();
         for server in &self.servers {
             let Some(kept) = listed.get(server) else {
                 continue;
@@ -770,7 +796,8 @@ impl Listings {
                 .iter()
                 .map(|tool| self.note(server, &tool.name))
                 .collect();
-            stubs.push_str(&python_stub_with(server, &shown, &notes, hash.as_deref()));
+            let module_stub = python_module_stub(server, &shown, &notes, hash.as_deref());
+            stubs.push_str(&module_stub.text);
             stubs.push('\n');
             // Names are claimed in this order, so the offered tools keep the
             // names their stub gives them.
@@ -782,6 +809,14 @@ impl Listings {
                     format!("{server}.{}", tool.name),
                 ));
             }
+            // The offered tools come first, in the stub's order. A table
+            // that renames nothing maps nothing, and is left out, so a run
+            // with no renamed parameter records what it did before #399.
+            for (function, table) in functions.iter().zip(module_stub.parameters) {
+                if table.iter().any(|(name, property)| name != property) {
+                    parameters.insert(format!("{module}.{function}"), table);
+                }
+            }
             for function in functions.iter().skip(shown.len()) {
                 stubs.push_str(&format!(
                     "\n# Quarantined until an operator accepts it: every call is refused.\n\
@@ -789,7 +824,12 @@ impl Listings {
                 ));
             }
         }
-        (stubs, names, run)
+        ScriptTools {
+            stubs,
+            names,
+            parameters,
+            listing: run,
+        }
     }
 
     /// Checks `run`'s listings against the lock in force, when it changed

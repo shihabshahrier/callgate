@@ -16,6 +16,7 @@
 //!   are served from the result store, and the pending call is decided again
 //!   with its approval (ruling 6).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -44,6 +45,12 @@ pub(crate) struct Snapshot {
     pub(crate) code: String,
     pub(crate) stubs: String,
     pub(crate) names: Vec<(String, String)>,
+    /// The renaming its stubs were written with (#399): for each function,
+    /// its parameters' names in the stub and the property each is. `None`
+    /// for a run stored before snapshots kept it: its resume maps with the
+    /// names a run starting now gets ([`request_with`](Self::request_with)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) parameters: Option<BTreeMap<String, Vec<(String, String)>>>,
     pub(crate) seed: u64,
     pub(crate) clock_ms: u64,
     pub(crate) limits: Limits,
@@ -83,6 +90,7 @@ impl Snapshot {
                 .iter()
                 .map(|(stub, tool)| (stub.clone(), tool.clone()))
                 .collect(),
+            parameters: Some(request.parameters.clone()),
             seed: request.seed,
             clock_ms: request.clock_ms,
             limits: request.limits,
@@ -113,11 +121,26 @@ impl Snapshot {
     pub(crate) fn request(&self) -> RunRequest {
         RunRequest::new(&self.run_id, Language::Python, &self.code)
             .tools(self.stubs.clone(), self.names.clone())
+            .parameters(self.parameters.clone().unwrap_or_default())
             .limits(self.limits)
             .seed(self.seed)
             .clock_ms(self.clock_ms)
             .max_calls(self.max_calls)
             .cpu_ms(self.cpu_ms)
+    }
+
+    /// [`request`](Self::request), mapping keywords with the renaming the
+    /// run's stubs were written with, or, for a run stored before snapshots
+    /// kept it, with `current`, the renaming a run starting now gets (#399,
+    /// criterion 9). Such a run recorded its calls under the stub's names,
+    /// so its replay diverges at the first call to a renamed parameter, and
+    /// nothing is sent with other arguments.
+    pub(crate) fn request_with(
+        &self,
+        current: &BTreeMap<String, Vec<(String, String)>>,
+    ) -> RunRequest {
+        let parameters = self.parameters.clone().unwrap_or_else(|| current.clone());
+        self.request().parameters(parameters)
     }
 }
 

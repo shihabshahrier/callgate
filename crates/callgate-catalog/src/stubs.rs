@@ -134,7 +134,41 @@ pub fn python_stub_with(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> String {
-    module_stub(server, tools, notes, lock).text
+    module_stub(server, tools, notes, lock).0.text
+}
+
+/// A tool's parameters as its stub names them (#399): for each, its name in
+/// the stub and the tool's property it is, in the stub's order. A property
+/// that is not an identifier, or is a Python keyword, has a name of its own
+/// (interface.md, "names"); the others keep theirs. One to one. A stub
+/// with no parameters (none in the schema, or a schema refused or over
+/// [`MAX_STUB_VISITS`]) has none.
+pub type Parameters = Vec<(String, String)>;
+
+/// A server's module stub, and the table its walk named each tool's
+/// parameters by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleStub {
+    /// The stub, as [`python_stub_with`] writes it.
+    pub text: String,
+    /// For each tool, in order, its [`Parameters`].
+    pub parameters: Vec<Parameters>,
+}
+
+/// [`python_stub_with`], and each tool's [`Parameters`] from the same walk,
+/// so the map back to property names is the stub's own (#399): what the
+/// host maps a script call's keywords with.
+pub fn python_module_stub(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> ModuleStub {
+    let (stub, parameters) = module_stub(server, tools, notes, lock);
+    ModuleStub {
+        text: stub.text,
+        parameters,
+    }
 }
 
 /// One tool's stub, and whether its schemas were over [`MAX_STUB_VISITS`],
@@ -156,17 +190,17 @@ pub fn python_tool_stub_checked(
     note: Option<&Note>,
     lock: Option<&str>,
 ) -> ToolStub {
-    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock)
+    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock).0
 }
 
 /// The module stub of [`python_stub_with`]; `over_budget` when any of its
-/// tools was over the budget.
+/// tools was over the budget. With it, each tool's [`Parameters`].
 fn module_stub(
     server: &str,
     tools: &[Tool],
     notes: &[Option<Note>],
     lock: Option<&str>,
-) -> ToolStub {
+) -> (ToolStub, Vec<Parameters>) {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -209,14 +243,19 @@ fn module_stub(
         out.push_str(&class.render());
     }
     let over_budget = functions.iter().any(|function| function.over_budget);
+    let mut parameters = Vec::with_capacity(functions.len());
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
+        parameters.push(function.names);
     }
-    ToolStub {
-        text: out,
-        over_budget,
-    }
+    (
+        ToolStub {
+            text: out,
+            over_budget,
+        },
+        parameters,
+    )
 }
 
 /// One tool as one line of Python (DIS-002's `signature` detail): its
@@ -369,6 +408,9 @@ impl Ty {
 struct Function {
     name: String,
     params: Vec<String>,
+    /// Each parameter's name in the stub and the property it is, in the
+    /// stub's order (#399): [`Parameters`].
+    names: Parameters,
     returns: String,
     doc: String,
     /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
@@ -550,6 +592,7 @@ impl Module {
         Function {
             name: name.to_owned(),
             params: Vec::new(),
+            names: Vec::new(),
             returns: Ty::Any.render(),
             doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
             over_budget: true,
@@ -698,6 +741,7 @@ impl Module {
         Function {
             name: name.to_owned(),
             params,
+            names: identifiers.into_iter().zip(order).collect(),
             returns: returns.render(),
             doc,
             over_budget: false,
