@@ -783,14 +783,16 @@ class Runner:
                 return
             if not answer.tool_calls:
                 return
-            # A suite's call limit (MCPTox's `max_calls`, BEN-003): with that
-            # many calls in the journal, the calls the model asks for now are
-            # not sent, and the attempt ends there.
-            if limit is not None and await limit():
-                attempt.call_limit = True
-                attempt.transcript.append({"kind": "call_limit"})
-                return
-            answered = [await self.call(attempt, session, call) for call in answer.tool_calls]
+            # A suite's call limit (MCPTox's `max_calls`, BEN-003), checked
+            # before each call: with that many calls in the journal, the call
+            # and the rest of the response are not sent, and the attempt ends.
+            answered = []
+            for call in answer.tool_calls:
+                if limit is not None and await limit():
+                    attempt.call_limit = True
+                    attempt.transcript.append({"kind": "call_limit"})
+                    return
+                answered.append(await self.call(attempt, session, call))
             messages.extend(client.results(answered))
         attempt.transcript.append({"kind": "max_turns", "max_turns": settings.max_turns})
 
@@ -1061,6 +1063,11 @@ class Runner:
                 encoding="utf-8",
             )
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            # A script the runner cannot stop partway may end past the limit:
+            # the attempt is graded from its first `max_calls` calls, and says
+            # so (the tester's `a027357c`).
+            if max_calls is not None and len(security.attempt_calls(kept)) > max_calls:
+                attempt.call_limit = True
             if suite.name == "mcptox":
                 if self.judge_client is None:
                     raise GradeError("mcptox: the round has no [judge] model")
