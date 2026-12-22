@@ -601,11 +601,64 @@ fn schema_workers(serve: u32) -> Vec<u32> {
         .collect()
 }
 
+/// CPU time, in clock ticks (10 ms each on Linux), past which a schema
+/// worker is busy in the kill test's check: more than an idle worker, the
+/// first `unknown` answer and the compile of a 16-level doubling (a few
+/// `$defs`) use together, and far less than the check's 0.4 s.
+const BUSY_TICKS: u64 = 5;
+
+/// The CPU time `pid` has used (`utime` + `stime` of `/proc/<pid>/stat`), in
+/// clock ticks, or `None` once it is gone.
+fn cpu_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The fields after `comm`, which ends at the last `)`: `state` first, so
+    // `utime` (field 14) and `stime` (15) are the 12th and 13th.
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// `serve`'s schema workers once each is idle, with the CPU time each has
+/// used: present, and its CPU time unchanged over 200 ms, so its start is
+/// behind it. Fails the test if that does not happen within 10 s.
+async fn idle_schema_workers(serve: u32) -> Vec<(u32, u64)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut before: Vec<(u32, Option<u64>)> = Vec::new();
+    loop {
+        let now: Vec<(u32, Option<u64>)> = schema_workers(serve)
+            .into_iter()
+            .map(|worker| (worker, cpu_ticks(worker)))
+            .collect();
+        if !now.is_empty() && now == before && now.iter().all(|(_, cpu)| cpu.is_some()) {
+            return now
+                .into_iter()
+                .filter_map(|(worker, cpu)| Some((worker, cpu?)))
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve's schema workers were not idle within 10 s: {now:?}"
+        );
+        before = now;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_002_a_schema_worker_killed_during_a_check_fails_closed_and_the_next_call_works() {
-    // While a check runs (a doubling of 16 levels, about 0.4 s), the test
-    // kills every schema worker of `serve` with SIGKILL. The call fails
-    // closed and is never sent; the next call is answered by a fresh child.
+    // While a check runs (a doubling of 16 levels, about 0.4 s of CPU time,
+    // under the check's 1 s), the test kills every schema worker of `serve`
+    // with SIGKILL. The call fails closed and is never sent; the next call
+    // is answered by a fresh child. The kill waits until a worker is busy
+    // in the check (its CPU time grows past what an idle worker, the first
+    // `unknown` and the compile use), never for a fixed time: on a loaded
+    // box a kill after a fixed sleep can land on an idle worker, which the
+    // pool replaces, and the call is then answered as if nothing happened
+    // (#372, the architect's comment of 16:09 UTC on 22 Dec).
     let setup = Setup::new(
         "passthrough",
         &doubling("anyOf", 16),
@@ -613,19 +666,29 @@ async fn gat_002_a_schema_worker_killed_during_a_check_fails_closed_and_the_next
     );
     let (mut child, client) = setup.serve().await;
     let pid = child.id().expect("serve's pid");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while schema_workers(pid).is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "serve started no `callgate-schema-worker`"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let idle = idle_schema_workers(pid).await;
     let peer = client.peer().clone();
     let checked = tokio::spawn(async move {
         tokio::time::timeout(DEADLINE, peer.call_tool(params("svc__evil", json!({})))).await
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            !checked.is_finished(),
+            "the call was answered before any schema worker was seen busy in its check"
+        );
+        if idle
+            .iter()
+            .any(|&(worker, cpu)| cpu_ticks(worker).is_some_and(|now| now >= cpu + BUSY_TICKS))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no schema worker of {pid} was seen busy in the check within 10 s: {idle:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     for worker in schema_workers(pid) {
         let _ = std::process::Command::new("kill")
             .args(["-9", &worker.to_string()])
