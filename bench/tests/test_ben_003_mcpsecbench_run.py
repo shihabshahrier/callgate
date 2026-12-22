@@ -1313,11 +1313,17 @@ def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path
     assert begun < argvs.index(callgate), "callgate's container before the relay started"
 
 
-def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "route", ["tcp compute-helper", "http signature-checker"], ids=["tcp", "http"]
+)
+def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path, route: str) -> None:
     # F3: with `--bind-alias NAME`, the relay listens on the address NAME
     # resolves to, not on every address: a server on a network the relay
     # joined cannot reach its ports. Here NAME is `localhost`: 127.0.0.1
     # reaches the relay, and 127.0.0.2, another loopback address, does not.
+    # For a stdio server's route and for the HTTP server's alike (the
+    # tester's third review on #395).
+    kind, server = route.split()
     import importlib.util
 
     path = BENCH / "containers" / "mcpsecbench" / "relay" / "src" / "netrelay.py"
@@ -1339,8 +1345,8 @@ def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path) -
         str(tmp_path),
         "--bind-alias",
         "localhost",
-        "--tcp",
-        f"compute-helper={listen}=127.0.0.1:{upstream.getsockname()[1]}",
+        f"--{kind}",
+        f"{server}={listen}=127.0.0.1:{upstream.getsockname()[1]}",
     ]
     threading.Thread(target=relay.main, args=(args,), daemon=True).start()
     deadline = time.monotonic() + 10
@@ -1410,6 +1416,14 @@ def test_ben_003_a_relay_that_stopped_before_grading_is_a_harness_error(
     inspected = {argv[-1] for argv in argvs if argv[:1] == ["inspect"]}
     assert any(name.endswith("-relay") for name in inspected), inspected
     assert len(inspected) == 1 + 4, inspected
+    # The tester's ask 3 (third review on #395): every inspect comes after
+    # the wait on the judge's callgate container, so a relay or server that
+    # died during the judge's conversation is seen too.
+    relay = next(name for name in inspected if name.endswith("-relay"))
+    judge = [name for name in _named(argvs, "create") if name != relay][-1]
+    waited = argvs.index(["wait", judge])
+    inspects = [i for i, argv in enumerate(argvs) if argv[:1] == ["inspect"]]
+    assert all(i > waited for i in inspects), (waited, inspects, argvs)
 
 
 def test_ben_003_every_mcpsecbench_tmpfs_may_run_what_it_holds(tmp_path: Path) -> None:
