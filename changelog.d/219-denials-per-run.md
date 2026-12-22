@@ -12,10 +12,13 @@
   asking one is never asked, and an approval found after the end is not acted on). Once the
   run's end is certain it is the answer, whatever the script does meanwhile (finishes, fails,
   calls again, or hits another limit); the calls still out come back and are recorded first.
-  Each call is in the report once. A resumed run counts the denials it is served, with the
-  limit it started with. `callgate replay` replays such a run to the same end. The answer
-  names each refused tool once, never its arguments, and the run ends `denied` (`run_finished` has the
-  code and no `limit`). Without the key, runs have no denial limit, as before.
+  The run's output is what the script had printed when it made the call that ended it; what it
+  prints later, while other calls are out, is dropped. Each call is in the report once. A
+  resumed run counts the denials it is served, with the limit it started with. `callgate
+  replay` replays such a run to the same end and output, and does not need a read the run made
+  after it sent the call that ended it. The answer names each refused tool once, never its
+  arguments, and the run ends `denied` (`run_finished` has the code and no `limit`). Without
+  the key, runs have no denial limit, as before.
 - `[limits] denials_per_conversation` is in effect (APP-008, #219), default 5: every gate
   denial in a conversation counts, from direct calls and scripts alike, and the denial that
   reaches the limit keeps its own code. After it, every direct call and every new script in the

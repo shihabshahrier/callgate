@@ -347,6 +347,7 @@ impl Executor for WorkerPool {
             calls: 0,
             tool_calls: 0,
             output: String::new(),
+            printed_at: BTreeMap::new(),
             logged: 0,
             started: Instant::now(),
         };
@@ -460,6 +461,12 @@ struct Run<'r> {
     tool_calls: u32,
     /// What the script printed on stdout, from its `log` chunks.
     output: String,
+    /// For each call's `seq`, how much of [`output`](Self::output) there
+    /// was when the worker sent it. The worker sends what it printed before
+    /// a `call` or `calls` message, so this is what the script had printed
+    /// when it made the call (D1 of the ruling on #291's replay: see
+    /// [`Run::cut_at`]).
+    printed_at: BTreeMap<u64, usize>,
     /// Bytes logged so far, stdout and stderr.
     logged: usize,
     started: Instant,
@@ -613,7 +620,12 @@ impl Run<'_> {
                 // worker never gets that result, nor any after it.
                 let outcome = match answer(outcome, answered) {
                     Ok(outcome) => outcome,
-                    Err(broken) => break 'serve Err(broken),
+                    Err(broken) => {
+                        if matches!(broken, Broken::Ended { .. }) {
+                            self.cut_at(answered);
+                        }
+                        break 'serve Err(broken);
+                    }
                 };
                 let result = HostMessage::Result {
                     seq: answered,
@@ -669,6 +681,7 @@ impl Run<'_> {
                     arguments,
                     position,
                 } => {
+                    self.printed_at.insert(seq, self.output.len());
                     let call = ToolCall {
                         seq,
                         tool,
@@ -680,10 +693,15 @@ impl Run<'_> {
                         Err(broken) => break 'serve Err(broken),
                     }
                 }
-                WorkerMessage::Calls { calls } => match self.admit(calls, answered) {
-                    Ok(admitted) => self.dispatch(admitted, host, &done, &mut drivers),
-                    Err(broken) => break 'serve Err(broken),
-                },
+                WorkerMessage::Calls { calls } => {
+                    for call in &calls {
+                        self.printed_at.insert(call.seq, self.output.len());
+                    }
+                    match self.admit(calls, answered) {
+                        Ok(admitted) => self.dispatch(admitted, host, &done, &mut drivers),
+                        Err(broken) => break 'serve Err(broken),
+                    }
+                }
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
                 WorkerMessage::Done {
@@ -773,7 +791,10 @@ impl Run<'_> {
             while let Some(outcome) = ready.remove(&(taken + 1)) {
                 taken += 1;
                 match outcome {
-                    ToolOutcome::End(error) => return Err(Broken::Ended { error, limit: None }),
+                    ToolOutcome::End(error) => {
+                        self.cut_at(taken);
+                        return Err(Broken::Ended { error, limit: None });
+                    }
                     ToolOutcome::Halt => return Err(Broken::Halted(taken)),
                     // An end certain before a stop's turn wins over it.
                     ToolOutcome::Stop(message) if matches!(ending, Ending::Halt) => {
@@ -793,7 +814,17 @@ impl Run<'_> {
                     continue;
                 }
                 return match ending {
-                    Ending::End(error) => Err(Broken::Ended { error, limit: None }),
+                    Ending::End(error) => {
+                        // The call that ended it is held behind one whose
+                        // outcome never came: its end is still at that call.
+                        let at = ready.iter().find_map(|(seq, outcome)| {
+                            matches!(outcome, ToolOutcome::End(_)).then_some(*seq)
+                        });
+                        if let Some(at) = at {
+                            self.cut_at(at);
+                        }
+                        Err(Broken::Ended { error, limit: None })
+                    }
                     _ => concluded,
                 };
             }
@@ -805,6 +836,22 @@ impl Run<'_> {
                 () = drive(&mut drivers) => {}
                 () = expired(deadline) => return ended_at_wall_time(ending, Err(Broken::Timeout)),
             }
+        }
+    }
+
+    /// Cuts the output back to what the script had printed when it sent
+    /// call `seq`, the one whose end ended the run (D1 of the architect's
+    /// ruling on the replay of #291's ended runs). What the run does after
+    /// it sent the call that ended it is not part of the run: the script
+    /// may have printed on, catching an earlier result while calls were out,
+    /// and a replay, which has every outcome at once, never runs that far.
+    /// The same cut holds live and in a replay, so they print the same.
+    fn cut_at(&mut self, seq: u64) {
+        if let Some(&printed) = self.printed_at.get(&seq)
+            && printed <= self.output.len()
+            && self.output.is_char_boundary(printed)
+        {
+            self.output.truncate(printed);
         }
     }
 

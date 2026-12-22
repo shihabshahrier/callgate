@@ -276,6 +276,7 @@ pub async fn replay(
             )
         })?;
     let outcome = pool.run(request, &host).await;
+    let ended_by_a_call = matches!(&outcome, Ok(RunOutcome::Ended { limit: None, .. }));
     let divergence = host
         .divergence
         .lock()
@@ -358,17 +359,35 @@ pub async fn replay(
         .as_u64()
         .unwrap_or(u64::try_from(shown.text.len()).unwrap_or(u64::MAX));
     // Every recorded call and read was made; after a divergence the replay
-    // stopped early, which the divergence says.
+    // stopped early, which the divergence says. A run that call k ended may
+    // have read after it sent k, while other calls were out: the replay,
+    // which has k's end at once, need not make a recorded read above k
+    // (D2 of the ruling on #291's replay). One below k is still required.
     let made = host
         .made
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The call whose recorded end ended the replay, when one did (APP-008):
+    // the first one made whose recorded outcome is the run's end.
+    let ended_at = ended_by_a_call
+        .then(|| {
+            made.iter().copied().find(|seq| {
+                outcomes
+                    .get(seq)
+                    .and_then(outcome_of)
+                    .is_some_and(|outcome| matches!(outcome, ToolOutcome::End(_)))
+            })
+        })
+        .flatten();
+    let after_the_end = |seq: u64, entry: &Entry| {
+        entry.kind == EntryKind::ReadOutput && ended_at.is_some_and(|at| seq > at)
+    };
     let missed = divergence
         .is_none()
         .then(|| {
             served
                 .iter()
-                .find(|(seq, _)| !made.contains(*seq))
+                .find(|(seq, entry)| !made.contains(*seq) && !after_the_end(**seq, entry))
                 .map(|(seq, entry)| Missed {
                     sequence: *seq,
                     tool: entry.data["tool"]

@@ -415,6 +415,11 @@ impl Script<'_> {
     fn send_calls(&mut self, message: &WorkerMessage) -> Result<Option<WorkerMessage>, Fatal> {
         match message.encode() {
             Ok(frame) => {
+                // What the script printed so far goes first, a line not yet
+                // ended included: the host keeps the output as it was when
+                // each call was made, and a run that a call ends prints only
+                // that much (D1 of the ruling on #291's replay).
+                self.printer.flush()?;
                 write_frame(&frame)?;
                 Ok(None)
             }
