@@ -4237,7 +4237,8 @@ mod tests {
     }
 
     /// A store that counts the conversation reads and writes that reach it
-    /// (#373), and keeps the labels of each taint write. A run that
+    /// (#373), and keeps the labels of each taint write. Reads fail, the
+    /// denials' too, while `fail_reads` says so. A run that
     /// outlasts the margin or the TTL is one whose test moves the clock.
     #[derive(Default)]
     struct Counted {
@@ -4322,6 +4323,14 @@ mod tests {
         ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let failed = self.failing.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            );
+            if failed.is_ok() {
+                return Err(callgate_journal::StoreError::new("a failing read"));
+            }
             self.inner.conversation_denials(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_denial(
@@ -4619,17 +4628,21 @@ mod tests {
         }
         async fn conversation(
             &self,
-            _key: &str,
+            key: &str,
             now_ms: i64,
             ttl_ms: i64,
         ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
         {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(Some(callgate_journal::ConversationRead {
-                taint: vec!["untrusted".to_owned()],
-                active_ms: now_ms - 2 * callgate_journal::touch_margin_ms(ttl_ms),
-            }))
+            // Made through a store, so the read has every field a store's
+            // read has.
+            let store = MemoryStore::new();
+            let active_ms = now_ms - 2 * callgate_journal::touch_margin_ms(ttl_ms);
+            store
+                .add_conversation_taint(key, &["untrusted".to_owned()], active_ms, ttl_ms)
+                .await?;
+            store.conversation(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_taint(
             &self,
