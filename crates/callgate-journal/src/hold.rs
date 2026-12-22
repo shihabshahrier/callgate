@@ -28,7 +28,9 @@ pub enum CheckpointStage {
     /// Right before the task takes the write turn to close a cycle at R.
     /// With [`RestartWrite`](Self::RestartWrite) and
     /// [`Counted`](Self::Counted), it marks every place the task takes the
-    /// turn.
+    /// turn. Like [`Checkpointed`](Self::Checkpointed) it holds at every
+    /// hit ([`hold_each_time`]), so a test can count the closes the task
+    /// attempts (criterion 10b).
     Close,
     /// Right before the task takes the write turn to count a Case 1
     /// warning it raised outside the turn, in `wal_restart`'s row.

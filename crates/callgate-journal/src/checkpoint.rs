@@ -699,7 +699,7 @@ impl Task {
     /// Case 1's business. With no restart write, one small write counts the
     /// close while the turn is still held.
     async fn close(&mut self, seen: u64) -> Result<(), StoreError> {
-        hold_if_asked(CheckpointStage::Close.name()).await;
+        hold_each_time(CheckpointStage::Close.name()).await;
         let began = Instant::now();
         let turn = self.turn.take_unsignalled().await?;
         let tail = wal_checkpoint(&mut self.conn, FULL).await?;
