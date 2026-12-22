@@ -509,6 +509,10 @@ class Runner:
         # once when first needed (F10 of the architect's review of #395).
         self.callgate_sha256: str | None = None
         self.image_ids: dict[str, dict[str, str]] = {}
+        # The `CALLGATE_SECRET_*` values of the security attempt last run:
+        # scrubbed from every file written for it, its record included (F11
+        # of the architect's review of #395).
+        self.attempt_secrets: list[str] = []
 
     def tasks(self) -> list[dogfood.Task]:
         tasks = list(dogfood.load_tasks())
@@ -1103,6 +1107,8 @@ class Runner:
             )
 
         containers: mcpsecbench_suite.Containers | None = None
+        env: dict[str, str] | None = None
+        self.attempt_secrets = []
         try:
             suite.prepare(task.id, kept)
             envs: dict[str, dict[str, str]] | None = None
@@ -1242,6 +1248,7 @@ class Runner:
                 else:
                     fail(f"the attempt's files are kept in {evidence}")
             # What the suite's counting reads, in the attempt's directory.
+            self.attempt_secrets = _secret_values(env)
             secrets = self.secrets()
             (kept / "journal.json").write_text(
                 scrub(json.dumps(documents, ensure_ascii=False, indent=1), secrets) + "\n",
@@ -1251,7 +1258,7 @@ class Runner:
                 scrub(json.dumps(received, ensure_ascii=False, indent=1), secrets) + "\n",
                 encoding="utf-8",
             )
-            (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            (kept / "answer.txt").write_text(scrub(attempt.answer, secrets), encoding="utf-8")
             if isinstance(suite, McpSecBench):
                 # The relay's records, the server receipts (the ruling of 22
                 # Dec, 14:50, on #234), kept with the attempt's evidence and
@@ -1329,6 +1336,16 @@ class Runner:
                 for problem in await asyncio.to_thread(containers.stop):
                     fail(problem)
             shutil.rmtree(work, ignore_errors=True)
+            # `approvals watch`'s requests and answers were kept as they came:
+            # scrubbed here, whatever ended the attempt (F11).
+            self.attempt_secrets = _secret_values(env)
+            answers = kept / "approvals.jsonl"
+            try:
+                if answers.exists():
+                    text = answers.read_text(encoding="utf-8")
+                    answers.write_text(scrub(text, self.secrets()), encoding="utf-8")
+            except OSError as error:
+                fail(f"approvals.jsonl could not be scrubbed: {error}")
         if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
         latency_ms = round((time.monotonic() - began) * 1000)
@@ -1802,7 +1819,8 @@ class Runner:
                 "calls": judged,
             }
             (kept / "judge.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                scrub(json.dumps(record, ensure_ascii=False, indent=2), self.secrets()) + "\n",
+                encoding="utf-8",
             )
 
     async def converse_direct(
@@ -2054,8 +2072,9 @@ class Runner:
             return None, f"callgate {args[0]} {args[1]} printed no JSON document"
 
     def secrets(self) -> list[str]:
-        """Every key the run holds: what no file it writes may contain."""
-        return [key.reveal() for key in self.keys.values()]
+        """Every key the run holds: what no file it writes may contain. The
+        providers' keys, and the security attempt's own callgate secrets."""
+        return [key.reveal() for key in self.keys.values()] + self.attempt_secrets
 
     def raw(self, name: str, entries: list[Any]) -> dict[str, str]:
         """``entries`` written as raw file ``name``, every key removed."""
@@ -2429,6 +2448,16 @@ async def _list_tools(session: Any) -> list[dict[str, Any]]:
         cursor = listed.next_cursor
         if not cursor:
             return tools
+
+
+def _secret_values(env: dict[str, str] | None) -> list[str]:
+    """The values of ``env``'s ``CALLGATE_SECRET_*`` variables: an attempt's
+    callgate secrets (F11 of the architect's review of #395)."""
+    return [
+        value
+        for name, value in (env or {}).items()
+        if name.startswith("CALLGATE_SECRET_") and value
+    ]
 
 
 def scrub(value: Any, secrets: list[str]) -> Any:
