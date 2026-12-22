@@ -809,10 +809,12 @@ impl Listings {
                     format!("{server}.{}", tool.name),
                 ));
             }
-            // The offered tools come first, in the stub's order. A table
-            // that renames nothing maps nothing, and is left out, so a run
-            // with no renamed parameter records what it did before #399.
-            for (function, table) in functions.iter().zip(module_stub.parameters) {
+            // Each table under the name the stub's own walk gave its `def`,
+            // which is what the worker calls (item 1 of the review of
+            // `ca192107` on #401). A table that renames nothing maps
+            // nothing, and is left out, so a run with no renamed parameter
+            // records what it did before #399.
+            for (function, table) in module_stub.parameters {
                 if table.iter().any(|(name, property)| name != property) {
                     parameters.insert(format!("{module}.{function}"), table);
                 }

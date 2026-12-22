@@ -151,8 +151,10 @@ pub type Parameters = Vec<(String, String)>;
 pub struct ModuleStub {
     /// The stub, as [`python_stub_with`] writes it.
     pub text: String,
-    /// For each tool, in order, its [`Parameters`].
-    pub parameters: Vec<Parameters>,
+    /// For each tool, in order, its function's name in the stub and its
+    /// [`Parameters`]: named by the walk that wrote the `def`, never paired
+    /// by position (item 1 of the review of `ca192107` on #401).
+    pub parameters: Vec<(String, Parameters)>,
 }
 
 /// [`python_stub_with`], and each tool's [`Parameters`] from the same walk,
@@ -200,7 +202,7 @@ fn module_stub(
     tools: &[Tool],
     notes: &[Option<Note>],
     lock: Option<&str>,
-) -> (ToolStub, Vec<Parameters>) {
+) -> (ToolStub, Vec<(String, Parameters)>) {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -247,7 +249,7 @@ fn module_stub(
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
-        parameters.push(function.names);
+        parameters.push((function.name, function.names));
     }
     (
         ToolStub {
