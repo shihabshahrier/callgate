@@ -746,26 +746,43 @@ mod tests {
     }
 
     /// Finding 6 of the architect's review of #273: `offer` shows each value
-    /// escaped and cut, as the request's text does. A grant that keeps an
-    /// offered constraint exactly as shown (what the interactive `watch`'s
-    /// grant, or a receiver, sends back) is taken, for a value with a
-    /// newline and for one over 200 characters: a grant constrains by key,
-    /// and the value it keeps is the call's raw value.
+    /// escaped, as the request's text does. A grant that keeps an offered
+    /// constraint exactly as shown (what the interactive `watch`'s grant, or
+    /// a receiver, sends back) is taken, for a value with a newline: a grant
+    /// constrains by key, and the value it keeps is the call's raw value.
+    ///
+    /// Item 8 of the architect's review of `2d47678b` on #289: a value over
+    /// 200 characters, which the line shows cut, is no longer offered, and a
+    /// grant that names it is refused (nobody consents to a constraint they
+    /// did not see whole).
     #[test]
     fn app_005_a_grant_of_what_offer_shows_is_taken() {
-        for order in ["o-1\nsecond line".to_owned(), "x".repeat(300)] {
-            let row = asking(&order);
-            let body = crate::approvals::body::request_body(&row);
-            let shown = body["items"][0]["offer"].clone();
-            assert!(shown.get("order").is_some(), "not offered: {body}");
-            for constraints in [shown, json!({"order": order})] {
-                let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
-                                    "scope": "run", "constraints": constraints});
-                let form = AnswerForm::from_value(&answer).expect("parses");
-                let checked = form.check(&row, CONVERSATION_TTL);
-                assert!(checked.is_ok(), "{constraints}: {checked:?}");
-            }
+        let order = "o-1\nsecond line".to_owned();
+        let row = asking(&order);
+        let body = crate::approvals::body::request_body(&row);
+        let shown = body["items"][0]["offer"].clone();
+        assert!(shown.get("order").is_some(), "not offered: {body}");
+        for constraints in [shown, json!({"order": order})] {
+            let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                                "scope": "run", "constraints": constraints});
+            let form = AnswerForm::from_value(&answer).expect("parses");
+            let checked = form.check(&row, CONVERSATION_TTL);
+            assert!(checked.is_ok(), "{constraints}: {checked:?}");
         }
+        let long = "x".repeat(300);
+        let row = asking(&long);
+        let body = crate::approvals::body::request_body(&row);
+        assert!(
+            body["items"][0]["offer"].get("order").is_none(),
+            "offered: {body}"
+        );
+        let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                            "scope": "run", "constraints": {"order": long}});
+        let form = AnswerForm::from_value(&answer).expect("parses");
+        assert!(
+            form.check(&row, CONVERSATION_TTL).is_err(),
+            "a cut value was granted"
+        );
     }
 
     /// Finding 7 of the architect's review of #273: a repeated key is
