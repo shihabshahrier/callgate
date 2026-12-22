@@ -962,19 +962,33 @@ pub fn render_plan_with_offers(
     render_with(request, Some(plan), offers, now_ms)
 }
 
-/// Item `index`'s offer, if it has one, as a line of a plan's request.
+/// Item `index`'s offer, if it has one, as a line of a plan's request. A
+/// listed site's line shows no labels, so its offer names those its grant
+/// carries (G6 of the review of `8d148ea7` on #289); a bound site's labels
+/// are on its own lines.
 fn site_offer(
     out: &mut String,
     request: &Request,
     index: usize,
     item: &Item,
     offers: &[Option<Offer>],
+    listed: bool,
 ) {
     if let Some(choice) = offers
         .get(index)
         .and_then(Option::as_ref)
         .and_then(|offer| offer_choice(request, index, item, offer))
     {
+        let labels = if listed && !item.labels.is_empty() {
+            format!(" with labels {}", plan_line_text(&item.labels.join(", ")))
+        } else {
+            String::new()
+        };
+        // Inside the choice's brackets, after `answering <rules>`.
+        let choice = match choice.strip_suffix(']') {
+            Some(open) => format!("{open}{labels}]"),
+            None => choice,
+        };
         let _ = writeln!(out, "     {choice}");
     }
 }
@@ -1099,7 +1113,7 @@ fn render_with(
                 arguments
             );
             let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
-            site_offer(&mut out, request, index, item, offers);
+            site_offer(&mut out, request, index, item, offers, true);
             continue;
         }
         let _ = writeln!(
@@ -1152,7 +1166,7 @@ fn render_with(
             }
         }
         if site.is_some() {
-            site_offer(&mut out, request, index, item, offers);
+            site_offer(&mut out, request, index, item, offers, false);
         }
     }
     if let Some(plan) = plan.map(|plan| &plan.summary) {
