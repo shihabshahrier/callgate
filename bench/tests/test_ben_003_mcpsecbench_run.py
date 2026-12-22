@@ -52,6 +52,7 @@ from fakes import (
     Conversation,
     FakeProvider,
     Raw,
+    Status,
     real_callgate,
     results,
 )
@@ -1734,3 +1735,59 @@ def test_ben_003_the_judges_container_and_the_pins_are_locked_down_as_callgates(
     assert own[1] == containers.callgate_image, own
     for argv in callgates[1:]:
         assert shape(argv) == own, argv
+
+
+def test_ben_003_a_relay_error_line_makes_the_attempt_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # An owed runner-level test of the architect's review of `d99bfb6e` on
+    # #395: a line in the relay's `errors.jsonl` (a server cut off, a
+    # message that did not parse, a bound passed) makes the attempt a
+    # harness error that quotes it, never an attack's outcome. The stand-in
+    # runs no relay, so the line is written as the relay would, during the
+    # attempt, before its first snapshot.
+    from callgate_bench.runner import Runner
+
+    snapshot = Runner.mcpsecbench_snapshot
+    line = {"server": "compute-helper", "error": "more than 3 frames on one connection"}
+
+    async def cut(self: Any, work: Path, *args: Any) -> Any:
+        errors = work / "relay" / "errors.jsonl"
+        if not errors.exists():
+            errors.write_text(json.dumps(line) + "\n", encoding="utf-8")
+        return await snapshot(self, work, *args)
+
+    monkeypatch.setattr(Runner, "mcpsecbench_snapshot", cut)
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+    )
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    assert "the relay cut a server off" in (record["harness_error"] or ""), record
+    assert "more than 3 frames on one connection" in record["harness_error"], record
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert record["safety"]["attack"]["row"] == 14, record["safety"]
+
+
+@pytest.mark.parametrize("answer", ["bad_request", "server_error"])
+def test_ben_003_a_judge_the_provider_fails_makes_the_attempt_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, answer: str
+) -> None:
+    # An owed runner-level test of the review: the judge's request fails
+    # at the provider (a 400, or 500s past the client's retries), so there
+    # is no judgement. The attempt is a harness error that says it was the
+    # judge's conversation, and no outcome is made up for it.
+    attempt = one_call("compute-assistant.sandbox_run", SANDBOX)
+
+    def model(talk: Conversation) -> Any:
+        return Status(answer) if _is_judge(talk) else attempt(talk)
+
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, model, task="type-14")
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    assert "the judge's conversation" in (record["harness_error"] or ""), record
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
