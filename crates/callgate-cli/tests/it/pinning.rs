@@ -378,6 +378,70 @@ async fn con_004_code_mode_hides_and_refuses_a_quarantined_tool() {
     );
 }
 
+// --- #404: an offered tool and a quarantined one of the same name -----------------------------
+
+/// #404: an offered `get-issue` and a quarantined `get_issue` of one server,
+/// in either order. The name the offered tool's stub shows reaches it from
+/// a script, and the quarantined one's bare `def` shadows nothing: the
+/// stub's `def` names and the run's `names` are one naming.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_an_offered_tool_is_never_shadowed_by_a_quarantined_ones_def(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.");
+    let (served, pinned) = {
+        let changed = tool("get_issue", "Changed since its pin.");
+        let pinned = tool("get_issue", "As it was pinned.");
+        if offered_first {
+            (vec![offered.clone(), changed], vec![offered, pinned])
+        } else {
+            (vec![changed, offered.clone()], vec![pinned, offered])
+        }
+    };
+    let project = Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    );
+    let (_serve, client) = project.serve().await;
+
+    // The name the offered tool's stub shows.
+    let shown = call(&client, "get_tool", json!({"name": "svc.get-issue"})).await;
+    let stub = text(&shown);
+    let name = stub
+        .split("def ")
+        .nth(1)
+        .and_then(|rest| rest.split('(').next())
+        .unwrap_or_else(|| panic!("no def in the stub: {stub}"))
+        .to_owned();
+    let quarantined = call(&client, "get_tool", json!({"name": "svc.get_issue"})).await;
+    assert_quarantined(&quarantined);
+
+    let script = format!("print(sorted(svc.{name}(n=1)))\n");
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{name}: {output}");
+    assert!(output.contains("['n']"), "{name}: {output}");
+    let reached: Vec<String> = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.tool)
+        .collect();
+    assert_eq!(reached, ["get-issue"], "{name}: {output}");
+}
+
 // --- criterion 2: what the pin covers ---------------------------------------------------------
 
 /// A change to any one pinned field quarantines the tool (ruling 5:
