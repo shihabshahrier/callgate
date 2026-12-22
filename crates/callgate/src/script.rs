@@ -534,7 +534,12 @@ impl Scripts {
             Err(error) => {
                 return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
             }
-            Ok(Decided::Rejected(error)) => return refuse(error, RunEnd::Denied).await,
+            // A certain deny counts once in the run's conversation, before
+            // the run ends (APP-008; ruling 2 on the merge of #288).
+            Ok(Decided::Rejected(error)) => {
+                calls.count_rejected_script(run_id, &error).await;
+                return refuse(error, RunEnd::Denied).await;
+            }
             Ok(Decided::Run) => {}
             Ok(Decided::Ask { items, summary }) => {
                 let Some(approver) = calls.approver() else {

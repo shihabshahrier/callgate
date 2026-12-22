@@ -578,6 +578,28 @@ impl Calls {
         }
     }
 
+    /// Script run `run_id`, which the plan preview rejected with `error`
+    /// before any worker ran it (APP-001): one denial in the run's own
+    /// conversation, however many sites were certain denies, when `error`
+    /// is one a call's refusal counts with (`denied`; gate.md: "a script
+    /// that a certain deny rejects counts once"; ruling 2 on the merge of
+    /// #288 into #291). Called before the run ends, while its conversation
+    /// is known. It does not touch `denials_per_run`: no call was made.
+    pub(crate) async fn count_rejected_script(&self, run_id: &str, error: &ModelError) {
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        let tool = error
+            .details_value()
+            .and_then(|details| details["tool"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.add_denial(run_id, &key, &tool).await;
+    }
+
     /// A refused request of a stored run that ended unreplayed (F1 of the
     /// design review of #291): one denial of `tool` in `key`, the
     /// conversation the run started in. Never in a principal's.
