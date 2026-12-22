@@ -400,10 +400,14 @@ impl Calls {
     /// approvals there is no ring, and no grant verifies.
     fn grant_sealed(&self, grant: &GrantRow, now_ms: u64) -> bool {
         self.approver.as_ref().is_some_and(|approver| {
-            approver
-                .engine()
-                .check_for(GRANT_PURPOSE, &grant.mac, &grant.sealed_bytes(), now_ms)
-                .is_ok()
+            callgate_gate::approvals::check_for(
+                approver.engine().keys(),
+                GRANT_PURPOSE,
+                &grant.mac,
+                &grant.sealed_bytes(),
+                now_ms,
+            )
+            .is_ok()
         })
     }
 
@@ -655,9 +659,11 @@ impl Calls {
                 tool_hash: tool_hash.to_owned(),
                 mac: String::new(),
             };
-            grant.mac = approver
-                .engine()
-                .sign_for(GRANT_PURPOSE, &grant.sealed_bytes());
+            grant.mac = callgate_gate::approvals::sign_for(
+                approver.engine().keys(),
+                GRANT_PURPOSE,
+                &grant.sealed_bytes(),
+            );
             // Made already (this run saw the answer before, or another
             // process did): recorded then.
             if let Ok(kept) = self.grants.grants_for(&grant.tool, now).await
