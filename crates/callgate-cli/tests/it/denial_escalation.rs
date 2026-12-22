@@ -3392,3 +3392,59 @@ async fn app_008_a_read_with_a_long_handle_while_the_runs_end_is_certain_still_e
         "#3 is back and recorded: {ends:#?}"
     );
 }
+
+/// `callgate replay` of run `answer` ended, with `too_many_denials`: it
+/// matches the recording, its output and its end alike.
+fn replays_as_recorded(setup: &Setup, answer: &Value) {
+    assert_eq!(code_of(answer), "too_many_denials", "{answer}");
+    let (exit, document) = replayed(setup, &run_id_of(answer));
+    assert_eq!(document["matched"], true, "{document}");
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(
+        document["output"], document["recorded_output"],
+        "{document}"
+    );
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert!(document.get("missed").is_none(), "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_replays_what_its_handler_printed() {
+    // F2 of the architect's review of the race fixes on #291: the script
+    // prints in its handler while #3 is out, after the call that ended the
+    // run was sent. The replay matches the recording.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        &ended_while_out(true, "print('caught')", ""),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    replays_as_recorded(&setup, &answer);
+}
+
+/// A script that prints 20,000 lines: past the output cap, so its answer
+/// is cut and the whole output is kept behind a handle.
+const LONG_OUTPUT: &str = "for i in range(20000):\n    print('line', i)\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_replays_past_a_read_after_it() {
+    // F2: the script reads a kept output after its handler, while #3 is
+    // out: a read the live run made after the call that ended it. The
+    // replay matches the recording.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let long = script(&client, "c-1", LONG_OUTPUT).await;
+    let handle = long["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {long}"))
+        .to_owned();
+    let read = format!("print(callgate.read_output({handle:?}, offset=0, limit=6))\n");
+    let answer = script(&client, "c-1", &ended_while_out(true, "pass", &read)).await;
+    stop(child, client).await;
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    replays_as_recorded(&setup, &answer);
+}
