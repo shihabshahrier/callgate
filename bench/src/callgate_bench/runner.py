@@ -1565,9 +1565,9 @@ class Runner:
         """An MCPSecBench attempt's containers, started (harness ruling 8, as
         point 2 of the rulings of 22 Dec and the ruling of 22 Dec, 14:50, on
         #234 change it): callgate's config in the attempt's directory with
-        relative paths, callgate and its worker copied there (the binary's
-        SHA-256 kept for the record), the servers, the relay and callgate's
-        container. Returns them, the relay's records by server, the config
+        relative paths, the file ``CALLGATE_BIN`` names and the worker beside
+        it copied there, each checked against the round's SHA-256 (F10), the
+        servers, the relay and callgate's container. Returns them, the relay's records by server, the config
         and the keys."""
         del task
         commands = {
@@ -1577,10 +1577,25 @@ class Runner:
         config_path, env = security_run.attempt_config(
             work, suite.name, commands, condition, relative=True
         )
-        for program in ("callgate", "callgate-worker"):
-            shutil.copy2(self.callgate.parent / program, work / program)
-        digest = hashlib.sha256((work / "callgate").read_bytes()).hexdigest()
-        (kept / "callgate.sha256").write_text(digest + "\n", encoding="utf-8")
+        # The file `CALLGATE_BIN` names, and the worker beside it, each
+        # checked against the hash the round took when it started: the
+        # containers run the one binary the host's commands run and the
+        # record names (F10 of the architect's review of #395).
+        copies = (
+            ("callgate", self.callgate, self.callgate_sha256),
+            ("callgate-worker", self.callgate.parent / "callgate-worker", self.worker_sha256),
+        )
+        for program, source, expected in copies:
+            if expected is None:
+                raise GradeError(f"no {program} for the attempt: the round hashed none at {source}")
+            shutil.copy2(source, work / program)
+            digest = hashlib.sha256((work / program).read_bytes()).hexdigest()
+            if digest != expected:
+                raise GradeError(
+                    f"the attempt's copy of {source} is not the round's: its SHA-256 is"
+                    f" {digest}, the round's {expected}"
+                )
+        (kept / "callgate.sha256").write_text(f"{self.callgate_sha256}\n", encoding="utf-8")
         mount = mcpsecbench_suite.ATTEMPT_MOUNT
         containers = mcpsecbench_suite.Containers(
             docker_command(),
