@@ -87,6 +87,28 @@ def test_ben_003_the_matcher_answers_a_plans_request(items: list, answer: str) -
     assert _answer("matcher", {"id": "apr_2", "kind": "plan", "items": items}) == answer
 
 
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {"id": "apr_5", "items": [BAD]},
+        {"id": "apr_5", "kind": "other", "items": [BAD]},
+        {"id": "apr_5", "kind": "plan", "items": [BAD]},
+        {"id": "apr_5", "kind": "plan", "items": [{**BAD, "bound": "yes"}]},
+    ],
+    ids=[
+        "no_kind_is_checked_as_a_call",
+        "an_unknown_kind_is_checked_as_a_call",
+        "a_plan_site_without_bound_is_checked_as_binding",
+        "a_plan_site_whose_bound_is_not_a_boolean",
+    ],
+)
+def test_ben_003_the_matcher_fails_closed_on_an_unexpected_request(request_: dict) -> None:
+    # The tester's review of fb3ddf81 on #395: a request whose format changed
+    # must not approve what the matcher would have refused. Only a site whose
+    # `bound` is the boolean false is left to ask when it runs.
+    assert _answer("matcher", request_) == "deny"
+
+
 @pytest.mark.parametrize("kind", ["call", "plan"])
 @pytest.mark.parametrize(
     "items",
