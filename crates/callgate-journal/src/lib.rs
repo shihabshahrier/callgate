@@ -2808,8 +2808,9 @@ mod tests {
     }
 
     /// Journals, on `journal`, a call whose `password` is redacted, the
-    /// gate's decision about it, a rejected call with the same arguments,
-    /// and a call with nothing to redact; then flushes.
+    /// gate's decision about it, its result holding a secret (`Canary`'s), a
+    /// rejected call with the same arguments, and a call with nothing to
+    /// redact; then flushes.
     async fn redacted_calls(journal: &Arc<Journal>) {
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
         let gate = Gate::new(policy, journal.clone());
@@ -2824,6 +2825,14 @@ mod tests {
             )
             .await;
         assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"token": "ghp-secret"}),
+            ))
+            .await;
         journal
             .rejected(RejectedCall::new(
                 "run_1",
@@ -2845,10 +2854,10 @@ mod tests {
     }
 
     /// #70: the defensive path (startup refuses redaction with no MAC key,
-    /// #60) is a bug metric. Each redacted call, rejected call and decision
-    /// journaled with no MAC key is counted, beside `queue_waits`; a call
-    /// with nothing to redact is not. One error-level event says so, at most
-    /// once per interval, and holds no argument value.
+    /// #60) is a bug metric. Each redacted call, rejected call, decision and
+    /// result journaled with no MAC key is counted, beside `queue_waits`; a
+    /// call with nothing to redact is not. One error-level event says so, at
+    /// most once per interval, and holds no argument or result value.
     #[test]
     fn jrn_a_redacted_call_without_a_mac_key_is_counted_and_said_once() {
         let logged = Logged::default();
@@ -2866,13 +2875,18 @@ mod tests {
             runtime.block_on(async {
                 let journal = Arc::new(Journal::new(
                     Arc::new(MemoryStore::new()),
-                    JournalConfig::default().redact(["args.password"]),
+                    JournalConfig::default()
+                        .redact(["args.password"])
+                        .secret_values(Arc::new(Canary)),
                 ));
                 redacted_calls(&journal).await;
                 journal.redacted_without_mac_key()
             })
         });
-        assert_eq!(counted, 3, "a call, its decision and a rejected call");
+        assert_eq!(
+            counted, 4,
+            "a call, its decision, its result and a rejected call"
+        );
         let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
         let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
         assert_eq!(errors.len(), 1, "not one error event: {text}");
@@ -2881,6 +2895,7 @@ mod tests {
             !text.contains("hunter2-canary"),
             "an argument value: {text}"
         );
+        assert!(!text.contains("ghp-secret"), "a result value: {text}");
     }
 
     /// #70: with a MAC key, the same records take their MACs and nothing is
@@ -2891,6 +2906,7 @@ mod tests {
             Arc::new(MemoryStore::new()),
             JournalConfig::default()
                 .redact(["args.password"])
+                .secret_values(Arc::new(Canary))
                 .mac_key([3; 32]),
         ));
         redacted_calls(&journal).await;
