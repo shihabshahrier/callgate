@@ -1683,7 +1683,7 @@ mod tests {
         // handler came after, and is not part of the run.
         assert_eq!(
             partial_output, "",
-            "what the script printed after the ending call was sent is kept"
+            "what the script printed after the ending call was sent is dropped"
         );
         assert!(
             host.back.load(std::sync::atomic::Ordering::SeqCst),
