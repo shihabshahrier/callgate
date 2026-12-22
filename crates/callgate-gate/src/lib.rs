@@ -994,8 +994,11 @@ impl Gate {
     /// If [`check`](Self::check) would ask about `call` in `run` before
     /// its budgets, the rules that ask: those of its matching rules whose
     /// verdict is `ask` (APP-001). A call that names a protected path, a
-    /// run whose conversation taint is unknown, or a call refused before
-    /// is not asked about: `None`. Nothing is recorded or allowed.
+    /// run whose conversation taint is unknown, a call refused before, or
+    /// a call one of `run`'s live grants covers is not asked about: `None`.
+    /// [`check`](Self::check) allows that call by the grant (step 4), so a
+    /// plan's site is never spent on it: one call spends one authority
+    /// (ruling 1 of 22 Dec on #289). Nothing is recorded or allowed.
     ///
     /// The host asks this before the check, so an approved plan answers
     /// the call or the ask's one record says why it did not (the ruling of
@@ -1008,10 +1011,23 @@ impl Gate {
         {
             return None;
         }
-        let (_, facts) = Self::facts(call, run);
+        let (used, facts) = Self::facts(call, run);
         let evaluation = self.policy.evaluate(&facts);
-        (evaluation.verdict == Verdict::Ask && evaluation.code.is_none())
-            .then(|| self.policy.asking(&evaluation.matched))
+        if evaluation.verdict != Verdict::Ask || evaluation.code.is_some() {
+            return None;
+        }
+        let asking = self.policy.asking(&evaluation.matched);
+        // Step 4 of `check`, by the same test on the same grants.
+        let rules: Vec<&str> = asking.iter().map(String::as_str).collect();
+        let labels: Vec<&str> = used.iter().map(|used| used.label.as_str()).collect();
+        if run
+            .grants
+            .iter()
+            .any(|grant| grant.covers(&call.tool, &call.args, &rules, &labels))
+        {
+            return None;
+        }
+        Some(asking)
     }
 
     /// The gate, refusing with `protected_path`, before its policy, every
