@@ -2333,7 +2333,7 @@ async fn app_004_a_resumed_run_makes_no_grant_under_a_policy_its_approver_never_
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "gh.create_pull_request(owner='acme', title='asked')\n"}),
+        json!({"code": "pr = gh.create_pull_request\npr(owner='acme', title='asked')\n"}),
     )
     .await
     .expect("task");
@@ -2440,7 +2440,8 @@ async fn app_004_a_run_grant_covers_its_run_after_a_resume() {
         "execute_code",
         json!({"code": "pr = gh.create_pull_request\n\
                         pr(owner='acme', title='a')\n\
-                        gh.update_repo(repo='site')\n\
+                        up = gh.update_repo\n\
+                        up(repo='site')\n\
                         pr(owner='acme', title='c')\n\
                         print('done')\n"}),
     );
@@ -2655,8 +2656,9 @@ async fn app_004_a_run_grant_expires_with_its_runs_longest_life() {
         "pr = gh.create_pull_request\n\
          pr(owner='acme', title='a')\n\
          pr(owner='acme', title='b')\n\
-         gh.update_repo(repo='one')\n\
-         gh.update_repo(repo='two')\n\
+         up = gh.update_repo\n\
+         up(repo='one')\n\
+         up(repo='two')\n\
          pr(owner='acme', title='c')\n",
     );
     let first = watch.next().await;
@@ -2842,7 +2844,7 @@ async fn app_004_a_grants_life_counts_from_the_answers_sealed_time() {
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "gh.create_pull_request(owner='acme', title='asked')\n"}),
+        json!({"code": "pr = gh.create_pull_request\npr(owner='acme', title='asked')\n"}),
     )
     .await
     .expect("task");
