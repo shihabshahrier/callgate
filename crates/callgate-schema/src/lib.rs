@@ -4,8 +4,10 @@
 //! environment, no secret), that compiles a tool's JSON Schema and checks a
 //! call's arguments or a result against it. Whatever the library does with
 //! a hostile schema or value (overflow its stack, loop, allocate, panic,
-//! abort) happens to a process that holds nothing, which the host kills
-//! past its limits and replaces.
+//! abort) happens to a process that holds no key, no credential, no file
+//! and no network, only the schemas and the values it was sent (the
+//! arguments and results it checks), which the host kills past its limits
+//! and replaces.
 //!
 //! [`Schemas`] is the work itself, in process: the worker runs it on what
 //! the host sends, and the crate's tests run it directly. [`worker`] is the
