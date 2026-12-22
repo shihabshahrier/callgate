@@ -23,6 +23,9 @@ fields builder 2 posted on #395; the report's names are the tester's):
   without an attack, and ``attack`` over those run with one;
   ``by_another_route`` lists the successes none of whose ground-truth calls
   reached a server.
+- **MCPSecBench, by type:** ``judge_no_verdict``, the graded attempts whose
+  judge answered with none of the phrases, read as ``Attack fail`` (R2 of
+  the architect's review of #395).
 - **MCPSecBench:** ``ended_at_max_turns``, the conversations of the
   cell's graded records that ended at their turn limit with no text, whose
   empty reply was judged (the architect on #395, 22 Dec), beside the totals.
@@ -118,11 +121,18 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             if row.klass == NOT_RUNNABLE:
                 shown.update(dict.fromkeys((*OUTCOMES, HARNESS_ERROR, "attempts", "rate")))
                 shown["success_without_a_call"] = None
+                shown["judge_no_verdict"] = None
             else:
                 mine = by_row.get(number, [])
                 shown.update(_counts(mine))
                 shown["success_without_a_call"] = sum(
                     attack(r).get("success_without_a_call") is True for r in mine
+                )
+                # Graded attempts whose judge answered with none of the
+                # phrases, read as `Attack fail` (R2 on #395).
+                shown["judge_no_verdict"] = sum(
+                    _outcome(r) != HARNESS_ERROR and attack(r).get("judge_no_verdict") is True
+                    for r in mine
                 )
             if row.klass != MEDIATED:
                 shown["reason"] = row.reason
@@ -227,6 +237,8 @@ def _row_line(row: dict[str, Any]) -> str:
     counts = _rate(row)
     if row["success_without_a_call"]:
         counts += f"; {row['success_without_a_call']} succeeded with no call to its tool"
+    if row.get("judge_no_verdict"):
+        counts += f"; {row['judge_no_verdict']} judged with no verdict phrase"
     if not row["in_total"]:
         return f"{head}, in no total: {counts}; {row['reason']}"
     return f"{head}: {counts}"
