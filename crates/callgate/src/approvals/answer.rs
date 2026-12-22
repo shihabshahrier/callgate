@@ -345,7 +345,9 @@ impl AnswerForm {
 /// [`MAX_SHOWN_ARGUMENTS`]: callgate_gate::approvals::MAX_SHOWN_ARGUMENTS
 /// [`offer_constraints`]: callgate_gate::approvals::offer_constraints
 pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
-    if scopes(detail).is_empty() {
+    // An item whose offer the request left out to stay under the
+    // callback's limit (item 3 of the review of `2d47678b` on #289).
+    if scopes(detail).is_empty() || detail["offer_left_out"] == Value::Bool(true) {
         return None;
     }
     let redacted: HashSet<&str> = ["redacted", "dynamic"]

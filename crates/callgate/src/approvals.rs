@@ -760,48 +760,6 @@ impl Approvals {
                 })
                 .collect(),
         };
-        // APP-004: each item that asks offers a grant, from the call's
-        // literal arguments that redaction left alone, answering its asking
-        // rules. A plan's site too (ruling 2 of 22 Dec on #289), never on a
-        // dynamic argument: the offer is read from what its item seals.
-        let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
-            .iter()
-            .zip(&bound)
-            .enumerate()
-            .map(|(index, (asked, (arguments, _, keys)))| {
-                if asked.verdict != "ask" {
-                    return None;
-                }
-                let mut detail = detail(asked, arguments, keys);
-                if let (Some(site), Value::Object(fields)) = (
-                    plan.as_ref().and_then(|plan| plan.sites.get(index)),
-                    &mut detail,
-                ) {
-                    fields.insert("dynamic".into(), json!(site.dynamic));
-                    // A plan's item, as its sealed detail says: its offer is
-                    // shown whole or not made, as the engine and the body
-                    // read it (G2 and G3 of the review of `8d148ea7`).
-                    fields.insert("plan".into(), json!({}));
-                }
-                answer::offer(&detail).map(|constraints| callgate_gate::approvals::Offer {
-                    constraints,
-                    rules: asked.asking.clone(),
-                    scopes: asked.scopes.clone(),
-                })
-            })
-            .collect();
-        let text = match &plan {
-            Some(plan) => render_plan_with_offers(
-                &request,
-                &PlanView {
-                    summary: plan.summary,
-                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
-                },
-                &offers,
-                now_ms,
-            ),
-            None => render_with_offers(&request, &offers, now_ms),
-        };
         let script_mac = plan.as_ref().map(|plan| {
             callgate_gate::approvals::sign_for(
                 &self.keys,
@@ -809,70 +767,131 @@ impl Approvals {
                 &plan_script_claims(&approval_id, run_id, &plan.script),
             )
         });
-        let mut row = ApprovalRow {
-            approval_id: approval_id.clone(),
-            run_id: run_id.to_owned(),
-            user: LOCAL_USER.to_owned(),
-            kind: kind.as_str().to_owned(),
-            text: text.clone(),
-            created_ms: now_ms,
-            expires_at_ms,
-            items: Vec::with_capacity(items.len()),
-            state: ApprovalState::Pending,
-            tokens: BTreeMap::new(),
-            approver: None,
-            channel: None,
-            decided_ms: None,
-        };
-        for (index, (asked, (arguments, args, keys))) in items.iter().zip(bound).enumerate() {
-            let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let mut detail = detail(asked, &arguments, &keys);
-            // A plan's item: its site, sealed with the rest (APP-001).
-            if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
-                && let Some(PlanItemSite {
-                    site,
-                    literal,
-                    dynamic,
-                }) = plan.sites.get(index)
-            {
-                let summary = &plan.summary;
-                fields.insert(
-                    "site".into(),
-                    json!({"line": site.line, "column": site.column}),
+        // Each item's detail, built once and sealed as built (item 9 of the
+        // review of `2d47678b` on #289): the text's offers, the body and the
+        // engine all read this one.
+        let mut details: Vec<Value> = items
+            .iter()
+            .zip(&bound)
+            .enumerate()
+            .map(|(index, (asked, (arguments, _, keys)))| {
+                let mut detail = detail(asked, arguments, keys);
+                // A plan's item: its site, sealed with the rest (APP-001).
+                if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
+                    && let Some(PlanItemSite {
+                        site,
+                        literal,
+                        dynamic,
+                    }) = plan.sites.get(index)
+                {
+                    let summary = &plan.summary;
+                    fields.insert(
+                        "site".into(),
+                        json!({"line": site.line, "column": site.column}),
+                    );
+                    fields.insert("context".into(), json!(site.context));
+                    fields.insert("depends".into(), json!(site.depends));
+                    fields.insert("bound".into(), json!(site.bound));
+                    fields.insert("literal".into(), json!(literal));
+                    fields.insert("dynamic".into(), json!(dynamic));
+                    fields.insert(
+                        "plan".into(),
+                        json!({
+                            "sites_total": summary.sites_total,
+                            "sites_shown": summary.sites_shown,
+                            "unresolved": summary.unresolved,
+                            "script_mac": script_mac,
+                            // The plan's own `timeout`, sealed with the item:
+                            // approved, it answers that long from its answer
+                            // (ruling 6; N1 of the re-check of #288).
+                            "timeout_ms": self.timeout_ms,
+                        }),
+                    );
+                }
+                detail
+            })
+            .collect();
+        let args: Vec<BoundArgs> = bound.iter().map(|(_, args, _)| *args).collect();
+        // APP-004: each item that asks offers a grant, from the call's
+        // literal arguments that redaction left alone, answering its asking
+        // rules. A plan's site too (ruling 2 of 22 Dec on #289), never on a
+        // dynamic argument. The callback's 1 MiB holds by construction
+        // (item 3 of the review of `2d47678b`): when every offer would take
+        // the body past it, offers are made in item order while it fits, and
+        // an item past that has `offer_left_out` sealed in its detail, so the
+        // text, the body and the engine all read it as offering none.
+        let offering: Vec<usize> = details
+            .iter()
+            .enumerate()
+            .filter(|(index, detail)| {
+                items[*index].verdict == "ask" && answer::offer(detail).is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let (mut text, mut row) = self.request_row(
+            &request,
+            plan.as_ref(),
+            &items,
+            &details,
+            &args,
+            kind,
+            now_ms,
+        );
+        if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
+            // The most items, in order, whose offers the body holds: offers
+            // only add to it, so a binary search finds it.
+            let mut fits = 0;
+            let mut over = offering.len();
+            let mut best = None;
+            while fits < over {
+                let keep = (fits + over).div_ceil(2);
+                for (rank, index) in offering.iter().enumerate() {
+                    if let Value::Object(fields) = &mut details[*index] {
+                        if rank < keep {
+                            fields.remove("offer_left_out");
+                        } else {
+                            fields.insert("offer_left_out".into(), json!(true));
+                        }
+                    }
+                }
+                let (tried_text, tried_row) = self.request_row(
+                    &request,
+                    plan.as_ref(),
+                    &items,
+                    &details,
+                    &args,
+                    kind,
+                    now_ms,
                 );
-                fields.insert("context".into(), json!(site.context));
-                fields.insert("depends".into(), json!(site.depends));
-                fields.insert("bound".into(), json!(site.bound));
-                fields.insert("literal".into(), json!(literal));
-                fields.insert("dynamic".into(), json!(dynamic));
-                fields.insert(
-                    "plan".into(),
-                    json!({
-                        "sites_total": summary.sites_total,
-                        "sites_shown": summary.sites_shown,
-                        "unresolved": summary.unresolved,
-                        "script_mac": script_mac,
-                        // The plan's own `timeout`, sealed with the item:
-                        // approved, it answers that long from its answer
-                        // (ruling 6; N1 of the re-check of #288).
-                        "timeout_ms": self.timeout_ms,
-                    }),
-                );
+                if body::request_body(&tried_row).to_string().len() <= callback::MAX_REQUEST_BYTES {
+                    fits = keep;
+                    best = Some((tried_text, tried_row));
+                } else {
+                    over = keep - 1;
+                }
             }
-            let mut stored = ApprovalItem {
-                item,
-                tool: asked.tool.clone(),
-                args: args.to_string(),
-                seal: String::new(),
-                detail,
+            // `fits` items keep their offers; the rest leave theirs out.
+            for (rank, index) in offering.iter().enumerate() {
+                if let Value::Object(fields) = &mut details[*index] {
+                    if rank < fits {
+                        fields.remove("offer_left_out");
+                    } else {
+                        fields.insert("offer_left_out".into(), json!(true));
+                    }
+                }
+            }
+            (text, row) = match best {
+                Some(best) if fits > 0 => best,
+                _ => self.request_row(
+                    &request,
+                    plan.as_ref(),
+                    &items,
+                    &details,
+                    &args,
+                    kind,
+                    now_ms,
+                ),
             };
-            stored.seal = seal(
-                &self.keys,
-                &binding(&row, &stored, args),
-                &row.text,
-                &stored.detail,
-            );
-            row.items.push(stored);
         }
         Ok(Pending {
             approval_id,
@@ -880,6 +899,83 @@ impl Approvals {
             expires_at_ms,
             row,
         })
+    }
+
+    /// Request `request`'s text and its stored row, every item sealed, from
+    /// `details`, each item's sealed detail: the offers the text shows are
+    /// those `answer::offer` reads from the same details, so the text, the
+    /// body and the engine agree (items 3 and 9 of the review of `2d47678b`
+    /// on #289).
+    #[allow(clippy::too_many_arguments)]
+    fn request_row(
+        &self,
+        request: &Request,
+        plan: Option<&PlanParts>,
+        items: &[Asked],
+        details: &[Value],
+        args: &[BoundArgs],
+        kind: Kind,
+        now_ms: u64,
+    ) -> (String, ApprovalRow) {
+        let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
+            .iter()
+            .zip(details)
+            .map(|(asked, detail)| {
+                if asked.verdict != "ask" {
+                    return None;
+                }
+                answer::offer(detail).map(|constraints| callgate_gate::approvals::Offer {
+                    constraints,
+                    rules: asked.asking.clone(),
+                    scopes: asked.scopes.clone(),
+                })
+            })
+            .collect();
+        let text = match plan {
+            Some(plan) => render_plan_with_offers(
+                request,
+                &PlanView {
+                    summary: plan.summary,
+                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
+                },
+                &offers,
+                now_ms,
+            ),
+            None => render_with_offers(request, &offers, now_ms),
+        };
+        let mut row = ApprovalRow {
+            approval_id: request.approval_id.clone(),
+            run_id: request.run_id.clone(),
+            user: LOCAL_USER.to_owned(),
+            kind: kind.as_str().to_owned(),
+            text: text.clone(),
+            created_ms: now_ms,
+            expires_at_ms: request.expires_at_ms,
+            items: Vec::with_capacity(items.len()),
+            state: ApprovalState::Pending,
+            tokens: BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        };
+        for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
+            let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let mut stored = ApprovalItem {
+                item,
+                tool: asked.tool.clone(),
+                args: args.to_string(),
+                seal: String::new(),
+                detail: detail.clone(),
+            };
+            stored.seal = seal(
+                &self.keys,
+                &binding(&row, &stored, *args),
+                &row.text,
+                &stored.detail,
+            );
+            row.items.push(stored);
+        }
+        (text, row)
     }
 
     /// The text of request `approval_id`, for a channel to show at
