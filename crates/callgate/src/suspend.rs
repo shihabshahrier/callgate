@@ -747,6 +747,8 @@ impl SuspendedStore for FailingPut {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use callgate_journal::{JournalConfig, MemoryStore};
     use rmcp::model::ContentBlock;
 
@@ -813,6 +815,53 @@ mod tests {
             assert_eq!(details["approvals_total"], total, "{total}");
             assert_eq!(details["approval_id"], open[0].approval_id, "{total}");
         }
+    }
+
+    /// The stub parameter names of `svc.send`: `name` is `from`.
+    fn send_parameters(name: &str) -> BTreeMap<String, Vec<(String, String)>> {
+        BTreeMap::from([(
+            "svc.send".to_owned(),
+            vec![(name.to_owned(), "from".to_owned())],
+        )])
+    }
+
+    /// #399, criterion 1: a stored run keeps the parameter names its stubs
+    /// were written with, and its resume maps a call's keywords with them,
+    /// not with the names a run starting now would get.
+    #[test]
+    fn typ_001_a_stored_run_keeps_its_parameter_names() {
+        let request = RunRequest::new("run_01", Language::Python, "svc.send(from_='a')\n")
+            .tools(
+                "# stubs\n",
+                vec![("svc.send".to_owned(), "svc.send".to_owned())],
+            )
+            .parameters(send_parameters("from_"));
+        let snapshot = Snapshot::of(&request, "local", None);
+        let stored: Snapshot =
+            serde_json::from_value(serde_json::to_value(&snapshot).expect("a snapshot serializes"))
+                .expect("a stored snapshot opens");
+        assert_eq!(stored, snapshot);
+        assert_eq!(
+            stored.request_with(&send_parameters("from_2")).parameters,
+            send_parameters("from_")
+        );
+    }
+
+    /// #399, criterion 9: a run stored before snapshots kept parameter
+    /// names resumes with the names a run starting now gets. It recorded
+    /// its calls under the stub's names, so its replay diverges at the first
+    /// call to a renamed parameter, and nothing is sent with other
+    /// arguments.
+    #[test]
+    fn typ_001_a_run_stored_before_parameter_names_were_kept_maps_with_todays() {
+        let mut stored = serde_json::to_value(snapshot()).expect("a snapshot serializes");
+        let fields = stored.as_object_mut().expect("an object");
+        assert!(fields.remove("parameters").is_some(), "{fields:?}");
+        let old: Snapshot = serde_json::from_value(stored).expect("an older snapshot opens");
+        assert_eq!(
+            old.request_with(&send_parameters("from_")).parameters,
+            send_parameters("from_")
+        );
     }
 
     fn snapshot() -> Snapshot {
