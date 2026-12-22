@@ -241,6 +241,16 @@ def _http_upstream() -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
     return upstream, bodies
 
 
+def _http_upstream_on(port: int) -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
+    """As ``_http_upstream``, on ``port``."""
+    upstream, bodies = _http_upstream()
+    upstream.shutdown()
+    upstream.server_close()
+    again = http.server.ThreadingHTTPServer(("127.0.0.1", port), upstream.RequestHandlerClass)
+    threading.Thread(target=again.serve_forever, daemon=True).start()
+    return again, bodies
+
+
 def _post(listen: int, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
     """POSTs ``body`` to the relay on ``listen`` once it listens; the status
     and the body of its response."""
@@ -509,3 +519,115 @@ def test_ben_003_a_call_the_relay_cannot_record_is_not_forwarded_and_stops_the_r
         records.chmod(0o700)
     assert got == [], "a call with no receipt reached the server"
     assert died and "calls-compute-helper.jsonl" in died[0], died
+
+
+def _when_ready(records: Path) -> None:
+    deadline = time.monotonic() + 10
+    while not (records / "ready").exists():
+        assert time.monotonic() < deadline, "the relay never said it was ready"
+        time.sleep(0.02)
+
+
+def test_ben_003_the_relay_says_it_is_ready_once_it_listens(tmp_path: Path) -> None:
+    # F12 of the review of `d99bfb6e` on #395: no readiness wait after
+    # `docker run -d`. The relay writes `ready` in its records directory
+    # once every one of its listeners is bound, and the runner waits for it
+    # before callgate's container is made. Each port takes a connection as
+    # soon as `ready` is there, with no second try.
+    relay = _relay()
+    upstream, _ = _http_upstream()
+    tcp, web = _free_port(), _free_port()
+    assert not (tmp_path / "ready").exists()
+    _start(
+        relay,
+        tmp_path,
+        f"tcp compute-helper={tcp}=127.0.0.1:{_free_port()}",
+        f"http signature-checker={web}=127.0.0.1:{upstream.server_address[1]}",
+    )
+    _when_ready(tmp_path)
+    for port in (tcp, web):
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+    upstream.shutdown()
+
+
+def _late(port: int, after: float) -> list[bytes]:
+    """A stand-in stdio server's bridge that listens on ``port`` only
+    ``after`` seconds from now; each line it reads is kept and echoed."""
+    got: list[bytes] = []
+
+    def serve() -> None:
+        time.sleep(after)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", port))
+            listener.listen(1)
+            connection, _ = listener.accept()
+            with connection, connection.makefile("rwb") as stream:
+                for line in iter(stream.readline, b""):
+                    got.append(line)
+                    stream.write(line)
+                    stream.flush()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return got
+
+
+def test_ben_003_the_relay_waits_for_a_server_that_is_still_starting(tmp_path: Path) -> None:
+    # F12: a server's container may not listen yet when callgate's first
+    # message comes. While the server refuses the connection, nothing has
+    # been sent, so the relay tries again, within `--connect-seconds`, and
+    # nothing is lost or sent twice.
+    relay = _relay()
+    late, listen = _free_port(), _free_port()
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{late}", connect_seconds=20)
+    got = _late(late, after=1.0)
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert json.loads(stream.readline()) == CALL, "passed back once the server listened"
+    assert [json.loads(line) for line in got] == [CALL]
+    assert len(_lines(tmp_path / "calls-compute-helper.jsonl")) == 1
+    assert _lines(tmp_path / "errors.jsonl") == []
+
+
+def test_ben_003_the_relay_waits_for_an_http_server_that_is_still_starting(
+    tmp_path: Path,
+) -> None:
+    # F12, over HTTP: the request is sent once the server listens.
+    relay = _relay()
+    late, listen = _free_port(), _free_port()
+    _start(relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{late}", connect_seconds=20)
+    _when_ready(tmp_path)
+    started: list[tuple[http.server.ThreadingHTTPServer, list[bytes]]] = []
+
+    def serve() -> None:
+        time.sleep(1.0)
+        started.append(_http_upstream_on(late))
+
+    threading.Thread(target=serve, daemon=True).start()
+    connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=20)
+    connection.request(
+        "POST", "/mcp", body=json.dumps(CALL).encode(), headers={"Content-Type": "application/json"}
+    )
+    assert connection.getresponse().status == 200
+    ((upstream, received),) = started
+    assert received == [json.dumps(CALL).encode()]
+    assert _lines(tmp_path / "errors.jsonl") == []
+    upstream.shutdown()
+
+
+def test_ben_003_the_relay_gives_up_on_a_server_that_never_listens(tmp_path: Path) -> None:
+    # F12: the relay tries within `--connect-seconds` and no longer; then
+    # it writes an error line and ends callgate's connection.
+    relay = _relay()
+    listen = _free_port()
+    _start(
+        relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{_free_port()}", connect_seconds=1
+    )
+    with _connect(listen) as sock:
+        began = time.monotonic()
+        assert sock.recv(1) == b""
+        waited = time.monotonic() - began
+    assert 0.5 <= waited < 10, waited
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "compute-helper", error
+    assert "cannot connect" in error["error"], error
