@@ -1677,6 +1677,7 @@ mod tests {
             "DROP TABLE conversations",
             "DROP TABLE observed_types",
             "DROP TABLE observed_salt",
+            "DROP TABLE wal_restart",
         ] {
             sqlx::query(statement)
                 .execute(&store.pool)
