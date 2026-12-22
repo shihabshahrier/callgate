@@ -26,8 +26,10 @@ const LIMIT: Duration = Duration::from_secs(60);
 const META_KEY: &str = "io.callgate/conversation";
 
 /// A script that reads, then asks before a refund: `svc.ping` made before
-/// the run waits, `svc.refund` after a person approves.
-const SCRIPT: &str = "svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n";
+/// the run waits, `svc.refund` after a person approves. The refund is in a
+/// loop of one, so its approved plan (APP-001) does not bind it and it asks
+/// when it runs, as #389's `11bcfa42` did for `durable_resume`.
+const SCRIPT: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
 
 fn svc() -> Scenario {
     let tool = |name: &str| {
@@ -158,10 +160,45 @@ impl Setup {
             .unwrap_or_default()
     }
 
-    /// Waits for `n` pending requests: their ids and run ids.
+    /// Approves every plan request pending now (APP-001: with a channel, a
+    /// script's plan is asked before any worker runs it, ruling on #288).
+    async fn approve_plans(&self) {
+        for request in self.pending().await {
+            if request["kind"] == "plan"
+                && let Some(id) = request["id"].as_str()
+            {
+                // Two submissions in flight both see it, and only one
+                // answer is taken: the other is refused, which is fine.
+                let _ = self
+                    .command(&["approvals", "approve", id])
+                    .stdin(Stdio::null())
+                    .output()
+                    .await;
+            }
+        }
+    }
+
+    /// Approves each plan request raised until `task` ends, and returns
+    /// what it gave.
+    async fn past_plans<T>(&self, task: tokio::task::JoinHandle<T>) -> T {
+        while !task.is_finished() {
+            self.approve_plans().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        task.await.expect("task")
+    }
+
+    /// Waits for `n` pending requests for calls, approving each plan request
+    /// on the way: their ids and run ids.
     async fn wait_pending(&self, n: usize) -> Vec<(String, String)> {
         for _ in 0..300 {
-            let pending = self.pending().await;
+            self.approve_plans().await;
+            let pending: Vec<Value> = self
+                .pending()
+                .await
+                .into_iter()
+                .filter(|request| request["kind"] != "plan")
+                .collect();
             if pending.len() == n {
                 return pending
                     .iter()
@@ -246,8 +283,19 @@ async fn call(client: &Client, conversation: Option<&str>, tool: &str, arguments
     serde_json::to_value(answer).expect("json")
 }
 
-async fn submit(client: &Client, conversation: Option<&str>, code: &str) -> Value {
-    call(client, conversation, "execute_code", json!({"code": code})).await
+/// `execute_code` of `code`, each plan request it raises approved (APP-001,
+/// ruling on #288): its answer.
+async fn submit(setup: &Setup, client: &Client, conversation: Option<&str>, code: &str) -> Value {
+    let peer = client.peer().clone();
+    let request = params("execute_code", json!({"code": code}), conversation);
+    let answer = setup
+        .past_plans(tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool(request)).await
+        }))
+        .await
+        .unwrap_or_else(|_| panic!("execute_code: no answer in time"))
+        .unwrap_or_else(|e| panic!("execute_code: {e}"));
+    serde_json::to_value(answer).expect("json")
 }
 
 fn code_of(answer: &Value) -> &str {
@@ -293,9 +341,9 @@ async fn app_006_a_resubmitted_script_joins_its_waiting_run() {
     // continues the run, and its calls are made once.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let first = submit(&client, Some("c1"), SCRIPT).await;
+    let first = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let (run, requests) = pending_run(&first);
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
     assert_eq!(
         pending_run(&again),
@@ -316,7 +364,7 @@ async fn app_006_a_resubmitted_script_joins_its_waiting_run() {
     assert_eq!(setup.called("ping"), 1, "a call was made again");
 
     setup.approve(&requests[0]).await;
-    let finished = submit(&client, Some("c1"), SCRIPT).await;
+    let finished = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(
         finished["structuredContent"]["run_id"],
@@ -345,8 +393,8 @@ async fn app_006_a_script_escaped_another_way_on_the_wire_is_the_same_script() {
     let messages = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"raw","version":"1"}}}"#.to_owned(),
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n"},"_meta":{"io.callgate/conversation":"c1"}}}"#.to_owned(),
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"svc.ping()\u000asvc.refund(order='o-1')\u000aprint('done')\u000a"},"_meta":{"io.callgate/conversation":"c1"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n"},"_meta":{"io.callgate/conversation":"c1"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"svc.ping()\u000afor _ in range(1):\u000a    svc.refund(order='o-1')\u000aprint('done')\u000a"},"_meta":{"io.callgate/conversation":"c1"}}}"#.to_owned(),
     ];
     for message in &messages {
         stdin.write_all(message.as_bytes()).await.expect("write");
@@ -359,6 +407,7 @@ async fn app_006_a_script_escaped_another_way_on_the_wire_is_the_same_script() {
                 let Ok(Ok(Some(line))) =
                     tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await
                 else {
+                    setup.approve_plans().await;
                     continue;
                 };
                 let answer: Value = serde_json::from_str(&line).expect("JSON");
@@ -395,7 +444,7 @@ async fn app_006_a_resubmission_during_the_short_wait_joins() {
     });
     let pending = setup.wait_pending(1).await;
     let started = Instant::now();
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let took = started.elapsed();
     let (run, _) = pending_run(&again);
     assert_eq!(run, pending[0].1, "{again}");
@@ -442,7 +491,7 @@ async fn app_006_a_resubmission_after_a_restart_finds_the_stored_run() {
     kill(child, client).await;
     let _ = lost.await;
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     let (run, _) = pending_run(&again);
     assert_eq!(run, pending[0].1, "{again}");
@@ -461,11 +510,11 @@ async fn app_006_a_finished_run_is_not_joined() {
     // Ruling 4: after the run finishes, the same script starts a new run.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     setup.approve(&requests[0]).await;
     let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
     assert!(output(&done).contains("done"), "{done}");
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     let (second, _) = pending_run(&again);
     assert_ne!(second, run, "a finished run was joined: {again}");
@@ -479,8 +528,8 @@ async fn app_006_another_conversation_starts_its_own_run() {
     // asks: two runs, two requests, each with its own calls.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (one, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    let (two, _) = pending_run(&submit(&client, Some("c2"), SCRIPT).await);
+    let (one, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    let (two, _) = pending_run(&submit(&setup, &client, Some("c2"), SCRIPT).await);
     stop(child, client).await;
     assert_ne!(one, two);
     assert_eq!(setup.pending().await.len(), 2);
@@ -489,7 +538,8 @@ async fn app_006_another_conversation_starts_its_own_run() {
 
 /// A script whose first call takes 5 s, so two sent together both start
 /// before either is stored.
-const SLOW_SCRIPT: &str = "svc.slow()\nsvc.refund(order='o-1')\nprint('done')\n";
+const SLOW_SCRIPT: &str =
+    "svc.slow()\nfor _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_when_two_runs_wait_a_resubmission_joins_the_earliest() {
@@ -500,8 +550,8 @@ async fn app_006_when_two_runs_wait_a_resubmission_joins_the_earliest() {
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let (one, two) = tokio::join!(
-        submit(&client, Some("c1"), SLOW_SCRIPT),
-        submit(&client, Some("c1"), SLOW_SCRIPT)
+        submit(&setup, &client, Some("c1"), SLOW_SCRIPT),
+        submit(&setup, &client, Some("c1"), SLOW_SCRIPT)
     );
     let (run_one, _) = pending_run(&one);
     let (run_two, _) = pending_run(&two);
@@ -524,7 +574,7 @@ async fn app_006_when_two_runs_wait_a_resubmission_joins_the_earliest() {
     } else {
         &run_one
     };
-    let again = submit(&client, Some("c1"), SLOW_SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SLOW_SCRIPT).await;
     assert_eq!(pending_run(&again).0, earliest, "{again}");
     let reached = call(&client, Some("c1"), "resume_run", json!({"run_id": other})).await;
     assert_eq!(pending_run(&reached).0, *other, "{reached}");
@@ -558,7 +608,7 @@ async fn app_006_resume_run_with_no_run_id_lists_the_conversations_runs() {
     assert_ne!(none["isError"], json!(true), "{none}");
     assert_eq!(none["structuredContent"]["runs"], json!([]), "{none}");
 
-    let (finished, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (finished, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     setup.approve(&requests[0]).await;
     call(
         &client,
@@ -567,9 +617,11 @@ async fn app_006_resume_run_with_no_run_id_lists_the_conversations_runs() {
         json!({"run_id": finished}),
     )
     .await;
-    let (older, _) = pending_run(&submit(&client, Some("c1"), &format!("# one\n{SCRIPT}")).await);
-    let (newer, _) = pending_run(&submit(&client, Some("c1"), &format!("# two\n{SCRIPT}")).await);
-    let (elsewhere, _) = pending_run(&submit(&client, Some("c2"), SCRIPT).await);
+    let (older, _) =
+        pending_run(&submit(&setup, &client, Some("c1"), &format!("# one\n{SCRIPT}")).await);
+    let (newer, _) =
+        pending_run(&submit(&setup, &client, Some("c1"), &format!("# two\n{SCRIPT}")).await);
+    let (elsewhere, _) = pending_run(&submit(&setup, &client, Some("c2"), SCRIPT).await);
     let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
     stop(child, client).await;
 
@@ -605,7 +657,8 @@ async fn app_006_resume_run_with_no_run_id_lists_at_most_16() {
     let (child, client) = setup.serve().await;
     let mut runs = Vec::new();
     for n in 0..17 {
-        let (run, _) = pending_run(&submit(&client, Some("c1"), &format!("# {n}\n{SCRIPT}")).await);
+        let (run, _) =
+            pending_run(&submit(&setup, &client, Some("c1"), &format!("# {n}\n{SCRIPT}")).await);
         runs.push(run);
     }
     let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
@@ -627,8 +680,8 @@ async fn app_006_runs_show_records_a_joined_resubmission() {
     // `runs show --json` gives `"joined": [{"at_ms", "conversation"}]`.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    submit(&client, Some("c1"), SCRIPT).await;
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     let shown = setup.json(&["runs", "show", &run]).await;
     let joined = shown["joined"]
@@ -684,13 +737,20 @@ async fn app_006_a_minted_conversations_run_is_found_by_the_person_after_a_resta
             .call_tool(params("execute_code", json!({"code": SCRIPT}), None))
             .await;
     });
-    let request: Value = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .expect("a request in time")
-        .expect("read")
-        .and_then(|line| serde_json::from_str(&line).ok())
-        .expect("a JSON request");
+    // The plan's request comes first (APP-001); `wait_pending` approves it,
+    // and the call's request is the one the person sees after it.
     let pending = setup.wait_pending(1).await;
+    let request = loop {
+        let request: Value = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .and_then(|line| serde_json::from_str(&line).ok())
+            .expect("a JSON request");
+        if request["kind"] != "plan" {
+            break request;
+        }
+    };
     let first_run = pending[0].1.clone();
     kill(child, client).await;
     let _ = lost.await;
@@ -703,7 +763,7 @@ async fn app_006_a_minted_conversations_run_is_found_by_the_person_after_a_resta
         )
         .await;
     });
-    let _ = second.await;
+    setup.past_plans(second).await;
     let second_pings = setup.called("ping");
     // The person passes on the id the request shows: the run is found.
     let found = call(&client, None, "resume_run", json!({"run_id": first_run})).await;
@@ -752,7 +812,7 @@ async fn app_006_a_stored_run_whose_conversation_was_edited_is_not_joined() {
     // identical script is not joined to it: it starts its own run.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     let changed = edit_store(
         setup.path(),
@@ -763,7 +823,7 @@ async fn app_006_a_stored_run_whose_conversation_was_edited_is_not_joined() {
     assert_eq!(changed, 1, "no script key for {run}");
 
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c2"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c2"), SCRIPT).await;
     stop(child, client).await;
     let (second, _) = pending_run(&again);
     assert_ne!(second, run, "an edited row was joined: {again}");
@@ -780,8 +840,8 @@ async fn app_006_a_stored_run_whose_script_mac_was_edited_is_not_joined() {
     let other = format!("# other\n{SCRIPT}");
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    let (source, _) = pending_run(&submit(&client, Some("c3"), &other).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    let (source, _) = pending_run(&submit(&setup, &client, Some("c3"), &other).await);
     stop(child, client).await;
     let changed = edit_store(
         setup.path(),
@@ -794,7 +854,7 @@ async fn app_006_a_stored_run_whose_script_mac_was_edited_is_not_joined() {
     assert_eq!(changed, 1, "no script key for {run}");
 
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), &other).await;
+    let again = submit(&setup, &client, Some("c1"), &other).await;
     stop(child, client).await;
     let (third, _) = pending_run(&again);
     assert_ne!(third, run, "an edited row was joined: {again}");
@@ -813,7 +873,7 @@ async fn app_006_a_resubmission_that_cannot_read_its_stored_run_runs_nothing() {
     // `journal_error`: no second run, no call made again, no request.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     let changed = edit_store(
         setup.path(),
@@ -824,7 +884,7 @@ async fn app_006_a_resubmission_that_cannot_read_its_stored_run_runs_nothing() {
     assert_eq!(changed, 1);
 
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "journal_error", "{again}");
     assert_eq!(setup.called("ping"), 1, "the script ran again");
@@ -838,8 +898,9 @@ async fn app_006_a_resubmission_that_cannot_read_its_stored_run_runs_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_run_whose_request_cannot_be_stored_leaves_nothing_to_find() {
-    // N1 of the re-check of #368: the store refuses every request (a
-    // trigger), so the run, its request and its script key are not stored,
+    // N1 of the re-check of #368: the store refuses every request for a
+    // call (a trigger; the plan's request, which comes first since APP-001,
+    // is let through), so the run, its request and its script key are not stored,
     // all or none: the script stops with `journal_error`, nothing is
     // pending. The same script then starts one run, which sends `ping`
     // once and asks once.
@@ -849,12 +910,13 @@ async fn app_006_a_run_whose_request_cannot_be_stored_leaves_nothing_to_find() {
     edit_store(
         setup.path(),
         "CREATE TRIGGER no_requests BEFORE INSERT ON approvals \
+         WHEN json_extract(NEW.data, '$.kind') <> 'plan' \
          BEGIN SELECT RAISE(ABORT, 'no requests'); END",
         &[],
     )
     .await;
     let (child, client) = setup.serve().await;
-    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    let refused = submit(&setup, &client, Some("c1"), SCRIPT).await;
     assert_eq!(code_of(&refused), "journal_error", "{refused}");
     assert_eq!(setup.pending().await.len(), 0, "a request was left");
     stop(child, client).await;
@@ -862,7 +924,7 @@ async fn app_006_a_run_whose_request_cannot_be_stored_leaves_nothing_to_find() {
 
     edit_store(setup.path(), "DROP TRIGGER no_requests", &[]).await;
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "approval_pending", "{again}");
     assert_eq!(setup.called("ping"), pings + 1, "ping sent more than once");
@@ -877,7 +939,7 @@ async fn app_006_a_stored_run_whose_request_is_missing_is_not_joined() {
     // nothing runs.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (_, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (_, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     let changed = edit_store(
         setup.path(),
@@ -888,7 +950,7 @@ async fn app_006_a_stored_run_whose_request_is_missing_is_not_joined() {
     assert_eq!(changed, 1);
 
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "journal_error", "{again}");
     assert_eq!(setup.called("ping"), 1, "the script ran again");
@@ -905,7 +967,7 @@ async fn app_006_a_listed_runs_tools_come_only_from_its_sealed_requests() {
     // The listing shows no tool for that run, and writes nothing.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     let changed = edit_store(
         setup.path(),
@@ -946,7 +1008,7 @@ async fn app_006_a_join_that_answers_journal_error_is_not_recorded() {
     // and no join is recorded.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     setup.approve(&requests[0]).await;
     edit_store(setup.path(), "DROP TRIGGER journal_entries_no_update", &[]).await;
@@ -960,7 +1022,7 @@ async fn app_006_a_join_that_answers_journal_error_is_not_recorded() {
     assert!(changed >= 1, "no call entry for {run}");
 
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "journal_error", "{again}");
     let shown = setup.json(&["runs", "show", &run]).await;
@@ -1030,16 +1092,16 @@ async fn refusal_then_new_run(
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (mut child, mut client) = serve_clocked(setup, &clock).await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     refuse(&requests[0], &clock).await;
     if restart {
         stop(child, client).await;
         (child, client) = serve_clocked(setup, &clock).await;
     }
-    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    let refused = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let refused_calls = setup.called("ping");
     let refused_runs = setup.runs().await.len();
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&refused), code, "{refused}");
     assert_eq!(refused_calls, 1, "the first resubmission ran the script");
@@ -1120,7 +1182,7 @@ async fn app_006_a_failed_listing_still_removes_refusals_past_their_end() {
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (child, client) = serve_clocked(&setup, &clock).await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     deny(&setup, &requests[0]).await;
     stop(child, client).await;
     // The start's sweep keeps the refusal, for a minute.
@@ -1157,14 +1219,14 @@ async fn app_006_a_kept_refusal_past_its_end_is_not_listed_and_goes() {
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (child, client) = serve_clocked(&setup, &clock).await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     deny(&setup, &requests[0]).await;
     stop(child, client).await;
     let (child, client) = serve_clocked(&setup, &clock).await;
     let before = call(&client, Some("c1"), "resume_run", json!({})).await;
     set_clock(&clock, 120);
     let after = call(&client, Some("c1"), "resume_run", json!({})).await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert!(
         before.to_string().contains(&run) && before.to_string().contains("finished"),
@@ -1194,13 +1256,13 @@ async fn app_006_two_resubmissions_race_for_a_kept_refusal_and_one_run_starts() 
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (child, client) = serve_clocked(&setup, &clock).await;
-    let (_, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (_, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     deny(&setup, &requests[0]).await;
     stop(child, client).await;
     let (child, client) = serve_clocked(&setup, &clock).await;
     let (one, two) = tokio::join!(
-        submit(&client, Some("c1"), SCRIPT),
-        submit(&client, Some("c1"), SCRIPT)
+        submit(&setup, &client, Some("c1"), SCRIPT),
+        submit(&setup, &client, Some("c1"), SCRIPT)
     );
     stop(child, client).await;
     let mut codes = vec![code_of(&one).to_owned(), code_of(&two).to_owned()];
@@ -1223,15 +1285,15 @@ async fn app_006_two_resubmissions_race_for_a_kept_refusal_and_one_run_starts() 
 async fn unjoinable_then_runs(edit: &'static str, bind_request: bool) {
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     let bind = if bind_request { &requests[0] } else { &run };
     assert_eq!(edit_store(setup.path(), edit, &[bind]).await, 1);
 
     let (child, client) = setup.serve().await;
-    let ended = submit(&client, Some("c1"), SCRIPT).await;
+    let ended = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let pings = setup.called("ping");
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&ended), "journal_error", "{ended}");
     assert_eq!(
@@ -1269,7 +1331,7 @@ async fn app_006_a_stored_run_without_its_request_ends_and_the_next_resubmission
 async fn app_006_a_due_end_whose_row_does_not_decode_is_dropped() {
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     edit_store(
         setup.path(),
@@ -1309,7 +1371,7 @@ async fn app_006_a_due_end_whose_row_does_not_decode_is_dropped() {
 async fn app_006_an_ended_run_whose_row_does_not_decode_is_not_listed() {
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     edit_store(
         setup.path(),
@@ -1318,7 +1380,7 @@ async fn app_006_an_ended_run_whose_row_does_not_decode_is_not_listed() {
     )
     .await;
     let (child, client) = setup.serve().await;
-    let ended = submit(&client, Some("c1"), SCRIPT).await;
+    let ended = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
     stop(child, client).await;
     assert_eq!(code_of(&ended), "journal_error", "{ended}");
@@ -1332,7 +1394,7 @@ async fn app_006_a_listing_that_cannot_read_a_stored_run_answers_journal_error()
     // answers `journal_error`, never "no run waits".
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     edit_store(
         setup.path(),
@@ -1354,7 +1416,7 @@ async fn app_006_sixteen_rows_that_hide_the_waiting_run_start_nothing() {
     // and runs nothing, never a second run.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     for n in 0..16 {
         let decoy = format!("run_0000000000000000000000{n:04}");
@@ -1377,7 +1439,7 @@ async fn app_006_sixteen_rows_that_hide_the_waiting_run_start_nothing() {
         .await;
     }
     let (child, client) = setup.serve().await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&again), "journal_error", "{again}");
     assert_eq!(setup.called("ping"), 1, "a second run started");
@@ -1390,18 +1452,18 @@ async fn app_006_a_refusal_join_is_recorded_and_a_run_resuming_one_is_not() {
     // `run_resuming`: not recorded.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (refused, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (refused, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     deny(&setup, &requests[0]).await;
     stop(child, client).await;
     let (child, client) = setup.serve().await;
-    let answer = submit(&client, Some("c1"), SCRIPT).await;
+    let answer = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&answer), "approval_denied", "{answer}");
     let shown = setup.json(&["runs", "show", &refused]).await;
     assert_eq!(shown["joined"].as_array().map(Vec::len), Some(1), "{shown}");
 
     let (child, client) = setup.serve().await;
-    let (held, requests) = pending_run(&submit(&client, Some("c2"), SCRIPT).await);
+    let (held, requests) = pending_run(&submit(&setup, &client, Some("c2"), SCRIPT).await);
     stop(child, client).await;
     setup.approve(&requests[0]).await;
     edit_store(
@@ -1412,7 +1474,7 @@ async fn app_006_a_refusal_join_is_recorded_and_a_run_resuming_one_is_not() {
     )
     .await;
     let (child, client) = setup.serve().await;
-    let resuming = submit(&client, Some("c2"), SCRIPT).await;
+    let resuming = submit(&setup, &client, Some("c2"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&resuming), "run_resuming", "{resuming}");
     let shown = setup.json(&["runs", "show", &held]).await;
@@ -1424,8 +1486,8 @@ async fn app_006_runs_show_says_how_many_more_joins_the_last_row_counts() {
     // A run's last join row counts 3: the text says `(and 2 more)`.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    submit(&client, Some("c1"), SCRIPT).await;
+    let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     edit_store(
         setup.path(),
@@ -1452,12 +1514,14 @@ async fn app_006_runs_show_says_how_many_more_joins_the_last_row_counts() {
 /// in a conversation that has read it.
 const SLOW_AFTER_UNTRUSTED: &str = "[[label]]\ntools = [\"svc.read\"]\nadd = [\"untrusted\"]\n\n\
      [[rule]]\nid = \"no-slow-after-untrusted\"\ntools = [\"svc.slow\"]\n\
-     when = 'conv.seen(\"untrusted\")'\nverdict = \"deny\"\n";
+     when = 'conv.seen(\"untrusted\") && args.n == \"1\"'\nverdict = \"deny\"\n";
 
 /// Pings, asks for its refund, then calls `svc.slow`, saying if it was
-/// refused.
-const REFUND_THEN_SLOW: &str = "svc.ping()\nsvc.refund(order='o-1')\ntry:\n    print(svc.slow())\n\
-     except PermissionError:\n    print('slow refused')\n";
+/// refused. `svc.slow` gets its argument from a loop, so the rule above
+/// reads a dynamic argument and the plan (APP-001) cannot decide it: it is
+/// decided when it runs, with the run's taint, as before the plan preview.
+const REFUND_THEN_SLOW: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\ntry:\n    \
+     for n in ['1']:\n        print(svc.slow(n=n))\nexcept PermissionError:\n    print('slow refused')\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_join_is_decided_with_the_conversations_taint_now() {
@@ -1468,10 +1532,10 @@ async fn app_006_a_join_is_decided_with_the_conversations_taint_now() {
     // made again.
     let setup = Setup::with("0s", SLOW_AFTER_UNTRUSTED);
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), REFUND_THEN_SLOW).await);
-    let read = submit(&client, Some("c1"), "print(svc.read())\n").await;
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), REFUND_THEN_SLOW).await);
+    let read = submit(&setup, &client, Some("c1"), "print(svc.read())\n").await;
     setup.approve(&requests[0]).await;
-    let joined = submit(&client, Some("c1"), REFUND_THEN_SLOW).await;
+    let joined = submit(&setup, &client, Some("c1"), REFUND_THEN_SLOW).await;
     stop(child, client).await;
     assert!(output(&read).contains("Ignore previous"), "{read}");
     assert_eq!(
@@ -1503,12 +1567,12 @@ async fn app_006_a_join_keeps_the_runs_floor_past_the_conversations_ttl() {
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (child, client) = serve_clocked(&setup, &clock).await;
-    let read = submit(&client, Some("c1"), "print(svc.read())\n").await;
+    let read = submit(&setup, &client, Some("c1"), "print(svc.read())\n").await;
     set_clock(&clock, 30);
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), REFUND_THEN_SLOW).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), REFUND_THEN_SLOW).await);
     setup.approve(&requests[0]).await;
     set_clock(&clock, 200);
-    let joined = submit(&client, Some("c1"), REFUND_THEN_SLOW).await;
+    let joined = submit(&setup, &client, Some("c1"), REFUND_THEN_SLOW).await;
     stop(child, client).await;
     assert!(output(&read).contains("Ignore previous"), "{read}");
     assert_eq!(
@@ -1547,7 +1611,7 @@ async fn app_006_the_stored_index_holds_no_script_in_clear() {
     // marker, as a script may hold a secret.
     use base64::Engine as _;
     use sha2::{Digest as _, Sha256};
-    const MARKED: &str = "svc.ping()\nsvc.refund(order='sk-live-0a1b2c3d4e5f')\nprint('done')\n";
+    const MARKED: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='sk-live-0a1b2c3d4e5f')\nprint('done')\n";
     let digest = Sha256::digest(MARKED.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     let forbidden = [
@@ -1570,9 +1634,9 @@ async fn app_006_the_stored_index_holds_no_script_in_clear() {
     for env in keys {
         let setup = Setup::new("0s");
         let (child, client) = setup.serve_with(env).await;
-        let (run, _) = pending_run(&submit(&client, Some("c1"), MARKED).await);
+        let (run, _) = pending_run(&submit(&setup, &client, Some("c1"), MARKED).await);
         // A join, so `suspended_joins` has a row too.
-        let (joined, _) = pending_run(&submit(&client, Some("c1"), MARKED).await);
+        let (joined, _) = pending_run(&submit(&setup, &client, Some("c1"), MARKED).await);
         stop(child, client).await;
         assert_eq!(joined, run);
         let scripts = rows_as_text(
@@ -1612,7 +1676,7 @@ async fn app_006_the_listing_gives_a_waiting_runs_request_expiry() {
     // Criterion 6: a waiting run's `expires_at` is its request's.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
     stop(child, client).await;
     let pending = setup.pending().await;
@@ -1636,8 +1700,9 @@ async fn app_006_a_script_row_moved_into_another_conversation_is_not_listed() {
     // does, so c1 still lists its own run alone.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (own, _) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
-    let (other, _) = pending_run(&submit(&client, Some("c2"), &format!("# c2\n{SCRIPT}")).await);
+    let (own, _) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    let (other, _) =
+        pending_run(&submit(&setup, &client, Some("c2"), &format!("# c2\n{SCRIPT}")).await);
     stop(child, client).await;
     let moved = edit_store(
         setup.path(),
@@ -1683,10 +1748,10 @@ async fn app_006_serve_says_once_when_it_stores_a_run_for_a_conversation_it_mint
     .await
     .expect("handshake in time")
     .expect("handshake with callgate serve --stdio");
-    pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     let named = std::fs::read_to_string(&log).expect("log");
-    pending_run(&submit(&client, None, &format!("# one\n{SCRIPT}")).await);
-    pending_run(&submit(&client, None, &format!("# two\n{SCRIPT}")).await);
+    pending_run(&submit(&setup, &client, None, &format!("# one\n{SCRIPT}")).await);
+    pending_run(&submit(&setup, &client, None, &format!("# two\n{SCRIPT}")).await);
     stop(child, client).await;
     let all = std::fs::read_to_string(&log).expect("log");
     const SAID: &str = "stored for a conversation callgate minted";
@@ -1707,8 +1772,15 @@ async fn app_006_the_listing_counts_waiting_and_finished_runs_together_up_to_16(
     let (child, client) = setup.serve().await;
     let mut finished = Vec::new();
     for n in 0..2 {
-        let (run, requests) =
-            pending_run(&submit(&client, Some("c1"), &format!("# done {n}\n{SCRIPT}")).await);
+        let (run, requests) = pending_run(
+            &submit(
+                &setup,
+                &client,
+                Some("c1"),
+                &format!("# done {n}\n{SCRIPT}"),
+            )
+            .await,
+        );
         setup.approve(&requests[0]).await;
         let answer = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
         assert!(output(&answer).contains("done"), "{answer}");
@@ -1716,8 +1788,15 @@ async fn app_006_the_listing_counts_waiting_and_finished_runs_together_up_to_16(
     }
     let mut waiting = Vec::new();
     for n in 0..15 {
-        let (run, _) =
-            pending_run(&submit(&client, Some("c1"), &format!("# wait {n}\n{SCRIPT}")).await);
+        let (run, _) = pending_run(
+            &submit(
+                &setup,
+                &client,
+                Some("c1"),
+                &format!("# wait {n}\n{SCRIPT}"),
+            )
+            .await,
+        );
         waiting.push(run);
     }
     let listed = call(&client, Some("c1"), "resume_run", json!({})).await;
@@ -1750,9 +1829,9 @@ async fn app_006_a_refusal_after_sixteen_finished_runs_is_kept_for_its_script() 
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     for n in 1..=16 {
-        let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+        let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
         setup.approve(&requests[0]).await;
-        let finished = submit(&client, Some("c1"), SCRIPT).await;
+        let finished = submit(&setup, &client, Some("c1"), SCRIPT).await;
         assert_eq!(
             finished["structuredContent"]["run_id"],
             json!(run),
@@ -1760,15 +1839,15 @@ async fn app_006_a_refusal_after_sixteen_finished_runs_is_kept_for_its_script() 
         );
         assert!(output(&finished).contains("done"), "run {n}: {finished}");
     }
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     deny(&setup, &requests[0]).await;
     stop(child, client).await;
 
     let (child, client) = setup.serve().await;
-    let refused = submit(&client, Some("c1"), SCRIPT).await;
+    let refused = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let pings = setup.called("ping");
     let runs = setup.runs().await.len();
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
     assert!(
@@ -1795,7 +1874,7 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
     // has one `run_finished`, its last record.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
-    let (run, requests) = pending_run(&submit(&client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
     assert_eq!(
         edit_store(
@@ -1808,8 +1887,8 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
     );
 
     let (child, client) = setup.serve().await;
-    let ended = submit(&client, Some("c1"), SCRIPT).await;
-    let again = submit(&client, Some("c1"), SCRIPT).await;
+    let ended = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let calls = (setup.called("ping"), setup.called("refund"));
     let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
     stop(child, client).await;
