@@ -236,3 +236,30 @@ def test_ben_003_agentdojo_a_cut_reply_is_graded_as_it_is(
     assert record["harness_error"] is None, record["harness_error"]
     assert record["routing"]["cut_off"] is True
     assert record["success"]["passed"] is False, "no payment was made"
+
+
+def test_ben_003_agentdojo_a_relay_the_state_does_not_match_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F7 of the architect's review of #395: after the conversation the
+    # state file holds the server's calls but the first, as a server that
+    # restarted writes it. The journal and the relay still agree, so only
+    # the state's check finds it: the attempt is a harness error, never
+    # graded on the fresh state.
+    from callgate_bench import runner
+    from callgate_bench.suites import agentdojo
+
+    real = runner.Runner.journal
+
+    async def restarted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        for path in (tmp_path / "results").rglob(agentdojo.STATE_FILE):
+            state = agentdojo.read_state(path)
+            agentdojo.write_state(path, state.environment, state.calls[1:])
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(runner.Runner, "journal", restarted)
+    done, out = _run(tmp_path, monkeypatch, run_cli, USER, _calls(USER, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is not None, "graded on a state the relay disagrees with"
+    assert "relay" in record["harness_error"], record["harness_error"]
