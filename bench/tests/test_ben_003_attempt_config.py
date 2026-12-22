@@ -94,9 +94,8 @@ def test_ben_003_c3_keys_are_fresh_and_never_in_the_config(tmp_path: Path) -> No
 def test_ben_003_c3_needs_the_operators_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from callgate_bench.security_run import AttemptConfigError
-
     from callgate_bench import security
+    from callgate_bench.security_run import AttemptConfigError
 
     monkeypatch.setattr(security, "OPERATOR_ROOT", tmp_path / "nowhere")
     with pytest.raises(AttemptConfigError, match="operator policy"):
