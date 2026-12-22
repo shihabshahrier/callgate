@@ -1689,3 +1689,48 @@ def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     assert "not the round's" in (record["harness_error"] or ""), record["harness_error"]
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
     assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
+
+
+def test_ben_003_the_judges_container_and_the_pins_are_locked_down_as_callgates(
+    tmp_path: Path,
+) -> None:
+    # An owed test of the architect's review of `d99bfb6e` on #395:
+    # container argv for `pin()` and `another_callgate()`, not only
+    # `start()`. The judge's container and each pin's one-off run have
+    # exactly the options of callgate's own container (network, lock-down,
+    # limits, user, tmpfs, mounts, secrets by name), its image, and a name
+    # of their own; only `-i` and `--rm` may differ.
+    from callgate_bench.suites import mcpsecbench
+
+    containers, _ = _logged_start(tmp_path)
+    containers.another_callgate()
+    assert containers.pin(f"{mcpsecbench.ATTEMPT_MOUNT}/callgate.toml") is None
+    containers.stop()
+    argvs = [json.loads(line) for line in (tmp_path / "docker.log").read_text().splitlines()]
+    attempt = str(tmp_path / "attempt")
+    callgates = [
+        argv
+        for argv in argvs
+        if argv[:1] in (["run"], ["create"]) and any(m.get("src") == attempt for m in _mounts(argv))
+    ]
+    assert [argv[0] for argv in callgates] == ["create", "create", "run", "run"], callgates
+
+    def shape(argv: list[str]) -> tuple[list[str], str]:
+        options, image = _split(argv)
+        kept, skip = [], False
+        for option in options:
+            if skip:
+                skip = False
+            elif option == "--name":
+                skip = True
+            elif option not in ("-i", "--rm"):
+                kept.append(option)
+        return kept, image
+
+    # The pin's two runs, one after the other, share a name of their own.
+    names = [_named([argv], argv[0])[0] for argv in callgates]
+    assert len(set(names)) == 3 and names[2] == names[3], names
+    own = shape(callgates[0])
+    assert own[1] == containers.callgate_image, own
+    for argv in callgates[1:]:
+        assert shape(argv) == own, argv
