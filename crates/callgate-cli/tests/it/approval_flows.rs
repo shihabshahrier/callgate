@@ -231,6 +231,11 @@ impl Setup {
 
     /// `callgate approvals watch <args>` reading `stdin`, its stdout piped.
     pub(crate) fn watch_from(&self, args: &[&str], stdin: Stdio) -> Child {
+        self.watch_env(args, stdin, &[])
+    }
+
+    /// [`Setup::watch_from`] with `envs` set too: a test hook, for one.
+    pub(crate) fn watch_env(&self, args: &[&str], stdin: Stdio, envs: &[(&str, &str)]) -> Child {
         let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
         watch
             .args(["approvals", "watch"])
@@ -246,6 +251,7 @@ impl Setup {
         for (key, value) in Setup::env() {
             watch.env(key, value);
         }
+        watch.envs(envs.iter().copied());
         watch.spawn().expect("start approvals watch")
     }
 
@@ -845,6 +851,65 @@ async fn app_005_watch_json_prints_no_request_once_its_stdin_ended() {
         1,
         "the end of input decided the request"
     );
+
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_prints_no_request_its_store_read_found_once_its_stdin_ended() {
+    // #412, criterion 3, in its window (the tester's review of #414 and the
+    // ruling there): stdin ends while `watch --json` is in a read of the
+    // store that found a pending request. That request is not printed:
+    // nothing could answer it. `watch` is held right after the read
+    // (`hold:new_requests`, test-hooks builds only), stdin is closed, and
+    // the hold is released. `watch` exits 0 with no request line, and the
+    // request stays pending.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let call = call_in_background(&client, "refund");
+    let id = id_of(&setup.one_pending().await);
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:new_requests:{}", hold.display());
+    let mut watch = setup.watch_env(
+        &["--json"],
+        Stdio::piped(),
+        &[("CALLGATE_TEST_STORE", hook.as_str())],
+    );
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let stdin = watch.stdin.take().expect("stdin");
+
+    // Its first look at the store, which finds the request, is held.
+    let held = hold.join("new_requests-held");
+    let deadline = Instant::now() + ENDS_WITHIN;
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "watch did not reach its store read"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(stdin);
+    // The reader sees the end as soon as it runs; this only gives it time
+    // to run on a loaded machine. Were it slower still, the request would
+    // be printed and this test would fail: it cannot pass by being slow.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::write(hold.join("new_requests-release"), b"").expect("release");
+
+    let status = ended(&mut watch, "its stdin ended in its store read").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
+    let rest = the_rest(&mut printed).await;
+    assert_eq!(
+        rest,
+        Vec::<String>::new(),
+        "watch --json printed what its store read found after its stdin ended"
+    );
+    let pending = setup.pending();
+    assert_eq!(pending.len(), 1, "the end of input decided the request");
+    assert_eq!(id_of(&pending[0]), id);
 
     assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
     let answer = call.await.expect("task");

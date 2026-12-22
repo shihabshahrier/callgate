@@ -264,9 +264,11 @@ async fn new_requests(
     terminal: &Terminal,
     seen: &mut HashSet<String>,
 ) -> Result<Vec<Shown>, Refusal> {
-    Ok(terminal
-        .shown()
-        .await?
+    let shown = terminal.shown().await?;
+    // Test-hooks builds: a test can hold `watch` here, with what this read
+    // found in hand (`hold:new_requests`; criterion 3 of #412).
+    callgate::terminal::hold_if_asked("new_requests").await;
+    Ok(shown
         .into_iter()
         .filter(|shown| seen.insert(shown.id.clone()))
         .collect())
