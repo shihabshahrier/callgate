@@ -2050,6 +2050,12 @@ mod tests {
         use std::future::Future;
         use std::time::{Duration, Instant};
 
+        /// The most a refused write may take: the busy time (250 ms) with
+        /// room for a loaded runner. `is_err()` is what catches a write
+        /// that does not take the turn; this only catches one that waits
+        /// with no bound (the architect on #368, the read of `f5072f43`).
+        const REFUSED_WITHIN: Duration = Duration::from_secs(10);
+
         /// `write`'s result, its value dropped, and how long it took.
         async fn timed<T>(
             write: impl Future<Output = Result<T, StoreError>>,
@@ -2118,8 +2124,8 @@ mod tests {
                     "{name} wrote while the store's writer held the turn"
                 );
                 assert!(
-                    took < busy * 4,
-                    "{name} waited past the busy time: {took:?}"
+                    took < REFUSED_WITHIN,
+                    "{name} waited past {REFUSED_WITHIN:?}: {took:?}"
                 );
             }
         }
