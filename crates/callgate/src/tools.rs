@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use callgate_catalog::lock::{Lock, definition};
-use callgate_catalog::{MAX_RESULTS, python_tool_stub_with};
+use callgate_catalog::{MAX_RESULTS, python_tool_stub_named};
 use callgate_journal::PendingTools;
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::ConditionalLabels;
@@ -530,13 +530,22 @@ impl Tools {
                  cannot be shown"
             )));
         };
+        // Its name in its server's one naming, as scripts, `get_tool` and
+        // `search_tools` name it (#404).
+        let function = self
+            .listings
+            .listed_catalog()
+            .function(name)
+            .map(str::to_owned);
         Ok(Shown {
-            stub: python_tool_stub_with(
+            stub: python_tool_stub_named(
                 server,
                 &shown,
+                function.as_deref(),
                 self.listings.note(server, tool).as_ref(),
                 self.listings.pins().hash().as_deref(),
-            ),
+            )
+            .text,
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema
