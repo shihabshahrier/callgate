@@ -3531,3 +3531,97 @@ async fn app_004_the_mcp_form_grants_the_plan_site_it_names() {
         "site 3 alone is granted"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_the_mcp_form_grants_the_batch_call_it_is_asked_for() {
+    // G4's twin for a batch (the architect's answer on #289, 11:53, 22 Dec):
+    // three asking calls of one gather, through aliases so the plan preview
+    // asks nothing. Each asks its own request (F6 of the re-check of #285),
+    // and a `requestState` retry is asked the next until all are answered.
+    // Only the second is granted, through its form: the grant made is that
+    // call's and no other, and a number that is not an offering item of its
+    // request (with the strict parse of `items`) is `invalid_answer` and
+    // grants nothing.
+    use crate::approval_mcp::{code, complete, input_required, object, once, retry, the_request};
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "channels = [\"terminal\"]",
+        "channels = [\"mcp\", \"terminal\"]",
+    );
+    let (mut child, client) = serve_answering(&setup).await;
+    let script = "import asyncio\npr = gh.create_pull_request\nup = gh.update_repo\n\
+                  await asyncio.gather(pr(owner='a1'), up(name='r2'), pr(owner='a3'))\n";
+    let execute = || {
+        CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": script})))
+    };
+    let approve = json!({"action": "accept", "content": {"answer": "approve"}});
+    let grant = |items: Option<&str>| {
+        let mut content = json!({"answer": "grant", "scope": "run"});
+        if let Some(items) = items {
+            content[FORM_ITEMS] = json!(items);
+        }
+        json!({"action": "accept", "content": content})
+    };
+    let first = input_required(once(&client, execute()).await);
+    let (first_message, state) = the_request(&first);
+    let second = input_required(once(&client, retry(execute(), &state, approve.clone())).await);
+    let (second_message, state) = the_request(&second);
+    let mut refused = Vec::new();
+    for items in ["2", "3", "0", "1,1", "1,2", " 1", "x"] {
+        let answer = complete(once(&client, retry(execute(), &state, grant(Some(items)))).await);
+        refused.push((items, code(&answer)));
+    }
+    let granted_none = rows(&setup).await;
+    let third = input_required(once(&client, retry(execute(), &state, grant(None))).await);
+    let (third_message, state) = the_request(&third);
+    let done = complete(once(&client, retry(execute(), &state, approve)).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+
+    for (message, call) in [
+        (&first_message, "gh.create_pull_request  owner=a1"),
+        (&second_message, "gh.update_repo  name=r2"),
+        (&third_message, "gh.create_pull_request  owner=a3"),
+    ] {
+        assert!(message.contains(call), "{call}: {message}");
+        assert!(message.contains("[grant: allow "), "{call}: {message}");
+    }
+    for (items, code) in &refused {
+        assert_eq!(
+            code.as_deref(),
+            Some("invalid_answer"),
+            "{items:?} was taken"
+        );
+    }
+    assert!(granted_none.is_empty(), "{granted_none:?}");
+    let done = serde_json::to_value(done).expect("json");
+    assert_ne!(done["isError"], json!(true), "{done}");
+    assert_eq!(setup.received("create_pull_request").len(), 2, "{done}");
+    assert_eq!(setup.received("update_repo").len(), 1, "{done}");
+    // A run's grant ends with its run, so the journal says what was made.
+    let entries = journal_entries(setup.path()).await;
+    let granted: Vec<(Value, Value, Value, Value)> = grant_records(&entries)
+        .into_iter()
+        .map(|g| {
+            (
+                g["tool"].clone(),
+                g["constraints"].clone(),
+                g["scope"].clone(),
+                g["channel"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        granted,
+        [(
+            json!("gh.update_repo"),
+            json!({"name": "r2"}),
+            json!("run"),
+            json!("mcp")
+        )],
+        "the second call alone is granted"
+    );
+}
