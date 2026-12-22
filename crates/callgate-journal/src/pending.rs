@@ -405,10 +405,9 @@ mod tests {
         let store = crate::SqliteStore::open_serving(&path, crate::Durability::Process)
             .await
             .expect("open as serve does");
-        let pending = PendingTools::open(&path)
+        let pending = PendingTools::open_serving(&path, &store)
             .await
-            .expect("opens")
-            .taking_turns(&store);
+            .expect("opens as serve does");
         let Inner::Sqlite(pool) = &pending.inner else {
             panic!("pending tools in a store")
         };
