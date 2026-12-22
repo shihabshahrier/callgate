@@ -26,6 +26,11 @@ expression: schema
           "const": "approval_expired",
           "description": "The approval the call needed expired.",
           "type": "string"
+        },
+        {
+          "const": "type_error",
+          "description": "The call's arguments are not a call Python would make: two keywords\nname one argument once the host maps them back to the tool's\nproperty names (#399). The script sees a `TypeError`, and the call is\nnot made.",
+          "type": "string"
         }
       ]
     },
@@ -614,5 +619,5 @@ expression: schema
   "title": "callgate sandbox protocol",
   "x-max-message-bytes": 8388608,
   "x-max-nesting-depth": 64,
-  "x-protocol-version": 2
+  "x-protocol-version": 3
 }
