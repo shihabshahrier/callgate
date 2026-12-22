@@ -414,6 +414,52 @@ impl Store for MemoryStore {
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// This process's write turn: one write transaction at a time (#373).
+    writes: WriteTurn,
+}
+
+/// How long a write waits for the database's write lock: in SQLite's busy
+/// handler, and for this process's write turn (S3 of the design review of
+/// #376). It is sqlx's default, stated.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One process's turn to write a store's database (#373): its connections,
+/// and its pending tools' too, take turns here, so a second writer waits
+/// for a wake-up instead of in SQLite's busy handler, which sleeps a
+/// millisecond or more each try. Another process on the file still meets
+/// the busy handler.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteTurn {
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The store's busy timeout: no writer waits longer than it for the
+    /// turn (S3 of the design review of #376).
+    busy: std::time::Duration,
+}
+
+impl WriteTurn {
+    fn new(busy: std::time::Duration) -> Self {
+        Self {
+            lock: std::sync::Arc::default(),
+            busy,
+        }
+    }
+
+    /// The turn, held for one write transaction. A writer that has waited
+    /// the busy timeout for it fails as a busy store fails: while another
+    /// process holds the write lock, this process's writers fail each
+    /// within the timeout of the turn and the timeout of the lock, never
+    /// one timeout after another in a queue.
+    pub(crate) async fn take(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+        tokio::time::timeout(self.busy, self.lock.lock())
+            .await
+            .map_err(|_| {
+                StoreError::new(format!(
+                    "database is locked: this process's earlier write waited for the write \
+                     lock and this one waited {} ms for its turn",
+                    self.busy.as_millis()
+                ))
+            })
+    }
 }
 
 const SCHEMA: &[&str] = &[
@@ -509,13 +555,24 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         durability: Durability,
     ) -> Result<SqliteStore, StoreError> {
+        Self::open_busy(path, durability, BUSY_TIMEOUT).await
+    }
+
+    /// [`open_with`](Self::open_with), a write waiting at most `busy` for
+    /// the write lock, and at most `busy` for this process's turn.
+    pub(crate) async fn open_busy(
+        path: impl AsRef<Path>,
+        durability: Durability,
+        busy: std::time::Duration,
+    ) -> Result<SqliteStore, StoreError> {
         private_store(path.as_ref())?;
         create_private(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(busy);
         let options = match durability {
             // Each commit is written to the WAL before it is acknowledged,
             // so it outlives the process; the WAL is synced at checkpoints.
@@ -544,11 +601,29 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
-        Ok(SqliteStore { pool })
+        Ok(SqliteStore {
+            pool,
+            writes: WriteTurn::new(busy),
+        })
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// This process's turn to write, held for one write transaction
+    /// ([`WriteTurn`], #373). Every method that writes takes it (the
+    /// journal's appends, the conversations, approvals, stored runs,
+    /// counters and observed types), and so do the pending tools that
+    /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
+    /// `Err` when the busy timeout passed first.
+    pub(crate) async fn write_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+        self.writes.take().await
+    }
+
+    /// This process's write turn, for another pool on the same file.
+    pub(crate) fn turn(&self) -> WriteTurn {
+        self.writes.clone()
     }
 }
 
@@ -1237,7 +1312,8 @@ impl Counters for SqliteStore {
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // callers (two processes on one file included) never both read a
         // count and both take the last slot; SQLite's busy timeout makes
-        // the second wait.
+        // the second wait. This process's callers take turns first (#373).
+        let _turn = self.write_turn().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
         let mut rows = Vec::with_capacity(charges.len());
         for charge in charges {
@@ -1288,6 +1364,7 @@ impl Store for SqliteStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
         for row in results {
             let sequence = i64::try_from(row.sequence)
@@ -1933,5 +2010,128 @@ mod tests {
         assert_eq!(Durability::parse("fsync"), Some(Durability::Fsync));
         assert_eq!(Durability::parse("process"), Some(Durability::Process));
         assert_eq!(Durability::parse("full"), None);
+    }
+
+    /// S3 of the design review of #376: while another process holds the
+    /// database's write lock, this process's writers each fail within the
+    /// busy timeout of the turn and that of the lock, as a busy store
+    /// fails. Queued for the turn one after another, the twelfth would
+    /// fail only after twelve busy timeouts.
+    #[tokio::test]
+    async fn gat_005_writers_waiting_for_the_turn_fail_within_the_busy_timeout() {
+        use sqlx::Connection;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = std::sync::Arc::new(
+            SqliteStore::open_busy(&path, Durability::Process, busy)
+                .await
+                .expect("open"),
+        );
+        // Another process on the file, holding its write lock.
+        let mut other =
+            sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .expect("another connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .expect("the write lock");
+
+        let begun = std::time::Instant::now();
+        let writers: Vec<_> = (0..12)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    crate::Conversations::add_conversation_taint(
+                        store.as_ref(),
+                        &format!("c{i}"),
+                        &["untrusted".to_owned()],
+                        0,
+                        60_000,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        for writer in writers {
+            let written = writer.await.expect("the writer ran");
+            assert!(written.is_err(), "a write went through the other's lock");
+        }
+        let took = begun.elapsed();
+        assert!(
+            took < busy * 7,
+            "the writers queued one busy timeout after another: {took:?}"
+        );
+
+        sqlx::query("ROLLBACK")
+            .execute(&mut other)
+            .await
+            .expect("released");
+        crate::Conversations::add_conversation_taint(
+            store.as_ref(),
+            "after",
+            &["untrusted".to_owned()],
+            0,
+            60_000,
+        )
+        .await
+        .expect("a write once the lock is free");
+    }
+
+    /// S4 of the design review of #376: pending tools that `serve` opens on
+    /// the store's file take its write turn, so they wait for the store's
+    /// writer instead of meeting it in SQLite's busy handler.
+    #[tokio::test]
+    async fn gat_005_pending_tools_take_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(&path, Durability::Process, busy)
+            .await
+            .expect("open");
+        let pending = crate::PendingTools::open(&path)
+            .await
+            .expect("open")
+            .taking_turns(&store);
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            assert!(
+                pending.remove("svc", "t").await.is_err(),
+                "a pending write went on while the store's writer held the turn"
+            );
+            assert!(pending.replace("svc", &[]).await.is_err());
+        }
+        pending.remove("svc", "t").await.expect("the turn is free");
+        pending.replace("svc", &[]).await.expect("the turn is free");
+    }
+
+    /// #373 x APP-001 (#288): a plan's claim is a write, so it takes the
+    /// store's write turn like a spend, and never meets another write of
+    /// the same `serve` in SQLite's busy handler.
+    #[tokio::test]
+    async fn gat_005_a_plans_claim_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(&path, Durability::Process, busy)
+            .await
+            .expect("open");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            assert!(
+                crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                    .await
+                    .is_err(),
+                "a plan's claim went on while the store's writer held the turn"
+            );
+        }
+        assert!(
+            !crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                .await
+                .expect("the turn is free"),
+            "no such request: nothing to claim"
+        );
     }
 }
