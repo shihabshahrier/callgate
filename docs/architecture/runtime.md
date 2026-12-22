@@ -74,6 +74,7 @@ What the Tier 0 worker binds (EXE-002):
 - **`callgate`** (EXE-004). Every run also has callgate's own module, by name and as `import callgate`, never from the stubs and not in `tools`. Its one function, `read_output(handle, offset=0, limit=65536)`, takes positional or keyword arguments; the worker checks them (a `str`; whole numbers, 0 or more) and sends a `call` named `callgate.read_output` with exactly `handle`, `offset` and `limit`. The executor answers it through `ToolHost::read_output`, not `call`: it is no tool, so it does not count against `calls_per_run`, though it shares the run's `seq` numbering. A `callgate.read_output` call with any other arguments is a protocol violation (`malformed`). A host that keeps no outputs answers `unknown_handle`.
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied`, `approval_denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
 - **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
+- **`eval` and `exec`.** Monty 1.4 runs both on a string, so a script can build a tool call from text no reader can see. The plan preview (APP-001; gate.md, "Plan preview") counts each use of either name as an `unresolved` reference, and every call it makes is decided when it runs, as all calls are.
 - **Output.** Printed text, stdout and stderr, goes to the host as `log` chunks of at most 16 KiB, sent as soon as a line is complete, before every suspension and at the end; the worker keeps none of it. So a worker the kernel ends for its CPU time (`SIGXCPU`), which can say nothing more, loses at most an unfinished last line, and every limit's answer carries what was printed before it (EXE-003). `done.output` and `failed.partial_output` carry only what was printed after the last chunk, which for this worker is nothing, and the host joins the chunks and that text into the run's output. A run that prints more than 16 MiB fails with the `output` limit ("Limits").
 - **Parallel calls** (`asyncio.gather`, EXE-006; rulings on #229). Monty's host answers each external call at the call, with a value or with a pending future, and Monty does not say which the script needs. So the worker reads it from the script's syntax, once, with the parser Monty itself links:
   - a call that is a direct argument of `asyncio.gather(...)` (through any name `asyncio` or its `gather` is bound to), or an item of a list, tuple or comprehension starred into it, is a future, and so is a call that is the operand of `await`;
@@ -152,14 +153,14 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 
 ```
 created → analyzing → (awaiting_plan_approval) → running ⇄ (awaiting_call_approval) → done | failed | denied
-                                         │                         │
-                                         └──── suspended (stored) ─┘ → resumed on any replica
+                                                                    │
+                                                         suspended (stored) → resumed on any replica
 ```
 
 | State | Meaning |
 |---|---|
-| `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in a worker (#228) |
-| `awaiting_plan_approval` | One approval request for the whole plan |
+| `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in a worker (#228). Skipped, with `run_started`'s `plan` saying so, when no approval channel is configured (ruling on #213) |
+| `awaiting_plan_approval` | One approval request for the whole plan. The run holds no worker yet, so it waits live until the answer or the request's expiry, and is not stored: a run is stored only once a worker runs it (APP-001). A 2026-07-28 client's retry of the plan's `input_required` works on any `serve` of the store, which analyzes the script again (interface.md, "The MCP channel") |
 | `running` | A worker is executing the script |
 | `awaiting_call_approval` | A runtime call needs a decision |
 | `suspended` | The run is stored and holds no worker |

@@ -24,14 +24,19 @@ async fn gat_004_an_approval_request_names_the_calls_that_tainted_the_run() {
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let script = script_in_background(
         &client,
-        "svc.ping()\nsvc.ping()\ntry:\n    svc.refund(order='o-1')\nexcept PermissionError:\n    print('denied')\n",
+        "svc.ping()\nsvc.ping()\ntry:\n    svc.refund(order='o-' + '1')\nexcept PermissionError:\n    print('denied')\n",
     );
-    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .expect("a request in time")
-        .expect("read")
-        .expect("watch printed a line");
-    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    // The plan's request comes first (APP-001, ruling on #288): approved,
+    // it does not approve the refund, whose argument is dynamic, and the
+    // refund asks when it runs, with the run's taint.
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        setup.callgate(&["approvals", "approve", &plan_id]).code,
+        Some(0)
+    );
+    let request = next_request(&mut lines).await;
     assert_eq!(
         request["items"][0]["why"],
         "this run read private content (svc.ping) and untrusted content (svc.ping)",
@@ -79,8 +84,12 @@ async fn gat_004_a_request_names_the_call_that_first_added_each_label() {
         .unwrap_or_else(|| panic!("no handle: {structured}"))
         .to_owned();
     let read = format!("callgate.read_output({handle:?}, offset=0, limit=10)\n");
+    // The refund's argument is dynamic, so the plan, which comes first and
+    // is approved, does not approve it, and it asks when it runs: with the
+    // run's taint, `callgate.read_output`'s included (APP-001, ruling on
+    // #288).
     let refund =
-        "try:\n    svc.refund(order='o-1')\nexcept PermissionError:\n    print('denied')\n";
+        "try:\n    svc.refund(order='o-' + '1')\nexcept PermissionError:\n    print('denied')\n";
     let both = "private content (svc.ping) and untrusted content (svc.ping)";
     for (code, why) in [
         (
@@ -93,12 +102,14 @@ async fn gat_004_a_request_names_the_call_that_first_added_each_label() {
         ),
     ] {
         let script = script_in_background(&client, &code);
-        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-            .await
-            .expect("a request in time")
-            .expect("read")
-            .expect("watch printed a line");
-        let request: Value = serde_json::from_str(&line).expect("a JSON request");
+        let plan = next_request(&mut lines).await;
+        assert_eq!(plan["kind"], "plan", "{code}\n{plan}");
+        let plan_id = plan["id"].as_str().expect("id").to_owned();
+        assert_eq!(
+            setup.callgate(&["approvals", "approve", &plan_id]).code,
+            Some(0)
+        );
+        let request = next_request(&mut lines).await;
         assert_eq!(
             request["items"][0]["why"],
             why.as_str(),
@@ -113,6 +124,51 @@ async fn gat_004_a_request_names_the_call_that_first_added_each_label() {
     let _ = watch.start_kill();
     let _ = watch.wait().await;
     stop(child, client).await;
+}
+
+/// The next request `approvals watch --json` prints.
+async fn next_request<R: tokio::io::AsyncBufRead + Unpin>(
+    lines: &mut tokio::io::Lines<R>,
+) -> Value {
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    serde_json::from_str(&line).expect("a JSON request")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plans_items_name_what_the_script_may_read() {
+    // The plan path (APP-001, criterion 4): before the script runs, every
+    // source site counts as read before every sink site, so the refund's
+    // item names the labels `svc.ping` (the pessimistic default's `private`
+    // and `untrusted`) adds, as content the script may read: the site that
+    // first adds each. Nothing has run.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let script = script_in_background(&client, "x = svc.ping()\nsvc.refund(order='o-1')\n");
+    let plan = next_request(&mut lines).await;
+    let id = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let refund = plan["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["tool"] == "svc.refund")
+        .unwrap_or_else(|| panic!("no refund item: {plan}"));
+    let why = "the script may read private content (svc.ping) and untrusted content (svc.ping)";
+    assert_eq!(refund["why"], why, "{plan}");
+    let text = plan["text"].as_str().unwrap_or_default();
+    assert!(text.contains(&format!("why: {why}")), "{text}");
+    assert_eq!(setup.received("ping") + setup.received("refund"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -146,15 +202,20 @@ add   = ["private"]
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let script = script_in_background(
         &client,
-        "svc.ping(kind='issue')\nsvc.ping(kind='file')\ntry:\n    svc.refund(order='o-1')\n\
+        "svc.ping(kind='issue')\nsvc.ping(kind='file')\ntry:\n    svc.refund(order='o-' + '1')\n\
          except PermissionError:\n    print('denied')\n",
     );
-    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .expect("a request in time")
-        .expect("read")
-        .expect("watch printed a line");
-    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    // The plan's request comes first (APP-001, ruling on #288): approved,
+    // it does not approve the refund, whose argument is dynamic, and the
+    // refund asks when it runs, with the run's taint.
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        setup.callgate(&["approvals", "approve", &plan_id]).code,
+        Some(0)
+    );
+    let request = next_request(&mut lines).await;
     assert_eq!(
         request["items"][0]["why"],
         "this run read untrusted content (svc.ping) and private content (svc.ping)",
@@ -181,8 +242,18 @@ async fn exe_006_a_batched_ask_names_the_read_that_tainted_the_run() {
     let script = script_in_background(
         &client,
         "import asyncio\nsvc.ping()\ntry:\n\
-         \x20   print(await asyncio.gather(svc.refund(order='o-1'), svc.refund(order='o-2')))\n\
+         \x20   print(await asyncio.gather(svc.refund(order='o-' + '1'), svc.refund(order='o-' + '2')))\n\
          except PermissionError:\n    print('denied')\n",
+    );
+    // The plan's request comes first (APP-001, ruling on #288): approved,
+    // it approves neither refund, whose argument is dynamic, and each asks
+    // when it runs.
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let plan_id = plan["id"].as_str().expect("id").to_owned();
+    assert_eq!(
+        setup.callgate(&["approvals", "approve", &plan_id]).code,
+        Some(0)
     );
     let mut ids = Vec::new();
     for _ in 0..2 {

@@ -282,6 +282,9 @@ struct Compiled {
     shortcut: Shortcut,
     /// What the condition reads that may not be known yet.
     needs: Needs,
+    /// What the condition reads of a call that a plan preview may not know
+    /// yet (APP-001).
+    reads: Reads,
     /// The condition's `matches()` patterns that set the `i` flag.
     case_insensitive: Vec<String>,
     reason: Option<String>,
@@ -358,6 +361,10 @@ impl Policy {
                 }
                 None => (None, Needs::default(), Vec::new(), Vec::new(), Vec::new()),
             };
+            let reads = when
+                .as_ref()
+                .map(|condition| condition_reads(condition.expression()))
+                .unwrap_or_default();
             let shortcut = when
                 .as_ref()
                 .map(|condition| Shortcut::of(condition.expression()))
@@ -371,6 +378,7 @@ impl Policy {
                 tested,
                 shortcut,
                 needs,
+                reads,
                 case_insensitive,
                 reason: rule.reason.clone(),
                 source: rule,
@@ -510,9 +518,44 @@ impl Policy {
         self.rules.iter().any(|rule| rule.verdict == Verdict::Ask)
     }
 
+    /// Of the rule ids `matched`, those whose verdict is `ask`, in order:
+    /// the rules that ask in an evaluation that matched them (APP-001,
+    /// ruling 7 on #288). An id that is no rule of this policy is left out.
+    pub fn asking(&self, matched: &[String]) -> Vec<String> {
+        matched
+            .iter()
+            .filter(|id| {
+                self.rules
+                    .iter()
+                    .any(|rule| &rule.id == *id && rule.verdict == Verdict::Ask)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
+        self.evaluate_in(call, None).0
+    }
+
+    /// A plan preview's evaluation of `call` (APP-001): what
+    /// [`evaluate`](Self::evaluate) gives, in the same code, deciding only
+    /// with the rules whose conditions read nothing in `unknowns`; and
+    /// whether a rule that does could make the call's verdict another
+    /// ("depends on runtime value"). Such a rule never counts towards the
+    /// verdict, so a deny this gives with `depends` false is certain.
+    pub fn preview(&self, call: &CallFacts, unknowns: &Unknowns) -> Preview {
+        let (evaluation, depends) = self.evaluate_in(call, Some(unknowns));
+        Preview {
+            evaluation,
+            depends,
+        }
+    }
+
+    /// [`evaluate`](Self::evaluate), and, for a preview, whether a rule it
+    /// could not decide (`unknowns`) could change the verdict.
+    fn evaluate_in(&self, call: &CallFacts, unknowns: Option<&Unknowns>) -> (Evaluation, bool) {
         let context = call_context(call, &self.base);
         let pessimistic;
         let (sources, sinks) = if call.labels_known {
@@ -527,24 +570,42 @@ impl Policy {
             run_taint: &call.run_taint,
             conversation_taint: &call.conversation_taint,
         };
+        let mut undecided: Vec<Verdict> = Vec::new();
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref(), known))
+            .filter(|rule| rule.matches_tool(&call.tool))
+            .filter(|rule| match unknowns {
+                Some(unknowns) if rule.reads_unknown(unknowns) => {
+                    undecided.push(rule.verdict);
+                    false
+                }
+                _ => rule.holds(context.as_ref(), known),
+            })
             .collect();
+        // A rule that was not decided could change the verdict when it
+        // would raise it, or, with no rule decided, make it anything but
+        // the default deny.
+        let depends = match matching.iter().map(|rule| rule.verdict.rank()).max() {
+            Some(certain) => undecided.iter().any(|verdict| verdict.rank() > certain),
+            None => undecided.iter().any(|verdict| *verdict != Verdict::Deny),
+        };
 
         let Some(verdict) = matching
             .iter()
             .map(|rule| rule.verdict)
             .max_by_key(|verdict| verdict.rank())
         else {
-            return Evaluation {
-                verdict: Verdict::Deny,
-                matched: Vec::new(),
-                code: Some(DenyCode::NoMatchingRule),
-                reason: None,
-                rule: None,
-            };
+            return (
+                Evaluation {
+                    verdict: Verdict::Deny,
+                    matched: Vec::new(),
+                    code: Some(DenyCode::NoMatchingRule),
+                    reason: None,
+                    rule: None,
+                },
+                depends,
+            );
         };
         // Rules are sorted by id, so the first one found has the smallest.
         let deciding = match verdict {
@@ -555,17 +616,52 @@ impl Policy {
                 giving.find(|rule| rule.reason.is_some()).or(first)
             }
         };
-        Evaluation {
-            verdict,
-            matched: matching.iter().map(|rule| rule.id.clone()).collect(),
-            code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
-            reason: deciding.and_then(|rule| rule.reason.clone()),
-            rule: deciding.map(|rule| rule.id.clone()),
-        }
+        (
+            Evaluation {
+                verdict,
+                matched: matching.iter().map(|rule| rule.id.clone()).collect(),
+                code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
+                reason: deciding.and_then(|rule| rule.reason.clone()),
+                rule: deciding.map(|rule| rule.id.clone()),
+            },
+            depends,
+        )
     }
 }
 
 impl Compiled {
+    /// Whether the condition reads something a plan preview does not know:
+    /// an argument whose value is dynamic (or `args` as a whole while any
+    /// is), the run's call count, or a label a `when` entry adds only on a
+    /// dynamic argument.
+    fn reads_unknown(&self, unknowns: &Unknowns) -> bool {
+        if self.when.is_none() {
+            return false;
+        }
+        let reads = &self.reads;
+        // An opaque key (`**`, `#1`) leaves every argument unknown.
+        let arguments = !unknowns.arguments.is_empty()
+            && (reads.all_args
+                || (unknowns.every_argument() && !reads.args.is_empty())
+                || reads
+                    .args
+                    .iter()
+                    .any(|key| unknowns.arguments.contains(key)));
+        let run_taint = !unknowns.run_taint.is_empty()
+            && (reads.run_taint_whole
+                || reads
+                    .run_labels
+                    .iter()
+                    .any(|label| unknowns.run_taint.contains(label)));
+        let labels = !unknowns.labels.is_empty()
+            && (self
+                .tested
+                .iter()
+                .any(|tested| unknowns.labels.contains(&tested.label))
+                || (self.needs.labels && self.tested.is_empty()));
+        arguments || (reads.run_calls && unknowns.run_calls) || labels || run_taint
+    }
+
     fn matches_tool(&self, tool: &str) -> bool {
         self.tools.is_empty() || self.tools.iter().any(|pattern| pattern.matches(tool))
     }
@@ -832,6 +928,198 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
     }
     needs.labels = tool_uses > name_uses;
     needs
+}
+
+/// What a plan preview (APP-001) does not know about a call before its
+/// script runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unknowns {
+    /// The arguments whose values are dynamic, by key. A key that stands
+    /// for arguments known under no key, `**` (a `**mapping`) or a
+    /// position (`#1`), makes every argument unknown ([`opaque_key`];
+    /// finding 2 of the review of #288).
+    pub arguments: Vec<String>,
+    /// The labels a `when` entry adds only on a dynamic argument: counted
+    /// as added, but not known to be.
+    pub labels: Vec<String>,
+    /// Whether the run's call count (`run.calls`) is unknown: before a
+    /// script runs, it is.
+    pub run_calls: bool,
+    /// The labels of the run's taint that the script's own calls may add
+    /// before this one: counted as held, but not known to be, since the
+    /// analysis does not know the order calls run in (finding 4 of the
+    /// review of #288). A rule that tests one, or reads the run's taint as
+    /// a whole, is not decided.
+    pub run_taint: Vec<String>,
+}
+
+impl Unknowns {
+    /// Whether no argument is known under its key: one of
+    /// [`arguments`](Self::arguments) is an [`opaque_key`].
+    pub fn every_argument(&self) -> bool {
+        every_argument_unknown(&self.arguments)
+    }
+}
+
+/// Whether `key`, a plan site's argument key, stands for arguments known
+/// under no key: `**` for a `**mapping`, or a position such as `#1`.
+pub fn opaque_key(key: &str) -> bool {
+    key == "**"
+        || key.strip_prefix('#').is_some_and(|position| {
+            !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether `dynamic`, a preview's unknown argument keys, holds an
+/// [`opaque_key`]: then every argument is unknown.
+pub(crate) fn every_argument_unknown(dynamic: &[String]) -> bool {
+    dynamic.iter().any(|key| opaque_key(key))
+}
+
+/// A plan preview's evaluation of a call (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    /// The verdict from the rules the preview could decide.
+    pub evaluation: Evaluation,
+    /// Whether a rule it could not decide could change that verdict:
+    /// "depends on runtime value". A deny is certain only without it.
+    pub depends: bool,
+}
+
+/// What a condition reads of a call that a plan preview may not know yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Reads {
+    /// The argument keys it reads, by `args.k` or `args["k"]`.
+    args: Vec<String>,
+    /// Whether it reads `args` other than by a literal key.
+    all_args: bool,
+    /// Whether it reads `run.calls`, or `run` as a whole.
+    run_calls: bool,
+    /// The labels it tests in the run's taint, by `run.seen("x")` or
+    /// `"x" in run.seen` (also `run["seen"]`).
+    run_labels: Vec<String>,
+    /// Whether it reads the run's taint other than by such a test, or
+    /// `run` as a whole.
+    run_taint_whole: bool,
+}
+
+/// What `root` reads of a call that a plan preview may not know: argument
+/// keys read as fields, `args` read any other way, and `run.calls`.
+fn condition_reads(root: &cel::IdedExpr) -> Reads {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let mut reads = Reads::default();
+    let (mut args_uses, mut args_fields, mut run_uses, mut run_fields) = (0, 0, 0, 0);
+    for node in nodes(root) {
+        let (operand, field) = match &node.expr {
+            Expr::Ident(name) if name == "args" => {
+                args_uses += 1;
+                continue;
+            }
+            Expr::Ident(name) if name == "run" => {
+                run_uses += 1;
+                continue;
+            }
+            // `run.seen("x")` reads the run's taint, which the preview
+            // simulates.
+            Expr::Call(call)
+                if call.func_name == "seen"
+                    && matches!(
+                        call.target.as_deref().map(|target| &target.expr),
+                        Some(Expr::Ident(name)) if name == "run"
+                    ) =>
+            {
+                run_fields += 1;
+                continue;
+            }
+            Expr::Select(select) => (&select.operand.expr, select.field.as_str()),
+            Expr::Call(call) if call.func_name == operators::INDEX && call.target.is_none() => {
+                let [operand, key] = call.args.as_slice() else {
+                    continue;
+                };
+                let Expr::Literal(LiteralValue::String(key)) = &key.expr else {
+                    continue;
+                };
+                (&operand.expr, key.inner())
+            }
+            _ => continue,
+        };
+        match operand {
+            Expr::Ident(name) if name == "args" => {
+                args_fields += 1;
+                reads.args.push(field.to_owned());
+            }
+            Expr::Ident(name) if name == "run" => {
+                run_fields += 1;
+                reads.run_calls |= field == "calls";
+            }
+            _ => {}
+        }
+    }
+    reads.all_args = args_uses > args_fields;
+    reads.run_calls |= run_uses > run_fields;
+    reads.args.sort();
+    reads.args.dedup();
+    let (run_labels, run_taint_whole) = run_taint_reads(root);
+    reads.run_labels = run_labels;
+    reads.run_taint_whole = run_taint_whole || run_uses > run_fields;
+    reads
+}
+
+/// The labels `root` tests in the run's taint, by `run.seen("x")` or
+/// `"x" in run.seen` (also `run["seen"]`), and whether it reads the run's
+/// taint any other way (APP-001, finding 4 of the review of #288).
+fn run_taint_reads(root: &cel::IdedExpr) -> (Vec<String>, bool) {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+    let literal = |expr: &cel::IdedExpr| match &expr.expr {
+        Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
+        _ => None,
+    };
+    let (mut labels, mut accesses, mut tests) = (Vec::new(), 0usize, 0usize);
+    for node in nodes(root) {
+        match &node.expr {
+            // `run.seen("x")`: one access, a test when "x" is a literal.
+            Expr::Call(call)
+                if call.func_name == "seen" && call.target.as_deref().is_some_and(is_run) =>
+            {
+                accesses += 1;
+                if let [label] = call.args.as_slice()
+                    && let Some(label) = literal(label)
+                {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            // `"x" in run.seen`: the list is counted as an access below.
+            Expr::Call(call)
+                if call.func_name == operators::IN
+                    && call.args.len() == 2
+                    && taint_list(&call.args[1]) == Some(Within::RunTaint) =>
+            {
+                if let Some(label) = literal(&call.args[0]) {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            Expr::Select(select)
+                if !select.test && select.field == "seen" && is_run(&select.operand) =>
+            {
+                accesses += 1;
+            }
+            Expr::Call(call)
+                if call.func_name == operators::INDEX
+                    && call.args.len() == 2
+                    && is_run(&call.args[0])
+                    && literal(&call.args[1]).as_deref() == Some("seen") =>
+            {
+                accesses += 1;
+            }
+            _ => {}
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    (labels, accesses > tests)
 }
 
 /// The patterns of every `matches()` call in the expression, compiled: each
@@ -2141,6 +2429,123 @@ mod tests {
     }
 
     /// The verdict of a policy whose only rule is `verdict` with `when`.
+    /// APP-001 (note 2 on #288): the preview is the evaluation itself. With
+    /// nothing unknown it gives exactly what `evaluate` gives, and depends
+    /// on nothing.
+    #[test]
+    fn app_001_a_preview_with_nothing_unknown_is_the_evaluation() {
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).tools(["shop.get_*"]),
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000")
+                .reason("Never."),
+            Rule::new("public", Verdict::Deny).when(r#""public" in tool.sinks"#),
+            Rule::new("many", Verdict::Ask).when("run.calls > 3"),
+        ])
+        .expect("valid");
+        for (tool, args, sinks, calls) in [
+            ("shop.get_order", serde_json::json!({}), vec![], 0),
+            ("shop.refund", serde_json::json!({"amount": 5}), vec![], 0),
+            (
+                "shop.refund",
+                serde_json::json!({"amount": 5000}),
+                vec![],
+                0,
+            ),
+            ("shop.reply", serde_json::json!({}), vec!["public"], 9),
+            ("shop.other", serde_json::json!({}), vec![], 0),
+        ] {
+            let call = CallFacts::new(tool, args)
+                .sources(Vec::<String>::new())
+                .sinks(sinks)
+                .run_calls(calls);
+            let preview = policy.preview(&call, &Unknowns::default());
+            assert_eq!(preview.evaluation, policy.evaluate(&call), "{tool}");
+            assert!(!preview.depends, "{tool}");
+        }
+    }
+
+    /// Criterion 5 of #213 and ruling 4 of its testability review: a rule
+    /// whose condition reads what the preview does not know is not
+    /// decided; it never counts as a certain deny, and it makes the call
+    /// "depend on runtime value" when it could change the verdict.
+    #[test]
+    fn app_001_a_rule_on_an_unknown_depends_on_runtime() {
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).tools(["shop.reply"]),
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000"),
+            Rule::new("broadcast", Verdict::Deny)
+                .tools(["shop.reply"])
+                .when(r#""public" in tool.sinks"#),
+            Rule::new("busy", Verdict::Deny)
+                .tools(["shop.busy"])
+                .when("run.calls > 3"),
+            Rule::new("any", Verdict::Allow)
+                .tools(["shop.maybe"])
+                .when("size(args) > 1"),
+        ])
+        .expect("valid");
+        let facts = |tool: &str, args: serde_json::Value, sinks: &[&str]| {
+            CallFacts::new(tool, args)
+                .sources(Vec::<String>::new())
+                .sinks(sinks.iter().copied())
+        };
+        let dynamic = |keys: &[&str]| Unknowns {
+            arguments: keys.iter().map(|k| (*k).to_owned()).collect(),
+            ..Unknowns::default()
+        };
+        // A dynamic `amount`: the refund asks, and the deny may apply.
+        let refund = policy.preview(
+            &facts("shop.refund", serde_json::json!({}), &[]),
+            &dynamic(&["amount"]),
+        );
+        assert_eq!(refund.evaluation.verdict, Verdict::Ask);
+        assert!(refund.depends);
+        // A label only a dynamic argument may add: the reply is allowed,
+        // and the deny may apply.
+        let reply = policy.preview(
+            &facts("shop.reply", serde_json::json!({}), &["public"]),
+            &Unknowns {
+                arguments: vec!["to".into()],
+                labels: vec!["public".into()],
+                run_calls: false,
+                ..Unknowns::default()
+            },
+        );
+        assert_eq!(reply.evaluation.verdict, Verdict::Allow);
+        assert!(reply.depends);
+        // The same label for certain is a certain deny.
+        let certain = policy.preview(
+            &facts("shop.reply", serde_json::json!({}), &["public"]),
+            &dynamic(&["to"]),
+        );
+        assert_eq!(certain.evaluation.verdict, Verdict::Deny);
+        assert!(!certain.depends);
+        // `run.calls` is unknown before the run: no rule decided, and the
+        // only undecided one denies, so the deny is certain either way.
+        let busy = policy.preview(
+            &facts("shop.busy", serde_json::json!({}), &[]),
+            &Unknowns {
+                run_calls: true,
+                ..Unknowns::default()
+            },
+        );
+        assert_eq!(busy.evaluation.code, Some(DenyCode::NoMatchingRule));
+        assert!(!busy.depends);
+        // An undecided allow could lift the default deny.
+        let maybe = policy.preview(
+            &facts("shop.maybe", serde_json::json!({}), &[]),
+            &dynamic(&["x"]),
+        );
+        assert_eq!(maybe.evaluation.code, Some(DenyCode::NoMatchingRule));
+        assert!(maybe.depends);
+    }
+
     fn verdict_of(verdict: Verdict, when: &str, call: &CallFacts) -> Verdict {
         let policy = Policy::new(vec![Rule::new("r", verdict).when(when)]).expect("valid");
         policy.evaluate(call).verdict
@@ -3298,5 +3703,45 @@ mod tests {
         assert_eq!(allowed.rule, None);
         let unmatched = Policy::empty().evaluate(&CallFacts::new("a.b", serde_json::json!({})));
         assert_eq!(unmatched.rule, None);
+    }
+
+    /// APP-001, finding 2 of the review of #288: a site with `**mapping` or
+    /// positional arguments has arguments the preview does not know under
+    /// any key. A rule that reads `args.amount` then depends on a runtime
+    /// value; it is never a certain deny because the preview's arguments
+    /// lack the key.
+    #[test]
+    fn app_001_a_spread_or_positional_argument_makes_every_key_unknown() {
+        let policy = Policy::new(vec![
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000"),
+        ])
+        .expect("valid");
+        for (args, unknown) in [
+            (serde_json::json!({"**": "dynamic(params)"}), "**"),
+            (serde_json::json!({"#1": "o-1", "#2": 5}), "#1"),
+            (
+                serde_json::json!({"#1": "dynamic(order)", "#2": "dynamic(amount)"}),
+                "#2",
+            ),
+        ] {
+            let call = CallFacts::new("shop.refund", args.clone())
+                .sources(Vec::<String>::new())
+                .sinks(Vec::<String>::new());
+            let unknowns = Unknowns {
+                arguments: vec![unknown.to_owned()],
+                labels: Vec::new(),
+                run_calls: true,
+                ..Unknowns::default()
+            };
+            let preview = policy.preview(&call, &unknowns);
+            assert!(
+                preview.evaluation.verdict != Verdict::Deny || preview.depends,
+                "{args}: a certain deny by {:?}",
+                preview.evaluation.rule
+            );
+        }
     }
 }

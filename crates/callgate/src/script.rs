@@ -51,7 +51,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, EachWaited, PauseClock, Waited};
+use crate::approvals::{Approver, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 use crate::calls::{
     Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, OnRecord, Printed, Resolved, Started,
     dispatch_error, quarantined_tool, unknown_tool,
@@ -59,6 +59,7 @@ use crate::calls::{
 use crate::config::ExecuteLimits;
 use crate::listing::{Lookup, RunListing};
 use crate::outputs::{Outputs, Scope, floor_boundary};
+use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
@@ -70,6 +71,11 @@ use crate::suspend::{
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
+
+/// What a script run is given of the tools: their stubs, their names
+/// with the names the stubs call them by, and the listing they came from
+/// ([`Calls::script_tools`]).
+type ScriptTools = (String, Vec<(String, String)>, RunListing);
 
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
@@ -245,17 +251,60 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let (stubs, names, listing) = calls.script_tools().await;
+        // A 2026-07-28 client's retry with a plan's `requestState`, where no
+        // call waits for it: the script runs here under that plan, if it is
+        // the plan's (APP-001, ruling on #288).
+        if let Some((run_id, approval_id)) = calls
+            .approver()
+            .and_then(|approver| approver.plan_retry(from))
+        {
+            return self
+                .run_planned(calls, pool, &run_id, &approval_id, code, from)
+                .await;
+        }
+        let tools = calls.script_tools().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
         // What a replay needs beside the script (JRN-005): `run_started`
         // holds it, the stubs are recorded with the run's results, and the
         // request is built from the same facts.
-        let facts = self.limits.replay_facts(SEED, clock_ms, &stubs);
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
+        // APP-001: with an approval channel, the script's plan is decided
+        // before any worker runs it; with none, nobody could be shown it,
+        // and each call is decided when it runs (ruling on #213).
+        let previewing = calls.approver().is_some();
+        let skipped = (!previewing).then_some("no_channel");
         let run_id = calls
-            .start_script(code, self.limits.wall_ms, facts, from)
+            .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
-        calls.record_stubs(&run_id, &stubs, &names).await;
+        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
+        let plan = if previewing {
+            match self.preview(calls, &run_id, code, from).await {
+                Ok(plan) => plan,
+                Err(answer) => return answer,
+            }
+        } else {
+            None
+        };
+        self.execute(calls, pool, &run_id, code, (tools, facts), plan, from)
+            .await
+    }
+
+    /// Runs script `code` as run `run_id`, started and past its plan
+    /// preview, with the tools and replay facts it started with, under the
+    /// plan of request `plan` when a person approved one.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        code: &str,
+        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
+        plan: Option<String>,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let run_id = run_id.to_owned();
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
@@ -269,6 +318,7 @@ impl Scripts {
         let conversation = calls.run_conversation_key(&run_id);
         let snapshot = self.suspensions.as_ref().map(|_| {
             Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
+                .planned(plan.as_deref())
                 .run_results_mb(self.limits.run_results_mb)
                 .own_conversation(calls.has_own_conversation(&run_id))
         });
@@ -293,6 +343,178 @@ impl Scripts {
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, &run_id, host, outcome).await
+    }
+
+    /// The retry, on this `serve`, of run `run_id` whose script waited for
+    /// the plan of request `approval_id` on another (APP-001, ruling on
+    /// #288): the retry's answer has decided the request. Plan waits are
+    /// not stored, so the script is analyzed again: it runs only if it is
+    /// the script the request was made for (its MAC) and its plan is the
+    /// request's, and only if this retry claims the plan first. A denied or
+    /// expired plan ends the run here instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_planned(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        approval_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let Some(approver) = calls.approver() else {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        };
+        let engine = approver.engine();
+        let now = engine.now_ms();
+        let row = match engine.row(approval_id).await {
+            Ok(Some(row)) if row.run_id == run_id && row.user == LOCAL_USER => row,
+            Ok(_) => return error_result(&not_the_plan(run_id, approval_id)),
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
+                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+            }
+        };
+        if row.state == ApprovalState::Pending {
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        // Nothing of the plan is read before every item's seal holds (N3 of
+        // the re-check of #288): a row changed in the store is journaled as
+        // `approval_invalid` and refused, as a call's is, and no script runs
+        // over it.
+        if !engine.seals_hold(&row, now).await {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
+        if !engine.plan_script_is(&row, code, now) {
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        // GAT-005: the run started on another `serve`, in the conversation
+        // its start names; it goes on here for the retry's too, as a resume
+        // does, before it is analyzed again with their taint.
+        if calls.join_planned(run_id, from).await.is_err() {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
+        // The same script, analyzed again with the catalog and policy now,
+        // must give the plan the person answered.
+        let same = match crate::plan::analyze(calls, run_id, code).await {
+            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
+            _ => false,
+        };
+        if !same {
+            calls.leave(run_id);
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        match engine.claim_plan(approval_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                calls.leave(run_id);
+                return error_result(&plan_claimed(run_id, approval_id));
+            }
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
+                calls.leave(run_id);
+                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+            }
+        }
+        // This process goes on with the run now: it journals the answer.
+        engine.journal_decided(&row, engine.now_ms()).await;
+        let refused = match row.state {
+            ApprovalState::Approved => None,
+            ApprovalState::Denied => Some(PlanAnswer::Denied {
+                approval_id: approval_id.to_owned(),
+            }),
+            ApprovalState::Expired | ApprovalState::Pending => Some(PlanAnswer::Expired {
+                approval_id: approval_id.to_owned(),
+            }),
+        };
+        if let Some(refused) = refused {
+            let answer = error_result(&plan_refused(run_id, &refused));
+            return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
+        }
+        calls.planned(run_id, approval_id);
+        calls
+            .journal()
+            .run_state(run_id, RunStateKind::Running)
+            .await;
+        // The run started, and its stubs were recorded, on the `serve` that
+        // asked; this one runs it with the tools and clock it has now.
+        let tools = calls.script_tools().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
+        self.execute(
+            calls,
+            pool,
+            run_id,
+            code,
+            (tools, facts),
+            Some(approval_id.to_owned()),
+            from,
+        )
+        .await
+    }
+
+    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
+    /// `run_id` `analyzing`, before any worker: the run is rejected for a
+    /// certain deny or a script with no plan, asks once for its plan, or
+    /// goes on `running`. `Ok` with the approved plan's request, when there
+    /// was one; `Err` with the answer of a run that ended here.
+    async fn preview(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> Result<Option<String>, CallToolResult> {
+        let journal = calls.journal();
+        journal.run_state(run_id, RunStateKind::Analyzing).await;
+        let refuse = |error: ModelError, end: RunEnd| async move {
+            let answer = error_result(&error);
+            Err::<Option<String>, CallToolResult>(calls.refuse_script(run_id, end, &answer).await)
+        };
+        let mut approved = None;
+        match crate::plan::analyze(calls, run_id, code).await {
+            Err(error) => {
+                return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
+            }
+            Ok(Decided::Rejected(error)) => return refuse(error, RunEnd::Denied).await,
+            Ok(Decided::Run) => {}
+            Ok(Decided::Ask { items, summary }) => {
+                let Some(approver) = calls.approver() else {
+                    return refuse(
+                        plan_refused(run_id, &PlanAnswer::Unavailable),
+                        RunEnd::Denied,
+                    )
+                    .await;
+                };
+                journal
+                    .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                    .await;
+                let answer = approver
+                    .ask_plan(PlanAsk {
+                        run_id,
+                        items,
+                        summary,
+                        script: code,
+                        client: Some(from),
+                    })
+                    .await;
+                match answer {
+                    PlanAnswer::Approved { approval_id } => {
+                        calls.planned(run_id, &approval_id);
+                        approved = Some(approval_id);
+                    }
+                    // A retry on another `serve` claimed the plan, and the
+                    // run goes on there: nothing more is written here.
+                    PlanAnswer::Elsewhere { approval_id } => {
+                        return Err(error_result(&plan_claimed(run_id, &approval_id)));
+                    }
+                    refused => {
+                        return refuse(plan_refused(run_id, &refused), RunEnd::Denied).await;
+                    }
+                }
+            }
+        }
+        journal.run_state(run_id, RunStateKind::Running).await;
+        Ok(approved)
     }
 
     /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
@@ -732,6 +954,11 @@ impl Scripts {
             .map(|waits| (waits.sequence, waits.approval_id.clone()))
             .collect();
         let snapshot = stored.snapshot;
+        // The plan a person approved before the script ran still approves
+        // the calls of its sites not spent yet (APP-001).
+        if let Some(plan) = &snapshot.plan {
+            calls.planned(run_id, plan);
+        }
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
         let scope = Scope::of(from);
@@ -2446,6 +2673,69 @@ async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>
 }
 
 /// `executor_unavailable`.
+/// The error of a script whose plan a person refused, or nobody answered
+/// (APP-001): no call of it was made.
+fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
+    let (code, message, reason, approval_id) = match answer {
+        PlanAnswer::Denied { approval_id } => (
+            ErrorCode::ApprovalDenied,
+            "The script was not run: the person asked to approve its plan refused it.",
+            "The approver denied the script's tool calls, so none was made.",
+            Some(approval_id),
+        ),
+        PlanAnswer::Expired { approval_id } => (
+            ErrorCode::ApprovalExpired,
+            "The script was not run: its plan was not approved in time.",
+            "Nobody answered the approval request for its tool calls before it expired.",
+            Some(approval_id),
+        ),
+        PlanAnswer::Approved { .. } | PlanAnswer::Elsewhere { .. } | PlanAnswer::Unavailable => (
+            ErrorCode::ApprovalUnavailable,
+            "The script was not run: its plan needs a person's approval, and the request could \
+             not be made.",
+            "No approval request could be made or read for its tool calls.",
+            None,
+        ),
+    };
+    let mut details = json!({"run_id": run_id});
+    if let Some(approval_id) = approval_id {
+        details["approval_id"] = json!(approval_id);
+    }
+    ModelError::new(
+        code,
+        message,
+        reason,
+        "Do not run it again on your own; ask the user.",
+    )
+    .details(details)
+}
+
+/// The error of a plan's retry whose script, or whose plan analyzed again,
+/// is not the one its request was made for (APP-001): nothing runs, and the
+/// request is left as it is.
+fn not_the_plan(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InvalidAnswer,
+        "The retried script is not the one whose plan was asked about, so it was not run.",
+        "A plan's approval holds only for the script it was made for, with the same tool calls.",
+        "Retry with the same `execute_code` arguments, or run the script again for a new plan.",
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
+}
+
+/// The error of a plan whose run already went on elsewhere (APP-001): the
+/// `serve` whose script waited, or an earlier retry, claimed it first.
+fn plan_claimed(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ApprovalDecided,
+        "The script's plan was answered, and its run already went on in another call.",
+        "A plan's run goes on once: where its script waited, or for the first retry that \
+         claimed it.",
+        format!("Read the run's result with `callgate runs show {run_id}`; do not run it again."),
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
+}
+
 fn unavailable() -> ModelError {
     ModelError::new(
         ErrorCode::ExecutorUnavailable,

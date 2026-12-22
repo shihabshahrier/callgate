@@ -80,6 +80,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `request_state` | B4, I3 (APP-005): the `requestState` an MCP client echoes back, which names the request and, for a stored run, the run it resumes |
 | `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
+| `plan_extract` | A3 (the model writes scripts), "Resource exhaustion": any script the plan preview parses before it runs, against its bounds on nesting, chains and sites (APP-001) |
 | `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 | `policy_fixtures` | A fixture file for `callgate policy test`, which whoever sent the suite wrote (GAT-008) |
 | `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |

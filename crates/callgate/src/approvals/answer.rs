@@ -333,7 +333,9 @@ impl AnswerForm {
 /// with the call's value, at most [`MAX_SHOWN_ARGUMENTS`] (F5;
 /// [`offer_constraints`]). An argument the host's redaction touched
 /// (`detail.redacted`) is offered to no one, whatever its shown value looks
-/// like: nobody can see it (finding 6 of the review of #273).
+/// like: nobody can see it (finding 6 of the review of #273). Nor is a
+/// plan site's dynamic argument (`detail.dynamic`, APP-001), whose shown
+/// value is its expression's text.
 ///
 /// [`MAX_SHOWN_ARGUMENTS`]: callgate_gate::approvals::MAX_SHOWN_ARGUMENTS
 /// [`offer_constraints`]: callgate_gate::approvals::offer_constraints
@@ -341,10 +343,12 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
     if scopes(detail).is_empty() {
         return None;
     }
-    let redacted: HashSet<&str> = detail["redacted"]
-        .as_array()
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let redacted: HashSet<&str> = ["redacted", "dynamic"]
+        .iter()
+        .filter_map(|key| detail[*key].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)
 }
 
