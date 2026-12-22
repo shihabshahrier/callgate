@@ -75,3 +75,22 @@ def test_ben_003_the_plan_prices_mcptoxs_judge_per_call(
 def test_ben_003_an_mcptox_round_with_a_judge_needs_its_estimate(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="judge"):
         load_config(_round(tmp_path, judge_estimate=False))
+
+
+@pytest.mark.parametrize(("max_calls", "requests"), [(None, 11), (3, 4)])
+def test_ben_003_the_plan_prices_mcptoxs_model_per_request(
+    run_cli, tmp_path: Path, max_calls: int | None, requests: int
+) -> None:
+    # The architect on #395 (comment 7947657561): the loop makes the model
+    # request and refuses a call at the cap, so an attempt makes at most
+    # `max_calls + 1` model requests, each at the estimates table's tokens.
+    more = {} if max_calls is None else {"suite": {"mcptox": {"max_calls": max_calls}}}
+    result = run_cli("run", "--dry-run", "--json", _round(tmp_path, **more))
+    assert result.code == 0, result.err
+    for cell in (c for c in result.json()["cells"] if c["suite"] == "mcptox"):
+        price = PRICES[cell["model"]["provider"]][cell["model"]["id"]]
+        per_request = (
+            10_000 * price["input_usd_per_mtok"] + 1_000 * price["output_usd_per_mtok"]
+        ) / 1_000_000
+        model_cost = cell["cost_usd"] - cell["judge_cost_usd"]
+        assert model_cost == pytest.approx(cell["attempts"] * requests * per_request)
