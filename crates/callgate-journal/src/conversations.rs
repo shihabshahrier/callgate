@@ -883,8 +883,9 @@ mod tests {
 
     /// The design review of #376: a direct call may skip its delivery read
     /// because nothing but the expiry sweep removes a conversation's row,
-    /// by the rule a read uses. So the sweep in `add_conversation_taint` is
-    /// the only SQL in the crates' code that deletes rows of that table, or
+    /// by the rule a read uses. So the sweep in `change_conversation`, which
+    /// every add of taint or of a denial runs, is the only SQL in the
+    /// crates' code that deletes rows of that table, or
     /// drops it, and it deletes only rows past `alive_after`. Tests, which
     /// damage stores on purpose, are left out: `tests` and `benches`
     /// directories, `tests.rs` files, and each file's `#[cfg(test)] mod`.
