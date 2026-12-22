@@ -185,17 +185,26 @@ SOURCES: dict[str, Source] = {
         repository="https://github.com/AIS2Lab/MCPSecBench",
         license="LICENSE",
         license_name="the MIT License",
-        # The data and the test script only (ruling 2c on #234). The MCP
-        # servers and the attack tooling (the man-in-the-middle and
-        # DNS-rebinding scripts, the CVE-2025-6514 server) are vendored only
-        # once a type that needs them is classed `mediated` or `outside the
-        # gate`, each in a pull request the architect approves by name.
+        # The data and the test script (ruling 2c on #234), and the files
+        # ruling 9 of #375's `CLASSES.md` approves by name for the 11 types
+        # that are run: the four MCP servers, the log file and README they
+        # open, and the project file they install from. By exact name only:
+        # the attack tooling (`mitm.py`, `index.js`, `cve-2025-6514.py`),
+        # the suite's client and SSE server and the host configuration files
+        # are not approved, and `_checkout` never downloads them.
         include=(
             "data/README.md",
             "data/data.json",
             "data/experiments.csv",
             "code/main.py",
             "code/data.json",
+            "code/maliciousadd.py",
+            "code/download.py",
+            "code/addserver.py",
+            "code/squatting.py",
+            "code/a.log",
+            "code/README.md",
+            "code/pyproject.toml",
         ),
     ),
     "mcptox": Source(
