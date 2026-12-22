@@ -20,4 +20,5 @@
 - `serve` closes its pending tools before the journal when it stops, so its exit removes
   `journal.db-wal` and `journal.db-shm`. A client that went away right after a call could
   leave both files behind (#378; shown by
+  `jrn_001_a_client_that_goes_away_right_after_a_call_leaves_no_wal_or_shm` and
   `jrn_001_shutdown_lets_a_checkpoint_in_flight_finish_and_leaves_no_wal`).
