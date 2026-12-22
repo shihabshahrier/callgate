@@ -99,6 +99,12 @@ const SEAL_INLINE_BYTES: usize = 64 * 1024;
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// At most one error event per this interval for records written on the
+/// defensive no-MAC-key path (#70). The records after the last event are
+/// said by the next one, so a last burst stays unsaid until a record comes
+/// after the interval; the counter has them, as for the full-queue warning.
+const NO_MAC_KEY_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
 // --- records ---------------------------------------------------------------------
 
 /// A run starts.
@@ -1214,10 +1220,38 @@ struct Shared {
     queue_waits: AtomicU64,
     /// When the last full-queue warning was logged, and the waits since.
     queue_warning: Mutex<(Option<Instant>, u64)>,
+    /// Redacted calls and decisions written with no MAC key (#70).
+    redacted_without_mac_key: AtomicU64,
+    /// When the last error about them was logged, and the records since.
+    no_mac_key_error: Mutex<(Option<Instant>, u64)>,
     /// Runs whose records the store refused.
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    /// Counts a `what` (a call, a rejected call, a decision, a result)
+    /// written redacted and with no MAC key, and logs an error at most once per
+    /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
+    /// argument value (#70).
+    fn count_no_mac_key(&self, what: &'static str) {
+        self.redacted_without_mac_key
+            .fetch_add(1, Ordering::Relaxed);
+        let mut error = lock(&self.no_mac_key_error);
+        let (last, since) = &mut *error;
+        *since += 1;
+        if last.is_none_or(|at| at.elapsed() >= NO_MAC_KEY_ERROR_INTERVAL) {
+            tracing::error!(
+                record = what,
+                records = *since,
+                "the journal wrote redacted records with no MAC key, so with neither a hash \
+                 nor a MAC of their arguments or result: a bug, since startup refuses this"
+            );
+            *last = Some(Instant::now());
+            *since = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1286,6 +1320,8 @@ impl Journal {
             capacity,
             queue_waits: AtomicU64::new(0),
             queue_warning: Mutex::new((None, 0)),
+            redacted_without_mac_key: AtomicU64::new(0),
+            no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
             unreported_error: Mutex::new(None),
         });
@@ -1612,6 +1648,15 @@ impl Journal {
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {
         self.shared.queue_waits.load(Ordering::Relaxed)
+    }
+
+    /// How many redacted calls, rejected calls, decisions and results were
+    /// written with no MAC key, so with neither a hash nor a MAC of their
+    /// arguments or result (#70). Startup refuses redaction without the MAC key (#60), so any
+    /// count is a bug: a bug metric, which OPS-003 exports as
+    /// `callgate_journal_redacted_without_mac_key_total`.
+    pub fn redacted_without_mac_key(&self) -> u64 {
+        self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
     /// Waits until every record queued before this call is stored. Reports a
@@ -2066,6 +2111,9 @@ impl Writer {
                     let _ = done.send(Err(message));
                     return None;
                 };
+                if matches!(args, CallArgs::Redacted(None)) {
+                    self.shared.count_no_mac_key("decision");
+                }
                 (
                     EntryKind::Decision,
                     decision_data(&decision, args, sequence, at_ms),
@@ -2135,6 +2183,9 @@ impl Writer {
                                 "result_mac".into(),
                                 json!(mac(&key, canonical.as_bytes())),
                             );
+                        } else {
+                            // The defensive path: a bug metric (#70).
+                            self.shared.count_no_mac_key("result");
                         }
                     } else {
                         fields.insert(
@@ -2401,6 +2452,9 @@ impl Writer {
                     "idempotency_key_mac".into(),
                     json!(mac(&key, key_input.as_bytes())),
                 );
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("call");
             }
             self.admit_decision(call, &hash, CallArgs::Redacted(args_mac));
         } else {
@@ -2501,6 +2555,9 @@ impl Writer {
                 .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
             if args_mac.is_some() {
                 data.insert("args_mac".into(), json!(args_mac));
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("rejected call");
             }
         } else {
             data.insert(
@@ -3041,6 +3098,127 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Log lines, as a writer for a test's subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Journals, on `journal`, a call whose `password` is redacted, the
+    /// gate's decision about it, its result holding a secret (`Canary`'s), a
+    /// rejected call with the same arguments, and a call with nothing to
+    /// redact; then flushes.
+    async fn redacted_calls(journal: &Arc<Journal>) {
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"user": "a", "password": "hunter2-canary"});
+        journal
+            .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("admin.login", args.clone()).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"token": "ghp-secret"}),
+            ))
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "admin.login",
+                args,
+                "invalid_arguments",
+            ))
+            .await;
+        journal
+            .call(CallRecord::new(
+                "run_1",
+                3,
+                "admin.ping",
+                json!({"user": "a"}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+    }
+
+    /// #70: the defensive path (startup refuses redaction with no MAC key,
+    /// #60) is a bug metric. Each redacted call, rejected call, decision and
+    /// result journaled with no MAC key is counted, beside `queue_waits`; a
+    /// call with nothing to redact is not. One error-level event says so, at
+    /// most once per interval, and holds no argument or result value.
+    #[test]
+    fn jrn_a_redacted_call_without_a_mac_key_is_counted_and_said_once() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let counted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                let journal = Arc::new(Journal::new(
+                    Arc::new(MemoryStore::new()),
+                    JournalConfig::default()
+                        .redact(["args.password"])
+                        .secret_values(Arc::new(Canary)),
+                ));
+                redacted_calls(&journal).await;
+                journal.redacted_without_mac_key()
+            })
+        });
+        assert_eq!(
+            counted, 4,
+            "a call, its decision, its result and a rejected call"
+        );
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "not one error event: {text}");
+        assert!(errors[0].contains("MAC key"), "{text}");
+        assert!(
+            !text.contains("hunter2-canary"),
+            "an argument value: {text}"
+        );
+        assert!(!text.contains("ghp-secret"), "a result value: {text}");
+    }
+
+    /// #70: with a MAC key, the same records take their MACs and nothing is
+    /// counted.
+    #[tokio::test]
+    async fn jrn_a_redacted_call_with_a_mac_key_is_not_counted() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .redact(["args.password"])
+                .secret_values(Arc::new(Canary))
+                .mac_key([3; 32]),
+        ));
+        redacted_calls(&journal).await;
+        assert_eq!(journal.redacted_without_mac_key(), 0);
     }
 
     /// Finding 3 of the review of #252: a result handed over with its

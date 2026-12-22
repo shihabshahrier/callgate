@@ -271,7 +271,9 @@ pub(crate) fn compile(schema: &Value, formats: Formats) -> Result<Compiled, Comp
         #[cfg(test)]
         hooks::job(&key);
         let mut options = jsonschema::options().with_pattern_options(
-            jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
+            jsonschema::PatternOptions::regex()
+                .size_limit(MAX_PATTERN_BYTES)
+                .dfa_size_limit(MAX_PATTERN_BYTES),
         );
         if formats == Formats::Off {
             options = options.should_validate_formats(false);
