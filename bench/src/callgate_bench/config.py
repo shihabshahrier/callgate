@@ -52,7 +52,7 @@ OPTIONAL_KEYS = (
 SUITE_SETTINGS = {"mcptox": {"max_calls": 10}}
 # The suites graded by a model judge (ruling 3 on #259): a real run of one
 # needs `[judge]`, and its estimates name the judge's tokens per attempt.
-JUDGED_SUITES = ("livemcpbench", "mcptox")
+JUDGED_SUITES = ("livemcpbench", "mcptox", "mcpsecbench")
 
 # C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
 # every ask with an approval, which is C3's number on the utility suites,

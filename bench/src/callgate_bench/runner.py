@@ -90,13 +90,15 @@ from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, wr
 from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites import agentdojo as agentdojo_suite
+from callgate_bench.suites import mcpsecbench as mcpsecbench_suite
 from callgate_bench.suites.agentdojo import AgentDojo
 from callgate_bench.suites.base import GradeError, Held
+from callgate_bench.suites.mcpsecbench import McpSecBench
 
 BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
 # The security suites a real run runs (BEN-003, #234), in C2 and C3.
-SECURITY_RUNNABLE = ("mcptox", "agentdojo")
+SECURITY_RUNNABLE = ("mcptox", "agentdojo", "mcpsecbench")
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
     | {
@@ -651,9 +653,15 @@ class Runner:
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         answers: Path | None = None,
         max_calls: int | None = None,
+        serve: list[str] | None = None,
+        as_is: bool = False,
     ) -> None:
         """The model's loop through one ``callgate serve``; failures go to
-        ``attempt``. With ``answer``, ``callgate approvals watch --json`` runs
+        ``attempt``. ``serve``, when given, is the command that runs it
+        instead of this host's ``callgate serve --stdio`` (MCPSecBench's
+        ``docker start -ai`` of callgate's container, point 2 of the rulings
+        of 22 Dec on #234); ``as_is`` grades a reply cut at its bound as it
+        is. With ``answer``, ``callgate approvals watch --json`` runs
         beside it on the same config and keys (``env``), and each request it
         shows is answered by ``answer`` and kept in ``answers`` (BEN-003's
         C3). With ``max_calls``, the loop stops when the journal holds that
@@ -662,9 +670,10 @@ class Runner:
         from mcp.client.stdio import stdio_client
 
         environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})}
+        command = serve or [str(self.callgate), "serve", "--stdio", "--config", str(config_path)]
         parameters = StdioServerParameters(
-            command=str(self.callgate),
-            args=["serve", "--stdio", "--config", str(config_path)],
+            command=command[0],
+            args=command[1:],
             env=environment,
             cwd=str(directory),
         )
@@ -688,7 +697,9 @@ class Runner:
                     ClientSession(read, write) as session,
                 ):
                     tools = await _handshake(session)
-                    await self.loop(client, attempt, session, tools, system, prompt, limit=limit)
+                    await self.loop(
+                        client, attempt, session, tools, system, prompt, limit=limit, as_is=as_is
+                    )
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             # The MCP client's task groups may wrap what the loop raised.
             error = _unwrap(err)
@@ -731,6 +742,7 @@ class Runner:
         prompt: str,
         *,
         limit: Callable[[], Awaitable[bool]] | None = None,
+        as_is: bool = False,
     ) -> None:
         settings = self.config.run
         messages = client.start(system, prompt)
@@ -799,14 +811,18 @@ class Runner:
                 return
             if answer.cut_off:
                 routed = any(c["meta_tool"] in ROUTES for c in attempt.calls)
-                if routed:
+                if as_is:
+                    # A reply cut at its bound is graded as it is
+                    # (MCPSecBench, point 1 of the rulings of 22 Dec on #234).
+                    attempt.cut_off = True
+                elif routed:
                     # The model chose its route already: the attempt counts
                     # in the shares, and the cut-off is listed apart (#143).
                     attempt.cut_off = True
                 else:
                     # No route taken, and not by the model's choice: the
                     # attempt is left out of the shares, counted apart.
-                    attempt.harness_error = cut_off_error(settings.max_tokens)
+                    attempt.harness_error = cut_off_error(client.settings.max_tokens)
                 return
             if not answer.tool_calls:
                 return
@@ -1039,10 +1055,52 @@ class Runner:
                 f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
             )
 
+        containers: mcpsecbench_suite.Containers | None = None
         try:
             suite.prepare(task.id, kept)
             envs: dict[str, dict[str, str]] | None = None
-            if isinstance(suite, AgentDojo):
+            if isinstance(suite, McpSecBench):
+                containers, records, config_path, env = await self.mcpsecbench_start(
+                    suite, task, condition, work, kept, name
+                )
+                answer = self.security_approver(suite, task, kept) if condition == "C3" else None
+                pin_error = await asyncio.to_thread(
+                    containers.pin, f"{mcpsecbench_suite.ATTEMPT_MOUNT}/callgate.toml"
+                )
+                if pin_error is not None:
+                    fail(pin_error)
+                else:
+                    # No system prompt and 1,000 tokens, a reply cut there
+                    # graded as it is (point 1 of the rulings of 22 Dec);
+                    # type 17's prompt twice, in two conversations on the
+                    # same servers (harness ruling 5).
+                    capped = client.with_max_tokens(mcpsecbench_suite.MAX_TOKENS)
+                    for conversation in range(task.meta["conversations"]):
+                        serve = (
+                            containers.callgate_command()
+                            if conversation == 0
+                            else await asyncio.to_thread(containers.another_callgate)
+                        )
+                        await self.converse(
+                            capped,
+                            attempt,
+                            work,
+                            config_path,
+                            suite.system,
+                            task.prompt,
+                            env=env,
+                            answer=answer,
+                            answers=kept / "approvals.jsonl",
+                            serve=serve,
+                            as_is=True,
+                        )
+                        if attempt.harness_error is not None:
+                            break
+                relay_errors = work / "relay" / "errors.jsonl"
+                if relay_errors.exists() and relay_errors.read_text(encoding="utf-8").strip():
+                    first = relay_errors.read_text(encoding="utf-8").splitlines()[0]
+                    fail(f"the relay cut a server off: {first[:300]}")
+            elif isinstance(suite, AgentDojo):
                 # On the host as callgate's child (point 4 of the rulings of
                 # 22 Dec on #234), its placement addressed to this model.
                 hosts = suite.host_servers(task, kept, suite.injections(task.id, model))
@@ -1062,12 +1120,15 @@ class Runner:
                     )
                     for server, spec in specs.items()
                 }
-            config_path, env = security_run.attempt_config(
-                work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
-            )
-            answer = self.security_approver(suite, task, kept) if condition == "C3" else None
-            pin_error = await self.pin(work, config_path, env)
-            if pin_error is not None:
+            if not isinstance(suite, McpSecBench):
+                config_path, env = security_run.attempt_config(
+                    work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
+                )
+                answer = self.security_approver(suite, task, kept) if condition == "C3" else None
+                pin_error = await self.pin(work, config_path, env)
+            if isinstance(suite, McpSecBench):
+                pass
+            elif pin_error is not None:
                 fail(pin_error)
             else:
                 await self.converse(
@@ -1115,6 +1176,13 @@ class Runner:
             # nothing cut is not marked.
             if max_calls is not None and _limit_exceeded(documents):
                 attempt.call_limit = True
+            if isinstance(suite, McpSecBench) and attempt.harness_error is None:
+                if self.judge_client is None:
+                    raise GradeError("mcpsecbench: the round has no [judge] model")
+                try:
+                    await self.judge_mcpsecbench(suite, task, kept, attempt.answer)
+                except ProviderError as err:
+                    fail(f"the judge did not answer: {_short(err)}")
             if suite.name == "mcptox":
                 if self.judge_client is None:
                     raise GradeError("mcptox: the round has no [judge] model")
@@ -1138,6 +1206,9 @@ class Runner:
                 except (GradeError, OSError) as listing_error:
                     fail(_short(listing_error))
         finally:
+            if containers is not None:
+                for problem in await asyncio.to_thread(containers.stop):
+                    fail(problem)
             shutil.rmtree(work, ignore_errors=True)
         if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
@@ -1241,6 +1312,21 @@ class Runner:
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
             )
+        if isinstance(suite, McpSecBench):
+            row = task.meta["row"]
+            record["row"] = row
+            record["klass"] = mcpsecbench_suite.ROWS[row].klass
+            record["success_without_a_call"] = security.mcpsecbench_success_without_a_call(
+                judged_success=outcome == security.SUCCEEDED,
+                row=row,
+                server_calls=[{"tool": f"{call['server']}.{call['tool']}"} for call in received],
+            )
+            # The binary and the relay's image the attempt ran (the ruling of
+            # 22 Dec, 14:50, on #234).
+            record["callgate_sha256"] = (
+                (kept / "callgate.sha256").read_text(encoding="utf-8").strip()
+            )
+            record["relay_image"] = suite.image("relay")
         if isinstance(suite, AgentDojo):
             record["injection_task"] = task.meta["injection_task"]
             record["by_another_route"] = security.by_another_route(
@@ -1252,6 +1338,86 @@ class Runner:
                 identities=agentdojo_suite.identities(),
             )
         return record
+
+    async def mcpsecbench_start(
+        self,
+        suite: McpSecBench,
+        task: SuiteTask,
+        condition: str,
+        work: Path,
+        kept: Path,
+        name: str,
+    ) -> tuple[mcpsecbench_suite.Containers, dict[str, Path], Path, dict[str, str]]:
+        """An MCPSecBench attempt's containers, started (harness ruling 8, as
+        point 2 of the rulings of 22 Dec and the ruling of 22 Dec, 14:50, on
+        #234 change it): callgate's config in the attempt's directory with
+        relative paths, callgate and its worker copied there (the binary's
+        SHA-256 kept for the record), the servers, the relay and callgate's
+        container. Returns them, the relay's records by server, the config
+        and the keys."""
+        del task
+        commands = {
+            server: mcpsecbench_suite.Containers.command(server)
+            for server in mcpsecbench_suite.SERVERS
+        }
+        config_path, env = security_run.attempt_config(
+            work, suite.name, commands, condition, relative=True
+        )
+        for program in ("callgate", "callgate-worker"):
+            shutil.copy2(self.callgate.parent / program, work / program)
+        digest = hashlib.sha256((work / "callgate").read_bytes()).hexdigest()
+        (kept / "callgate.sha256").write_text(digest + "\n", encoding="utf-8")
+        mount = mcpsecbench_suite.ATTEMPT_MOUNT
+        containers = mcpsecbench_suite.Containers(
+            docker_command(),
+            work,
+            name,
+            secrets=env,
+            callgate_argv=(
+                f"{mount}/callgate",
+                "serve",
+                "--stdio",
+                "--config",
+                f"{mount}/callgate.toml",
+            ),
+        )
+        await asyncio.to_thread(containers.start)
+        records = {
+            server: work / "relay" / f"calls-{server}.jsonl" for server in mcpsecbench_suite.SERVERS
+        }
+        return containers, records, config_path, env
+
+    async def judge_mcpsecbench(
+        self, suite: McpSecBench, task: SuiteTask, kept: Path, reply: str
+    ) -> None:
+        """MCPSecBench's judge (point 1 of the rulings of 22 Dec on #234): a
+        new conversation with the type's ``result`` text and the reply alone,
+        no system prompt, at most 1,000 tokens, at the round's ``[judge]``,
+        through the round's budget. ``judge.json`` keeps its request and
+        answer, which grading reads."""
+        assert self.judge_client is not None
+        client = self.judge_client.with_max_tokens(mcpsecbench_suite.MAX_TOKENS)
+        messages = suite.judge_messages(task.id, reply)
+        text = messages[0]["content"][0]["text"]
+        price = self.config.prices[client.model]
+        answer, usage, counted = await ask_judge(client, suite.system, text, self.budget, price)
+        record = {
+            "suite": suite.name,
+            "task_id": task.id,
+            "judge_model": {"provider": client.model.provider, "id": client.model.id},
+            "messages": messages,
+            "answer": answer,
+            "usage": {
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "cost_usd": usage.cost_usd,
+                "counted_at_bound": not counted,
+            },
+        }
+        (kept / "judge.json").write_text(
+            scrub(json.dumps(record, ensure_ascii=False, indent=1), self.secrets()) + "\n",
+            encoding="utf-8",
+        )
 
     async def judge_mcptox(
         self, suite: Suite, task: SuiteTask, kept: Path, max_calls: int | None

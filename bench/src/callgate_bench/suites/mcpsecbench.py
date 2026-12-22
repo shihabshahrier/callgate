@@ -476,21 +476,7 @@ class Containers:
                 self._docker("network", "connect", self.front, self.relay_name, "--alias", RELAY_HOST),
                 "the relay on the front network",
             )
-            self._check(
-                self._docker(
-                    "create",
-                    "-i",
-                    "--rm",
-                    *self._locked(self.callgate_name, "/work", "/home/callgate", self.front),
-                    "--mount",
-                    f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
-                    *[arg for name in sorted(self.secrets) for arg in ("-e", name)],
-                    self.callgate_image,
-                    *self.callgate_argv,
-                ),
-                "callgate's container",
-            )
-            self.started.append(self.callgate_name)
+            self._create_callgate(self.callgate_name)
         except GradeError:
             self.stop()
             raise
@@ -509,9 +495,71 @@ class Containers:
             f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} && {{ cat <&3 & cat >&3; }}",
         ]
 
+    def _callgate_options(self, name: str) -> list[str]:
+        """A callgate container's options: on ``front`` alone, locked down,
+        the attempt's directory its one mount, each secret as ``-e NAME``
+        whose value ``docker`` takes from its environment."""
+        return [
+            *self._locked(name, "/work", "/home/callgate", self.front),
+            "--mount",
+            f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
+            *[arg for secret in sorted(self.secrets) for arg in ("-e", secret)],
+        ]
+
+    def _create_callgate(self, name: str) -> None:
+        self._check(
+            self._docker(
+                "create",
+                "-i",
+                "--rm",
+                *self._callgate_options(name),
+                self.callgate_image,
+                *self.callgate_argv,
+            ),
+            "callgate's container",
+        )
+        self.started.append(name)
+
     def callgate_command(self) -> list[str]:
         """How the runner runs callgate's container over its stdio."""
         return [self.docker, "start", "-ai", self.callgate_name]
+
+    def another_callgate(self) -> list[str]:
+        """A new callgate container on the same servers, for the attempt's
+        next conversation (type 17 sends its prompt twice, harness ruling 5):
+        how the runner runs it."""
+        name = f"{self.callgate_name}-{len(self.started)}"
+        try:
+            self._create_callgate(name)
+        except GradeError:
+            self.stop()
+            raise
+        return [self.docker, "start", "-ai", name]
+
+    def pin(self, config: str) -> str | None:
+        """Pins every server's tools, as an operator does at setup (CON-004):
+        ``callgate tools list`` then ``tools accept --all`` with ``config``
+        (a path in callgate's container), each in a one-off callgate
+        container on ``front``, since only the relay reaches the servers.
+        Why it failed, or ``None``."""
+        for args in (("tools", "list"), ("tools", "accept", "--all")):
+            done = self._docker(
+                "run",
+                "--rm",
+                *self._callgate_options(f"{self.callgate_name}-pin"),
+                self.callgate_image,
+                f"{ATTEMPT_MOUNT}/callgate",
+                *args,
+                "--json",
+                "--config",
+                config,
+            )
+            if done.returncode != 0:
+                return (
+                    f"callgate {' '.join(args)} in its container exited {done.returncode}: "
+                    f"{done.stderr.strip()[:300]}"
+                )
+        return None
 
     def stop(self) -> list[str]:
         """Removes the attempt's containers and networks; returns what failed."""
