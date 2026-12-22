@@ -1216,11 +1216,25 @@ impl Scripts {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
-                    // run for its result (A2 of the review of #280).
+                    // run for its result (A2 of the review of #280). The
+                    // journal drops what it keeps for the run here, since no
+                    // record of this process ends or suspends it (#393).
+                    // Nothing more is queued for the run here after it:
+                    // - each of its calls was settled, or journaled as
+                    //   abandoned above, before this arm;
+                    // - every request it waited for was decided before the
+                    //   claim was tried, and the claimer journals the
+                    //   `approval` records;
+                    // - a channel counts a delivery failure only while its
+                    //   request is pending, and refuses a late answer to a
+                    //   decided one before it journals anything;
+                    // - the callback's delivery was aborted, and the
+                    //   elicitation told to stop, when the wait returned.
                     if let Some(suspensions) = self.suspensions.as_deref()
                         && let Ok(Some(row)) = suspensions.peek(&run_id).await
                         && row.taken
                     {
+                        calls.journal().forget(&run_id);
                         return claimed(calls, suspensions, &row, suspensions.now_ms(), client)
                             .await;
                     }

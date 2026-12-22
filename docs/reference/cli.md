@@ -215,6 +215,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
 - A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
+- A run that a limit stopped (EXE-003; status `error`) also has `limit`, the limit's name as `run_finished` recorded it: `wall_time`, `cpu_time`, `memory`, `tool_calls` (`[limits] calls_per_run`), `output` (past the 16 MiB hard cap), `recursion`, `message_size` or `suspensions`. The text view shows the same name on its status line, as `status: error (limit: tool_calls)`. A run no limit stopped has no `limit` (#409). `serve` writes only these names; a value read from a journal file is escaped, as every other field is.
 - `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
 - `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
 - `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
@@ -504,7 +505,7 @@ Shows why the gate decides one call as it does: the verdict and its code, the de
 - `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
 - `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
 - `budgets` lists each budget that applied, with its `limit`, its `count` (its limit when `over_budget` names it, else 0) and whether it is `spent`. Text output says a spent rate's reset time is not shown in fixtures.
-- `allowed_by` is `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`. Text output shows it as an `approval:` row, after `approved:`, when there is one.
+- `allowed_by` says what allowed an allow, as the decision record does (data.md): `"rule"` when the policy's rules allowed it, `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`. Text output shows it as an `approval:` row, after `approved:`, when there is one.
 
 ### Failures
 

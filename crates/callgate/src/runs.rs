@@ -462,6 +462,11 @@ impl Detail {
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
             }
+            // EXE-003, #409: the limit that stopped it, as the text view's
+            // ` (limit: …)` names it; no field when none did.
+            if let Some(limit) = &self.limit {
+                fields.insert("limit".into(), json!(limit));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
@@ -1073,5 +1078,59 @@ mod tests {
         assert_eq!(json["run"]["script_truncated"], true);
         assert_eq!(json["run"]["script_bytes"], 2_000_000);
         assert_eq!(json["skipped_entries"], 2);
+    }
+
+    #[test]
+    fn exe_003_runs_show_json_names_each_limit_that_stops_a_run() {
+        // #409: `run.limit` is the limit `run_finished` recorded, the value
+        // the text view shows as ` (limit: …)`, for every limit the journal
+        // can record. A run no limit stopped has no `limit`, as a run that
+        // was not rejected has no `reason`.
+        let ended = |finished: Value| {
+            [
+                entry(
+                    0,
+                    EntryKind::RunStarted,
+                    json!({"language": "python", "mode": "code", "at_ms": 1000}),
+                ),
+                entry(1, EntryKind::RunFinished, finished),
+            ]
+        };
+        let mut wrong = Vec::new();
+        for kind in callgate_proto::LimitKind::ALL {
+            let name = kind.as_str();
+            let entries = ended(json!({"state": "failed", "failure": "limit",
+                                       "limit": name, "output_size": 10, "at_ms": 1500}));
+            let shown = detail(summary(Status::Error), &entries, 0);
+            assert_eq!(shown.limit.as_deref(), Some(name), "the text view's value");
+            let json = shown.json();
+            if json["run"]["limit"] != name {
+                wrong.push(format!("{name}: {}", json["run"]));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "run.limit is not the recorded limit:\n{}",
+            wrong.join("\n")
+        );
+        for finished in [
+            json!({"state": "done", "output_size": 3, "at_ms": 1500}),
+            json!({"state": "failed", "failure": "runtime", "output_size": 3, "at_ms": 1500}),
+        ] {
+            let json = detail(summary(Status::Error), &ended(finished.clone()), 0).json();
+            assert!(
+                json["run"].get("limit").is_none(),
+                "no limit stopped {finished}: {}",
+                json["run"]
+            );
+        }
+        // A run that has not ended has no limit either.
+        let started = [entry(
+            0,
+            EntryKind::RunStarted,
+            json!({"mode": "code", "at_ms": 1000}),
+        )];
+        let json = detail(summary(Status::Running), &started, 0).json();
+        assert!(json["run"].get("limit").is_none(), "{}", json["run"]);
     }
 }

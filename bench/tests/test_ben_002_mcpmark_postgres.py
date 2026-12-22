@@ -42,7 +42,7 @@ from fakes import (
     replay,
 )
 from support import base_config, write_round
-from test_ben_002_run import TASK, fake_docker, suite_round
+from test_ben_002_run import TASK, fake_docker, graders_in_this_process, suite_round
 
 from callgate_bench import postgres, vendor
 from callgate_bench.config import load_config
@@ -517,6 +517,7 @@ def test_ben_002_the_runner_holds_an_attempts_database_until_it_is_graded(
 
     monkeypatch.setattr(type(SUITE), "hold", hold)
     monkeypatch.setattr(type(SUITE), "grade", grade)
+    graders_in_this_process(monkeypatch)
     docker, _ = fake_docker(tmp_path / "docker")
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))

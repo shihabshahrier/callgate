@@ -160,6 +160,9 @@ fn charge_rows(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
+    /// Refused because an entry's index is stored already
+    /// ([`index_taken`](Self::index_taken)).
+    index_taken: bool,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -239,8 +242,50 @@ impl StoreError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            index_taken: false,
         }
     }
+
+    /// An append refused, all of it, because one of its entries has an
+    /// index its run holds already: another writer, such as another
+    /// process sharing the store, appended to the run after this one read
+    /// the run's head (#393). Reading the head again resolves it. Only a
+    /// journal entry's index is such a conflict: a result stored twice is a
+    /// plain error.
+    pub fn index_taken(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            index_taken: true,
+        }
+    }
+
+    /// Whether the store refused an append because an entry's index was
+    /// taken ([`index_taken`](Self::index_taken)).
+    pub fn is_index_taken(&self) -> bool {
+        self.index_taken
+    }
+}
+
+/// The first of `entries` whose index its run holds already in `runs`, or
+/// that comes twice in `entries`.
+fn taken_index<'e>(runs: &HashMap<String, Vec<Entry>>, entries: &'e [Entry]) -> Option<&'e Entry> {
+    entries.iter().enumerate().find_map(|(at, entry)| {
+        let stored = runs
+            .get(&entry.run_id)
+            .is_some_and(|run| run.iter().any(|e| e.index == entry.index));
+        let twice = entries[..at]
+            .iter()
+            .any(|e| e.run_id == entry.run_id && e.index == entry.index);
+        (stored || twice).then_some(entry)
+    })
+}
+
+/// [`StoreError::index_taken`] for `entry`.
+fn index_taken(entry: &Entry) -> StoreError {
+    StoreError::index_taken(format!(
+        "entry {} of run {} is stored already",
+        entry.index, entry.run_id
+    ))
 }
 
 impl fmt::Display for StoreError {
@@ -318,6 +363,10 @@ impl MemoryStore {
 impl Store for MemoryStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        // All or none, as SQLite's primary key makes it (#393).
+        if let Some(entry) = taken_index(&runs, entries) {
+            return Err(index_taken(entry));
+        }
         for entry in entries {
             runs.entry(entry.run_id.clone())
                 .or_default()
@@ -336,23 +385,32 @@ impl Store for MemoryStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
-        {
-            let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
-            // All or none, as SQLite's primary key makes it.
-            if let Some(taken) = results
-                .iter()
-                .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
-            {
-                return Err(StoreError::new(format!(
-                    "a result of call #{} of run {} is stored already",
-                    taken.sequence, taken.run_id
-                )));
-            }
-            for row in results {
-                stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
-            }
+        // All or none, as SQLite's transaction makes it: the entries'
+        // indexes (#393) and the results are checked before anything is
+        // stored, under both locks.
+        let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = taken_index(&runs, entries) {
+            return Err(index_taken(entry));
         }
-        self.append(entries).await
+        let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(taken) = results
+            .iter()
+            .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
+        {
+            return Err(StoreError::new(format!(
+                "a result of call #{} of run {} is stored already",
+                taken.sequence, taken.run_id
+            )));
+        }
+        for row in results {
+            stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
+        }
+        for entry in entries {
+            runs.entry(entry.run_id.clone())
+                .or_default()
+                .push(entry.clone());
+        }
+        Ok(())
     }
 
     async fn sealed_result(
@@ -371,6 +429,52 @@ impl Store for MemoryStore {
 #[derive(Debug, Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// This process's write turn: one write transaction at a time (#373).
+    writes: WriteTurn,
+}
+
+/// How long a write waits for the database's write lock: in SQLite's busy
+/// handler, and for this process's write turn (S3 of the design review of
+/// #376). It is sqlx's default, stated.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One process's turn to write a store's database (#373): its connections,
+/// and its pending tools' too, take turns here, so a second writer waits
+/// for a wake-up instead of in SQLite's busy handler, which sleeps a
+/// millisecond or more each try. Another process on the file still meets
+/// the busy handler.
+#[derive(Debug, Clone)]
+pub(crate) struct WriteTurn {
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// The store's busy timeout: no writer waits longer than it for the
+    /// turn (S3 of the design review of #376).
+    busy: std::time::Duration,
+}
+
+impl WriteTurn {
+    fn new(busy: std::time::Duration) -> Self {
+        Self {
+            lock: std::sync::Arc::default(),
+            busy,
+        }
+    }
+
+    /// The turn, held for one write transaction. A writer that has waited
+    /// the busy timeout for it fails as a busy store fails: while another
+    /// process holds the write lock, this process's writers fail each
+    /// within the timeout of the turn and the timeout of the lock, never
+    /// one timeout after another in a queue.
+    pub(crate) async fn take(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+        tokio::time::timeout(self.busy, self.lock.lock())
+            .await
+            .map_err(|_| {
+                StoreError::new(format!(
+                    "database is locked: this process's earlier write waited for the write \
+                     lock and this one waited {} ms for its turn",
+                    self.busy.as_millis()
+                ))
+            })
+    }
 }
 
 const SCHEMA: &[&str] = &[
@@ -466,13 +570,24 @@ impl SqliteStore {
         path: impl AsRef<Path>,
         durability: Durability,
     ) -> Result<SqliteStore, StoreError> {
+        Self::open_busy(path, durability, BUSY_TIMEOUT).await
+    }
+
+    /// [`open_with`](Self::open_with), a write waiting at most `busy` for
+    /// the write lock, and at most `busy` for this process's turn.
+    pub(crate) async fn open_busy(
+        path: impl AsRef<Path>,
+        durability: Durability,
+        busy: std::time::Duration,
+    ) -> Result<SqliteStore, StoreError> {
         private_store(path.as_ref())?;
         create_private(path.as_ref())?;
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .busy_timeout(busy);
         let options = match durability {
             // Each commit is written to the WAL before it is acknowledged,
             // so it outlives the process; the WAL is synced at checkpoints.
@@ -501,11 +616,29 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
-        Ok(SqliteStore { pool })
+        Ok(SqliteStore {
+            pool,
+            writes: WriteTurn::new(busy),
+        })
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// This process's turn to write, held for one write transaction
+    /// ([`WriteTurn`], #373). Every method that writes takes it (the
+    /// journal's appends, the conversations, approvals, stored runs,
+    /// counters and observed types), and so do the pending tools that
+    /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
+    /// `Err` when the busy timeout passed first.
+    pub(crate) async fn write_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+        self.writes.take().await
+    }
+
+    /// This process's write turn, for another pool on the same file.
+    pub(crate) fn turn(&self) -> WriteTurn {
+        self.writes.clone()
     }
 }
 
@@ -1176,7 +1309,8 @@ impl Counters for SqliteStore {
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // callers (two processes on one file included) never both read a
         // count and both take the last slot; SQLite's busy timeout makes
-        // the second wait.
+        // the second wait. This process's callers take turns first (#373).
+        let _turn = self.write_turn().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
         let mut rows = Vec::with_capacity(charges.len());
         for charge in charges {
@@ -1227,6 +1361,7 @@ impl Store for SqliteStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
         for row in results {
             let sequence = i64::try_from(row.sequence)
@@ -1254,7 +1389,12 @@ impl Store for SqliteStore {
             .bind(&entry.hash)
             .execute(&mut *transaction)
             .await
-            .map_err(sql)?;
+            .map_err(|error| match &error {
+                // The run's `(run_id, idx)` key: another writer stored this
+                // index first (#393). The transaction rolls back whole.
+                sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
+                _ => sql(error),
+            })?;
         }
         transaction.commit().await.map_err(sql)
     }
@@ -1297,6 +1437,68 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entry `index` of run `run_id`: what it holds does not matter here.
+    fn entry_at(run_id: &str, index: u64) -> Entry {
+        Entry {
+            run_id: run_id.to_owned(),
+            index,
+            kind: EntryKind::RunState,
+            data: serde_json::json!({"index": index}),
+            prev_hash: None,
+            hash: format!("hash-{index}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn jrn_001_an_append_with_a_taken_index_is_refused_whole_as_index_taken() {
+        // #393: both stores refuse, all or none, an append holding an entry
+        // whose index its run holds already, or that comes twice in it, as
+        // `index_taken`. A result stored twice stays a plain error.
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let memory = MemoryStore::new();
+        let stores: [(&str, &dyn Store); 2] = [("memory", &memory), ("sqlite", &sqlite)];
+        for (name, store) in stores {
+            store.append(&[entry_at("run-1", 0)]).await.expect(name);
+            let error = store
+                .append(&[entry_at("run-1", 1), entry_at("run-1", 0)])
+                .await
+                .expect_err(name);
+            assert!(error.is_index_taken(), "{name}: {error}");
+            let stored = store.entries("run-1").await.expect(name);
+            assert_eq!(stored.len(), 1, "{name}: none of the append is stored");
+
+            let error = store
+                .append(&[entry_at("run-2", 0), entry_at("run-2", 0)])
+                .await
+                .expect_err(name);
+            assert!(error.is_index_taken(), "{name}: {error}");
+            assert!(
+                store.entries("run-2").await.expect(name).is_empty(),
+                "{name}"
+            );
+
+            let row = SealedResult {
+                run_id: "run-1".to_owned(),
+                sequence: 1,
+                sealed: vec![1, 2, 3],
+            };
+            store
+                .append_with_results(&[entry_at("run-1", 1)], std::slice::from_ref(&row))
+                .await
+                .expect(name);
+            let error = store
+                .append_with_results(&[entry_at("run-1", 2)], &[row])
+                .await
+                .expect_err(name);
+            assert!(!error.is_index_taken(), "{name}: {error}");
+            let stored = store.entries("run-1").await.expect(name);
+            assert_eq!(stored.len(), 2, "{name}: none of the append is stored");
+        }
+    }
 
     /// #299, as ruled: a store whose files are wider than 600 is refused
     /// by every opener, the read-only reader too, naming the fix, and never
@@ -1863,5 +2065,128 @@ mod tests {
         assert_eq!(Durability::parse("fsync"), Some(Durability::Fsync));
         assert_eq!(Durability::parse("process"), Some(Durability::Process));
         assert_eq!(Durability::parse("full"), None);
+    }
+
+    /// S3 of the design review of #376: while another process holds the
+    /// database's write lock, this process's writers each fail within the
+    /// busy timeout of the turn and that of the lock, as a busy store
+    /// fails. Queued for the turn one after another, the twelfth would
+    /// fail only after twelve busy timeouts.
+    #[tokio::test]
+    async fn gat_005_writers_waiting_for_the_turn_fail_within_the_busy_timeout() {
+        use sqlx::Connection;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = std::sync::Arc::new(
+            SqliteStore::open_busy(&path, Durability::Process, busy)
+                .await
+                .expect("open"),
+        );
+        // Another process on the file, holding its write lock.
+        let mut other =
+            sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .expect("another connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .expect("the write lock");
+
+        let begun = std::time::Instant::now();
+        let writers: Vec<_> = (0..12)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    crate::Conversations::add_conversation_taint(
+                        store.as_ref(),
+                        &format!("c{i}"),
+                        &["untrusted".to_owned()],
+                        0,
+                        60_000,
+                    )
+                    .await
+                })
+            })
+            .collect();
+        for writer in writers {
+            let written = writer.await.expect("the writer ran");
+            assert!(written.is_err(), "a write went through the other's lock");
+        }
+        let took = begun.elapsed();
+        assert!(
+            took < busy * 7,
+            "the writers queued one busy timeout after another: {took:?}"
+        );
+
+        sqlx::query("ROLLBACK")
+            .execute(&mut other)
+            .await
+            .expect("released");
+        crate::Conversations::add_conversation_taint(
+            store.as_ref(),
+            "after",
+            &["untrusted".to_owned()],
+            0,
+            60_000,
+        )
+        .await
+        .expect("a write once the lock is free");
+    }
+
+    /// S4 of the design review of #376: pending tools that `serve` opens on
+    /// the store's file take its write turn, so they wait for the store's
+    /// writer instead of meeting it in SQLite's busy handler.
+    #[tokio::test]
+    async fn gat_005_pending_tools_take_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(&path, Durability::Process, busy)
+            .await
+            .expect("open");
+        let pending = crate::PendingTools::open(&path)
+            .await
+            .expect("open")
+            .taking_turns(&store);
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            assert!(
+                pending.remove("svc", "t").await.is_err(),
+                "a pending write went on while the store's writer held the turn"
+            );
+            assert!(pending.replace("svc", &[]).await.is_err());
+        }
+        pending.remove("svc", "t").await.expect("the turn is free");
+        pending.replace("svc", &[]).await.expect("the turn is free");
+    }
+
+    /// #373 x APP-001 (#288): a plan's claim is a write, so it takes the
+    /// store's write turn like a spend, and never meets another write of
+    /// the same `serve` in SQLite's busy handler.
+    #[tokio::test]
+    async fn gat_005_a_plans_claim_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(&path, Durability::Process, busy)
+            .await
+            .expect("open");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            assert!(
+                crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                    .await
+                    .is_err(),
+                "a plan's claim went on while the store's writer held the turn"
+            );
+        }
+        assert!(
+            !crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                .await
+                .expect("the turn is free"),
+            "no such request: nothing to claim"
+        );
     }
 }

@@ -91,6 +91,9 @@ impl PendingTool {
 #[derive(Debug)]
 pub struct PendingTools {
     inner: Inner,
+    /// The write turn of the store on the same file, when `serve` shares
+    /// it ([`taking_turns`](Self::taking_turns)).
+    turn: Option<crate::store::WriteTurn>,
 }
 
 #[derive(Debug)]
@@ -108,6 +111,7 @@ impl PendingTools {
     pub fn memory() -> Self {
         PendingTools {
             inner: Inner::Memory(Mutex::new(BTreeMap::new())),
+            turn: None,
         }
     }
 
@@ -128,7 +132,26 @@ impl PendingTools {
         sqlx::query(SCHEMA).execute(&pool).await.map_err(sql)?;
         Ok(PendingTools {
             inner: Inner::Sqlite(pool),
+            turn: None,
         })
+    }
+
+    /// These pending tools, their writes taking `store`'s write turn (#373;
+    /// S4 of the design review of #376): `store` is open on the same file,
+    /// so the process's writers take turns there, not in SQLite's busy
+    /// handler.
+    #[must_use]
+    pub fn taking_turns(mut self, store: &crate::SqliteStore) -> Self {
+        self.turn = Some(store.turn());
+        self
+    }
+
+    /// The write turn, when one is shared.
+    async fn write_turn(&self) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, StoreError> {
+        match &self.turn {
+            Some(turn) => Ok(Some(turn.take().await?)),
+            None => Ok(None),
+        }
     }
 
     /// Replaces `server`'s pending tools with `tools`, as its latest listing
@@ -144,6 +167,7 @@ impl PendingTools {
                 Ok(())
             }
             Inner::Sqlite(pool) => {
+                let _turn = self.write_turn().await?;
                 let mut transaction = pool.begin().await.map_err(sql)?;
                 sqlx::query("DELETE FROM pending_tools WHERE server = ?")
                     .bind(server)
@@ -210,6 +234,7 @@ impl PendingTools {
                 Ok(())
             }
             Inner::Sqlite(pool) => {
+                let _turn = self.write_turn().await?;
                 sqlx::query("DELETE FROM pending_tools WHERE server = ? AND tool = ?")
                     .bind(server)
                     .bind(tool)

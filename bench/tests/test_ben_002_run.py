@@ -405,11 +405,33 @@ def test_ben_002_an_attempt_that_cannot_be_graded_is_a_harness_error(tmp_path: P
     assert error is not None and "grading" in error and "final state" in error
 
 
+def graders_in_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner's grader steps run here, in a worker thread, not in their
+    child process (#387), so a suite method a test patches is the one that
+    runs. For tests of the runner's order around grading; the child itself
+    is ``test_ben_002_grader_child``'s."""
+    import asyncio
+
+    from callgate_bench import graders, runner
+
+    async def in_this_process(
+        step: str, suite: Any, task_id: str, attempt_dir: Path, limit_s: float, secrets: Any
+    ) -> Any:
+        if step == "finish":
+            await asyncio.to_thread(runner.finish, suite, task_id, attempt_dir)
+            return graders.Graded(False, None)
+        passed, error = await asyncio.to_thread(runner.grade, suite, task_id, attempt_dir)
+        return graders.Graded(passed, error)
+
+    monkeypatch.setattr(graders, "in_child", in_this_process)
+
+
 def test_ben_002_the_runner_finishes_an_attempt_before_it_lists_and_grades_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
     from callgate_bench.suites import SUITES
 
+    graders_in_this_process(monkeypatch)
     suite = SUITES["mcpmark"]
     seen: list[str] = []
 
@@ -465,21 +487,21 @@ def test_ben_002_a_suites_finish_and_grader_may_run_their_own_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
     # MCP-Universe's evaluators call asyncio.run, which fails inside the
-    # runner's own loop: finish and grade run in a worker thread.
-    import asyncio
+    # runner's own loop: a suite's grader runs in a child process of its own
+    # (#387), never in that loop. Here MCPMark's `verify.py`, in a copy of
+    # the vendored tree, runs its own loop; MCP-Universe's evaluators do so
+    # at both steps in test_ben_002_grader_child.
+    import shutil
 
-    from callgate_bench.suites import SUITES
+    from callgate_bench.suites import base
 
-    suite = SUITES["mcpmark"]
-
-    def finish(self, task_id: str, attempt_dir: Path) -> None:
-        asyncio.run(asyncio.sleep(0))
-
-    def grade(self, task_id: str, attempt_dir: Path) -> bool:
-        return asyncio.run(asyncio.sleep(0, result=True))
-
-    monkeypatch.setattr(type(suite), "finish", finish)
-    monkeypatch.setattr(type(suite), "grade", grade)
+    vendored = tmp_path / "vendored"
+    shutil.copytree(base.VENDORED / "mcpmark", vendored / "mcpmark")
+    (vendored / "mcpmark" / "tasks" / TASK / "verify.py").write_text(
+        "import asyncio, sys\nsys.exit(0 if asyncio.run(asyncio.sleep(0, result=True)) else 1)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(base, "VENDORED", vendored)
     docker, _ = fake_docker(tmp_path / "docker")
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
