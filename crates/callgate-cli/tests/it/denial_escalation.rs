@@ -2778,3 +2778,281 @@ async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_l
     assert_eq!(run_finished(&setup, &second).await.len(), 1);
     assert_eq!(run_finished(&setup, &first).await.len(), 1);
 }
+
+// --- F1, F2 and the stop of the re-check of #291 at `fc0021d5` (the tester's) ---------------
+
+/// R5's script, whose run ends while its ask waits (F1): `[heavy, heavy,
+/// refund]`, the second `heavy` past `run_results_mb = 1`. (`[lag,
+/// refund]` past `wall_ms` does not end so: a run waiting live for an
+/// answer does not count the wait in its wall time, ruling 1 on #217, so
+/// it waits out the short wait and is stored.)
+const ENDED_WHILE_ASKING: &str = "import asyncio\n\
+                                  try:\n\
+                                  \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), \
+                                  svc.refund(n=3))\n\
+                                  except Exception:\n\
+                                  \x20   pass\n";
+
+/// `[approvals] short_wait`, `from` before, `to` after.
+fn short_wait_from_to(setup: &Setup, from: &str, to: &str) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        &format!("short_wait = {from:?}"),
+        &format!("short_wait = {to:?}"),
+        1,
+    );
+    assert_ne!(changed, config, "the config has no short_wait of {from}");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// Run `run_id`'s journal, in order.
+async fn run_journal(setup: &Setup, run_id: &str) -> Vec<callgate_journal::Entry> {
+    journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .collect()
+}
+
+/// Checks that run `run_id` ended once, its `run_finished` with each
+/// field of `fields` as given (`"*"`: any string), and that it is the last
+/// record of an intact chain.
+async fn ended_once(setup: &Setup, run_id: &str, fields: &[(&str, &str)], what: &str) {
+    let entries = run_journal(setup, run_id).await;
+    callgate_journal::verify_chain(&entries)
+        .unwrap_or_else(|error| panic!("{what}: the run's chain: {error}"));
+    let finished: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunFinished)
+        .collect();
+    assert_eq!(finished.len(), 1, "{what}: {finished:#?}");
+    for (field, value) in fields {
+        let found = &finished[0].data[*field];
+        if *value == "*" {
+            assert!(found.is_string(), "{what}: no {field}: {finished:#?}");
+        } else {
+            assert_eq!(found, value, "{what}: {field}: {finished:#?}");
+        }
+    }
+    let last = entries.last().expect("records");
+    assert_eq!(
+        last.kind,
+        EntryKind::RunFinished,
+        "{what}: a record after run_finished: {:?} {}",
+        last.kind,
+        last.data
+    );
+}
+
+/// How a run that passed a limit ends: `failed`, naming the limit.
+const LIMIT_END: &[(&str, &str)] = &[("state", "failed"), ("limit", "*")];
+
+/// Answers request `id` with `answer` through `serve`'s own channel.
+async fn answer_in(listen: &str, id: &str, answer: &str, what: &str) {
+    let (status, body) =
+        crate::approval_flows::answer(listen, id, &json!({"id": id, "answer": answer})).await;
+    assert_eq!(status, 204, "{what}: {answer} {id}: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
+    // F1 of the re-check of #291 at `fc0021d5`: a run that ends while its
+    // ask waits keeps its stored row, with its answer, unclaimed. A stored
+    // row with an answer is an ended run: it is never claimed, never swept
+    // and never ended again, and a resume of it returns the kept answer.
+    // The request is then denied through `serve`'s own channel (which
+    // wakes the sweep), or left to expire.
+    //
+    // A sweep has passed over the row afterwards: a new `serve` (whose
+    // start sweeps) stores a second run and its request is denied. Its end
+    // is a pass that read the first row too, since rows are read in run id
+    // order and the first run's id sorts first. The first run still has one
+    // `run_finished`, the limit's, last in its journal; its row and
+    // answer are kept, unclaimed; and `resume_run` returns that answer.
+    for refusal in ["deny", "expire"] {
+        let receiver = crate::approval_flows::receiver(0).await;
+        let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+        let timeout = if refusal == "expire" { "5s" } else { "60s" };
+        let setup = Setup::new("run_results_mb = 1", timeout, "");
+        with_callback(&setup, &receiver, &listen, "short_wait = \"30s\"");
+        let (child, client) = setup.serve(&[]).await;
+        let ended = script(&client, "c-1", ENDED_WHILE_ASKING).await;
+        assert_eq!(code_of(&ended), "limit_exceeded", "{refusal}: {ended}");
+        let run_id = run_id_of(&ended);
+        let (id, asked) = delivered_request(&receiver, 1).await;
+        assert_eq!(asked, run_id, "{refusal}");
+        let _ = finished_within(&setup, &run_id, Duration::from_secs(30)).await;
+        ended_once(&setup, &run_id, LIMIT_END, refusal).await;
+        assert_eq!(
+            claimed(&setup, &run_id).await,
+            Some(false),
+            "{refusal}: the ended run's row is not stored, unclaimed"
+        );
+        if refusal == "deny" {
+            answer_in(&listen, &id, "deny", refusal).await;
+        } else {
+            // Past the request's 5 s.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        stop(child, client).await;
+
+        short_wait_from_to(&setup, "30s", "0s");
+        let (child, client) = setup.serve(&[]).await;
+        let witness = script(&client, "c-2", "print(svc.refund(n=9))\n").await;
+        assert_eq!(
+            code_of(&witness),
+            "approval_pending",
+            "{refusal}: {witness}"
+        );
+        let (witness_id, witness_run) = delivered_request(&receiver, 2).await;
+        assert_eq!(witness_run, run_id_of(&witness), "{refusal}");
+        assert!(witness_run > run_id, "{refusal}: the witness sorts first");
+        answer_in(&listen, &witness_id, "deny", refusal).await;
+        assert_eq!(
+            finished_within(&setup, &witness_run, Duration::from_secs(30)).await,
+            "approval_denied",
+            "{refusal}: the witness"
+        );
+        let resumed = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        stop(child, client).await;
+        assert_eq!(code_of(&resumed), "limit_exceeded", "{refusal}: {resumed}");
+        ended_once(&setup, &run_id, LIMIT_END, refusal).await;
+        assert_eq!(
+            claimed(&setup, &run_id).await,
+            Some(false),
+            "{refusal}: the row and its answer are not kept, unclaimed"
+        );
+        assert_eq!(setup.received("refund"), 0, "{refusal}: a refund was sent");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resume_of_a_run_still_running_answers_run_resuming_and_ends_nothing() {
+    // F2 of the re-check of #291 at `fc0021d5`: a resumed run reaches
+    // `[lag, refund]` and is stored again while `lag` runs (10 s), and that
+    // request is denied. A second `resume_run` meanwhile answers
+    // `run_resuming` and ends nothing: some process may still run the run.
+    // Once `lag` is back, the run ends `approval_denied` once, and its
+    // journal has no record after its `run_finished`.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = script(
+        &client,
+        "c-1",
+        "import asyncio\n\
+         print(svc.refund(n=1))\n\
+         print(await asyncio.gather(svc.lag(n=2), svc.refund(n=3)))\n",
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (first, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &first, "approve", "request 1").await;
+    let resuming = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    let (second, asked) = delivered_request(&receiver, 2).await;
+    assert_eq!(asked, run_id);
+    until_received(&setup, "lag", 1).await;
+    answer_in(&listen, &second, "deny", "request 2").await;
+
+    let again = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&again), "run_resuming", "{again}");
+    assert!(
+        run_finished(&setup, &run_id).await.is_empty(),
+        "the second resume_run ended a run still running"
+    );
+    let _ = resuming.await.expect("task");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let ended = loop {
+        let answer = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        if code_of(&answer) != "run_resuming" && code_of(&answer) != "approval_pending" {
+            break answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run did not end in 45 s: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    ended_once(&setup, &run_id, &[("code", "approval_denied")], "F2").await;
+    assert_eq!(setup.received("refund"), 1, "only the first refund");
+    assert_eq!(setup.received("lag"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
+    // The stop of the re-check of #291 at `fc0021d5` (`Sweeper::stop`):
+    // `serve` waits for the run a pass is ending before it closes the
+    // dispatcher and the journal. A stored run is denied through `serve`'s
+    // own channel; the sweep claims it and holds (`hold:end_refused`)
+    // before anything of its end is journaled. `serve` gets SIGTERM and
+    // has not exited 2 s later. Released, the sweep ends the run: `serve`
+    // exits 0, the run has one `run_finished`, `approval_denied`, last in
+    // an intact chain, and its row is gone.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused:{}", hold.display());
+    let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !hold.join("held").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not reach the run's end in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+    assert!(run_finished(&setup, &run_id).await.is_empty());
+
+    let pid = child.id().expect("pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let early = child.try_wait().expect("try_wait");
+    std::fs::write(hold.join("release"), b"").expect("release");
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    drop(client);
+    assert_eq!(early, None, "serve exited while the sweep was ending a run");
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not exit cleanly on SIGTERM: {status:?}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the held run",
+    )
+    .await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        None,
+        "the row is still stored"
+    );
+}

@@ -759,6 +759,81 @@ mod tests {
         assert_eq!(store.suspended("run_9").await.expect("peek"), None);
     }
 
+    /// F1 of the re-check of #291 at `fc0021d5`: a stored row with an
+    /// answer is an ended run. `take_suspended` never claims it, whether it
+    /// was never claimed or was claimed and its lease passed; `unclaimed`
+    /// does not list it. The row and its answer stay.
+    async fn never_claims_an_answered_row(store: &dyn SuspendedStore) {
+        let at = |now_ms| claim("srv_a", now_ms);
+        // Never claimed, its answer kept.
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        store.put_answer("run_1", b"ANSWER").await.expect("answer");
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_1", &at(10))
+                .await
+                .expect("take"),
+            None
+        );
+        let kept = store.suspended("run_1").await.expect("peek").expect("kept");
+        assert!(!kept.taken);
+        assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
+        // Claimed, its answer kept, its lease passed.
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("put");
+        assert!(
+            store
+                .take_suspended("run_2", "apr_2", &at(10))
+                .await
+                .expect("take")
+                .is_some()
+        );
+        store.put_answer("run_2", b"ANSWER").await.expect("answer");
+        let past = claim("srv_b", 10 + 1_000 + LEASE_GRACE_MS + 1);
+        assert_eq!(
+            store
+                .take_suspended("run_2", "apr_2", &past)
+                .await
+                .expect("take"),
+            None
+        );
+        let kept = store.suspended("run_2").await.expect("peek").expect("kept");
+        assert_eq!(kept.claimer.as_deref(), Some("srv_a"));
+        assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
+        // A sweep lists only the row with no answer.
+        store
+            .put_suspended(&row("run_3", "apr_3"))
+            .await
+            .expect("put");
+        let listed: Vec<String> = store
+            .unclaimed("", 100)
+            .await
+            .expect("unclaimed")
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        assert_eq!(listed, ["run_3"]);
+    }
+
+    #[tokio::test]
+    async fn app_008_a_row_with_an_answer_is_never_claimed_in_memory() {
+        never_claims_an_answered_row(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_008_a_row_with_an_answer_is_never_claimed_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        never_claims_an_answered_row(&store).await;
+    }
+
     #[tokio::test]
     async fn app_006_a_suspended_run_is_claimed_once_in_memory() {
         claims_once(&MemoryStore::new()).await;
