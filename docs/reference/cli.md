@@ -312,8 +312,11 @@ With `--json`, each new request is one line on stdout, the local callback's requ
 How `watch --json` ends (#412):
 
 - **The end of its input** ends it with `0`: a program that drives it ends it by closing its stdin. It first answers every line it has read, in order, the last one too when it has no newline. Each answer is applied whole before the exit, so once `watch` has exited the store holds it and `approvals list` no longer shows its request. Once it has read the end of its input it prints no request, since nothing could answer one.
+- **A stdin that is already at its end** ends it at once, with `0`: with no stdin, under a service manager, `nohup`, cron or `docker run` without `-i` (stdin is `/dev/null`), it stops at its start. To use it only as a feed of requests, answered through `approve`, `deny` or the callback, keep its stdin open and write nothing to it.
 - **Input that cannot be read** ends it with `1` and `io_error`, so a program can tell that from the end of its input. A line the failure cut short is not answered.
 - **Ctrl-C and SIGTERM** end it at once, stdin open or not, with `130` (`143` on SIGTERM): 128 and the signal's number, as a shell reports a process the signal ended, and as `tools` and `doctor` exit. An answer being applied when the signal comes is finished first, whole; a line not yet read is not answered, and the signal decides no request. It writes the shared `interrupted` error: on stderr, and as the `--json` document on stdout. On Windows, Ctrl-C ends it the same way, with `130`; Windows has no SIGTERM, and Ctrl-Break or closing the console ends it as Windows ends any console program.
+
+On both failing ends, `io_error` and `interrupted`, the error document `{"error": {"code", "message"}}` is the last line on stdout, after the requests: a program reading stdout tells it from a request by its one top-level key, `error`, which no request has.
 
 ### Failures
 
