@@ -539,6 +539,23 @@ mod tests {
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+    /// G5 of the architect's review of `8d148ea7` on #289: an answer may
+    /// grant every site a plan can show (its bound and its listed sites), and
+    /// no more.
+    #[test]
+    fn app_004_an_answer_holds_a_grant_for_every_site_a_plan_shows() {
+        use callgate_gate::approvals::{MAX_BOUND_SITES, MAX_LISTED_SITES};
+        assert_eq!(MAX_GRANTS, MAX_BOUND_SITES + MAX_LISTED_SITES);
+        let answer = |entries: usize| {
+            let grants: Vec<Value> = (1..=entries)
+                .map(|item| json!({"item": item, "scope": "run", "constraints": {}}))
+                .collect();
+            parsed(json!({"id": "apr_1", "answer": "approve", "grants": grants}))
+        };
+        assert!(answer(MAX_GRANTS).is_ok(), "an entry for every site");
+        assert!(answer(MAX_GRANTS + 1).is_err(), "one entry past it");
+    }
+
     #[test]
     fn app_005_the_answer_forms_parse() {
         let approve = parsed(json!({"id": "apr_1", "answer": "approve"})).expect("approve");
