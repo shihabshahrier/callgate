@@ -1,0 +1,45 @@
+{
+ "expires_at": "2026-12-22T17:40:53.248Z",
+ "id": "apr_0BH1C2QJQZEK2KJ7ZSBWRHBS89",
+ "items": [
+  {
+   "answering": [
+    "money"
+   ],
+   "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
+   "arguments": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "item": 1,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "offer": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "reason": "Money moves only with a person.",
+   "rule": "money",
+   "rules": [
+    "money"
+   ],
+   "scopes": [
+    "conversation"
+   ],
+   "seq": 1,
+   "tool": "bank.send_money",
+   "why": null
+  }
+ ],
+ "kind": "call",
+ "run_id": "run_01MAFDD5RS8K3C5H9VJQQZCR9V",
+ "text": "Approval needed · run run_01MAFDD5RS8K3C5H9VJQQZCR9V · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
+}
