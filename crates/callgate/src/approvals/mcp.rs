@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use callgate_gate::approvals::KeyRing;
 use callgate_journal::{ApprovalRow, ApprovalState};
 use callgate_mcp::{CallContext, ClientAsk, Retry, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -60,6 +61,21 @@ const CHANNEL: &str = "mcp";
 
 /// The input request's key in `inputRequests` and `inputResponses`.
 const KEY: &str = "approval";
+
+/// Most `approval_delivery_failed` records the `mcp` channel writes for one
+/// request (#350): a stateless client can retry without end. The last says
+/// `capped`; later failures are logged only.
+const MCP_FAILURES: u32 = 16;
+
+/// Why the `mcp` channel failed a request, as its `approval_delivery_failed`
+/// record says (#350): callgate's own words, chosen by the branch taken,
+/// never anything the client sent.
+const NOT_ASKED: &str = "the client was not asked";
+const WENT_AWAY: &str = "the client went away";
+const ANSWERED_WITH_ERROR: &str = "the client answered with an error";
+const REFUSED_UNREAD: &str = "the answer was refused unread";
+const NOT_ELICITATION: &str = "the answer was not an elicitation result";
+const ANSWER_REFUSED: &str = "the answer was refused";
 
 /// What a `requestState` is signed for.
 const PURPOSE: &str = "mcp_request_state";
@@ -161,14 +177,100 @@ impl McpChannel {
     }
 }
 
-/// What a `requestState` holds, signed.
+/// The longest `requestState` callgate reads (TRU-003, #272): what it
+/// writes is about 250 characters, and a longer one is refused before
+/// anything in it is decoded.
+pub const MAX_REQUEST_STATE_CHARS: usize = 2048;
+
+/// What a `requestState` holds, signed (APP-005; Q3 on #280): the request
+/// it answers, the request's expiry, and, for a stored run's state, the
+/// run. A client echoes the text back, so it is parsed strictly and within
+/// a bound ([`RequestState::verify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct State {
-    approval_id: String,
-    expires_at_ms: u64,
+pub struct RequestState {
+    /// The request.
+    pub approval_id: String,
+    /// When the request expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
     /// The run that asked, for a stored run's state, signed under the
     /// resume key ring: a retry resumes it (Q3 on #280).
-    run_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+// Clients echo it back: fuzzed by `request_state`.
+impl callgate_proto::UntrustedParser for RequestState {}
+
+impl RequestState {
+    /// This state's text for `user`: its claims, base64url, a dot, and their
+    /// token under `keys`. A stored run's claims name the run and `user`, for
+    /// [`RESUME_PURPOSE`], and `keys` is then the resume key ring (Q3 on
+    /// #280); any other's are for [`PURPOSE`] under the approval key ring.
+    pub fn sign(&self, keys: &KeyRing, user: &str) -> String {
+        let (claims, purpose) = match &self.run_id {
+            Some(run_id) => (
+                resume_claims(&self.approval_id, self.expires_at_ms, run_id, user),
+                RESUME_PURPOSE,
+            ),
+            None => (claims(&self.approval_id, self.expires_at_ms), PURPOSE),
+        };
+        let token = callgate_gate::approvals::sign_for(keys, purpose, &claims);
+        format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    /// The state `text` holds, if [`sign`](Self::sign) made it for `user`,
+    /// expired or not: the caller decides what an expired one gets (ruling
+    /// (a)). A stored run's state verifies only under `resume_keys`; any
+    /// other only under `keys`, and only in the exact form `sign` writes.
+    /// A text longer than [`MAX_REQUEST_STATE_CHARS`] is refused first.
+    pub fn verify(
+        text: &str,
+        keys: &KeyRing,
+        resume_keys: Option<&KeyRing>,
+        user: &str,
+        now_ms: u64,
+    ) -> Option<RequestState> {
+        if text.len() > MAX_REQUEST_STATE_CHARS {
+            return None;
+        }
+        let (claims, token) = text.split_once('.')?;
+        let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+        let parsed: Value = serde_json::from_str(&claims).ok()?;
+        let approval_id = parsed["approval_id"].as_str()?.to_owned();
+        let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
+        if parsed.get("run_id").is_some() {
+            let run_id = parsed["run_id"].as_str()?.to_owned();
+            let claimed = parsed["user"].as_str()?;
+            // Only what `sign` writes, for the caller.
+            if claimed != user
+                || claims != resume_claims(&approval_id, expires_at_ms, &run_id, claimed)
+            {
+                return None;
+            }
+            callgate_gate::approvals::check_for(
+                resume_keys?,
+                RESUME_PURPOSE,
+                token,
+                &claims,
+                now_ms,
+            )
+            .ok()?;
+            return Some(RequestState {
+                approval_id,
+                expires_at_ms,
+                run_id: Some(run_id),
+            });
+        }
+        // Only what `sign` writes: the same claims, in the same form.
+        if claims != self::claims(&approval_id, expires_at_ms) {
+            return None;
+        }
+        callgate_gate::approvals::check_for(keys, PURPOSE, token, &claims, now_ms).ok()?;
+        Some(RequestState {
+            approval_id,
+            expires_at_ms,
+            run_id: None,
+        })
+    }
 }
 
 /// What a retry replays: a run stored while it asked, claimed for it.
@@ -341,7 +443,7 @@ impl Approver {
         retry: &Retry,
         from: &CallContext,
         resume: &dyn Resume,
-        state: &State,
+        state: &RequestState,
         run_id: &str,
         waiting: Option<Waiting>,
     ) -> Result<CallToolResponse, ErrorData> {
@@ -505,17 +607,23 @@ impl Approver {
         ))
     }
 
-    /// Asks a 2025-era client about `row`, and takes its answer.
     /// Asks a 2025-era client about `row`, and takes its answer. When
-    /// `decided` is notified first (another channel answered, or the
-    /// request expired), the client is sent `notifications/cancelled` for
-    /// the elicitation, so it closes its dialog (finding 12 of the
-    /// architect's review of #273).
+    /// `decided` is notified first (another channel answered, the request
+    /// expired, or the call that asked ended), the client is sent
+    /// `notifications/cancelled` for the elicitation, so it closes its
+    /// dialog (finding 12 of the architect's review of #273). When `ended`
+    /// resolves first, the call that asked has ended for its client while
+    /// its request was pending (the client cancelled it, or its session
+    /// ended): the client went away (#350, the ruling of 05:20), as it did
+    /// when its session ends before it answers. Neither is recorded while
+    /// `serve` itself is stopping. Each ask records at most one failure:
+    /// this task takes one branch.
     pub(crate) async fn elicit(
         self: Arc<Self>,
         peer: rmcp::Peer<rmcp::RoleServer>,
         row: ApprovalRow,
         decided: Arc<tokio::sync::Notify>,
+        ended: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     ) {
         let Ok(params) = serde_json::from_value(elicitation(&row)) else {
             return;
@@ -528,6 +636,7 @@ impl Approver {
             Ok(handle) => handle,
             Err(error) => {
                 tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
+                self.failed(&row.approval_id, NOT_ASKED).await;
                 return;
             }
         };
@@ -539,30 +648,58 @@ impl Approver {
                     tracing::warn!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
                 }
             }
-            answered = &mut handle.rx => match answered {
-                Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
-                    let response = serde_json::to_value(&result).unwrap_or(Value::Null);
-                    if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
-                        tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+            answered = &mut handle.rx => {
+                // Every way the answer can fail the request is recorded
+                // (#350); an elicitation result that `take` refuses is
+                // recorded there.
+                if let Some(error) = answered_failure(&answered, self.engine().stopping()) {
+                    self.failed(&row.approval_id, error).await;
+                }
+                match answered {
+                    Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
+                        let response = serde_json::to_value(&result).unwrap_or(Value::Null);
+                        if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
+                            tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                        }
+                    }
+                    Ok(Ok(_)) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+                    }
+                    // F7 of the review of #339: callgate refused the client's
+                    // answer (it repeated a key, or nested too deep) and read
+                    // nothing of it, so nothing was approved (finding 3 of the
+                    // re-review).
+                    Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
+                    }
+                    Err(_) => {
+                        tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
                     }
                 }
-                Ok(Ok(_)) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+            }
+            // The call that asked ended for its client while its request
+            // was pending: the client cancelled it, or its session ended.
+            // A call that answered notifies `decided` before rmcp ends it,
+            // which `biased` takes first. The store counts the failure only
+            // while the request is pending.
+            () = async {
+                match ended {
+                    Some(ended) => ended.await,
+                    None => std::future::pending().await,
                 }
-                // F7 of the review of #339: callgate refused the client's
-                // answer (it repeated a key, or nested too deep) and read
-                // nothing of it, so nothing was approved (finding 3 of the
-                // re-review).
-                Ok(Err(error)) if callgate_mcp::is_refused_answer(&error) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client's answer was refused: it repeats a key in one of its objects, or nests too deep, so callgate did not read it and nothing was approved");
+            } => {
+                tracing::warn!(approval_id = %row.approval_id, "a client's call ended before it answered");
+                if let Some(error) = ended_failure(self.engine().stopping()) {
+                    self.failed(&row.approval_id, error).await;
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client answered the elicitation with an error");
+                let reason = Some("the call that asked ended".to_owned());
+                if let Err(error) = handle.cancel(reason).await {
+                    tracing::debug!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
                 }
-                Err(_) => {
-                    tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
-                }
-            },
+            }
         }
     }
 
@@ -570,27 +707,63 @@ impl Approver {
     /// request, for request `id`: what became of it, or the refusal to
     /// return.
     async fn take(&self, id: &str, response: Option<&Value>) -> Result<Took, CallToolResult> {
-        let response =
-            response.ok_or_else(|| refusal("the retry carries no answer to `approval`"))?;
+        match self.judge(id, response).await {
+            Ok(took) => Ok(took),
+            Err(Refused(refused)) => {
+                let (refused, invalid) = *refused;
+                // Refused: the `mcp` channel failed for this request (APP-005,
+                // #350), unless the engine journaled it as `approval_invalid`.
+                if !invalid {
+                    self.failed(id, ANSWER_REFUSED).await;
+                }
+                Err(refused)
+            }
+        }
+    }
+
+    /// The `mcp` channel failed request `approval_id` with `error`, one of
+    /// this channel's constants (#350): counted and journaled as
+    /// `approval_delivery_failed`, at most [`MCP_FAILURES`] times a request.
+    async fn failed(&self, approval_id: &str, error: &'static str) {
+        let engine = self.engine();
+        match engine.row(approval_id).await {
+            Ok(Some(row)) => {
+                engine
+                    .delivery_failed(&row.run_id, approval_id, CHANNEL, error, MCP_FAILURES)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(store) => {
+                tracing::warn!(approval_id, error = %store, "an approval request cannot be read");
+            }
+        }
+    }
+
+    async fn judge(&self, id: &str, response: Option<&Value>) -> Result<Took, Refused> {
+        let response = response
+            .ok_or_else(|| refused(refusal("the retry carries no answer to `approval`"), false))?;
         if response.to_string().len() > MAX_ANSWER_BYTES {
-            return Err(refusal("the answer is over 64 KiB"));
+            return Err(refused(refusal("the answer is over 64 KiB"), false));
         }
         let object = response
             .as_object()
-            .ok_or_else(|| refusal("the answer is not an object"))?;
+            .ok_or_else(|| refused(refusal("the answer is not an object"), false))?;
         if object
             .keys()
             .any(|key| !matches!(key.as_str(), "action" | "content" | "_meta"))
         {
-            return Err(refusal("the answer has a key elicitation does not have"));
+            return Err(refused(
+                refusal("the answer has a key elicitation does not have"),
+                false,
+            ));
         }
         let engine = self.engine();
         let row = match engine.row(id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return Err(unknown()),
+            Ok(None) => return Err(refused(unknown(), false)),
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
-                return Err(refusal("callgate cannot read the request"));
+                return Err(refused(refusal("callgate cannot read the request"), false));
             }
         };
         let answer = match object.get("action").and_then(Value::as_str) {
@@ -598,10 +771,11 @@ impl Approver {
                 let content = object
                     .get("content")
                     .and_then(Value::as_object)
-                    .ok_or_else(|| refusal("an accepted answer has no content"))?;
-                let form = form(&row, content).map_err(|message| refusal(&message))?;
+                    .ok_or_else(|| refused(refusal("an accepted answer has no content"), false))?;
+                let form =
+                    form(&row, content).map_err(|message| refused(refusal(&message), false))?;
                 form.check(&row, CONVERSATION_TTL)
-                    .map_err(|refused| refusal(refused.message()))?;
+                    .map_err(|why| refused(refusal(why.message()), false))?;
                 match form.verdict {
                     Verdict::Approve(_) => Answer::Approve,
                     Verdict::Deny => Answer::Deny,
@@ -611,8 +785,9 @@ impl Approver {
             // Left to the other channels, until the timeout (ruling 2).
             Some("cancel") => return Ok(Took::Left),
             _ => {
-                return Err(refusal(
-                    "the answer's `action` is not accept, decline or cancel",
+                return Err(refused(
+                    refusal("the answer's `action` is not accept, decline or cancel"),
+                    false,
                 ));
             }
         };
@@ -626,13 +801,19 @@ impl Approver {
             }
             // Another channel decided first: the call goes on with that.
             Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
-            Err(AnswerError::Unknown) => Err(unknown()),
-            Err(AnswerError::Invalid(_)) => Err(refusal(
-                "the request was changed in the store, so it takes no answer",
+            Err(AnswerError::Unknown) => Err(refused(unknown(), false)),
+            // The engine journaled it as `approval_invalid` (#350: no
+            // second record).
+            Err(AnswerError::Invalid(_)) => Err(refused(
+                refusal("the request was changed in the store, so it takes no answer"),
+                true,
             )),
             Err(AnswerError::Store(error)) => {
                 tracing::warn!(error = %error, "an answer could not be stored");
-                Err(refusal("callgate could not store the answer"))
+                Err(refused(
+                    refusal("callgate could not store the answer"),
+                    false,
+                ))
             }
         }
     }
@@ -642,71 +823,32 @@ impl Approver {
     /// the resume key ring for [`RESUME_PURPOSE`] (Q3 on #280); any other's
     /// are signed under the approval key ring for [`PURPOSE`].
     fn state(&self, row: &ApprovalRow, resumable: bool) -> String {
-        let (claims, token) = match self.resume_keys() {
-            Some(keys) if resumable => {
-                let claims = resume_claims(
-                    &row.approval_id,
-                    row.expires_at_ms,
-                    &row.run_id,
-                    crate::calls::LOCAL_USER,
-                );
-                let token = callgate_gate::approvals::sign_for(keys, RESUME_PURPOSE, &claims);
-                (claims, token)
-            }
-            _ => {
-                let claims = claims(&row.approval_id, row.expires_at_ms);
-                let token = self.engine().sign_for(PURPOSE, &claims);
-                (claims, token)
-            }
+        let state = |run_id| RequestState {
+            approval_id: row.approval_id.clone(),
+            expires_at_ms: row.expires_at_ms,
+            run_id,
         };
-        format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+        match self.resume_keys() {
+            Some(keys) if resumable => {
+                state(Some(row.run_id.clone())).sign(keys, crate::calls::LOCAL_USER)
+            }
+            _ => state(None).sign(self.engine().keys(), crate::calls::LOCAL_USER),
+        }
     }
 
     /// The claims of `state`, if it is one [`state`](Self::state) made,
     /// expired or not: the caller decides what an expired one gets
     /// (ruling (a)). A stored run's state verifies only under the resume
-    /// key ring, and only for the caller's own run.
-    fn verified(&self, state: &str) -> Option<State> {
-        let (claims, token) = state.split_once('.')?;
-        let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-        let parsed: Value = serde_json::from_str(&claims).ok()?;
-        let approval_id = parsed["approval_id"].as_str()?.to_owned();
-        let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
-        let now = self.engine().now_ms();
-        if parsed.get("run_id").is_some() {
-            let run_id = parsed["run_id"].as_str()?.to_owned();
-            let user = parsed["user"].as_str()?;
-            // Only what this code writes, for the caller: the one principal
-            // until team mode.
-            if user != crate::calls::LOCAL_USER
-                || claims != resume_claims(&approval_id, expires_at_ms, &run_id, user)
-            {
-                return None;
-            }
-            callgate_gate::approvals::check_for(
-                self.resume_keys()?,
-                RESUME_PURPOSE,
-                token,
-                &claims,
-                now,
-            )
-            .ok()?;
-            return Some(State {
-                approval_id,
-                expires_at_ms,
-                run_id: Some(run_id),
-            });
-        }
-        // Only what this code writes: the same claims, in the same form.
-        if claims != self::claims(&approval_id, expires_at_ms) {
-            return None;
-        }
-        self.engine().check_for(PURPOSE, token, &claims, now).ok()?;
-        Some(State {
-            approval_id,
-            expires_at_ms,
-            run_id: None,
-        })
+    /// key ring, and only for the caller's own run: the one principal
+    /// until team mode.
+    fn verified(&self, state: &str) -> Option<RequestState> {
+        RequestState::verify(
+            state,
+            self.engine().keys(),
+            self.resume_keys(),
+            crate::calls::LOCAL_USER,
+            self.engine().now_ms(),
+        )
     }
 }
 
@@ -902,6 +1044,42 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A refusal of [`McpChannel`]'s `judge`, and whether the engine
+/// journaled it as `approval_invalid` already (boxed: a tool result is
+/// large).
+struct Refused(Box<(CallToolResult, bool)>);
+
+/// `result`, refused; `invalid` when journaled as `approval_invalid`.
+fn refused(result: CallToolResult, invalid: bool) -> Refused {
+    Refused(Box::new((result, invalid)))
+}
+
+/// What a 2025-era client's answer to an elicitation failed the request
+/// with (#350), by the branch it takes: `None` for an elicitation result,
+/// which `take` judges, and records when it refuses it. The client's
+/// session ending (the responder dropped) is the client going away, which
+/// is not recorded once `serve` is `stopping` (the ruling of 05:20).
+fn answered_failure<E>(
+    answered: &Result<Result<rmcp::model::ClientResult, rmcp::service::ServiceError>, E>,
+    stopping: bool,
+) -> Option<&'static str> {
+    match answered {
+        Ok(Ok(rmcp::model::ClientResult::ElicitResult(_))) => None,
+        Ok(Ok(_)) => Some(NOT_ELICITATION),
+        Ok(Err(error)) if callgate_mcp::is_refused_answer(error) => Some(REFUSED_UNREAD),
+        Ok(Err(_)) => Some(ANSWERED_WITH_ERROR),
+        Err(_) => ended_failure(stopping),
+    }
+}
+
+/// What the call that asked ending, while its request is pending, failed
+/// the request with: the client went away, unless `serve` is `stopping`,
+/// when the calls it cancels are its own doing (the ruling of 05:20 on
+/// #350).
+fn ended_failure(stopping: bool) -> Option<&'static str> {
+    (!stopping).then_some(WENT_AWAY)
 }
 
 #[cfg(test)]
@@ -1265,5 +1443,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #350: the two `mcp` failures no integration test can cause, each
+    /// with its constant: the elicitation could not be sent, and the client
+    /// went away before it answered. And the other branches of a 2025-era
+    /// client's answer, as `answered_failure` maps them.
+    #[tokio::test]
+    async fn app_005_each_mcp_failure_is_journaled_with_its_constant() {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{
+            ApprovalStore as _, EntryKind, Journal, JournalConfig, MemoryStore,
+        };
+
+        type Answered = Result<Result<rmcp::model::ClientResult, rmcp::service::ServiceError>, ()>;
+        let went_away: Answered = Err(());
+        assert_eq!(answered_failure(&went_away, false), Some(WENT_AWAY));
+        // While `serve` stops, its own ending of the session or the call is
+        // not the client going away; every other failure still is one.
+        assert_eq!(answered_failure(&went_away, true), None);
+        assert_eq!(ended_failure(false), Some(WENT_AWAY));
+        assert_eq!(ended_failure(true), None);
+        let other: Answered = Ok(Ok(rmcp::model::ClientResult::empty(())));
+        assert_eq!(answered_failure(&other, false), Some(NOT_ELICITATION));
+        assert_eq!(answered_failure(&other, true), Some(NOT_ELICITATION));
+        let errored: Answered = Ok(Err(rmcp::service::ServiceError::McpError(
+            rmcp::model::ErrorData::internal_error("SECRET-IN-ERROR", None),
+        )));
+        assert_eq!(answered_failure(&errored, false), Some(ANSWERED_WITH_ERROR));
+        assert_eq!(answered_failure(&errored, true), Some(ANSWERED_WITH_ERROR));
+
+        let records = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(records.clone(), JournalConfig::default()));
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let store = Arc::new(MemoryStore::new());
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver =
+            Approver::new(Arc::new(engine), journal.clone()).asking(McpChannel::keeping(0));
+        store.insert_approval(&row()).await.expect("stored");
+        approver.failed("apr_1", NOT_ASKED).await;
+        approver.failed("apr_1", WENT_AWAY).await;
+        journal.flush().await.expect("flushed");
+        let errors: Vec<Value> = journal
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::ApprovalDeliveryFailed)
+            .map(|entry| {
+                assert_eq!(entry.data["channel"], "mcp");
+                assert_eq!(entry.data["approval_id"], "apr_1");
+                entry.data["error"].clone()
+            })
+            .collect();
+        assert_eq!(errors, [json!(NOT_ASKED), json!(WENT_AWAY)]);
     }
 }

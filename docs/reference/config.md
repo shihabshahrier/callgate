@@ -122,6 +122,17 @@ Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, th
 | `add` | array of labels | required | | Built-in or declared labels. Empty only without `when`, to say a tool has none. |
 | `when` | string | none | a CEL condition | Labels that depend on the call's arguments (`conditional_labels`). |
 
+An entry without `when` replaces the labels of every tool it wins for, so an entry with only source labels makes those tools reads for the presets: `tools = ["crm.*"]` with `add = ["private"]` lets `read-only` allow `crm.delete_customer`. To add a label and keep the rest, write the entry with `when`, which adds to the tool's labels:
+
+```toml
+[[label]]
+tools = ["crm.*"]
+add   = ["private"]
+when  = "true"
+```
+
+`callgate doctor` warns of a wildcard entry with no sink label that matches a tool its server does not mark read-only (#346).
+
 ## `[label_kinds]`
 
 | Key | Type | Default | Values | Notes |
