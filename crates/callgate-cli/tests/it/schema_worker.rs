@@ -745,11 +745,12 @@ async fn gat_002_serve_refuses_a_schema_worker_of_another_version_and_doctor_say
         &other,
         format!(
             "#!{}\nimport json, struct, sys\n\
-             ready = json.dumps({{\"type\": \"ready\", \"protocol\": 1, \"version\": {OTHER:?}}}).encode()\n\
+             ready = json.dumps({{\"type\": \"ready\", \"protocol\": {protocol}, \"version\": {OTHER:?}}}).encode()\n\
              sys.stdout.buffer.write(struct.pack(\">I\", len(ready)) + ready)\n\
              sys.stdout.buffer.flush()\n\
              sys.stdin.buffer.read()\n",
-            python3().display()
+            python3().display(),
+            protocol = callgate_proto::schema::SCHEMA_PROTOCOL_VERSION,
         ),
     )
     .expect("write the stand-in worker");

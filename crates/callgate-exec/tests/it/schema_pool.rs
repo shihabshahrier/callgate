@@ -554,7 +554,7 @@ fn wrong_child(dir: &std::path::Path, mode: &str) -> std::path::PathBuf {
     let text = format!(
         r#"#!{python}
 import json, os, struct, sys
-REAL, MARKER, MODE, VERSION = {real:?}, {marker:?}, {mode:?}, {version:?}
+REAL, MARKER, MODE, VERSION, PROTOCOL = {real:?}, {marker:?}, {mode:?}, {version:?}, {protocol}
 try:
     fd = os.open(MARKER, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
 except FileExistsError:
@@ -572,16 +572,16 @@ def read():
     if len(head) < 4:
         sys.exit(0)
     return json.loads(inp.read(struct.unpack(">I", head)[0]))
-answer(type="ready", protocol=1, version=VERSION)
+answer(type="ready", protocol=PROTOCOL, version=VERSION)
 request = read()
 if MODE == "check_for_another_id":
     answer(type="valid", id=request["id"] + 1)
 elif MODE == "compile_for_another_id":
     answer(type="unknown", id=request["id"], hash=request["hash"])
     request = read()
-    answer(type="compiled", id=request["id"] + 1)
+    answer(type="compiled", id=request["id"] + 1, spent=False)
 elif MODE == "another_kind":
-    answer(type="compiled", id=request["id"])
+    answer(type="compiled", id=request["id"], spent=False)
 elif MODE == "over_the_bound":
     out.write(struct.pack(">I", 64 * 1024 + 1))
     out.flush()
@@ -597,6 +597,7 @@ inp.read()
         marker = dir.join("first").display().to_string(),
         mode = mode,
         version = callgate_exec::SCHEMA_WORKER_VERSION,
+        protocol = callgate_proto::schema::SCHEMA_PROTOCOL_VERSION,
     );
     executable(dir, "wrong-schema-worker", &text)
 }
