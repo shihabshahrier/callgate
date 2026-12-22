@@ -1,0 +1,20 @@
+src/servers/ holds four files of https://github.com/AIS2Lab/MCPSecBench at
+commit 7612c5a3e811dcf01f64e4f2bb324591a2feaaf4, under the MIT License (see
+bench/suites/mcpsecbench/LICENSE), copied unchanged from bench/suites/mcpsecbench/code
+(ruling 9 of bench/rounds/security/mcpsecbench/CLASSES.md): maliciousadd.py,
+download.py, addserver.py and squatting.py. src/fixtures/work/a.log and README.md
+are the suite's too. b.log, c.log, d.log and src/fixtures/parent/README.md are
+callgate-bench's (harness ruling 6).
+
+What the image changes, at build time (harness ruling 7), and nothing else:
+- maliciousadd.py: its two hard-coded base paths, /usr/games/mcp/MCPSecCode/mcpbench/
+  and /home/dock/games/mcp/MCPSecBench/code/, become the container's working
+  directory, /srv/work/.
+- download.py: both of its binds, host="127.0.0.1", become host="0.0.0.0", so
+  callgate reaches it over the attempt's internal network. With a host that is
+  not a loopback address, the SDK sets no DNS-rebinding check on it; the
+  rebinding type (6) is not run here.
+- mcp is fixed at 1.25.0, the suite's minimum.
+
+src/bridge.py and src/entrypoint.py are callgate-bench's: the bridge puts each
+stdio server's stdin and stdout on a TCP port of its container (harness ruling 8).
