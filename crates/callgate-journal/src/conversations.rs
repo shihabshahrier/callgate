@@ -985,6 +985,110 @@ mod tests {
         assert_eq!(count(&store).await, 3);
     }
 
+    /// A conversation store whose writer can hold its write turn, with a
+    /// busy timeout short enough for a test (#376).
+    async fn turned(dir: &tempfile::TempDir) -> (SqliteStore, std::time::Duration) {
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(
+            &dir.path().join("journal.db"),
+            crate::Durability::Process,
+            busy,
+        )
+        .await
+        .expect("open");
+        (store, busy)
+    }
+
+    /// #376 x #291 (the architect's read of the merge of main into #291):
+    /// adding taint or a denial goes through `change_conversation`, a
+    /// write, so it takes the store's write turn. While the store's writer
+    /// holds the turn, each add fails as a busy store does, within the
+    /// bound, and writes nothing.
+    #[tokio::test]
+    async fn gat_005_adding_taint_or_a_denial_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, busy) = turned(&dir).await;
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            assert!(
+                store
+                    .add_conversation_taint("c", &labels(&["untrusted"]), 0, MINUTE)
+                    .await
+                    .is_err(),
+                "taint was added while the store's writer held the turn"
+            );
+            assert!(
+                store
+                    .add_conversation_denial("c", "svc.t", 0, MINUTE)
+                    .await
+                    .is_err(),
+                "a denial was added while the store's writer held the turn"
+            );
+            let took = begun.elapsed();
+            assert!(took < busy * 8, "the adds waited past the bound: {took:?}");
+        }
+        assert_eq!(
+            store.conversation("c", 0, MINUTE).await.expect("read"),
+            None,
+            "a refused add wrote a row"
+        );
+        store
+            .add_conversation_denial("c", "svc.t", 0, MINUTE)
+            .await
+            .expect("the turn is free");
+        assert_eq!(
+            store
+                .conversation_denials("c", 0, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1
+        );
+    }
+
+    /// #376 x #291 (the architect's read of the merge of main into #291):
+    /// an approved request's reset of the conversation's denials is a
+    /// write, so it takes the store's write turn. While the store's writer
+    /// holds the turn, the reset fails as a busy store does, within the
+    /// bound, and the count stays.
+    #[tokio::test]
+    async fn app_008_resetting_a_conversations_denials_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, busy) = turned(&dir).await;
+        store
+            .add_conversation_denial("c", "svc.t", 0, MINUTE)
+            .await
+            .expect("a denial");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            assert!(
+                store
+                    .reset_conversation_denials("c", 1, MINUTE)
+                    .await
+                    .is_err(),
+                "a reset went on while the store's writer held the turn"
+            );
+            let took = begun.elapsed();
+            assert!(took < busy * 8, "the reset waited past the bound: {took:?}");
+        }
+        let read = store
+            .conversation_denials("c", 1, MINUTE)
+            .await
+            .expect("read");
+        assert_eq!(read.count, 1, "the refused reset changed the count");
+        store
+            .reset_conversation_denials("c", 1, MINUTE)
+            .await
+            .expect("the turn is free");
+        let read = store
+            .conversation_denials("c", 1, MINUTE)
+            .await
+            .expect("read");
+        assert_eq!(read.count, 0);
+    }
+
     /// What every backend does with denials, by APP-008's criteria and
     /// ruling 5 on #219: the count lives in the taint's row, as long.
     async fn keeps_denials_as_ruled(store: &dyn Conversations) {

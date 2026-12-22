@@ -910,4 +910,44 @@ mod tests {
         let reader = crate::JournalReader::open(&path).await.expect("reader");
         assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
     }
+
+    /// #376 x #291 (the architect's read of the merge of main into #291):
+    /// marking a run's row as run by no process is a write, so it takes
+    /// the store's write turn. While the store's writer holds the turn, it
+    /// fails as a busy store does, within the bound, and the row keeps its
+    /// `live_until_ms`. #368 brings the same test for the suspended runs'
+    /// other writes; whichever of the two merges second puts this one with
+    /// it.
+    #[tokio::test]
+    async fn app_006_marking_a_run_free_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(
+            &dir.path().join("journal.db"),
+            crate::Durability::Process,
+            busy,
+        )
+        .await
+        .expect("open");
+        let live = SuspendedRow {
+            live_until_ms: 5_000,
+            ..row("run_1", "apr_1")
+        };
+        store.put_suspended(&live).await.expect("put");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            assert!(
+                store.not_running("run_1").await.is_err(),
+                "the row was marked while the store's writer held the turn"
+            );
+            let took = begun.elapsed();
+            assert!(took < busy * 8, "the mark waited past the bound: {took:?}");
+        }
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row, Some(live.clone()), "the refused mark wrote");
+        store.not_running("run_1").await.expect("the turn is free");
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row.map(|row| row.live_until_ms), Some(0));
+    }
 }
