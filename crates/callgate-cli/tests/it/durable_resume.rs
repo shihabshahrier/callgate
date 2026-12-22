@@ -195,6 +195,22 @@ impl Setup {
         handler: H,
         extra: &[(&str, &str)],
     ) -> (Child, RunningService<RoleClient, H>) {
+        self.serve_to(handler, extra, Stdio::inherit()).await
+    }
+
+    /// [`Setup::serve`] with `extra`, its stderr written to `log`.
+    async fn serve_logged(&self, extra: &[(&str, &str)], log: &Path) -> (Child, Client) {
+        let file = std::fs::File::create(log).expect("the log file");
+        self.serve_to((), extra, Stdio::from(file)).await
+    }
+
+    /// [`Setup::serve_as`], with `stderr` for `serve`'s stderr.
+    async fn serve_to<H: ClientHandler>(
+        &self,
+        handler: H,
+        extra: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> (Child, RunningService<RoleClient, H>) {
         let dir = self.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -208,7 +224,7 @@ impl Setup {
             .env("CALLGATE_TEST_CLOCK", dir.join("clock"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .kill_on_drop(true);
         for (key, value) in Setup::env().into_iter().chain(extra.iter().copied()) {
             command.env(key, value);
@@ -1298,6 +1314,237 @@ async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_dea
     assert_eq!(setup.calls(), expected_calls, "the downstream log");
     assert_eq!(setup.received("refund"), 1, "the refund");
     sent_at_most_once(&setup, &run_id, "resume_run").await;
+}
+
+// --- #383: a stored run that its process stopped is free at once ---------------------------
+
+/// How a test stops `serve` in order (#383, criterion 1).
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// SIGTERM.
+    Sigterm,
+    /// The end of its stdin: the client closes its end.
+    Eof,
+}
+
+/// Stops `serve` `how`, and checks that it exits by itself, with 0,
+/// within 30 s: it is never killed.
+async fn stop_in_order<H: ClientHandler>(
+    mut child: Child,
+    client: RunningService<RoleClient, H>,
+    how: Stop,
+) {
+    let waited = match how {
+        Stop::Sigterm => {
+            let pid = child.id().expect("pid");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            let waited = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+            drop(client);
+            waited
+        }
+        Stop::Eof => {
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(30), child.wait()).await
+        }
+    };
+    let status = waited
+        .unwrap_or_else(|_| panic!("serve did not exit in 30 s after {how:?}"))
+        .expect("wait");
+    assert!(status.success(), "{how:?}: serve exited with {status:?}");
+}
+
+/// Checks that `answer` resumed run `run_id` at once: no `run_resuming`,
+/// and the output of an uninterrupted run.
+fn assert_resumed_at_once(answer: &Value, run_id: &str, expected: &str, what: &str) {
+    assert_ne!(
+        answer["structuredContent"]["code"], "run_resuming",
+        "{what}: a run its process stopped in order waits for its deadline: {answer}"
+    );
+    assert_ne!(answer["isError"], json!(true), "{what}: {answer}");
+    assert_eq!(output(answer), expected, "{what}: the output");
+    assert_eq!(
+        answer["structuredContent"]["run_id"],
+        json!(run_id),
+        "{what}: not the stored run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_state_retry_resumes_at_once_after_serve_stops_in_order() {
+    // #383, criterion 1: `serve` stops in order (SIGTERM, or the end of
+    // its stdin) while the run waits live for an approval, within a long
+    // short wait. A stop is not a crash: the run is released as `serve`
+    // stops, so a new `serve` takes the client's `requestState` retry with
+    // the approval and resumes the run at once. No `run_resuming`, the
+    // uninterrupted output, and no call sent twice (by the journal).
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    for how in [Stop::Sigterm, Stop::Eof] {
+        let what = format!("{how:?}");
+        let setup = Setup::with_channels(MCP, "5m", false, "");
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let asked = input_required(once(&client, execute(SEEDED)).await);
+        let (_, state) = the_request(&asked);
+        let (_, run_id) = setup.one_pending().await;
+        stop_in_order(child, client, how).await;
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{what}: sent before its approval"
+        );
+
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let resumed = serde_json::to_value(complete(
+            once(&client, retry(execute(SEEDED), &state, approve())).await,
+        ))
+        .expect("json");
+        stop(child, client).await;
+        assert_resumed_at_once(&resumed, &run_id, &expected, &what);
+        assert_eq!(setup.calls(), expected_calls, "{what}: the downstream log");
+        sent_at_most_once(&setup, &run_id, &what).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_resumes_at_once_after_serve_stops_in_order() {
+    // #383, criterion 1, for `resume_run`: `serve` stops in order while the
+    // run waits live; a new `serve` starts and the request is approved.
+    // `resume_run` resumes the run at once, with the uninterrupted output,
+    // and no call is sent twice.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    for how in [Stop::Sigterm, Stop::Eof] {
+        let what = format!("{how:?}");
+        let setup = Setup::new("5m", false, "");
+        let (child, client) = setup.serve(&[]).await;
+        let peer = client.peer().clone();
+        let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+        let (approval, run_id) = setup.one_pending().await;
+        stop_in_order(child, client, how).await;
+        started.abort();
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{what}: sent before its approval"
+        );
+
+        let (child, client) = setup.serve(&[]).await;
+        setup.approve(&approval);
+        let resumed = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_resumed_at_once(&resumed, &run_id, &expected, &what);
+        assert_eq!(setup.calls(), expected_calls, "{what}: the downstream log");
+        assert_eq!(setup.received("refund"), 1, "{what}: the refund");
+        sent_at_most_once(&setup, &run_id, &what).await;
+    }
+}
+
+/// `svc` whose `fetch` answers after `delay_ms`.
+fn slow_fetch(delay_ms: u64) -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("ping"), tool("refund"), tool("fetch")],
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                          "fetch": {"delayed": {"delay_ms": delay_ms, "then": {"json": {"n": 7}}}}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// A read and a refund at once: the read can be in flight while the
+/// refund waits for its approval.
+const IN_FLIGHT: &str = "import asyncio\n\
+                         print(await asyncio.gather(svc.fetch(), svc.refund(order='o-1')))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_stopped_with_a_call_in_flight_is_released_after_that_calls_record() {
+    // #383, criterion 3: the row is released only when this process can
+    // send and journal nothing more for the run. `fetch` is in flight (it
+    // answers 1 s after it is sent, within the stop's 2 s drain) while the
+    // refund waits live, and `serve` gets SIGTERM. Once it has exited, the
+    // journal holds `fetch`'s result; a new `serve` resumes the run at
+    // once, serves `fetch` from that record and sends the refund once.
+    let (expected, _) = uninterrupted(IN_FLIGHT, false).await;
+    let setup = Setup::with_scenario(&slow_fetch(1000), "5m");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(IN_FLIGHT)).await });
+    let (approval, run_id) = setup.one_pending().await;
+    wait_for("fetch sent", || setup.received("fetch") == 1).await;
+    stop_in_order(child, client, Stop::Sigterm).await;
+    started.abort();
+    let fetched: Vec<Value> =
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Result)
+            .await
+            .into_iter()
+            .filter(|r| r["sequence"] == 1)
+            .collect();
+    assert_eq!(
+        fetched.len(),
+        1,
+        "fetch's result before the release: {fetched:?}"
+    );
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_resumed_at_once(&resumed, &run_id, &expected, "a call in flight");
+    assert_eq!(setup.received("fetch"), 1, "fetch sent twice");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+    sent_at_most_once(&setup, &run_id, "a call in flight").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_release_that_fails_leaves_the_run_to_its_deadline_and_is_logged_once() {
+    // #383, criterion 4: the write that releases the run fails
+    // (`CALLGATE_TEST_STORE=fail:release`, test-hooks builds only). The
+    // row keeps its deadline: after the SIGTERM stop, `resume_run` answers
+    // `run_resuming` until the deadline, as after a kill. `serve` logs the
+    // failure once: exactly one line names the run and the release, and
+    // its log holds no secret.
+    let setup = Setup::new("5m", false, "");
+    let log = setup.path().join("serve-1.log");
+    let (child, client) = setup
+        .serve_logged(&[("CALLGATE_TEST_STORE", "fail:release")], &log)
+        .await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    let (approval, run_id) = setup.one_pending().await;
+    stop_in_order(child, client, Stop::Sigterm).await;
+    started.abort();
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let deadline = deadline_within_the_hour(&setup, &run_id).await;
+    let early = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_still_running(&early, &run_id, deadline - T1_MS, "a failed release");
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "a failed release sent the refund"
+    );
+
+    let text = std::fs::read_to_string(&log).expect("the log");
+    let failed: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(&run_id) && line.to_lowercase().contains("releas"))
+        .collect();
+    assert_eq!(
+        failed.len(),
+        1,
+        "not one line for the failed release: {text}"
+    );
+    for (name, value) in Setup::env() {
+        assert!(!text.contains(value), "{name} is in serve's log");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
