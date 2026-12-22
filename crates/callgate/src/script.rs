@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize_redacted};
 use callgate_exec::{
-    BatchCall, Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost,
+    BatchCall, Ending, Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost,
     ToolOutcome, Violation, WorkerPool,
 };
 use callgate_gate::Answered;
@@ -2300,10 +2300,19 @@ impl Host<'_> {
 
 impl ToolHost for Host<'_> {
     /// The run's end at its `denials_per_run`th denial, once it is certain
-    /// (APP-008): the run ends there whatever its worker does meanwhile (I2
-    /// of the ruling on #291's race).
-    fn ending(&self) -> Option<ModelError> {
-        self.denials.end().map(|error| self.redacted(&error))
+    /// (APP-008), else its halt, once a call stopped it (APP-006: the run
+    /// stored at an ask, or a resume that may not go on): the run ends or
+    /// halts there whatever its worker does meanwhile (I2 of the ruling on
+    /// #291's race).
+    fn ending(&self) -> Option<Ending> {
+        if let Some(error) = self.denials.end() {
+            return Some(Ending::End(self.redacted(&error)));
+        }
+        self.stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+            .then_some(Ending::Halt)
     }
 
     /// #135: what the run's worker sent outside the run is journaled in the

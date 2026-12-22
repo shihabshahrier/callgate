@@ -18,8 +18,8 @@ mod support;
 pub use callgate_proto::LimitKind;
 pub use channel::{ExecError, WorkerChannel};
 pub use executor::{
-    BatchCall, DEFAULT_CPU_MS, DEFAULT_LIMITS, DEFAULT_MAX_CALLS, Executor, OutputRead, Outside,
-    RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
+    BatchCall, DEFAULT_CPU_MS, DEFAULT_LIMITS, DEFAULT_MAX_CALLS, Ending, Executor, OutputRead,
+    Outside, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
 };
 #[cfg(unix)]
 pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};

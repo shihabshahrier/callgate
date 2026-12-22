@@ -29,7 +29,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::ExecError;
 use crate::executor::{
-    BatchCall, Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost,
+    BatchCall, Ending, Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost,
     ToolOutcome, Violation, ViolationKind,
 };
 use crate::sandbox::{Sandbox, Worker};
@@ -727,20 +727,22 @@ impl Run<'_> {
             }
         };
         // The run's outcome is what the host decided, not what the worker
-        // did first (I2 of the ruling on #291's race): an end the host made
-        // certain and has not sent yet wins over every other way the run
-        // would conclude, but a protocol violation and a halt
-        // ([`ToolHost::ending`]).
-        if matches!(
-            concluded,
-            Err(Broken::Ended { .. } | Broken::Halted(_) | Broken::Protocol(..))
-        ) {
-            return concluded;
-        }
-        let Some(end) = host.ending() else {
+        // did first (I2 of the ruling on #291's race): an end or a halt the
+        // host decided and has not sent yet wins over the ways the run would
+        // conclude that [`ToolHost::ending`] lists.
+        let Some(ending) = host.ending() else {
             return concluded;
         };
-        let wall_time = matches!(concluded, Err(Broken::Timeout));
+        let overridden = match (&ending, &concluded) {
+            (_, Err(Broken::Ended { .. } | Broken::Halted(_) | Broken::Protocol(..))) => false,
+            // A halt does not override a stop that came first in `seq`
+            // order, nor the wall time.
+            (Ending::Halt, Err(Broken::Stopped(_) | Broken::Timeout)) => false,
+            _ => true,
+        };
+        if !overridden {
+            return concluded;
+        }
         // What the script printed stays its partial output.
         if let Ok(
             RunOutcome::Done { output, .. }
@@ -748,39 +750,52 @@ impl Run<'_> {
                 partial_output: output,
                 ..
             },
-        ) = concluded
+        ) = &concluded
         {
-            self.output = output;
+            self.output.clone_from(output);
         }
-        if wall_time {
-            return Err(Broken::Ended {
-                error: end,
+        let ended_at_wall_time = |ending: Ending, concluded| match ending {
+            Ending::End(error) => Err(Broken::Ended {
+                error,
                 limit: Some(LimitKind::WallTime),
-            });
+            }),
+            _ => concluded,
+        };
+        if matches!(concluded, Err(Broken::Timeout)) {
+            return ended_at_wall_time(ending, concluded);
         }
-        // Every call the host sent comes back and is recorded first (N1 of
-        // the re-check of #291): the host sends its end on `done` last.
-        // Nothing more is read from the worker or sent to it.
+        // The host's outcomes, taken in `seq` order as the worker would
+        // have had them, until the end or the halt: every call the host
+        // sent before it is back and recorded first (N1 of the re-check of
+        // #291). Nothing more is read from the worker or sent to it.
+        let mut taken = answered;
         loop {
-            if let Some(error) = ready.values().find_map(|outcome| match outcome {
-                ToolOutcome::End(error) => Some(error.clone()),
-                _ => None,
-            }) {
-                return Err(Broken::Ended { error, limit: None });
+            while let Some(outcome) = ready.remove(&(taken + 1)) {
+                taken += 1;
+                match outcome {
+                    ToolOutcome::End(error) => return Err(Broken::Ended { error, limit: None }),
+                    ToolOutcome::Halt => return Err(Broken::Halted(taken)),
+                    // An end certain before a stop's turn wins over it.
+                    ToolOutcome::Stop(message) if matches!(ending, Ending::Halt) => {
+                        return Err(Broken::Stopped(message));
+                    }
+                    _ => {}
+                }
             }
             if drivers.is_empty() {
-                // Every batch is over, and its end with it.
+                // Every batch is over: what it sent is on `done` already.
+                let mut more = false;
                 while let Ok((seq, outcome)) = outcomes.try_recv() {
                     ready.insert(seq, outcome);
+                    more = true;
                 }
-                let error = ready
-                    .values()
-                    .find_map(|outcome| match outcome {
-                        ToolOutcome::End(error) => Some(error.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or(end);
-                return Err(Broken::Ended { error, limit: None });
+                if more {
+                    continue;
+                }
+                return match ending {
+                    Ending::End(error) => Err(Broken::Ended { error, limit: None }),
+                    _ => concluded,
+                };
             }
             tokio::select! {
                 biased;
@@ -788,12 +803,7 @@ impl Run<'_> {
                     ready.insert(seq, outcome);
                 }
                 () = drive(&mut drivers) => {}
-                () = expired(deadline) => {
-                    return Err(Broken::Ended {
-                        error: end,
-                        limit: Some(LimitKind::WallTime),
-                    });
-                }
+                () = expired(deadline) => return ended_at_wall_time(ending, Err(Broken::Timeout)),
             }
         }
     }
@@ -1481,12 +1491,13 @@ mod tests {
         assert_eq!(pool.metrics().killed_limit, 1);
     }
 
-    /// The run's end at its second call (APP-008), certain from the start
-    /// ([`ToolHost::ending`]): a batch's first call fails at once, and its
-    /// second is out for `out` (never back for `None`) and comes back as
-    /// the end.
+    /// The run's end at its second call (APP-008), or its halt there
+    /// (APP-006), decided from the start ([`ToolHost::ending`]): a batch's
+    /// first call fails at once, and its second is out for `out` (never
+    /// back for `None`) and comes back as the end or the halt.
     struct Pending {
         out: Option<Duration>,
+        halts: bool,
         back: std::sync::atomic::AtomicBool,
     }
 
@@ -1494,7 +1505,15 @@ mod tests {
         fn new(out: Option<Duration>) -> Self {
             Self {
                 out,
+                halts: false,
                 back: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn halting(out: Duration) -> Self {
+            Self {
+                halts: true,
+                ..Self::new(Some(out))
             }
         }
 
@@ -1542,14 +1561,23 @@ mod tests {
                     None => std::future::pending::<()>().await,
                 }
                 self.back.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = done.send((call.seq, ToolOutcome::End(Self::end())));
+                let outcome = if self.halts {
+                    ToolOutcome::Halt
+                } else {
+                    ToolOutcome::End(Self::end())
+                };
+                let _ = done.send((call.seq, outcome));
             }
         }
 
         fn output(&self, _: Stream, _: &str) {}
 
-        fn ending(&self) -> Option<ModelError> {
-            Some(Self::end())
+        fn ending(&self) -> Option<Ending> {
+            Some(if self.halts {
+                Ending::Halt
+            } else {
+                Ending::End(Self::end())
+            })
         }
     }
 
@@ -1591,6 +1619,22 @@ mod tests {
             "the call out was dropped"
         );
         assert_eq!(pool.metrics().killed_limit, 1);
+    }
+
+    #[tokio::test]
+    async fn app_008_a_run_whose_halt_is_pending_halts_there_once_its_calls_are_back() {
+        // The halt's form of the race: the worker's `done` comes first, and
+        // the run still halts at the call the host stopped it at.
+        let (pool, _root) = pool(1).await;
+        let host = Pending::halting(Duration::from_millis(300));
+        let request = RunRequest::new("run-h", Language::Python, CAUGHT).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(outcome, RunOutcome::Stopped { seq: 2, .. }),
+            "{outcome:?}"
+        );
+        assert!(host.back.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pool.metrics().killed_stopped, 1);
     }
 
     #[tokio::test]

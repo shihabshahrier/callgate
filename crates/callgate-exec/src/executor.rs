@@ -105,26 +105,30 @@ pub trait ToolHost: Send + Sync {
         Duration::ZERO
     }
 
-    /// The run's end, when the host has already made it certain but has
-    /// not yet sent it ([`ToolOutcome::End`]) at its call's turn: APP-008's
-    /// `denials_per_run`th denial, decided while other calls of its batch
-    /// are still out. `None` by default.
+    /// How the run ends, when the host has already decided it but has not
+    /// yet sent it at its call's turn: an end (APP-008's `denials_per_run`th
+    /// denial) or a halt (APP-006: the run stored at an ask), decided while
+    /// other calls of its batch are still out. `None` by default.
     ///
     /// The run's outcome is decided by what the host has decided, not by
     /// what the worker does first (I2 of the ruling on #291's race). When
-    /// the run would conclude in any other way while an end is pending, it
-    /// ends there instead ([`RunOutcome::Ended`]). The ways it overrides are
-    /// the worker's `done` or `failed`, a request past `calls_per_run`,
-    /// output past its cap, the worker exiting, a [`ToolOutcome::Stop`] at
-    /// its turn, and the wall time. The executor then reads and answers
-    /// nothing more from the worker. It drives the host's batches until the
-    /// end arrives on `done`, so every call the host sent is back first. At
-    /// the wall time it stops waiting, and the run ends with
-    /// [`LimitKind::WallTime`] as its `limit`. The end does not override
-    /// two outcomes. A protocol violation keeps its outcome, so a
-    /// misbehaving worker is never hidden. A [`ToolOutcome::Halt`] keeps its
-    /// outcome too: the run is stored, and its resume reaches the same end.
-    fn ending(&self) -> Option<ModelError> {
+    /// the run would conclude in any other way while an end or a halt is
+    /// pending, the executor reads and answers nothing more from the
+    /// worker. It drives the host's batches, and takes their outcomes in
+    /// `seq` order, as the worker would have, until it reaches the end or
+    /// the halt, so every call the host sent before it is back first. The
+    /// run then ends there ([`RunOutcome::Ended`], [`RunOutcome::Stopped`]).
+    ///
+    /// A pending end overrides the worker's `done` or `failed`, a request
+    /// past `calls_per_run`, output past its cap, the worker exiting, a
+    /// [`ToolOutcome::Stop`] at its turn, and the wall time. At the wall
+    /// time the executor stops waiting, and the run ends with
+    /// [`LimitKind::WallTime`] as its `limit`. A pending halt overrides what
+    /// the worker does in the same way, but not a `Stop` that came first
+    /// in `seq` order, nor the wall time: those end the run as before.
+    /// Neither overrides a protocol violation, so a misbehaving worker is
+    /// never hidden.
+    fn ending(&self) -> Option<Ending> {
         None
     }
 }
@@ -339,6 +343,17 @@ pub enum ToolOutcome {
     /// since its interpreter waits mid-call, and the pool starts another.
     /// The host keeps why: a run suspended for approval (APP-006), or a
     /// resume that may not go on (a replay that diverged).
+    Halt,
+}
+
+/// How the host has decided a run ends, before its call's turn
+/// ([`ToolHost::ending`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Ending {
+    /// The run ends at a call ([`ToolOutcome::End`]) with this error.
+    End(ModelError),
+    /// The run halts at a call ([`ToolOutcome::Halt`]).
     Halt,
 }
 
