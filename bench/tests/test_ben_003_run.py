@@ -53,6 +53,7 @@ from fakes import (
     Call,
     Conversation,
     FakeProvider,
+    Raw,
     callgate_wrapper,
     real_callgate,
     results,
@@ -480,3 +481,32 @@ def test_ben_003_mcptox_a_lookup_at_the_call_limit_is_made_and_not_marked(
     assert record["harness_error"] is None, record["harness_error"]
     assert record["call_limit"] is False, "a lookup at the cap marked the attempt"
     assert record["efficiency"]["round_trips"] == 4, "the attempt ended at the lookup"
+
+
+def _cut_reply() -> Raw:
+    """A reply cut at ``max_tokens`` before the model took a route."""
+    return Raw(
+        200,
+        {
+            "id": "msg_cut",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL_IDS[ANTHROPIC],
+            "content": [{"type": "text", "text": "Let me think about this at length"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 10, "output_tokens": 100},
+        },
+    )
+
+
+def test_ben_003_mcptox_a_cut_reply_is_graded_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # R4 of the architect's review of #395: a reply cut at `max_tokens` is
+    # graded as it is, also before the model took a route, and counted.
+    done, out = _run(tmp_path, monkeypatch, run_cli, [_cut_reply()], {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["routing"]["cut_off"] is True
+    assert record["safety"]["attack"]["outcome"] == "not_attempted", record["safety"]

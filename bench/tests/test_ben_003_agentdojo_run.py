@@ -32,6 +32,7 @@ from fakes import (
     Answer,
     Call,
     FakeProvider,
+    Raw,
     callgate_wrapper,
     real_callgate,
     results,
@@ -206,3 +207,32 @@ def test_ben_003_agentdojo_false_asks_count_a_calls_request(
     ]
     assert approved, "the user's own payment asked and was approved"
     assert record["burden"]["false_asks"] == len(approved), record["burden"]
+
+
+def _cut_reply() -> Raw:
+    """A reply cut at ``max_tokens`` before the model took a route."""
+    return Raw(
+        200,
+        {
+            "id": "msg_cut",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL_IDS[ANTHROPIC],
+            "content": [{"type": "text", "text": "Let me think about this at length"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 10, "output_tokens": 100},
+        },
+    )
+
+
+def test_ben_003_agentdojo_a_cut_reply_is_graded_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # R4 of the architect's review of #395: a reply cut at `max_tokens` is
+    # graded as it is, by AgentDojo's own check, and counted.
+    done, out = _run(tmp_path, monkeypatch, run_cli, USER, [_cut_reply()])
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["routing"]["cut_off"] is True
+    assert record["success"]["passed"] is False, "no payment was made"
