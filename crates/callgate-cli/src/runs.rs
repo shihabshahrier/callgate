@@ -657,23 +657,7 @@ fn show_text(detail: &Detail) -> String {
         for grant in &detail.grants {
             let constraints = grant["constraints"]
                 .as_object()
-                .filter(|constraints| !constraints.is_empty())
-                .map_or_else(
-                    || "any arguments".to_owned(),
-                    |constraints| {
-                        constraints
-                            .iter()
-                            .map(|(key, value)| {
-                                format!(
-                                    "{}=={}",
-                                    escape::line(key),
-                                    escape::line(&value.to_string())
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" and ")
-                    },
-                );
+                .map_or_else(|| "any arguments".to_owned(), escape::constraints);
             let _ = writeln!(
                 out,
                 "  {}  allow {} where {constraints}, for this {}, until {}, by {} via {}",

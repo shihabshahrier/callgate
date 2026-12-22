@@ -61,6 +61,22 @@ pub(crate) fn json(document: &str) -> String {
     out
 }
 
+/// A grant's constraints as its offer line writes them, `key==value` joined
+/// by ` and ` (`callgate_gate::approvals::offer_constraint_text`, the plan's
+/// rule), or `any arguments` for none: how `grants list` and `runs show`
+/// print a standing permission (item 10 of the review of `2d47678b` on
+/// #289).
+pub(crate) fn constraints(constraints: &serde_json::Map<String, serde_json::Value>) -> String {
+    if constraints.is_empty() {
+        return "any arguments".to_owned();
+    }
+    constraints
+        .iter()
+        .map(|(key, value)| callgate_gate::approvals::offer_constraint_text(key, value))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Value;

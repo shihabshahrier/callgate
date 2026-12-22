@@ -196,22 +196,7 @@ fn print_list(listing: &grants::Listing, output: Output) {
         return;
     }
     for grant in live {
-        let constraints = if grant.constraints.is_empty() {
-            "any arguments".to_owned()
-        } else {
-            grant
-                .constraints
-                .iter()
-                .map(|(key, value)| {
-                    format!(
-                        "{}=={}",
-                        escape::line(key),
-                        escape::line(&value.to_string())
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" and ")
-        };
+        let constraints = escape::constraints(&grant.constraints);
         let until = grant
             .expires_at_ms
             .and_then(callgate::runs::rfc3339)
