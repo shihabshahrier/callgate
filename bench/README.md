@@ -232,6 +232,8 @@ Fields that do not apply to an attempt are `null`, but they are never left out. 
 
 Every real run also writes `<results dir>/manifest.json` before its first attempt: the round, the seed, the config hash, the harness's git commit, each model's provider and exact id, each suite with its version (a pinned commit, or `in-tree` with a digest for `dogfood`), the conditions and repetitions, C3's approver when the round has C3, and the start time.
 
+A round is never resumed: `bench run` refuses a results directory that already holds records (exit 1) before it starts anything, and the manifest's `callgate_sha256` and `callgate_worker_sha256` (the SHA-256 of the file `CALLGATE_BIN` names and of the `callgate-worker` beside it) say which binaries a round ran; every security record carries them too, with the built id of each image its attempt ran.
+
 Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
 
 ## The sandbox escape suite (BEN-004)

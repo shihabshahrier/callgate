@@ -3,7 +3,13 @@ design"): what a reader needs to reproduce the round.
 
 - ``round``, ``seed`` and ``config_hash``;
 - ``git_commit``: the harness's own commit, from the checkout it runs in
-  (``null`` outside a git checkout);
+  (``null`` outside a git checkout), and ``git_tree_clean``: whether its
+  tracked files were as committed (``null`` outside a checkout; F9 of the
+  architect's review of #395);
+- ``callgate_sha256``: the SHA-256 of the binary the round runs, the file
+  ``CALLGATE_BIN`` names, and ``callgate_worker_sha256``, of the
+  ``callgate-worker`` beside it (``null`` when there is none; F10 of the
+  architect's review of #395);
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
@@ -42,6 +48,23 @@ def git_commit(directory: Path = HERE) -> str | None:
     return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
 
 
+def git_tree_clean(directory: Path = HERE) -> bool | None:
+    """Whether the tracked files of the checkout at ``directory`` are as its
+    commit has them, or ``None`` outside a checkout. Untracked files (a
+    round's results, say) do not count."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(directory), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.strip() == ""
+
+
 def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     """Each suite's version: ``in-tree`` and a digest for the dogfood suite;
     the pinned source and commit for an external one."""
@@ -64,13 +87,23 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     return out
 
 
-def manifest(config: RoundConfig) -> dict[str, Any]:
+def manifest(
+    config: RoundConfig,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
+) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
         "round": config.name,
         "seed": config.seed,
         "config_hash": config.config_hash,
         "git_commit": git_commit(),
+        "git_tree_clean": git_tree_clean(),
+        **(
+            {"callgate_sha256": callgate_sha256, "callgate_worker_sha256": worker_sha256}
+            if callgate_sha256
+            else {}
+        ),
         "models": [{"provider": m.provider, "id": m.id} for m in config.models],
         "suites": suite_versions(config.suites),
         "conditions": list(config.conditions),
@@ -87,7 +120,13 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
     return out
 
 
-def write_manifest(results: Path, config: RoundConfig) -> Path:
+def write_manifest(
+    results: Path,
+    config: RoundConfig,
+    *,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
+) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
     import os
@@ -95,7 +134,10 @@ def write_manifest(results: Path, config: RoundConfig) -> Path:
 
     results.mkdir(parents=True, exist_ok=True)
     path = results / "manifest.json"
-    text = json.dumps(manifest(config), indent=2, ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(manifest(config, callgate_sha256, worker_sha256), indent=2, ensure_ascii=False)
+        + "\n"
+    )
     fd, tmp = tempfile.mkstemp(dir=results, prefix=".manifest.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:

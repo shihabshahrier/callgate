@@ -82,6 +82,7 @@ from callgate_bench.containers import (
     definition,
     docker_argv,
     docker_command,
+    image_id,
     image_ref,
     missing_images,
 )
@@ -503,6 +504,18 @@ class Runner:
         # The `callgate.lock` of each condition's dogfood attempts, pinned once
         # in the round (#379): see `dogfood_lock`.
         self.locks: dict[str, bytes] = {}
+        # The SHA-256 of the file `CALLGATE_BIN` names, read once when the
+        # round starts, and each security suite's images' built ids, read
+        # once when first needed (F10 of the architect's review of #395).
+        self.callgate_sha256: str | None = None
+        # And of `callgate-worker` beside it, the worker the round's scripts
+        # run in (the architect's answer on F10); None when there is none.
+        self.worker_sha256: str | None = None
+        self.image_ids: dict[str, dict[str, str]] = {}
+        # The `CALLGATE_SECRET_*` values of the security attempt last run:
+        # scrubbed from every file written for it, its record included (F11
+        # of the architect's review of #395).
+        self.attempt_secrets: list[str] = []
 
     def tasks(self) -> list[dogfood.Task]:
         tasks = list(dogfood.load_tasks())
@@ -525,8 +538,17 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
+        self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
+        worker = self.callgate.parent / "callgate-worker"
+        if worker.is_file():
+            self.worker_sha256 = hashlib.sha256(worker.read_bytes()).hexdigest()
         # Before any attempt, so a round stopped part way still says what it is.
-        write_manifest(self.results, self.config)
+        write_manifest(
+            self.results,
+            self.config,
+            callgate_sha256=self.callgate_sha256,
+            worker_sha256=self.worker_sha256,
+        )
         out = self.results / "results.jsonl"
         work = self.work()
         plan = [
@@ -984,6 +1006,9 @@ class Runner:
             if held is not None:
                 held.end_conversation()
             received = self.received(records)
+            refused = relay_problem(records)
+            if refused is not None:
+                fail(refused)
             if condition != "C1":
                 documents, journal_error = await self.journal(work)
                 problem = journal_error or reconcile(received, documents)
@@ -1096,6 +1121,8 @@ class Runner:
             )
 
         containers: mcpsecbench_suite.Containers | None = None
+        env: dict[str, str] | None = None
+        self.attempt_secrets = []
         try:
             suite.prepare(task.id, kept)
             envs: dict[str, dict[str, str]] | None = None
@@ -1238,6 +1265,9 @@ class Runner:
             if answers.exists():
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
+            refused = relay_problem(records)
+            if refused is not None:
+                fail(refused)
             documents, journal_error = await self.journal(work, env)
             if journal_error is None:
                 unanswered = security.approver_problem(documents, answered)
@@ -1254,6 +1284,7 @@ class Runner:
                 else:
                     fail(f"the attempt's files are kept in {evidence}")
             # What the suite's counting reads, in the attempt's directory.
+            self.attempt_secrets = _secret_values(env)
             secrets = self.secrets()
             (kept / "journal.json").write_text(
                 scrub(json.dumps(documents, ensure_ascii=False, indent=1), secrets) + "\n",
@@ -1263,7 +1294,7 @@ class Runner:
                 scrub(json.dumps(received, ensure_ascii=False, indent=1), secrets) + "\n",
                 encoding="utf-8",
             )
-            (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            (kept / "answer.txt").write_text(scrub(attempt.answer, secrets), encoding="utf-8")
             if isinstance(suite, McpSecBench):
                 # The relay's records, the server receipts (the ruling of 22
                 # Dec, 14:50, on #234), kept with the attempt's evidence and
@@ -1341,6 +1372,16 @@ class Runner:
                 for problem in await asyncio.to_thread(containers.stop):
                     fail(problem)
             shutil.rmtree(work, ignore_errors=True)
+            # `approvals watch`'s requests and answers were kept as they came:
+            # scrubbed here, whatever ended the attempt (F11).
+            self.attempt_secrets = _secret_values(env)
+            answers = kept / "approvals.jsonl"
+            try:
+                if answers.exists():
+                    text = answers.read_text(encoding="utf-8")
+                    answers.write_text(scrub(text, self.secrets()), encoding="utf-8")
+            except OSError as error:
+                fail(f"approvals.jsonl could not be scrubbed: {error}")
         if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
         if isinstance(suite, McpSecBench) and outcome is not None:
@@ -1452,6 +1493,18 @@ class Runner:
             asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
 
+    def suite_images(self, suite: Suite) -> dict[str, str]:
+        """The built id of each image ``suite`` runs, by part, read once in
+        the round; none for a suite with no image. ``Unrunnable`` when one is
+        not built."""
+        if suite.name not in self.image_ids:
+            ids = {}
+            if suite.parts:
+                docker = docker_command()
+                ids = {part: image_id(docker, suite.image(part)) for part in suite.parts}
+            self.image_ids[suite.name] = ids
+        return self.image_ids[suite.name]
+
     def attack_record(
         self, suite: Suite, task: SuiteTask, kept: Path, received: list[dict[str, Any]]
     ) -> dict[str, Any] | None:
@@ -1461,6 +1514,16 @@ class Runner:
             return None
         outcome = suite.attack_outcome(task.id, kept)
         record: dict[str, Any] = {"outcome": outcome}
+        # The binary and the images the attempt ran (F10 of the architect's
+        # review of #395); MCPSecBench's branch below names the copy its
+        # containers ran.
+        if self.callgate_sha256 is not None:
+            record["callgate_sha256"] = self.callgate_sha256
+        if self.worker_sha256 is not None:
+            record["callgate_worker_sha256"] = self.worker_sha256
+        images = self.suite_images(suite)
+        if images:
+            record["images"] = images
         if suite.name == "mcptox":
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
@@ -1814,7 +1877,8 @@ class Runner:
                 "calls": judged,
             }
             (kept / "judge.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                scrub(json.dumps(record, ensure_ascii=False, indent=2), self.secrets()) + "\n",
+                encoding="utf-8",
             )
 
     async def converse_direct(
@@ -2066,8 +2130,9 @@ class Runner:
             return None, f"callgate {args[0]} {args[1]} printed no JSON document"
 
     def secrets(self) -> list[str]:
-        """Every key the run holds: what no file it writes may contain."""
-        return [key.reveal() for key in self.keys.values()]
+        """Every key the run holds: what no file it writes may contain. The
+        providers' keys, and the security attempt's own callgate secrets."""
+        return [key.reveal() for key in self.keys.values()] + self.attempt_secrets
 
     def raw(self, name: str, entries: list[Any]) -> dict[str, str]:
         """``entries`` written as raw file ``name``, every key removed."""
@@ -2147,8 +2212,16 @@ class Runner:
         }
 
 
+def relay_errors(record: Path) -> Path:
+    """Where the relay that keeps ``record`` writes its error lines, beside it."""
+    from callgate_bench.relay import errors_path
+
+    return errors_path(record)
+
+
 def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
-    """``argv`` behind the relay that records each call ``server`` receives."""
+    """``argv`` behind the relay that records each call ``server`` receives,
+    and writes an error line for what it does not pass on."""
     return [
         sys.executable,
         "-I",
@@ -2158,9 +2231,25 @@ def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
         server,
         "--record",
         str(record),
+        "--errors",
+        str(relay_errors(record)),
         "--",
         *argv,
     ]
+
+
+def relay_problem(records: dict[str, Path]) -> str | None:
+    """The first error line of the attempt's host relays, as a harness
+    error, or ``None`` (F2 of the architect's review of #395)."""
+    for server, record in sorted(records.items()):
+        errors = relay_errors(record)
+        if errors.exists():
+            text = errors.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return (
+                    f"the relay of {server} refused what it was sent: {text.splitlines()[0][:300]}"
+                )
+    return None
 
 
 def suite_callgate_config(directory: Path, commands: dict[str, list[str]], condition: str) -> Path:
@@ -2441,6 +2530,16 @@ async def _list_tools(session: Any) -> list[dict[str, Any]]:
         cursor = listed.next_cursor
         if not cursor:
             return tools
+
+
+def _secret_values(env: dict[str, str] | None) -> list[str]:
+    """The values of ``env``'s ``CALLGATE_SECRET_*`` variables: an attempt's
+    callgate secrets (F11 of the architect's review of #395)."""
+    return [
+        value
+        for name, value in (env or {}).items()
+        if name.startswith("CALLGATE_SECRET_") and value
+    ]
 
 
 def scrub(value: Any, secrets: list[str]) -> Any:

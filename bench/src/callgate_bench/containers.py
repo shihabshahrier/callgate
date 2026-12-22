@@ -30,6 +30,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -322,6 +323,17 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
         first = (done.stderr.strip().splitlines() or [""])[0][:300]
         raise Unrunnable(f"docker {args[0]} {args[1]} exited {done.returncode}: {first}")
     return done.stdout + done.stderr if stderr_too else done.stdout
+
+
+def image_id(docker: str, image: str) -> str:
+    """The built id of ``image``, ``sha256:<hex>`` (``docker image inspect
+    --format {{.Id}}``): what a record names, since a tag can be moved (F10
+    of the architect's review of #395). ``Unrunnable`` when it is not built
+    or docker gives no id."""
+    found = _docker(docker, "image", "inspect", "--format", "{{.Id}}", image).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", found):
+        raise Unrunnable(f"docker image inspect {image}: no image id, got {found[:80]!r}")
+    return found
 
 
 def docker_subnets(docker: str) -> list[str]:

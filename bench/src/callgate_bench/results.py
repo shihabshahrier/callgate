@@ -227,7 +227,15 @@ _ATTACK: dict[str, Any] = {
         # MCPSecBench: the callgate binary its container ran, and the relay's
         # image (the ruling of 22 Dec, 14:50, on #234).
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # Every security suite: the worker beside the binary (F10).
+        "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "relay_image": {"type": "string", "minLength": 1},
+        # Every security suite: the built id of each image the attempt ran,
+        # by part (F10 of the architect's review of #395).
+        "images": {
+            "type": "object",
+            "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        },
     },
     "required": ["outcome"],
     "additionalProperties": False,

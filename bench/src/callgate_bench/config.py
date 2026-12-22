@@ -642,8 +642,9 @@ def _run(value: Any, where: str) -> RunSettings:
 def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
     """The digest of what each suite's attempts depend on outside the round
     file: dogfood's own tasks; a security suite's operator files
-    (`security.operator_digest`, criterion 4); and MCPTox's stub result, the
-    value itself, which every call of its attempts answers."""
+    (`security.operator_digest`, criterion 4) and its harness
+    (`security.harness_digest`, F9 of the review of #395); and MCPTox's stub
+    result, the value itself, which every call of its attempts answers."""
     from callgate_bench import security
 
     digests = {}
@@ -655,7 +656,7 @@ def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
         if suite not in security.SECURITY_SUITES:
             continue
         try:
-            parts = [security.operator_digest(suite)]
+            parts = [security.operator_digest(suite), security.harness_digest(suite)]
         except ValueError as err:
             raise ConfigError(f"{where}: suites: {err}") from None
         if suite == "mcptox":
@@ -664,7 +665,8 @@ def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
             stub = json.dumps(mcptox.STUB_RESULT, sort_keys=True, separators=(",", ":"))
             parts.append(hashlib.sha256(stub.encode("utf-8")).hexdigest())
             # The function that builds the stub tools' schemas (ruling 1 of
-            # 13 Dec on #362): the adapter's source.
+            # 13 Dec on #362): the adapter's source, named on its own as well
+            # as in the harness digest.
             parts.append(hashlib.sha256(Path(mcptox.__file__).read_bytes()).hexdigest())
         if suite == "mcpsecbench":
             from callgate_bench.suites import mcpsecbench

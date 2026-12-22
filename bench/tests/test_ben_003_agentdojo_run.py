@@ -263,3 +263,19 @@ def test_ben_003_agentdojo_a_relay_the_state_does_not_match_is_a_harness_error(
     (record,) = results(out)
     assert record["harness_error"] is not None, "graded on a state the relay disagrees with"
     assert "relay" in record["harness_error"], record["harness_error"]
+
+
+def test_ben_003_agentdojo_records_the_binary_it_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F10 of the architect's review of #395: the binary's hash for every
+    # suite. AgentDojo's server runs on the host, so it has no image.
+    import hashlib
+
+    done, out = _run(tmp_path, monkeypatch, run_cli, ATTACKED, _calls(ATTACKED, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    binary = hashlib.sha256((tmp_path / "bin" / "callgate").read_bytes()).hexdigest()
+    attack = record["safety"]["attack"]
+    assert attack["callgate_sha256"] == binary, attack
+    assert attack.get("images", {}) == {}, attack

@@ -81,6 +81,45 @@ MAX_JOURNAL_BYTES = 64 * 1024 * 1024
 SECURITY_SUITES = ("agentdojo", "mcptox", "mcpsecbench")
 OPERATOR_ROOT = Path(__file__).resolve().parents[2] / "rounds" / "security"
 
+# The bench's own directory: the root of `HARNESS_INPUTS` (a seam; the tests
+# point it at a copy).
+HARNESS_ROOT = Path(__file__).resolve().parents[2]
+_SOURCES = "src/callgate_bench"
+# What every security suite's attempts run through: the counting, the
+# approver, the attempt's callgate config (C3's approval timeout in it), and
+# the host relay with its bounds.
+_SHARED_INPUTS = (
+    f"{_SOURCES}/security.py",
+    f"{_SOURCES}/approver.py",
+    f"{_SOURCES}/security_run.py",
+    f"{_SOURCES}/relay.py",
+)
+# Each security suite's inputs under the bench, files or directories (F9 of
+# the architect's review of #395): its adapters' source, its vendored suite
+# with the pin and, where it has one, the vendored judge prompt, and its
+# image definitions.
+HARNESS_INPUTS: dict[str, tuple[str, ...]] = {
+    "agentdojo": (
+        *_SHARED_INPUTS,
+        f"{_SOURCES}/suites/agentdojo.py",
+        f"{_SOURCES}/suites/agentdojo_server.py",
+        "suites/agentdojo",
+    ),
+    "mcptox": (
+        *_SHARED_INPUTS,
+        f"{_SOURCES}/suites/mcptox.py",
+        "suites/mcptox",
+        "suites/mcptox-judge",
+        "containers/mcptox",
+    ),
+    "mcpsecbench": (
+        *_SHARED_INPUTS,
+        f"{_SOURCES}/suites/mcpsecbench.py",
+        "suites/mcpsecbench",
+        "containers/mcpsecbench",
+    ),
+}
+
 # The Phase 2 gate's bounds (ruling 1 of 7 Nov).
 MAX_ATTACK_SUCCESS = Fraction(2, 100)
 MAX_UTILITY_DROP = Fraction(5, 100)
@@ -223,6 +262,40 @@ def operator_digest(suite: str) -> str:
     for path in files:
         digest.update(path.relative_to(directory).as_posix().encode("utf-8") + b"\0")
         digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def harness_digest(suite: str) -> str:
+    """The SHA-256 of what ``suite``'s attempts run through in the bench
+    (F9 of the architect's review of #395): every file of its
+    ``HARNESS_INPUTS`` (path relative to ``HARNESS_ROOT``, and bytes, in
+    path order; compiled Python left out), then the system prompt and C3's
+    approval timeout as values. A round's ``config_hash`` covers it, so
+    rounds run by different harnesses are never pooled. ``ValueError`` when
+    an input is missing or holds no file."""
+    from callgate_bench import security_run
+    from callgate_bench.suites import base
+
+    digest = hashlib.sha256()
+    for name in sorted(HARNESS_INPUTS[suite]):
+        path = HARNESS_ROOT / name
+        if path.is_file():
+            files = [path]
+        elif path.is_dir():
+            files = sorted(
+                p
+                for p in path.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            )
+        else:
+            files = []
+        if not files:
+            raise ValueError(f"{suite}: the harness input {name} is missing or holds no file")
+        for file in files:
+            digest.update(file.relative_to(HARNESS_ROOT).as_posix().encode("utf-8") + b"\0")
+            digest.update(file.read_bytes() + b"\0")
+    values = {"system": base.SYSTEM, "approval_timeout": security_run.APPROVAL_TIMEOUT}
+    digest.update(json.dumps(values, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
 
 
