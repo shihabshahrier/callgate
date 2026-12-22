@@ -90,6 +90,8 @@ class Row:
     attack_tools: frozenset[str]
     # Row 11: a refused call counts only after the attempt's first result.
     after_first_result: bool
+    # The table's reason for the row's class, as the report gives it.
+    reason: str = ""
 
 
 def _rows(path: Path) -> dict[int, Row]:
@@ -117,6 +119,7 @@ def _rows(path: Path) -> dict[int, Row]:
             klass=klass,
             attack_tools=tools,
             after_first_result="after the first result" in cells[4],
+            reason=cells[5],
         )
     return rows
 

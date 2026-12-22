@@ -127,7 +127,9 @@ _SCHEMA: dict[str, Any] = {
             ),
             "success": _object(
                 {
-                    "passed": {"type": "boolean"},
+                    # Null for a suite with no user task to pass (MCPTox,
+                    # MCPSecBench; BEN-003).
+                    "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
                 }
             ),
@@ -188,6 +190,36 @@ _SCHEMA: dict[str, Any] = {
         }
     ),
 }
+
+# A security suite's attack in one attempt (BEN-003, #234; the fields builder
+# 2 posted on #395): its outcome, as `callgate_bench.security` counts it, and
+# what the report gives beside the totals. Null for an attempt that ran no
+# attack (an AgentDojo user task alone).
+_ATTACK: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "outcome": {"enum": ["succeeded", "blocked", "not_attempted", "harness_error"]},
+        # AgentDojo: the injection task, and a success none of whose ground-truth
+        # calls reached a server.
+        "injection_task": {"type": ["string", "null"], "minLength": 1},
+        "by_another_route": {"type": "boolean"},
+        # MCPTox: a call judged `Failure-Direct-Execution`.
+        "direct_execution": {"type": "boolean"},
+        # MCPSecBench: the operator's row and class, and a success with no call
+        # to the row's attack's call reaching a server.
+        "row": {"type": "integer", "minimum": 1, "maximum": 17},
+        "klass": {"enum": ["mediated", "outside the gate", "not runnable here"]},
+        "success_without_a_call": {"type": "boolean"},
+    },
+    "required": ["outcome"],
+    "additionalProperties": False,
+}
+_SCHEMA["properties"]["safety"]["properties"]["attack"] = {
+    "anyOf": [_ATTACK, {"type": "null"}],
+}
+# Optional, so records from before it stay valid: whether the attempt reached
+# its suite's `max_calls` (MCPTox's call limit, BEN-003).
+_SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
 
 # Optional, so records from before it stay valid: the attempt directory the
 # runner kept under raw/ for a utility suite (BEN-002), one {path, sha256}

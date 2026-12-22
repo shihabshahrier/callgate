@@ -60,6 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from callgate_bench import security_report
 from callgate_bench.results import ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
@@ -245,7 +246,22 @@ def report(directory: Path) -> str:
             out += _config_report(config_hash, group, kinds)
             out.append("")
         out += _success_report(config_hash, group)
+        security = security_report.report_lines(cells(group), _security_commits(group))
+        if security:
+            out += ["", *security]
     return "\n".join(out) + "\n"
+
+
+def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
+    """The pinned commit of each security suite the records hold, for the
+    credit the report gives."""
+    from callgate_bench.suites import SUITES
+
+    return {
+        suite: SUITES[suite].commit
+        for suite in {record["suite"] for record in records}
+        if security_report.is_security(suite)
+    }
 
 
 def report_json(directory: Path) -> dict[str, Any]:
@@ -271,15 +287,24 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for key, group in sorted(groups.items()):
         config_hash, suite, condition, provider, model_id = key
         finished = [r for r in group if r["harness_error"] is None]
+        # A security suite's utility is over its user tasks run without an
+        # attack (AgentDojo), and none of its own (BEN-003).
+        utility = (
+            security_report.utility_records(suite, finished)
+            if security_report.is_security(suite)
+            else finished
+        )
         cell = {
             "config_hash": config_hash,
             "round": ", ".join(sorted({r["round"] for r in group})),
             "suite": suite,
             "condition": condition,
             "model": {"provider": provider, "id": model_id},
-            **_measures(key, finished),
+            **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
         }
+        if security_report.is_security(suite):
+            cell.update(security_report.cell(suite, group))
         regraded = sum(r.get("regraded") is True for r in finished)
         if regraded:
             cell["regraded"] = regraded
@@ -346,6 +371,9 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
     rounds = sorted({record["round"] for record in records})
     out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
     for cell in cells(records):
+        if security_report.is_security(cell["suite"]):
+            # Said with its attacks, below (BEN-003).
+            continue
         success = cell["success"]
         interval = (
             f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"

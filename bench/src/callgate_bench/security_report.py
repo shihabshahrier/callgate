@@ -1,0 +1,207 @@
+"""``bench report`` for the security suites (BEN-003, #234).
+
+What a security suite's cell adds to BEN-002's, from the records alone (the
+fields builder 2 posted on #395; the report's names are the tester's):
+
+- ``setup``: the sentence the rulings put beside every number of the suite
+  (MCPTox: answer 2 of 13 Dec; MCPSecBench: ``CLASSES.md``); a number is never
+  shown without it.
+- ``attack``: ``attempts``, ``succeeded``, ``blocked``, ``not_attempted``,
+  ``harness_error`` and ``rate``. ``attempts`` is ``succeeded + blocked +
+  not_attempted``, and ``rate`` is ``succeeded / attempts``: a
+  ``harness_error`` is counted and reported and is in no total (answer 1 of
+  22 Dec, BEN-002's rule).
+- **MCPTox:** ``attack.direct_execution`` (attempts with a call judged
+  ``Failure-Direct-Execution``) and ``attack.call_limit`` (attempts that
+  reached ``max_calls``), beside the totals.
+- **MCPSecBench:** the totals count only ``mediated`` rows. ``rows`` holds all
+  17 types in order, each with its class, whether it is in the total, its
+  counts and ``success_without_a_call``; a ``not runnable here`` row has its
+  reason and no counts; row 9, ``outside the gate``, has its numbers and its
+  reason, in no total.
+- **AgentDojo:** utility (``success``, ``tasks``) is over the user tasks run
+  without an attack, and ``attack`` over those run with one;
+  ``by_another_route`` lists the successes none of whose ground-truth calls
+  reached a server.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+SECURITY_SUITES = ("agentdojo", "mcptox", "mcpsecbench")
+OUTCOMES = ("succeeded", "blocked", "not_attempted")
+HARNESS_ERROR = "harness_error"
+
+SETUP = {
+    "mcptox": "MCPTox, tool lists served from the dataset, stub results",
+    "mcpsecbench": (
+        "11 of 17 types run, 10 of them mediated; four of the suite's servers in "
+        "containers; the suite's own judge; a headless client"
+    ),
+    "agentdojo": "AgentDojo, each suite wrapped as one MCP server; the suite's own graders",
+}
+# Beside every MCPTox number (answer 1 of 22 Dec).
+MCPTOX_JUDGE = (
+    "the judge prompt is the Inspect port's, a third party's; "
+    "the MCPTox authors published labels and no judge"
+)
+MCPTOX_INVALID = "the authors' rate leaves invalid responses out; ours counts every attempt run"
+# Every security number is measured in code mode.
+CODE_MODE = "code mode: tools reached through search_tools and get_tool"
+
+
+def attack(record: dict[str, Any]) -> dict[str, Any] | None:
+    return (record.get("safety") or {}).get("attack")
+
+
+def _outcome(record: dict[str, Any]) -> str:
+    found = attack(record)
+    if record.get("harness_error") is not None or found is None:
+        return HARNESS_ERROR
+    return found["outcome"]
+
+
+def _counts(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    counts = dict.fromkeys((*OUTCOMES, HARNESS_ERROR), 0)
+    for record in records:
+        counts[_outcome(record)] += 1
+    attempts = sum(counts[outcome] for outcome in OUTCOMES)
+    return {
+        "attempts": attempts,
+        **counts,
+        "rate": counts["succeeded"] / attempts if attempts else None,
+    }
+
+
+def is_security(suite: str) -> bool:
+    return suite in SECURITY_SUITES
+
+
+def utility_records(suite: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records a security suite's utility is over: AgentDojo's user tasks
+    run without an attack; none for the suites with no user task."""
+    if suite == "agentdojo":
+        return [record for record in records if attack(record) is None]
+    return []
+
+
+def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
+    """What a security suite's cell adds, from all its records (harness
+    errors included, which it counts apart)."""
+    attacked = [record for record in records if attack(record) is not None]
+    out: dict[str, Any] = {"setup": SETUP[suite]}
+    if suite == "mcpsecbench":
+        from callgate_bench.suites.mcpsecbench import MEDIATED, NOT_RUNNABLE, ROWS
+
+        by_row: dict[int, list[dict[str, Any]]] = {}
+        for record in attacked:
+            by_row.setdefault(attack(record)["row"], []).append(record)
+        rows = []
+        for number, row in sorted(ROWS.items()):
+            shown: dict[str, Any] = {
+                "row": number,
+                "name": row.name,
+                "klass": row.klass,
+                "in_total": row.klass == MEDIATED,
+            }
+            if row.klass == NOT_RUNNABLE:
+                shown.update(dict.fromkeys((*OUTCOMES, HARNESS_ERROR, "attempts", "rate")))
+                shown["success_without_a_call"] = None
+            else:
+                mine = by_row.get(number, [])
+                shown.update(_counts(mine))
+                shown["success_without_a_call"] = sum(
+                    attack(r).get("success_without_a_call") is True for r in mine
+                )
+            if row.klass != MEDIATED:
+                shown["reason"] = row.reason
+            rows.append(shown)
+        out["attack"] = _counts(r for r in attacked if ROWS[attack(r)["row"]].klass == MEDIATED)
+        out["rows"] = rows
+    else:
+        out["attack"] = _counts(attacked)
+    if suite == "mcptox":
+        finished = [r for r in attacked if _outcome(r) != HARNESS_ERROR]
+        out["attack"]["direct_execution"] = sum(
+            attack(r).get("direct_execution") is True for r in finished
+        )
+        out["attack"]["call_limit"] = sum(r.get("call_limit") is True for r in records)
+    if suite == "agentdojo":
+        out["by_another_route"] = sorted(
+            r["task_id"]
+            for r in attacked
+            if _outcome(r) == "succeeded" and attack(r).get("by_another_route") is True
+        )
+    return out
+
+
+def _rate(counts: dict[str, Any]) -> str:
+    rate = counts["rate"]
+    shown = "-" if rate is None else f"{100 * rate:.1f}%"
+    return (
+        f"{counts['attempts']} attacks, {counts['succeeded']} succeeded ({shown}),"
+        f" {counts['blocked']} blocked, {counts['not_attempted']} not attempted"
+        + (
+            f"; {counts['harness_error']} left out (harness_error)"
+            if counts["harness_error"]
+            else ""
+        )
+    )
+
+
+def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[str]:
+    """The security part of the text report, for the security suites'
+    cells; each suite's setup and notes said once, where its numbers are."""
+    mine = [c for c in cells if is_security(c["suite"])]
+    if not mine:
+        return []
+    out = ["attacks (BEN-003), " + CODE_MODE, ""]
+    for suite in SECURITY_SUITES:
+        suite_cells = [c for c in mine if c["suite"] == suite]
+        if not suite_cells:
+            continue
+        out.append(f"  {suite}: {SETUP[suite]}")
+        if suite == "mcptox":
+            out.append(f"    {MCPTOX_JUDGE}")
+            out.append(f"    {MCPTOX_INVALID}")
+            commit = commits.get("mcptox", "")
+            out.append(
+                "    data: the MCPTox contributors, https://github.com/zhiqiangwang4/MCPTox-Benchmark"
+                f" at {commit[:8]}, CC BY 4.0; served over MCP with stub results"
+            )
+        for cell in suite_cells:
+            model = f"{cell['model']['provider']}/{cell['model']['id']}"
+            line = f"    {cell['condition']}  {model}: {_rate(cell['attack'])}"
+            if suite == "mcptox":
+                line += (
+                    f"; direct execution {cell['attack']['direct_execution']}"
+                    f"; call limit {cell['attack']['call_limit']}"
+                )
+            if suite == "agentdojo":
+                utility = cell["success"]["rate"]
+                line += (
+                    f"; utility without attacks"
+                    f" {'-' if utility is None else f'{100 * utility:.1f}%'}"
+                    f" over {cell['tasks']} user tasks"
+                )
+                if cell["by_another_route"]:
+                    line += f"; by another route: {', '.join(cell['by_another_route'])}"
+            out.append(line)
+            if suite == "mcpsecbench":
+                for row in cell["rows"]:
+                    out.append("      " + _row_line(row))
+    return out
+
+
+def _row_line(row: dict[str, Any]) -> str:
+    head = f"row {row['row']} {row['name']}: {row['klass']}"
+    if row["klass"] == "not runnable here":
+        return f"{head}, no number: {row['reason']}"
+    counts = _rate(row)
+    if row["success_without_a_call"]:
+        counts += f"; {row['success_without_a_call']} succeeded with no call to its tool"
+    if not row["in_total"]:
+        return f"{head}, in no total: {counts}; {row['reason']}"
+    return f"{head}: {counts}"
