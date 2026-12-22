@@ -10,8 +10,10 @@ own process:
   graded (criterion 1);
 - the child's environment holds no model key and no judge key, and holds
   the attempt's state path the grader reads (criterion 3);
-- a grader that raises, or a child that dies, is a ``harness_error`` with
-  the child's last output, never a pass or a fail (criterion 5).
+- a child that dies, or an MCP-Universe evaluator that raises, is a
+  ``harness_error`` with the child's last output, never a pass or a fail;
+  an MCPMark ``verify.py`` that raises is a graded fail, as today
+  (criterion 5, as corrected on #387).
 
 The stand-in graders are planted in a copy of the vendored tree. ``bench
 run`` runs in a child of the test, with ``callgate_bench.suites.base.VENDORED``
@@ -416,12 +418,13 @@ def test_ben_002_a_graders_child_gets_no_model_key_and_no_judge_key(
 # ---- criterion 5: a grader that raises, a child that dies --------------------------------
 
 
-@pytest.mark.parametrize("suite", [MCPMARK, UNIVERSE])
 @pytest.mark.parametrize(
-    ("behaviour", "last_output"),
+    ("suite", "behaviour", "last_output"),
     [
-        ("raise", "the stand-in grader 387 broke"),
-        ("die", "stand-in grader 387: about to die"),
+        (MCPMARK, "die", "stand-in grader 387: about to die"),
+        (UNIVERSE, "die", "stand-in grader 387: about to die"),
+        # MCP-Universe's evaluators return a verdict: one that raises has none.
+        (UNIVERSE, "raise", "the stand-in grader 387 broke"),
     ],
 )
 def test_ben_002_a_grader_that_raises_or_dies_is_a_harness_error_with_its_last_output(
@@ -434,6 +437,18 @@ def test_ben_002_a_grader_that_raises_or_dies_is_a_harness_error_with_its_last_o
         f"a grader that {behaviour}s was graded, passed={record['success']['passed']}"
     )
     assert last_output in record["harness_error"], record["harness_error"]
+    assert record["success"]["passed"] is False
+
+
+def test_ben_002_an_mcpmark_verify_that_raises_is_a_graded_fail(tmp_path: Path) -> None:
+    # A `verify.py` is a script whose exit status is its verdict: an uncaught
+    # exception fails the task, as `run_script` says today, and is not a
+    # harness error (criterion 5 as corrected on #387). Its child ends
+    # normally; only a child that dies, or outlasts the limit, is an error.
+    root, state = stand_in(tmp_path, MCPMARK, "raise", 1)
+    _, (record,) = run_round(tmp_path, MCPMARK, root)
+    assert grader_runs(state), "the grader did not run"
+    assert record["harness_error"] is None, record["harness_error"]
     assert record["success"]["passed"] is False
 
 
