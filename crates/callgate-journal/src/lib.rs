@@ -2880,7 +2880,8 @@ mod tests {
 
     /// APP-005: an answered ask is two decision records at the ask's own
     /// call: the ask, then the answer, which carries `allowed_by` and the
-    /// approval's id. An identical call decided in between keeps its own.
+    /// approval's id. An identical call decided in between keeps its own:
+    /// the rule allowed it (`allowed_by` "rule", ruling 3 on #214).
     #[tokio::test]
     async fn app_005_an_answer_is_written_at_the_call_that_asked() {
         use callgate_gate::Answered;
@@ -2939,7 +2940,8 @@ mod tests {
         assert_eq!(at(1)[1]["allowed_by"], "approval");
         assert_eq!(at(1)[1]["approval_id"], "apr_7");
         assert_eq!(at(2).len(), 1, "{decisions:?}");
-        assert!(at(2)[0].get("allowed_by").is_none());
+        assert_eq!(at(2)[0]["allowed_by"], "rule");
+        assert!(at(2)[0].get("approval_id").is_none());
     }
 
     #[tokio::test]
