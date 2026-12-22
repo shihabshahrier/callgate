@@ -983,11 +983,14 @@ impl Scripts {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
-                    // run for its result (A2 of the review of #280).
+                    // run for its result (A2 of the review of #280). The
+                    // journal drops what it keeps for the run here, since no
+                    // record of this process ends or suspends it (#393).
                     if let Some(suspensions) = self.suspensions.as_deref()
                         && let Ok(Some(row)) = suspensions.peek(&run_id).await
                         && row.taken
                     {
+                        calls.journal().forget(&run_id);
                         return claimed(calls, suspensions, &row, suspensions.now_ms(), client)
                             .await;
                     }

@@ -1154,6 +1154,9 @@ enum Item {
         body: Body,
     },
     Flush(oneshot::Sender<()>),
+    /// Drops what the writer keeps for a run, once every record before it
+    /// is written; writes nothing ([`Journal::forget`], #393).
+    Forget(String),
     /// What the writer holds for runs, once every record before it is
     /// written (#393, criterion 4).
     #[cfg(test)]
@@ -1454,8 +1457,10 @@ impl Journal {
     /// records no decision used, and its asks. Writes nothing, and keeps the
     /// run's failure mark. For a run that stops running in this process
     /// with no record that says so: a live run that lost its claim to a
-    /// resume elsewhere (#393). A stub for the failing test.
-    pub fn forget(&self, _run_id: &str) {}
+    /// resume elsewhere (#393).
+    pub fn forget(&self, run_id: &str) {
+        self.push(Item::Forget(run_id.to_owned()), false);
+    }
 
     /// Records that run `run_id` changed to `state` (APP-006). Does not wait
     /// for the store; waits only while the queue is full.
@@ -1767,6 +1772,10 @@ impl Writer {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(());
                     }
+                    Item::Forget(run_id) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        self.drop_run(&run_id);
+                    }
                     #[cfg(test)]
                     Item::Held(done) => {
                         self.write(std::mem::take(&mut segment)).await;
@@ -1929,6 +1938,15 @@ impl Writer {
         if finished {
             lock(&self.shared.failed_runs).remove(&group.run_id);
         }
+    }
+
+    /// Drops what the writer keeps for run `run_id` ([`Journal::forget`]):
+    /// its chain state, its unmatched calls and its asks. Its failure mark
+    /// stays (ruling 3 on #393).
+    fn drop_run(&mut self, run_id: &str) {
+        self.chains.remove(run_id);
+        self.unmatched_calls.remove(run_id);
+        self.asked.remove(run_id);
     }
 
     /// The runs the writer and `failed_runs` hold state for.
