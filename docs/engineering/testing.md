@@ -10,7 +10,7 @@ callgate is a security product. Its tests are the specification we can run. Ever
 2. **Tests name requirements.** Test function names start with the requirement ID in lower case: `gat_004_trifecta_run_needs_approval`. A test covering several IDs names the main one and lists the others in a doc comment.
 3. **Tests change only on purpose.** An implementation commit never edits a test silently. Changes to tests written by the tester go in a separate commit starting with `test-change:` with a reason, and the tester approves it.
 4. **Invariants are tests.** Each threat-model invariant (I1–I8) has a test suite that runs on every pull request. Breaking one blocks the merge.
-5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions (`cargo xtask bench-check`); a regression past the budget fails the box nightly. CI does not time anything, because shared-runner timing is noise.
+5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions (`cargo xtask bench-check`); a regression past the budget fails the box nightly. A few requirements' budgets are also asserted in the functional suite on every pull request. Those measure as [Budget tests](#budget-tests) says, so a busy box does not decide them.
 6. **Untrusted input means fuzzing.** Every parser that reads untrusted input gets a fuzz target in the same pull request that adds the parser.
 7. **No real models or real accounts in CI.** CI uses the scripted fake model and mock servers. Real-model runs belong to the benchmark ([plan.md](../benchmark/plan.md)).
 8. **Deterministic or quarantined.** A flaky test is fixed or moved to a quarantine group within a day, with an issue. Tests never sleep to wait; they wait on events with timeouts.
@@ -77,6 +77,36 @@ A non-published crate that every test layer uses.
 | I6 fuzzing coverage | `cargo xtask check-fuzz` fails if a type implementing `callgate_proto::UntrustedParser` has no fuzz target, if a target names no marked type or nothing, or if the nightly workflow's matrix does not run every target (see "Fuzzing") |
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
+
+## Budget tests
+
+A budget test asserts a requirement's wall-clock budget against the code under test in the functional suite. So it runs on every pull request, beside the rest of the suite, on the box where several sessions build at once (#415). It measures so that time the test was not running does not decide the result:
+
+- **Batches.** It takes its samples in five batches, 100 ms apart. Each batch is one whole measurement of the budget (for example, 10,000 writes on an empty queue). The test computes the budget's figure (a p50, a p99, or one run's time) for each batch.
+- **The best batch decides.** The test passes when the best batch is within the budget. Slower code is slower in every batch, so it still fails; a busy box slows some batches, not the best one.
+- **Nothing else.** No retry of the whole test, no `#[ignore]`, no skip on a busy machine, no wider budget. The 100 ms pauses spread the batches over time; they are not waits for an event (rule 8).
+- **The numbers are printed.** Each batch's figure goes to stderr, best first, and into the failure message; `--success-output final` shows them for a run that passed.
+- **Optimized code where the budget is for it.** A crate whose budget would measure debug code generation is optimized in test builds with `[profile.dev.package.<crate>] opt-level = 3` in the workspace `Cargo.toml`: today `callgate-journal`, the cipher's two crates, and `callgate-catalog`.
+- **Proof that it still catches slower code.** Before a budget test lands, a mutant that adds the budget's size to the measured path (to 2% of calls for a p99, to every call for a p50 or one run) fails it on each of 20 passes.
+
+| Test | Where | Budget |
+|---|---|---|
+| `jrn_001_hot_path_write_p99_is_under_1_ms` | `crates/callgate-journal/tests/it/hot_path.rs` | JRN-001: a hot-path write, p99 under 1 ms |
+| `jrn_004_recording_an_outcome_adds_under_1_ms_p99` | `crates/callgate-journal/src/lib.rs` | JRN-004: recording a 4 KiB outcome, p99 under 1 ms |
+| `dis_001_search_latency_p99_is_under_5_ms` | `crates/callgate-catalog/tests/it/search.rs` | DIS-001: a search over 500 and over 5,000 tools, p99 under 5 ms |
+| `exe_002_pool_checkout_p50_is_under_5_ms` | `crates/callgate-exec/tests/it/pool.rs` | EXE-002: a warm pool's checkout, p50 under 5 ms |
+| `exe_006_three_gathered_100ms_calls_take_under_200ms` | `crates/callgate-cli/tests/it/parallel_calls.rs` | EXE-006: three gathered calls of 100 ms each, under 200 ms from the first call to the last result |
+| `typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_right` | `crates/callgate-catalog/tests/it/stub_budget.rs` | TYP-001: a stub past the visit budget, module and single tool, under 2 s |
+
+A new budget test uses the same method and is added to this table.
+
+These are not budget tests, and do not use the method:
+
+- **Hang bounds:** a limit ten or more times the normal time, which catches code that never ends or waits for the wrong event (`REFUSED_WITHIN`, `AT_ONCE`).
+- **Timer checks:** a timeout or limit fires near its configured time (`>= limit` and `< limit + margin`). Their margins hold at the box's load (#267).
+- **Complexity bounds:** far above what a linear run takes and far below a quadratic or exponential one.
+- **Behaviour bounds:** a limit set just under the slower of two behaviours (a stop that waits out a grace, a queue that runs one at a time), not at the normal time.
+- The benches' budgets (`cargo xtask bench-check`, rule 5), measured in release on the box.
 
 ## Fuzzing
 
