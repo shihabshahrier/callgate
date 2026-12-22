@@ -10,7 +10,7 @@
 //! decide on, and the attempt is journaled as a run with a rejected call
 //! (#74).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -387,7 +387,7 @@ impl Calls {
     /// direct call's (F7 of the review of #289), `conversation` for a run
     /// with a conversation of its own (F1). A run this process does not
     /// know has none.
-    fn grant_scopes(&self, run_id: &str) -> Vec<String> {
+    pub(crate) fn grant_scopes(&self, run_id: &str) -> Vec<String> {
         let runs = lock(&self.run_conversations);
         let Some(conversation) = runs.get(run_id) else {
             return Vec::new();
@@ -520,6 +520,45 @@ impl Calls {
                 labels: grant.labels,
             })
             .collect()
+    }
+
+    /// Makes the grants the approved plan of request `approval_id` carries
+    /// for run `run_id` (APP-004, criterion 8 of #216), when the run takes
+    /// it up: [`make_grants`](Self::make_grants) for each tool a granted
+    /// site calls, with its definition as pinned now, so a grant is made
+    /// only while that tool is as the plan's analysis saw it (R2 of the
+    /// re-check of #289). A tool its server no longer offers gets none.
+    pub(crate) async fn make_plan_grants(&self, run_id: &str, approval_id: &str) {
+        let Some(approver) = &self.approver else {
+            return;
+        };
+        let row = match approver.engine().approved(approval_id, self.now_ms()).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "an approved plan's grants cannot be read");
+                return;
+            }
+        };
+        let tools: BTreeSet<String> = row
+            .items
+            .iter()
+            .filter(|item| !item.detail["granted"].is_null())
+            .map(|item| item.tool.clone())
+            .collect();
+        for tool in tools {
+            let Some((server, name)) = tool.split_once('.') else {
+                continue;
+            };
+            let Ok(Lookup::Offered(found, _)) = self.lookup(server, name).await else {
+                tracing::warn!(run_id = %run_id, tool = %tool, "an approved plan grants a tool its server does not offer now; none is made");
+                continue;
+            };
+            let tool_hash =
+                callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&found));
+            self.make_grants(run_id, approval_id, &tool, &tool_hash)
+                .await;
+        }
     }
 
     /// Makes the grants an approved answer to request `approval_id`

@@ -213,9 +213,10 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         unresolved,
     };
     let policy_hash = calls.policy_hash();
+    let scopes = calls.grant_scopes(run_id);
     let items = decided
         .into_iter()
-        .map(|d| item(d, &why, &policy_hash))
+        .map(|d| item(d, &why, &policy_hash, &scopes))
         .collect();
     Ok(Decided::Ask { items, summary })
 }
@@ -316,8 +317,10 @@ async fn decide(
 }
 
 /// A site's item in the plan's request, decided under the policy whose
-/// hash is `policy_hash`.
-fn item(decision: Decision, why: &[Taint], policy_hash: &str) -> PlanItem {
+/// hash is `policy_hash`. A site that asks offers a grant in the run's
+/// `scopes` (APP-004, criterion 8 of #216; ruling 2 of 22 Dec on #289);
+/// one that does not, none.
+fn item(decision: Decision, why: &[Taint], policy_hash: &str, scopes: &[String]) -> PlanItem {
     let verdict = verdict_text(decision.verdict);
     let literal = decision.site.literal;
     // Approving binds a literal `ask` site outside a loop to its arguments;
@@ -331,10 +334,12 @@ fn item(decision: Decision, why: &[Taint], policy_hash: &str) -> PlanItem {
             labels: decision.labels,
             verdict: verdict.to_owned(),
             rules: decision.rules,
+            scopes: if decision.verdict == Verdict::Ask {
+                scopes.to_vec()
+            } else {
+                Vec::new()
+            },
             asking: decision.asking,
-            // A plan's site offers no grant (APP-004): no scope, so no form
-            // of the request offers one and the engine makes none.
-            scopes: Vec::new(),
             policy_hash: policy_hash.to_owned(),
             tool_hash: decision.tool_hash,
             rule: decision.rule,

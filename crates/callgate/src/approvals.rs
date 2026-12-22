@@ -61,7 +61,7 @@ use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
     PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
-    plan_binds_whole, render_plan, render_with_offers, seal, sign,
+    plan_binds_whole, render_plan_with_offers, render_with_offers, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
@@ -762,30 +762,38 @@ impl Approvals {
         };
         // APP-004: each item that asks offers a grant, from the call's
         // literal arguments that redaction left alone, answering its asking
-        // rules.
+        // rules. A plan's site too (ruling 2 of 22 Dec on #289), never on a
+        // dynamic argument: the offer is read from what its item seals.
         let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
             .iter()
             .zip(&bound)
-            .map(|(asked, (arguments, _, keys))| {
+            .enumerate()
+            .map(|(index, (asked, (arguments, _, keys)))| {
                 if asked.verdict != "ask" {
                     return None;
                 }
-                answer::offer(&detail(asked, arguments, keys)).map(|constraints| {
-                    callgate_gate::approvals::Offer {
-                        constraints,
-                        rules: asked.asking.clone(),
-                        scopes: asked.scopes.clone(),
-                    }
+                let mut detail = detail(asked, arguments, keys);
+                if let (Some(site), Value::Object(fields)) = (
+                    plan.as_ref().and_then(|plan| plan.sites.get(index)),
+                    &mut detail,
+                ) {
+                    fields.insert("dynamic".into(), json!(site.dynamic));
+                }
+                answer::offer(&detail).map(|constraints| callgate_gate::approvals::Offer {
+                    constraints,
+                    rules: asked.asking.clone(),
+                    scopes: asked.scopes.clone(),
                 })
             })
             .collect();
         let text = match &plan {
-            Some(plan) => render_plan(
+            Some(plan) => render_plan_with_offers(
                 &request,
                 &PlanView {
                     summary: plan.summary,
                     sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
                 },
+                &offers,
                 now_ms,
             ),
             None => render_with_offers(&request, &offers, now_ms),

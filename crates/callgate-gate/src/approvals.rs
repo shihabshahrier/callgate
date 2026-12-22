@@ -948,6 +948,82 @@ pub fn render_plan(request: &Request, plan: &PlanView, now_ms: u64) -> String {
     render_with(request, Some(plan), &[], now_ms)
 }
 
+/// [`render_plan`], with the grant each site offers (APP-004; `offers` as
+/// [`render_with_offers`] takes them): on the line after the site's own,
+/// as a choice of its own (ruling 2 of 22 Dec on #289).
+pub fn render_plan_with_offers(
+    request: &Request,
+    plan: &PlanView,
+    offers: &[Option<Offer>],
+    now_ms: u64,
+) -> String {
+    render_with(request, Some(plan), offers, now_ms)
+}
+
+/// Item `index`'s offer, if it has one, as a line of a plan's request.
+fn site_offer(
+    out: &mut String,
+    request: &Request,
+    index: usize,
+    item: &Item,
+    offers: &[Option<Offer>],
+) {
+    if let Some(choice) = offers
+        .get(index)
+        .and_then(Option::as_ref)
+        .and_then(|offer| offer_choice(request, index, item, offer))
+    {
+        let _ = writeln!(out, "     {choice}");
+    }
+}
+
+/// Item `index`'s grant `offer` as a choice:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, numbered when the request has several
+/// items. `None` for an offer with no scope.
+fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> Option<String> {
+    let scopes = match (
+        offer.scopes.iter().any(|scope| scope == "run"),
+        offer.scopes.iter().any(|scope| scope == "conversation"),
+    ) {
+        (true, true) => "this run or conversation",
+        (true, false) => "this run",
+        (false, true) => "this conversation",
+        (false, false) => return None,
+    };
+    let mut keys: Vec<&String> = offer.constraints.keys().collect();
+    keys.sort_unstable();
+    let constraints = if keys.is_empty() {
+        "with any arguments".to_owned()
+    } else {
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "{}=={}",
+                    cut(key, !is_word(key)),
+                    value_text(&offer.constraints[key.as_str()])
+                )
+            })
+            .collect();
+        format!("where {}", parts.join(" and "))
+    };
+    let rules = if offer.rules.is_empty() {
+        "-".to_owned()
+    } else {
+        line_text(&offer.rules.join(", "))
+    };
+    let label = if request.items.len() > 1 {
+        format!("grant {}", index + 1)
+    } else {
+        "grant".to_owned()
+    };
+    Some(format!(
+        "[{label}: allow {} {constraints} for {scopes}, answering {rules}]",
+        line_text(&item.tool)
+    ))
+}
+
 fn render_with(
     request: &Request,
     plan: Option<&PlanView>,
@@ -999,6 +1075,7 @@ fn render_with(
                 arguments
             );
             let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
+            site_offer(&mut out, request, index, item, offers);
             continue;
         }
         let _ = writeln!(
@@ -1050,6 +1127,9 @@ fn render_with(
                 let _ = writeln!(out, "     arguments: {} (redacted)", item.args);
             }
         }
+        if site.is_some() {
+            site_offer(&mut out, request, index, item, offers);
+        }
     }
     if let Some(plan) = plan.map(|plan| &plan.summary) {
         let hidden = plan.sites_total.saturating_sub(plan.sites_shown);
@@ -1070,52 +1150,17 @@ fn render_with(
         }
     }
     out.push_str("  [approve] [deny]");
-    let numbered = request.items.len() > 1;
-    for (index, (item, offer)) in request.items.iter().zip(offers).enumerate() {
-        let Some(offer) = offer else {
-            continue;
-        };
-        let scopes = match (
-            offer.scopes.iter().any(|scope| scope == "run"),
-            offer.scopes.iter().any(|scope| scope == "conversation"),
-        ) {
-            (true, true) => "this run or conversation",
-            (true, false) => "this run",
-            (false, true) => "this conversation",
-            (false, false) => continue,
-        };
-        let mut keys: Vec<&String> = offer.constraints.keys().collect();
-        keys.sort_unstable();
-        let constraints = if keys.is_empty() {
-            "with any arguments".to_owned()
-        } else {
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|key| {
-                    format!(
-                        "{}=={}",
-                        cut(key, !is_word(key)),
-                        value_text(&offer.constraints[key.as_str()])
-                    )
-                })
-                .collect();
-            format!("where {}", parts.join(" and "))
-        };
-        let rules = if offer.rules.is_empty() {
-            "-".to_owned()
-        } else {
-            line_text(&offer.rules.join(", "))
-        };
-        let label = if numbered {
-            format!("grant {}", index + 1)
-        } else {
-            "grant".to_owned()
-        };
-        let _ = write!(
-            out,
-            " [{label}: allow {} {constraints} for {scopes}, answering {rules}]",
-            line_text(&item.tool)
-        );
+    // A plan's offers follow their sites instead (ruling 2 of 22 Dec on
+    // #289).
+    if plan.is_none() {
+        for (index, (item, offer)) in request.items.iter().zip(offers).enumerate() {
+            if let Some(choice) = offer
+                .as_ref()
+                .and_then(|offer| offer_choice(request, index, item, offer))
+            {
+                let _ = write!(out, " {choice}");
+            }
+        }
     }
     out.push('\n');
     out
