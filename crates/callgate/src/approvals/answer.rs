@@ -337,8 +337,11 @@ impl AnswerForm {
 /// (`detail.redacted`) is offered to no one, whatever its shown value looks
 /// like: nobody can see it (finding 6 of the review of #273). Nor is a
 /// plan site's dynamic argument (`detail.dynamic`, APP-001), whose shown
-/// value is its expression's text.
+/// value is its expression's text. A plan's site offers none at all when
+/// its offer is not shown whole ([`offer_shown_whole`]; G2 and G3 of the
+/// review of `8d148ea7` on #289).
 ///
+/// [`offer_shown_whole`]: callgate_gate::approvals::offer_shown_whole
 /// [`MAX_SHOWN_ARGUMENTS`]: callgate_gate::approvals::MAX_SHOWN_ARGUMENTS
 /// [`offer_constraints`]: callgate_gate::approvals::offer_constraints
 pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
@@ -351,7 +354,14 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)
+    let offered = callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)?;
+    // A plan's site offers a grant only when its offer is shown whole (G2
+    // and G3 of the review of `8d148ea7`): the text, the body and this
+    // check all read this one answer.
+    if detail["plan"].is_object() && !callgate_gate::approvals::offer_shown_whole(&offered) {
+        return None;
+    }
+    Some(offered)
 }
 
 /// The scopes a grant of a request item is offered in: its [`scopes`] when

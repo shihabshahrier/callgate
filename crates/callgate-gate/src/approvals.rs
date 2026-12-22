@@ -66,6 +66,13 @@ pub const MAX_LISTED_SITES: usize = 256;
 /// with `…`.
 pub const MAX_LISTED_LINE_CHARS: usize = 256;
 
+/// Most bytes a plan site's offered constraints may render to on its offer
+/// line, escaped by the plan's rule (`k=="v" and …`), for the site to offer
+/// a grant (G2 of the review of `8d148ea7` on #289). An offer is shown whole
+/// or not made, so this bounds what offers add to the largest plan: its
+/// request stays under the callback's 1 MiB with every site offering.
+pub const MAX_OFFER_BYTES: usize = 512;
+
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -834,6 +841,38 @@ pub fn offer_constraints(
             })
             .collect(),
     )
+}
+
+/// Whether a plan site's offered `constraints` are shown whole on its offer
+/// line (G2 and G3 of the review of `8d148ea7` on #289): each key and value
+/// uncut by the plan's rule, and all of them in at most
+/// [`MAX_OFFER_BYTES`]. A plan site whose offer is not shown whole offers no
+/// grant: nobody consents to a constraint they did not see.
+pub fn offer_shown_whole(constraints: &Map<String, Value>) -> bool {
+    let whole = |text: &str| {
+        plan_escape_units(text)
+            .iter()
+            .map(|unit| unit.chars().count())
+            .sum::<usize>()
+            <= MAX_VALUE_CHARS
+    };
+    let mut shown = 0usize;
+    for (index, (key, value)) in constraints.iter().enumerate() {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if !whole(key) || !whole(&text) {
+            return false;
+        }
+        let part = format!(
+            "{}=={}",
+            plan_cut(key, !is_word(key)),
+            offer_value_text(value)
+        );
+        shown += part.len() + if index == 0 { 0 } else { " and ".len() };
+    }
+    shown <= MAX_OFFER_BYTES
 }
 
 /// A key as the request's text shows it.

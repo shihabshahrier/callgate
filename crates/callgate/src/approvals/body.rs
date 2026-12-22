@@ -12,8 +12,9 @@ use serde_json::{Map, Value, json};
 
 use super::answer::{Scope, offer, offered_scopes};
 
-/// Most bytes of compact JSON a listed plan site's `arguments`, and its
-/// `offer`, take in the body (ruling 9 of the review of #288).
+/// Most bytes of compact JSON a listed plan site's `arguments` take in the
+/// body (ruling 9 of the review of #288). Its `offer` is never cut: it is
+/// whole or absent (G3 of the review of `8d148ea7` on #289).
 pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 
 /// `row`'s body: `id`, `kind`, `run_id`, `expires_at` (RFC 3339 UTC),
@@ -28,9 +29,11 @@ pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 /// `bound`, `dynamic` (the names of the arguments it shows that are known
 /// only when it runs, as `arguments` names them) and `literal`. Only a site
 /// the plan binds has a binding (finding 10 of the review of #288). A site it does not bind is listed on one line, so its
-/// `arguments` and `offer` are shown in at most [`LISTED_ARGUMENT_BYTES`]
-/// each, keys in sorted order, with `more_arguments` counting the keys
-/// left out (ruling 9): the body stays under the callback's 1 MiB.
+/// `arguments` are shown in at most [`LISTED_ARGUMENT_BYTES`], keys in
+/// sorted order, with `more_arguments` counting the keys left out (ruling
+/// 9): the body stays under the callback's 1 MiB. Its `offer` is whole, or
+/// absent: an offer is bounded by `MAX_OFFER_BYTES` when it is made (G2 of
+/// the review of `8d148ea7` on #289).
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
     let plan = row.kind == "plan";
     let items: Vec<Value> = row
@@ -95,14 +98,11 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                         .collect::<Vec<_>>()
                 ),
             );
+            // The offer the text shows and the engine takes, whole: a plan
+            // site's is shown whole or not made (G2 and G3 of the review of
+            // `8d148ea7` on #289), so it is never cut here.
             if let Some(offered) = offer(detail) {
-                let offered = Value::Object(offered);
-                let offered = if listed {
-                    shown_arguments_within(&offered, LISTED_ARGUMENT_BYTES).0
-                } else {
-                    shown_arguments(&offered)
-                };
-                fields.insert("offer".into(), offered);
+                fields.insert("offer".into(), shown_arguments(&Value::Object(offered)));
             }
             if plan {
                 for key in [
