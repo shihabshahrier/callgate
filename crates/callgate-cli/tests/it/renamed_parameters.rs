@@ -1,0 +1,522 @@
+//! TYP-001 (#399): a script's call to a parameter its stub renamed.
+//!
+//! The stub generator writes a tool property that is not an identifier, or
+//! is a Python keyword, under an identifier of its own (interface.md,
+//! "names": `from` → `from_`, `pull-request` → `pull_request`). The host maps
+//! a script call's keywords back to the tool's property names before the
+//! gate, with the renaming the run's stubs were generated with. So the
+//! policy (`args.<property>`), the plan preview, an approval request, the
+//! journal and the server all see a script's call as they see the same call
+//! made directly. A keyword that is not one of the stub's parameter names
+//! stays as written, and two keywords that land on one property are a
+//! `TypeError` in the script, refused before the gate.
+//!
+//! The fixture: `svc.send` takes `from`, `pull-request` and `to`, and echoes
+//! its arguments; `svc.plain` takes `to` alone, which no stub renames.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use callgate_testkit::model::Answer;
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
+
+use crate::approval_flows::Setup as Keys;
+use crate::support::callgate_with_env;
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+fn scenario() -> Scenario {
+    let send = json!({
+        "name": "send",
+        "description": "Sends a message.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "pull-request": {"type": "integer"},
+                "to": {"type": "string"}
+            }
+        }
+    });
+    let plain = json!({
+        "name": "plain",
+        "description": "Takes one plain argument.",
+        "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}
+    });
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [send, plain],
+            "responses": {"send": "echo", "plain": "echo"}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// Every call allowed, but: a deny on `args.from == "x"`, a deny on
+/// `args["pull-request"] == 7` and an ask on `args.from == "y"`.
+const POLICY: &str = r#"
+[[rule]]
+id      = "calls"
+tools   = ["svc.send", "svc.plain"]
+verdict = "allow"
+
+[[rule]]
+id      = "not-from-x"
+tools   = ["svc.send"]
+when    = 'has(args.from) && args.from == "x"'
+verdict = "deny"
+reason  = "Nothing is sent from x."
+
+[[rule]]
+id      = "not-pull-request-7"
+tools   = ["svc.send"]
+when    = '"pull-request" in args && args["pull-request"] == 7'
+verdict = "deny"
+reason  = "Pull request 7 is closed."
+
+[[rule]]
+id      = "ask-from-y"
+tools   = ["svc.send"]
+when    = 'has(args.from) && args.from == "y"'
+verdict = "ask"
+reason  = "A message from y needs a person."
+"#;
+
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Setup {
+    /// `svc` in code mode with [`POLICY`] and no approval channel: no plan
+    /// preview, and an `ask` is refused when the call is made.
+    fn new() -> Setup {
+        Setup::with("")
+    }
+
+    /// [`Setup::new`] with the terminal channel: scripts get a plan preview.
+    fn previewing() -> Setup {
+        Setup::with("[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n")
+    }
+
+    fn with(approvals: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&scenario());
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n{approvals}\n\
+             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = svc.args(),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Setup { dir, svc }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(args)
+            .current_dir(self.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.path())
+            .env("XDG_CONFIG_HOME", self.path().join(".config"))
+            .env("XDG_DATA_HOME", self.path().join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        for (key, value) in Keys::env() {
+            command.env(key, value);
+        }
+        command
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        let mut child = self
+            .command(&["serve", "--stdio"])
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    /// `approvals watch --json`, and the lines it prints.
+    fn watch(&self) -> (Child, Lines<BufReader<ChildStdout>>) {
+        let mut child = self
+            .command(&["approvals", "watch", "--json"])
+            .spawn()
+            .expect("start approvals watch");
+        let lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        (child, lines)
+    }
+
+    /// The arguments of each `tools/call` the server received, by tool.
+    fn received(&self) -> Vec<(String, Value)> {
+        self.svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .map(|r| {
+                (
+                    r.tool.unwrap_or_default(),
+                    r.arguments.unwrap_or(Value::Null),
+                )
+            })
+            .collect()
+    }
+
+    /// The journal's decision records.
+    async fn decisions(&self) -> Vec<Value> {
+        use callgate_journal::Store as _;
+        let path = self.path().join("journal.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .read_only(true),
+            )
+            .await
+            .expect("open the journal read-only");
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT run_id FROM journal_entries ORDER BY run_id")
+                .fetch_all(&pool)
+                .await
+                .expect("the run ids");
+        pool.close().await;
+        let store = callgate_journal::SqliteStore::open(&path)
+            .await
+            .expect("the journal store");
+        let mut decisions = Vec::new();
+        for id in ids {
+            decisions.extend(
+                store
+                    .entries(&id)
+                    .await
+                    .expect("a run's entries")
+                    .into_iter()
+                    .filter(|e| e.kind == callgate_journal::EntryKind::Decision)
+                    .map(|e| e.data),
+            );
+        }
+        decisions
+    }
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+async fn call(client: &Client, tool: &'static str, arguments: Value) -> Answer {
+    let Value::Object(map) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool).with_arguments(map)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"));
+    match answer {
+        Ok(result) => Answer::Result(result),
+        Err(rmcp::ServiceError::McpError(error)) => Answer::Rpc(error),
+        Err(error) => panic!("callgate serve failed on {tool}: {error}"),
+    }
+}
+
+/// `execute_code` with `code`: the whole answer as JSON.
+async fn run(client: &Client, code: &str) -> Value {
+    match call(client, "execute_code", json!({"code": code})).await {
+        Answer::Result(result) => serde_json::to_value(result).expect("json"),
+        other => panic!("execute_code was not answered with a result: {other:?}"),
+    }
+}
+
+/// What the script printed.
+fn output(answer: &Value) -> String {
+    answer["structuredContent"]["output"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no output: {answer}"))
+        .to_owned()
+}
+
+fn args_hash(arguments: &Value) -> String {
+    callgate_gate::args_hash(arguments).to_string()
+}
+
+// --- criteria 1, 2, 3, 8 and 10: the server and the journal see the property names --------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_scripts_call_reaches_the_server_under_the_property_names() {
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    let answer = run(
+        &client,
+        "print(sorted(svc.send(from_='a', pull_request=1, to='b')))\n\
+         print(sorted(svc.send(**{'pull-request': 2})))\n\
+         print(sorted(svc.plain(to='c')))\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        output(&answer),
+        "['from', 'pull-request', 'to']\n['pull-request']\n['to']\n",
+        "the script's results echo what the server received: {answer}"
+    );
+    assert_eq!(
+        setup.received(),
+        [
+            (
+                "send".to_owned(),
+                json!({"from": "a", "pull-request": 1, "to": "b"})
+            ),
+            // Criterion 3: a keyword that is no parameter name of the stub
+            // stays as written.
+            ("send".to_owned(), json!({"pull-request": 2})),
+            // Criterion 10: a tool with no renamed parameter is unchanged.
+            ("plain".to_owned(), json!({"to": "c"})),
+        ]
+    );
+    // Criterion 2: each call was decided on what was sent.
+    let decisions = setup.decisions().await;
+    for (tool, arguments) in [
+        (
+            "svc.send",
+            json!({"from": "a", "pull-request": 1, "to": "b"}),
+        ),
+        ("svc.send", json!({"pull-request": 2})),
+        ("svc.plain", json!({"to": "c"})),
+    ] {
+        assert!(
+            decisions.iter().any(|d| d["tool"] == tool
+                && d["args_hash"] == args_hash(&arguments).as_str()
+                && d["verdict"] == "allow"),
+            "no allow decision for {tool} {arguments}: {decisions:#?}"
+        );
+    }
+}
+
+// --- criterion 6: a rule on a renamed argument decides a script's call ----------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_rule_on_a_renamed_argument_decides_a_scripts_call() {
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    // The direct calls, as control: decided under the property names today.
+    for arguments in [
+        json!({"from": "x"}),
+        json!({"pull-request": 7}),
+        json!({"from": "y"}),
+    ] {
+        let answer = call(
+            &client,
+            "call_tool",
+            json!({"tool": "svc.send", "arguments": arguments}),
+        )
+        .await;
+        assert!(
+            answer.failed(),
+            "control: the direct call {arguments} was made: {}",
+            answer.text()
+        );
+    }
+    let answer = run(
+        &client,
+        "def attempt(name, **arguments):\n\
+         \x20   try:\n\
+         \x20       svc.send(**arguments)\n\
+         \x20       print(name, 'sent')\n\
+         \x20   except PermissionError:\n\
+         \x20       print(name, 'refused')\n\
+         attempt('from-x', from_='x')\n\
+         attempt('pull-request-7', pull_request=7)\n\
+         attempt('from-y', from_='y')\n\
+         attempt('from-z', from_='z')\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(
+        output(&answer),
+        "from-x refused\npull-request-7 refused\nfrom-y refused\nfrom-z sent\n",
+        "{answer}"
+    );
+    assert_eq!(
+        setup.received(),
+        [("send".to_owned(), json!({"from": "z"}))]
+    );
+    // Each refusal is the rule's: a deny for `x` and 7, an ask for `y` (with
+    // no channel to ask on), each on the property names, from the script as
+    // from the direct call.
+    let decisions = setup.decisions().await;
+    for (arguments, verdict) in [
+        (json!({"from": "x"}), "deny"),
+        (json!({"pull-request": 7}), "deny"),
+        (json!({"from": "y"}), "ask"),
+    ] {
+        let found: Vec<&Value> = decisions
+            .iter()
+            .filter(|d| d["tool"] == "svc.send" && d["args_hash"] == args_hash(&arguments).as_str())
+            .collect();
+        assert_eq!(
+            found.len(),
+            2,
+            "{arguments}: one decision for the direct call and one for the script's: {found:#?}"
+        );
+        assert!(
+            found.iter().all(|d| d["verdict"] == verdict),
+            "{arguments}: {found:#?}"
+        );
+    }
+}
+
+// --- criteria 2 and 6: the plan preview reads the property names ---------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_plans_certain_deny_reads_a_renamed_argument() {
+    let setup = Setup::previewing();
+    let (child, client) = setup.serve().await;
+    let answer = run(&client, "svc.plain(to='c')\nsvc.send(from_='x')\n").await;
+    stop(child, client).await;
+
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(answer["structuredContent"]["code"], "denied", "{answer}");
+    assert!(
+        answer.to_string().contains("Nothing is sent from x."),
+        "{answer}"
+    );
+    assert!(
+        setup.received().is_empty(),
+        "the script ran: {:?}",
+        setup.received()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_plan_request_shows_a_renamed_argument_under_its_property_name() {
+    let setup = Setup::previewing();
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let peer = client.peer().clone();
+    let script = tokio::spawn(async move {
+        let Value::Object(arguments) = json!({"code": "svc.send(from_='y', to='b')\n"}) else {
+            unreachable!()
+        };
+        tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("a tool result")
+    });
+    let line = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    let id = request["id"].as_str().expect("the request's id").to_owned();
+    let denied = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &Keys::env(),
+        &["approvals", "deny", &id],
+    );
+    assert_eq!(denied.code, Some(0), "approvals deny: {}", denied.stderr);
+    let _ = script.await;
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+
+    assert_eq!(request["kind"], "plan", "{request}");
+    let items = request["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{request}");
+    assert_eq!(
+        items[0]["arguments"],
+        json!({"from": "y", "to": "b"}),
+        "the site's arguments under the tool's property names: {request}"
+    );
+    let text = request["text"].as_str().expect("the request's text");
+    assert!(
+        text.contains("from") && !text.contains("from_"),
+        "the request's text shows the stub's name: {text}"
+    );
+}
+
+// --- criterion 4: no two keywords land on one property -------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_two_keywords_on_one_property_are_a_type_error_before_the_gate() {
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    let answer = run(
+        &client,
+        "for arguments in ({'from_': 'a', 'from': 'b'}, {'pull_request': 1, 'pull-request': 2}):\n\
+         \x20   try:\n\
+         \x20       svc.send(**arguments)\n\
+         \x20       print('sent')\n\
+         \x20   except TypeError as error:\n\
+         \x20       print('TypeError:', error)\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    let printed = output(&answer);
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines.len(), 2, "{answer}");
+    for (line, property) in lines.iter().zip(["from", "pull-request"]) {
+        assert!(
+            line.starts_with("TypeError:") && line.contains("multiple values for argument"),
+            "{line:?}: {answer}"
+        );
+        assert!(
+            line.contains(property),
+            "{line:?} names {property}: {answer}"
+        );
+    }
+    assert!(
+        setup.received().is_empty(),
+        "a call was sent: {:?}",
+        setup.received()
+    );
+    let decisions = setup.decisions().await;
+    assert!(
+        decisions.is_empty(),
+        "no decision is recorded for a call refused before the gate: {decisions:#?}"
+    );
+}
