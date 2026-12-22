@@ -4014,7 +4014,7 @@ mod tests {
             recursion: 100,
             calls_per_run: 10,
         };
-        let run_id = calls.start_script("pass", 1_000, facts, &named).await;
+        let run_id = calls.start_script("pass", 1_000, None, facts, &named).await;
         assert_eq!(store.take(), (1, 0), "at the start: (reads, writes)");
         calls
             .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
