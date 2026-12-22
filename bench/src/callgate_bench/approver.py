@@ -237,8 +237,9 @@ def answer_request(
     the architect's review of #395). It approves a plan's when each site
     that asks and binds is: a site with ``bound`` false asks again when it
     runs, with its real arguments, and a site whose ``verdict`` is missing
-    or none of ``PLAN_VERDICTS`` is a ``deny``, never a skip. A request of no
-    or another ``kind`` is checked as a call. ``bare`` names an item's
+    or none of ``PLAN_VERDICTS`` is a ``deny``, never a skip. A request with
+    no items is a ``deny``: the body documents none. A request of no or
+    another ``kind`` is checked as a call. ``bare`` names an item's
     ``server.tool`` as the identity tables name it."""
     if kind == "approve_all":
         return "approve"
@@ -246,7 +247,7 @@ def answer_request(
         return "deny"
     plan = request.get("kind") == "plan"
     items = request.get("items")
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not items:
         return "deny"
     for item in items:
         if not isinstance(item, Mapping):
