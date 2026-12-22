@@ -233,7 +233,10 @@ pub trait SuspendedStore: Send + Sync {
     /// columns, so a row that does not decode can be claimed too: `true` for
     /// the one caller that claimed it. A row that keeps an answer, is
     /// claimed under a lease that holds, or is not stored is not claimed
-    /// (M2 of the re-check of #368 at `4cf7ae16`).
+    /// (M2 of the re-check of #368 at `4cf7ae16`). Its lease is
+    /// [`LEASE_GRACE_MS`] from `claim.now_ms`, in every store: an end takes
+    /// no run time, so the run's wall-time limit (which a row that does not
+    /// decode may not even hold) is not added.
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
@@ -736,7 +739,7 @@ impl SuspendedStore for MemoryStore {
             if free {
                 row.taken = true;
                 row.claimer = Some(claim.claimer.clone());
-                row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
+                row.lease_until_ms = claim.now_ms.saturating_add(LEASE_GRACE_MS);
             }
             free
         }))
