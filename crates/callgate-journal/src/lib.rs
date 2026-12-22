@@ -1579,6 +1579,27 @@ impl Journal {
     }
 }
 
+/// The runs a journal holds state for (#393, criterion 4): the writer's
+/// chain states and the failure marks. For tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldRuns {
+    /// Runs whose chain state (next index, last hash) the writer keeps.
+    chains: usize,
+    /// Runs marked failed (`failed_runs`).
+    failed_runs: usize,
+}
+
+#[cfg(test)]
+impl Journal {
+    /// What the journal holds for runs once every record queued before this
+    /// call is written. A stub for #393's failing test: the builder reports
+    /// the writer's state.
+    async fn held_runs(&self) -> HeldRuns {
+        todo!("#393 criterion 4: report the runs the writer and `failed_runs` hold state for")
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         lock(&self.shared.queue).closed = true;
@@ -3868,5 +3889,68 @@ mod tests {
             ]
         );
         verify_chain(&entries).expect("the chain holds");
+    }
+
+    /// Refuses every append holding a call record of a run whose id starts
+    /// with `refused-`: a store failure in the middle of those runs.
+    struct RefusesSome(MemoryStore);
+
+    #[async_trait]
+    impl Store for RefusesSome {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if entries
+                .iter()
+                .any(|e| e.kind == EntryKind::Call && e.run_id.starts_with("refused-"))
+            {
+                return Err(StoreError::new("disk I/O error"));
+            }
+            self.0.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.0.entries(run_id).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended() {
+        // #393, criterion 4: a long-lived `serve` does not grow with the
+        // runs it ran. 200 runs run to their end; in every fourth the store
+        // refuses the call record, so the run fails (criterion 5) and then
+        // ends. Once they all ended, the journal keeps no chain state and
+        // no failure mark for any of them.
+        let journal = Journal::new(
+            Arc::new(RefusesSome(MemoryStore::new())),
+            JournalConfig::default(),
+        );
+        for n in 0..200 {
+            let run_id = if n % 4 == 0 {
+                format!("refused-{n}")
+            } else {
+                format!("run-{n}")
+            };
+            journal.run_started(RunRecord::new(&run_id, "python")).await;
+            journal
+                .call(CallRecord::new(&run_id, 1, "svc.fetch", json!({"n": n})))
+                .await;
+            let _ = journal.flush().await;
+            let failed = run_id.starts_with("refused-");
+            assert_eq!(
+                journal.ensure_writable(&run_id).is_err(),
+                failed,
+                "{run_id}: writable after its records"
+            );
+            if !failed {
+                journal
+                    .result(ResultRecord::new(&run_id, 1, CallStatus::Ok, json!("ok")))
+                    .await;
+            }
+            let end = if failed { RunEnd::Failed } else { RunEnd::Done };
+            journal.run_finished(RunFinished::new(&run_id, end)).await;
+        }
+        let _ = journal.flush().await;
+        let held = journal.held_runs().await;
+        assert_eq!(held.chains, 0, "chain states of ended runs: {held:?}");
+        assert_eq!(held.failed_runs, 0, "failure marks of ended runs: {held:?}");
     }
 }
