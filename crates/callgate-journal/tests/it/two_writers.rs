@@ -192,7 +192,7 @@ async fn jrn_001_a_record_the_store_refuses_still_fails_the_run() {
     // #393, criterion 5: no audit, no action, as before. A's index is stale
     // (B appended after it), and then the store refuses A's record for
     // another reason. The run fails in A, and stays failed after A's next
-    // record is stored. The refused record is not in the chain, which
+    // record (a call record) is stored. The refused record is not in the chain, which
     // verifies.
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join("journal.db");
@@ -218,12 +218,24 @@ async fn jrn_001_a_record_the_store_refuses_still_fails_the_run() {
         .expect_err("a run whose record was not stored dispatches no more calls");
     assert_eq!(error.code(), "journal_error");
 
-    a.run_finished(RunFinished::new(RUN, RunEnd::Failed)).await;
+    // A's next record, stored. Not `run_finished`: once this process
+    // stores that, it drops the run's failure mark (criterion 4 as ruled in
+    // point 3 of the architect's conditions on #393).
+    a.call(CallRecord::new(RUN, 2, "svc.next", json!({}))).await;
     let _ = a.flush().await;
+    assert!(
+        stored(&path, RUN)
+            .await
+            .iter()
+            .any(|entry| entry.kind == EntryKind::Call && entry.data["tool"] == "svc.next"),
+        "A's next record was not stored"
+    );
     assert!(
         a.ensure_writable(RUN).is_err(),
         "a later record that was stored made the run writable again"
     );
+    a.run_finished(RunFinished::new(RUN, RunEnd::Failed)).await;
+    let _ = a.flush().await;
     let entries = stored(&path, RUN).await;
     assert!(
         !entries
