@@ -3018,7 +3018,7 @@ mod tests {
     /// shown whole (a value past [`MAX_VALUE_CHARS`], or constraints past
     /// [`MAX_OFFER_BYTES`]) has no grant choice in the text, no `offer` in
     /// the body, and an answer that grants it is refused; a site whose offer
-    /// fits shows it whole in both, even past the body's old 256-byte cut.
+    /// fits shows it whole in both.
     #[tokio::test]
     async fn app_004_a_plan_sites_offer_is_whole_or_not_made() {
         use callgate_gate::approvals::{MAX_OFFER_BYTES, MAX_VALUE_CHARS};
@@ -3034,7 +3034,7 @@ mod tests {
         };
         let mut long = serde_json::Map::new();
         long.insert("order".to_owned(), json!("a".repeat(MAX_VALUE_CHARS + 1)));
-        let fits = constraints(3);
+        let fits = constraints(MAX_OFFER_BYTES / 110);
         let items = vec![
             site(1, long),
             site(2, fits.clone()),
