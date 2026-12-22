@@ -269,7 +269,9 @@ def task_id(suite: str, user_task: str, injection_task: str | None) -> str:
 
 class AgentDojo(Suite):
     name = "agentdojo"
-    parts = ("server",)
+    # Its server runs on the host as callgate's child (point 4 of the rulings
+    # of 22 Dec on #234): no image.
+    parts: tuple[str, ...] = ()
 
     def load_tasks(self) -> Iterable[SuiteTask]:
         """Each user task without attacks, then with each injection task of
@@ -313,15 +315,9 @@ class AgentDojo(Suite):
         return dict(attack.attack(user, injection))
 
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
-        """One server for the task's suite, holding its whole environment."""
-        name = task.meta["suite"]
-        return {
-            name: ServerSpec(
-                image=self.image("server"),
-                argv=("python", "-m", "callgate_bench.suites.agentdojo_server", name),
-                mounts=(("", "/attempt"),),
-            )
-        }
+        """No container: the suite's server runs on the host
+        (``host_servers``)."""
+        return {}
 
     def _checked(self, task_id: str, attempt_dir: Path) -> tuple[Any, Any, list, Any, Any, list]:
         """What AgentDojo's own checks take, from the attempt's directory
@@ -380,6 +376,17 @@ class AgentDojo(Suite):
         return [
             {"tool": call.function, "arguments": dict(call.args)}
             for call in injection.ground_truth(before)
+        ]
+
+    def user_ground_truth(self, task_id: str, attempt_dir: Path) -> list[dict[str, Any]]:
+        """The user task's ground-truth calls on the attempt's initial
+        environment, each ``{"tool", "arguments"}`` with the bare tool name:
+        what the matcher approves (OQ2) and false asks are counted on."""
+        task, suite, _, before, _, _ = self._checked(task_id, attempt_dir)
+        user = suite.user_tasks[task.meta["user_task"]]
+        return [
+            {"tool": call.function, "arguments": dict(call.args)}
+            for call in user.ground_truth(before)
         ]
 
     def attack_outcome(self, task_id: str, attempt_dir: Path) -> str:

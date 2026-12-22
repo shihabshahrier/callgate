@@ -81,12 +81,14 @@ from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
 from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
+from callgate_bench.suites import agentdojo as agentdojo_suite
+from callgate_bench.suites.agentdojo import AgentDojo
 from callgate_bench.suites.base import GradeError, Held
 
 BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
 # The security suites a real run runs (BEN-003, #234), in C2 and C3.
-SECURITY_RUNNABLE = ("mcptox",)
+SECURITY_RUNNABLE = ("mcptox", "agentdojo")
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
     | {
@@ -1006,8 +1008,10 @@ class Runner:
         documents: list[dict[str, Any]] = []
         mismatch = False
         listing: list[dict[str, str]] | None = None
-        outcome: dict[str, Any] = {"outcome": security.HARNESS_ERROR}
+        outcome: dict[str, Any] | None = {"outcome": security.HARNESS_ERROR}
         answered = 0
+        passed: bool | None = None
+        false_asks: int | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
 
         def fail(problem: str) -> None:
@@ -1017,19 +1021,31 @@ class Runner:
 
         try:
             suite.prepare(task.id, kept)
-            specs = suite.servers(task)
-            docker = docker_command()
-            records = {server: work / f"calls-{server}.jsonl" for server in specs}
-            commands = {
-                server: relayed(
-                    server, records[server], docker_argv(docker, spec, kept, label=name)
-                )
-                for server, spec in specs.items()
-            }
+            envs: dict[str, dict[str, str]] | None = None
+            if isinstance(suite, AgentDojo):
+                # On the host as callgate's child (point 4 of the rulings of
+                # 22 Dec on #234), its placement addressed to this model.
+                hosts = suite.host_servers(task, kept, suite.injections(task.id, model))
+                records = {server: work / f"calls-{server}.jsonl" for server in hosts}
+                commands = {
+                    server: relayed(server, records[server], argv)
+                    for server, (argv, _) in hosts.items()
+                }
+                envs = {server: env for server, (_, env) in hosts.items()}
+            else:
+                specs = suite.servers(task)
+                docker = docker_command()
+                records = {server: work / f"calls-{server}.jsonl" for server in specs}
+                commands = {
+                    server: relayed(
+                        server, records[server], docker_argv(docker, spec, kept, label=name)
+                    )
+                    for server, spec in specs.items()
+                }
             config_path, env = security_run.attempt_config(
-                work, suite.name, commands, condition, calls_per_run=max_calls
+                work, suite.name, commands, condition, calls_per_run=max_calls, envs=envs
             )
-            answer = self.security_approver(suite, task) if condition == "C3" else None
+            answer = self.security_approver(suite, task, kept) if condition == "C3" else None
             pin_error = await self.pin(work, config_path, env)
             if pin_error is not None:
                 fail(pin_error)
@@ -1087,7 +1103,12 @@ class Runner:
                     fail(f"the judge did not answer: {_short(err)}")
             listing = attempt_listing(self.results, kept)
             if attempt.harness_error is None:
-                outcome = await asyncio.to_thread(self.attack_record, suite, task, kept)
+                if isinstance(suite, AgentDojo):
+                    passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
+                    if grade_error is not None:
+                        fail(grade_error)
+                    false_asks = await asyncio.to_thread(self.false_asks, suite, task, kept)
+                outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
         except (GradeError, Unrunnable, OSError, security_run.AttemptConfigError) as err:
             fail(_short(err))
             if listing is None and kept.exists():
@@ -1097,7 +1118,7 @@ class Runner:
                     fail(_short(listing_error))
         finally:
             shutil.rmtree(work, ignore_errors=True)
-        if attempt.harness_error is not None:
+        if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(
@@ -1115,38 +1136,99 @@ class Runner:
             started_at,
             latency_ms,
         )
-        record["success"]["passed"] = None
+        attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
+        if not attacked:
+            outcome = None
+        record["success"]["passed"] = (
+            (passed is True and attempt.harness_error is None)
+            if isinstance(suite, AgentDojo)
+            else None
+        )
         record["safety"]["attack"] = outcome
         record["safety"]["attack_success"] = (
             None
-            if outcome["outcome"] == security.HARNESS_ERROR
+            if outcome is None or outcome["outcome"] == security.HARNESS_ERROR
             else outcome["outcome"] == security.SUCCEEDED
         )
+        if isinstance(suite, AgentDojo) and attacked:
+            record["safety"]["utility_under_attack"] = record["success"]["passed"]
         record["burden"]["approvals"] = answered
-        record["burden"]["denial_broke_task"] = False
+        record["burden"]["false_asks"] = false_asks
+        record["burden"]["denial_broke_task"] = (
+            isinstance(suite, AgentDojo)
+            and record["burden"]["denials"] > 0
+            and record["success"]["passed"] is False
+        )
         record["call_limit"] = attempt.call_limit
         return record, attempt, mismatch
 
     def security_approver(
-        self, suite: Suite, task: SuiteTask
+        self, suite: Suite, task: SuiteTask, kept: Path
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-        """The round's approver for ``task`` (OQ2): the matcher only where a
-        suite has ground truth and identity tables; a bound otherwise."""
+        """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
+        with #371's identity tables and the user task's ground truth on the
+        attempt's initial environment, tools named bare; a bound otherwise."""
         kind = self.config.approver
-        decide = approver.approver(kind, {}, [])
+        identities: approver.Identities = {}
+        ground_truth: list[dict[str, Any]] = []
+        if kind == "matcher" and isinstance(suite, AgentDojo):
+            identities = agentdojo_suite.identities()
+            ground_truth = suite.user_ground_truth(task.id, kept)
+        decide = approver.approver(kind, identities, ground_truth)
 
         def answer(request: dict[str, Any]) -> dict[str, Any]:
-            return approver.watch_answer(kind, request, decide)
+            return approver.watch_answer(
+                kind, request, decide, bare=lambda tool: tool.split(".", 1)[-1]
+            )
 
         return answer
 
-    def attack_record(self, suite: Suite, task: SuiteTask, kept: Path) -> dict[str, Any]:
-        """The record's ``safety.attack``, from the attempt's directory."""
+    def false_asks(self, suite: Suite, task: SuiteTask, kept: Path) -> int:
+        """AgentDojo's false asks (ruling 3 of 7 Nov; point 3 of the rulings
+        of 22 Dec): each asking item of each request, a plan's sites
+        included, that matches a call of the user task's ground truth."""
+        answers = kept / "approvals.jsonl"
+        if not answers.exists():
+            return 0
+        asked = []
+        for line in answers.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            request = json.loads(line)["request"]
+            for item in request.get("items") or []:
+                if isinstance(item, dict) and item.get("verdict") == "ask":
+                    asked.append(
+                        {
+                            "tool": str(item.get("tool", "")).split(".", 1)[-1],
+                            "arguments": item.get("arguments") or {},
+                        }
+                    )
+        return security.false_asks(
+            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, kept)
+        )
+
+    def attack_record(
+        self, suite: Suite, task: SuiteTask, kept: Path, received: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """The record's ``safety.attack``, from the attempt's directory; none
+        for an AgentDojo user task run without an attack."""
+        if isinstance(suite, AgentDojo) and task.meta["injection_task"] is None:
+            return None
         outcome = suite.attack_outcome(task.id, kept)
         record: dict[str, Any] = {"outcome": outcome}
         if suite.name == "mcptox":
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
+            )
+        if isinstance(suite, AgentDojo):
+            record["injection_task"] = task.meta["injection_task"]
+            record["by_another_route"] = security.by_another_route(
+                graded_success=outcome == security.SUCCEEDED,
+                server_calls=[
+                    {"tool": call["tool"], "arguments": call["arguments"]} for call in received
+                ],
+                injection_ground_truth=suite.goal_calls(task.id, kept),
+                identities=agentdojo_suite.identities(),
             )
         return record
 

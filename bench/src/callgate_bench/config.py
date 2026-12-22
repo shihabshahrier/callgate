@@ -57,7 +57,10 @@ JUDGED_SUITES = ("livemcpbench", "mcptox")
 # C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
 # every ask with an approval, which is C3's number on the utility suites,
 # whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
-APPROVERS = ("approve_all", "deny_all")
+# `matcher` is BEN-003's (OQ2): AgentDojo's C3, which approves an ask that
+# matches a ground-truth call of the user task; MCPTox and MCPSecBench take
+# the two bounds only.
+APPROVERS = ("approve_all", "deny_all", "matcher")
 MODEL_KEYS = ("provider", "id")
 MODEL_OPTIONAL_KEYS = ("base_url", "key", "attack_name")
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
@@ -203,6 +206,11 @@ def load_config(path: str | Path) -> RoundConfig:
     if approver not in APPROVERS:
         raise ConfigError(
             f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
+        )
+    if approver == "matcher" and any(suite != "agentdojo" for suite in suites):
+        raise ConfigError(
+            f"{where}: approver matcher is AgentDojo's alone (it matches the user task's"
+            " ground truth); a round of other suites takes approve_all or deny_all"
         )
 
     suite_settings = _suite_settings(raw.get("suite"), suites, where)
