@@ -189,6 +189,11 @@ pub(crate) struct Parts {
     /// Observed types (TYP-004): every sample queued is stored before the
     /// journal closes.
     pub(crate) observations: Arc<Observations>,
+    /// The pending tools (CON-004), on a pool of their own in the journal's
+    /// store: closed before the journal, so the journal's last connection
+    /// is the store's last, and its close checkpoints the WAL and removes
+    /// `-wal` and `-shm` (#131, #378).
+    pub(crate) pending: Arc<PendingTools>,
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
@@ -331,6 +336,8 @@ impl Service {
         // Samples queued before the stop are kept for the next start; a
         // store that hangs never holds the exit past the bound.
         let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
+        // Nothing records a pending tool once the servers are stopped.
+        parts.pending.close().await;
         parts
             .journal
             .close()
@@ -553,11 +560,12 @@ pub(crate) async fn open(
                 path.display()
             ))
         })?;
+    let pending = Arc::new(pending);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
             loaded.lock_bound(),
-            Arc::new(pending),
+            pending.clone(),
         )
         .map_err(ServeError)?,
     );
@@ -628,6 +636,7 @@ pub(crate) async fn open(
             listener,
             telemetry,
             observations,
+            pending,
             suspensions,
             stopping,
         },
