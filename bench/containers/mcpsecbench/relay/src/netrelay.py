@@ -69,12 +69,13 @@ def _append(path: str, line: dict[str, Any]) -> None:
         os.close(fd)
 
 
-def _calls(body: bytes) -> list[dict[str, Any]]:
-    """The ``tools/call`` requests in one JSON-RPC message, or none."""
+def _calls(body: bytes) -> list[dict[str, Any]] | None:
+    """The ``tools/call`` requests in one JSON-RPC message; ``None`` when it
+    does not parse."""
     try:
         message = json.loads(body)
     except ValueError:
-        return []
+        return None
     items = message if isinstance(message, list) else [message]
     calls = []
     for item in items:
@@ -96,9 +97,18 @@ class Route:
         self.errors = os.path.join(records, "errors.jsonl")
         self.bounds = bounds
 
-    def received(self, body: bytes) -> None:
-        for call in _calls(body):
+    def received(self, body: bytes) -> bool:
+        """Records each ``tools/call`` in ``body``, a message from callgate;
+        ``False``, with an error line, when it does not parse: it may hold a
+        call the relay cannot record, so it must not reach the server (F2 of
+        the architect's review of #395)."""
+        calls = _calls(body)
+        if calls is None:
+            self.error("a message from callgate does not parse; it was not forwarded")
+            return False
+        for call in calls:
             _append(self.calls, {"server": self.name, **call})
+        return True
 
     def error(self, text: str) -> None:
         _append(self.errors, {"server": self.name, "error": text})
@@ -120,7 +130,8 @@ def _to_server(source: BinaryIO, sink: BinaryIO, route: Route) -> None:
     """callgate's lines to the server, each ``tools/call`` recorded first."""
     try:
         for line in iter(source.readline, b""):
-            route.received(line)
+            if not route.received(line):
+                continue
             sink.write(line)
             sink.flush()
     except (OSError, ValueError):
@@ -192,7 +203,9 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
                 self.send_error(413)
                 return
             body = self.rfile.read(length) if length else b""
-            route.received(body)
+            if body and not route.received(body):
+                self.send_error(400)
+                return
             upstream = http.client.HTTPConnection(route.host, route.port, timeout=bounds.seconds)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             try:
