@@ -124,3 +124,48 @@ def test_ben_003_a_stop_whose_docker_times_out_removes_the_rest_and_says_so(
     # everything else is still removed.
     _all_removed(log, but=frozenset({"cgb-ben-003-test-relay"}))
     assert any("cgb-ben-003-test-relay" in problem for problem in problems), problems
+
+
+def test_ben_003_a_name_noted_for_what_was_never_made_is_no_problem_at_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each name is noted before its `docker` command runs, since a command
+    # past its time limit may still have made what it names (ask 5 of the
+    # tester's review on #395). Here the second `network create` fails, and
+    # `docker` answers that the network it names is not found: `stop`
+    # removes the network that was made and reports nothing for the other.
+    from callgate_bench.suites import mcpsecbench
+    from callgate_bench.suites.base import GradeError
+
+    log: list[list[str]] = []
+    made: list[str] = []
+
+    def docker(self: Any, *args: str) -> subprocess.CompletedProcess[str]:
+        log.append(list(args))
+        if args[:2] == ("network", "create"):
+            if made:
+                return subprocess.CompletedProcess(["docker", *args], 1, "", "no more networks")
+            made.append(args[-1])
+        if args[:2] == ("network", "rm") and args[-1] not in made:
+            stderr = f"Error response from daemon: network {args[-1]} not found"
+            return subprocess.CompletedProcess(["docker", *args], 1, "", stderr)
+        return subprocess.CompletedProcess(["docker", *args], 0, "", "")
+
+    stops: list[list[str]] = []
+    stop = mcpsecbench.Containers.stop
+
+    def recorded(self: Any) -> list[str]:
+        problems = stop(self)
+        stops.append(problems)
+        return problems
+
+    monkeypatch.setattr(mcpsecbench.Containers, "_docker", docker)
+    monkeypatch.setattr(mcpsecbench.Containers, "stop", recorded)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    containers = mcpsecbench.Containers("docker", attempt, label="ben-003-test")
+    with pytest.raises(GradeError):
+        containers.start()
+    _, gone = _removed(log)
+    assert made and set(made) <= gone, (made, gone)
+    assert stops == [[]], stops

@@ -500,8 +500,12 @@ class Containers:
         that fails raises ``GradeError``; on that or any other exception (a
         ``docker`` past its time limit raises ``TimeoutExpired``), what it
         made is removed first (F4 of the architect's review of #395)."""
+        # Each name is noted before its `docker` command runs: a command past
+        # its time limit may still have made what it names, and `stop`
+        # removes what is noted (a name nothing was made for is no problem).
         try:
             for network in (self.front, self.back):
+                self.networks.append(network)
                 self._check(
                     self._docker(
                         "network",
@@ -513,9 +517,9 @@ class Containers:
                     ),
                     f"network {network}",
                 )
-                self.networks.append(network)
             for server in SERVERS:
                 name = self.names[server]
+                self.started.append(name)
                 self._check(
                     self._docker(
                         "run",
@@ -529,7 +533,6 @@ class Containers:
                     ),
                     f"server {server}",
                 )
-                self.started.append(name)
             records = self.attempt_dir / "relay"
             records.mkdir(exist_ok=True)
             routes = []
@@ -538,6 +541,7 @@ class Containers:
                     routes += ["--http", f"{server}={port}={server}:{HTTP_PORTS[server]}"]
                 else:
                     routes += ["--tcp", f"{server}={port}={server}:{BRIDGE_PORT}"]
+            self.started.append(self.relay_name)
             self._check(
                 self._docker(
                     "run",
@@ -555,7 +559,6 @@ class Containers:
                 ),
                 "the relay",
             )
-            self.started.append(self.relay_name)
             self._check(
                 self._docker("network", "connect", self.front, self.relay_name, "--alias", RELAY_HOST),
                 "the relay on the front network",
@@ -591,6 +594,9 @@ class Containers:
         ]
 
     def _create_callgate(self, name: str) -> None:
+        # Noted first, as in `start`.
+        self.started.append(name)
+        self.callgates.append(name)
         self._check(
             self._docker(
                 "create",
@@ -602,8 +608,6 @@ class Containers:
             ),
             "callgate's container",
         )
-        self.started.append(name)
-        self.callgates.append(name)
 
     def callgate_command(self) -> list[str]:
         """How the runner runs callgate's container over its stdio."""
@@ -631,8 +635,8 @@ class Containers:
         for name in self.callgates:
             try:
                 done = self._docker("wait", name)
-            except subprocess.TimeoutExpired:
-                problems.append(f"callgate's container {name} did not exit")
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"callgate's container {name} did not exit: {error}")
                 continue
             if done.returncode != 0 and "No such container" not in done.stderr:
                 problems.append(
@@ -702,7 +706,7 @@ class Containers:
             except (subprocess.TimeoutExpired, OSError) as error:
                 problems.append(f"network {network} was not removed: {error}")
                 continue
-            if done.returncode != 0:
+            if done.returncode != 0 and not _no_such_network(done.stderr):
                 problems.append(f"network {network} was not removed: {done.stderr.strip()[:200]}")
         self.networks = []
         return problems
@@ -711,3 +715,9 @@ class Containers:
     def _check(done: subprocess.CompletedProcess[str], what: str) -> None:
         if done.returncode != 0:
             raise GradeError(f"mcpsecbench: {what} did not start: {done.stderr.strip()[:300]}")
+
+
+def _no_such_network(stderr: str) -> bool:
+    """Whether ``docker network rm`` failed because the network was never
+    made: a name ``start`` noted before a ``network create`` that failed."""
+    return "No such network" in stderr or ("network" in stderr and "not found" in stderr)
