@@ -220,6 +220,16 @@ _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# `success.passed` is null only where there is no user task to pass, MCPTox and
+# MCPSecBench (BEN-003): any other suite's record without it is broken, and
+# counting it as a failed task would lower a rate unseen.
+NO_USER_TASK = ("mcptox", "mcpsecbench")
+_SCHEMA["allOf"] = [
+    {
+        "if": {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+        "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
+    }
+]
 
 # Optional, so records from before it stay valid: the attempt directory the
 # runner kept under raw/ for a utility suite (BEN-002), one {path, sha256}
