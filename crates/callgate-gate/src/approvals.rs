@@ -1111,13 +1111,7 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
     } else {
         let parts: Vec<String> = keys
             .iter()
-            .map(|key| {
-                format!(
-                    "{}=={}",
-                    plan_cut(key, !is_word(key)),
-                    offer_value_text(&offer.constraints[key.as_str()])
-                )
-            })
+            .map(|key| offer_constraint_text(key, &offer.constraints[key.as_str()]))
             .collect();
         format!("where {}{free}", parts.join(" and "))
     };
@@ -1135,6 +1129,18 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
         "[{label}: allow {} {constraints} for {scopes}, answering {rules}]",
         plan_line_text(&item.tool)
     ))
+}
+
+/// One constraint of a grant as its offer line writes it, `key==value`, by
+/// the plan's rule (G1 of the review of `2d47678b` on #289): the one
+/// function every place that shows a standing permission uses, the offer
+/// line, the MCP form's `keep.` titles, and `grants list` and `runs show`.
+pub fn offer_constraint_text(key: &str, value: &Value) -> String {
+    format!(
+        "{}=={}",
+        plan_cut(key, !is_word(key)),
+        offer_value_text(value)
+    )
 }
 
 /// One value of an offer: as [`value_text`] shows a value, bare only when

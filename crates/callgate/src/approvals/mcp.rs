@@ -1035,8 +1035,8 @@ pub(crate) fn requested_schema(row: &ApprovalRow) -> Value {
         properties.insert(
             format!("keep.{key}"),
             json!({"type": "boolean", "default": true,
-                   "title": format!("For a grant: keep {key} = {}",
-                                     callgate_gate::approvals::shown_arguments(&value))}),
+                   "title": format!("For a grant: keep {}",
+                                     callgate_gate::approvals::offer_constraint_text(&key, &value))}),
         );
     }
     json!({"type": "object", "properties": properties, "required": ["answer"]})
