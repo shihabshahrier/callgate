@@ -234,3 +234,24 @@ fn app_004_a_key_the_offer_line_escapes_is_not_offered() {
     .expect("an offer");
     assert_eq!(Value::Object(offered), json!({"plain": "v"}));
 }
+
+/// G2 of the review of `8d148ea7` on #289: the bound is on what the offer
+/// line shows, the ` and ` between constraints included. An offer of
+/// exactly `MAX_OFFER_BYTES` is made; one byte more is not.
+#[test]
+fn app_004_an_offer_of_exactly_the_bound_is_made_and_one_byte_more_is_not() {
+    use callgate_gate::approvals::{MAX_OFFER_BYTES, offer_shown_whole};
+    let offer = |values: &[(&str, usize)]| -> Map<String, Value> {
+        values
+            .iter()
+            .map(|(key, n)| ((*key).to_owned(), json!("v".repeat(*n))))
+            .collect()
+    };
+    // `k==vv…`: the key, `==` and the value, unquoted (a word).
+    assert!(offer_shown_whole(&offer(&[("k", MAX_OFFER_BYTES - 3)])));
+    assert!(!offer_shown_whole(&offer(&[("k", MAX_OFFER_BYTES - 2)])));
+    // `a==vv… and b==vv…`: 3 + n, 5, 3 + 40.
+    let n = MAX_OFFER_BYTES - 3 - 5 - 3 - 40;
+    assert!(offer_shown_whole(&offer(&[("a", n), ("b", 40)])));
+    assert!(!offer_shown_whole(&offer(&[("a", n + 1), ("b", 40)])));
+}
