@@ -59,7 +59,9 @@ use tokio::task::JoinHandle;
 
 #[cfg(test)]
 use super::answer::CONVERSATION_TTL;
-use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, offer, offered_scopes};
+use super::answer::{
+    AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer, offered_scopes,
+};
 use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 
@@ -1193,27 +1195,25 @@ fn form_items(row: &ApprovalRow, named: &str) -> Result<Vec<Granted>, String> {
          such as 2,5"
             .to_owned()
     };
-    let mut granted: Vec<Granted> = Vec::new();
-    for part in named.split(',') {
-        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(refused());
-        }
-        let number: u32 = part.parse().map_err(|_| refused())?;
-        if granted.iter().any(|(item, _)| *item == number) {
-            return Err(refused());
-        }
-        let item = row
-            .items
-            .iter()
-            .find(|item| item.item == number)
-            .ok_or_else(refused)?;
-        if offered_scopes(&item.detail).is_empty() {
-            return Err(refused());
-        }
-        let constraints = offer(&item.detail).ok_or_else(refused)?;
-        granted.push((number, constraints));
-    }
-    Ok(granted)
+    let offering: Vec<u32> = row
+        .items
+        .iter()
+        .filter(|item| !offered_scopes(&item.detail).is_empty())
+        .map(|item| item.item)
+        .collect();
+    let numbers = item_numbers(named, &offering).map_err(|_| refused())?;
+    numbers
+        .into_iter()
+        .map(|number| {
+            let item = row
+                .items
+                .iter()
+                .find(|item| item.item == number)
+                .ok_or_else(refused)?;
+            let constraints = offer(&item.detail).ok_or_else(refused)?;
+            Ok((number, constraints))
+        })
+        .collect()
 }
 
 /// `invalid_answer`, as a tool result with `isError` (ruling 3).

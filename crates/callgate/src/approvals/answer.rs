@@ -327,6 +327,35 @@ impl AnswerForm {
     }
 }
 
+/// A text that is not the item numbers of items that offer a grant
+/// ([`item_numbers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotItemNumbers;
+
+/// The item numbers a grant names (`2,5`), as the request's message labels
+/// them (items 1 and 6 of the review of `2d47678b` on #289): digits only,
+/// without a leading zero, each one of `offering`, none twice, joined by
+/// `,`. The one parser of them, for the MCP form's `items` and the
+/// terminal's prompt. `Err` for anything else.
+pub fn item_numbers(text: &str, offering: &[u32]) -> Result<Vec<u32>, NotItemNumbers> {
+    let mut numbers: Vec<u32> = Vec::new();
+    for part in text.split(',') {
+        let canonical = !part.is_empty()
+            && part.len() <= 9
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && !(part.len() > 1 && part.starts_with('0'));
+        if !canonical {
+            return Err(NotItemNumbers);
+        }
+        let number: u32 = part.parse().map_err(|_| NotItemNumbers)?;
+        if !offering.contains(&number) || numbers.contains(&number) {
+            return Err(NotItemNumbers);
+        }
+        numbers.push(number);
+    }
+    Ok(numbers)
+}
+
 /// The constraints a request item offers a grant on (APP-004), from the
 /// item's `detail`, or `None` when it offers no grant: no scope can cover a
 /// later call (`detail.scopes`, F1 and F7 of the review of #289), or two of
