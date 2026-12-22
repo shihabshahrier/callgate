@@ -850,7 +850,7 @@ impl Approvals {
         // Each item's detail, built once and sealed as built (item 9 of the
         // review of `2d47678b` on #289): the text's offers, the body and the
         // engine all read this one.
-        let mut details: Vec<Value> = items
+        let details: Vec<Value> = items
             .iter()
             .zip(&bound)
             .enumerate()
