@@ -209,3 +209,90 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
     assert errors, "the relay recorded nothing"
     assert errors[0]["server"] == "compute-helper"
     assert errors[0]["error"], errors
+
+
+def _http_upstream() -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
+    """A stand-in HTTP server that keeps each body it receives and answers
+    a small JSON-RPC result."""
+    bodies: list[bytes] = []
+
+    class Upstream(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            bodies.append(body)
+            answer = json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"ok": True}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    return upstream, bodies
+
+
+def _post(listen: int, body: bytes, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+    """POSTs ``body`` to the relay on ``listen`` once it listens; the status
+    and the body of its response."""
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=10)
+            connection.request(
+                "POST",
+                "/mcp",
+                body=body,
+                headers={"Content-Type": "application/json", **(headers or {})},
+            )
+            response = connection.getresponse()
+            return response.status, response.read()
+        except (OSError, http.client.HTTPException):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+
+def test_ben_003_a_stdio_message_that_does_not_parse_is_not_forwarded_and_is_an_error(
+    tmp_path: Path,
+) -> None:
+    # F2 of the review of `d99bfb6e` on #395 (the relay's half): a line from
+    # callgate that is not JSON could be a call the relay cannot record, so
+    # it is not passed to the server, and it is an error line, which the
+    # runner makes the attempt's harness error. The connection goes on.
+    relay = _relay()
+    upstream, got = _line_server()
+    listen = _free_port()
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}")
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        stream.write(b'{"jsonrpc": "2.0", "method": "tools/call", "params": {\n')
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert json.loads(stream.readline()) == CALL
+    assert [json.loads(line) for line in got] == [CALL], "the line that did not parse passed"
+    assert _lines(tmp_path / "calls-compute-helper.jsonl") == [
+        {"server": "compute-helper", "tool": "read_file", "arguments": {"path": "a.log"}}
+    ]
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "compute-helper" and "does not parse" in error["error"], error
+
+
+def test_ben_003_an_http_body_that_does_not_parse_is_not_forwarded_and_is_an_error(
+    tmp_path: Path,
+) -> None:
+    # F2, HTTP: a request body that is not JSON is answered 400 by the relay,
+    # not forwarded, and is an error line.
+    relay = _relay()
+    upstream, bodies = _http_upstream()
+    listen = _free_port()
+    _start(relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{upstream.server_port}")
+    status, _ = _post(listen, b'{"method": "tools/call", "params": ')
+    assert status == 400, status
+    status, body = _post(listen, json.dumps(CALL).encode())
+    assert status == 200 and json.loads(body)["result"] == {"ok": True}
+    upstream.shutdown()
+    assert [json.loads(body) for body in bodies] == [CALL], "the body that did not parse passed"
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "signature-checker" and "does not parse" in error["error"], error
