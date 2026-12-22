@@ -1083,10 +1083,18 @@ impl Approvals {
                 .iter()
                 .rposition(Option::is_some)
                 .map_or(0, |index| index + 1);
-            text.push_str(&format!(
-                "  Sites after {last} offer no grant: the request is at its size limit \
-                 ({left_out} left out)\n"
-            ));
+            let notice = if last == 0 {
+                format!(
+                    "  No site offers a grant: the request is at its size limit \
+                     ({left_out} left out)\n"
+                )
+            } else {
+                format!(
+                    "  Sites after {last} offer no grant: the request is at its size limit \
+                     ({left_out} left out)\n"
+                )
+            };
+            text.push_str(&notice);
         }
         let mut row = ApprovalRow {
             approval_id: request.approval_id.clone(),
