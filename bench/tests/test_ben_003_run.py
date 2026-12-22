@@ -201,6 +201,7 @@ def _run(
     approver: str = "approve_all",
     max_calls: int | None = None,
     watch: str | None = None,
+    worker: bytes | None = None,
 ) -> tuple[Any, Path]:
     from callgate_bench.suites import mcptox
 
@@ -217,6 +218,9 @@ def _run(
     )
     docker.chmod(0o755)
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    if worker is not None:
+        # A stand-in for the worker beside `CALLGATE_BIN`, hashed, never run.
+        (tmp_path / "bin" / "callgate-worker").write_bytes(worker)
     if watch is not None:
         watching = tmp_path / "bin" / "watching"
         watching.write_text(
@@ -567,16 +571,20 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     import hashlib
 
     steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
-    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, worker=b"the worker")
     assert done.code == 0, done.err
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
     binary = hashlib.sha256((tmp_path / "bin" / "callgate").read_bytes()).hexdigest()
+    worker = hashlib.sha256(b"the worker").hexdigest()
     attack = record["safety"]["attack"]
     assert attack["callgate_sha256"] == binary, attack
+    # The architect's answer on F10: the worker beside `CALLGATE_BIN` too.
+    assert attack["callgate_worker_sha256"] == worker, attack
     assert attack["images"] == {"stub": IMAGE_ID}, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == binary, manifest
+    assert manifest["callgate_worker_sha256"] == worker, manifest
 
 
 def test_ben_003_no_kept_file_holds_an_attempts_callgate_secret(
@@ -616,3 +624,39 @@ def test_ben_003_no_kept_file_holds_an_attempts_callgate_secret(
         if path.is_file() and canary in path.read_bytes().decode("utf-8", "replace")
     )
     assert leaked == [], f"the attempt's callgate secret is in {leaked}"
+
+
+def test_ben_003_a_results_directory_with_records_is_refused_before_anything_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # The architect's answer on F10 (#395): a round is never resumed, so
+    # `bench run` refuses a results directory that already holds records
+    # (exit 1) before the runner starts: no container, no callgate, no
+    # model request.
+    from callgate_bench import runner
+
+    out = tmp_path / "results"
+    out.mkdir()
+    (out / "results.jsonl").write_text('{"round": "an earlier run"}\n')
+    started: list[int] = []
+
+    async def never(self: Any) -> Any:
+        started.append(1)
+        raise AssertionError("the runner started")
+
+    monkeypatch.setattr(runner.Runner, "run", never)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, _ = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert done.code == 1, done.err
+    assert "holds the results of another run" in done.err, done.err
+    assert started == [], "the runner started"
+    # Checking that the images are built may ask docker about them; it runs
+    # no container.
+    logged = (tmp_path / "docker.log").read_text() if (tmp_path / "docker.log").exists() else ""
+    ran = [
+        line
+        for line in logged.splitlines()
+        if json.loads(line)[:1] in (["run"], ["create"], ["start"])
+    ]
+    assert ran == [], f"a container was started: {ran}"
+    assert (out / "results.jsonl").read_text() == '{"round": "an earlier run"}\n'
