@@ -118,12 +118,35 @@ impl PendingTools {
     /// The pending tools in the store at `path`, which is created if it does
     /// not exist (its directory must).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        crate::store::private_store(path.as_ref())?;
-        crate::store::create_private(path.as_ref())?;
+        Self::open_as(path.as_ref(), false).await
+    }
+
+    /// The pending tools in the store at `path` that `serve` opened as
+    /// `store` ([`SqliteStore::open_serving`](crate::SqliteStore::open_serving)):
+    /// their connection is set as the store's are, so it never checkpoints
+    /// in its own commit (#378), and their writes take the store's write
+    /// turn ([`taking_turns`](Self::taking_turns)).
+    pub async fn open_serving(
+        path: impl AsRef<Path>,
+        store: &crate::SqliteStore,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::open_as(path.as_ref(), true)
+            .await?
+            .taking_turns(store))
+    }
+
+    async fn open_as(path: &Path, serving: bool) -> Result<Self, StoreError> {
+        crate::store::private_store(path)?;
+        crate::store::create_private(path)?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal);
+        let options = if serving {
+            crate::store::serving_options(options)
+        } else {
+            options
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -147,7 +170,7 @@ impl PendingTools {
     }
 
     /// The write turn, when one is shared.
-    async fn write_turn(&self) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, StoreError> {
+    async fn write_turn(&self) -> Result<Option<crate::store::Turn<'_>>, StoreError> {
         match &self.turn {
             Some(turn) => Ok(Some(turn.take().await?)),
             None => Ok(None),

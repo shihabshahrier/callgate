@@ -25,6 +25,7 @@
 
 mod approvals;
 mod chain;
+pub mod checkpoint;
 mod conversations;
 pub mod hold;
 mod observed;
@@ -56,6 +57,9 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use checkpoint::{
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, WAL_BOUND, WAL_CLOSE_AT, WAL_FILE_LIMIT, WalCounts,
+};
 pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};

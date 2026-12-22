@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -13,6 +13,7 @@ use sqlx::sqlite::{
 };
 
 use crate::approvals::MemoryApprovals;
+use crate::checkpoint::{Checkpointer, Shared, WAL_BOUND, WalCounts};
 use crate::results::SealedResult;
 use crate::{Entry, EntryKind};
 
@@ -373,6 +374,9 @@ pub struct SqliteStore {
     pool: SqlitePool,
     /// This process's write turn: one write transaction at a time (#373).
     writes: WriteTurn,
+    /// The WAL's checkpoint task, when `serve` opened the store (#378;
+    /// [`SqliteStore::open_serving`]).
+    checkpoints: Option<Arc<Checkpointer>>,
 }
 
 /// How long a write waits for the database's write lock: in SQLite's busy
@@ -387,17 +391,36 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// the busy handler.
 #[derive(Debug, Clone)]
 pub(crate) struct WriteTurn {
-    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     /// The store's busy timeout: no writer waits longer than it for the
     /// turn (S3 of the design review of #376).
     busy: std::time::Duration,
+    /// What the WAL's checkpoint task shares, when `serve` opened the store:
+    /// each turn that ends tells it (#378).
+    checkpoints: Option<Arc<Shared>>,
+}
+
+/// One holder's write turn: given back when dropped, and then counted
+/// toward the checkpoint task's triggers (#378).
+pub(crate) struct Turn<'a> {
+    _held: tokio::sync::MutexGuard<'a, ()>,
+    ended: Option<&'a Shared>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.ended {
+            shared.turn_ended();
+        }
+    }
 }
 
 impl WriteTurn {
-    fn new(busy: std::time::Duration) -> Self {
+    fn new(busy: std::time::Duration, checkpoints: Option<Arc<Shared>>) -> Self {
         Self {
-            lock: std::sync::Arc::default(),
+            lock: Arc::default(),
             busy,
+            checkpoints,
         }
     }
 
@@ -406,7 +429,26 @@ impl WriteTurn {
     /// process holds the write lock, this process's writers fail each
     /// within the timeout of the turn and the timeout of the lock, never
     /// one timeout after another in a queue.
-    pub(crate) async fn take(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+    pub(crate) async fn take(&self) -> Result<Turn<'_>, StoreError> {
+        let held = self.held().await?;
+        Ok(Turn {
+            _held: held,
+            ended: self.checkpoints.as_deref(),
+        })
+    }
+
+    /// The turn for the checkpoint task's own writes, which do not count
+    /// toward its triggers: its restart write would otherwise arm the next
+    /// checkpoint, and that one the next restart write, for ever.
+    pub(crate) async fn take_unsignalled(&self) -> Result<Turn<'_>, StoreError> {
+        let held = self.held().await?;
+        Ok(Turn {
+            _held: held,
+            ended: None,
+        })
+    }
+
+    async fn held(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
         tokio::time::timeout(self.busy, self.lock.lock())
             .await
             .map_err(|_| {
@@ -455,6 +497,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::suspended::SCHEMA)
         .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
+        .chain(crate::checkpoint::SCHEMA)
         .copied()
 }
 
@@ -515,16 +558,19 @@ impl SqliteStore {
         Self::open_busy(path, durability, BUSY_TIMEOUT).await
     }
 
-    /// Opens (or creates) the database at `path` as `callgate serve` does
-    /// (#378): no write of its own runs a checkpoint (`wal_autocheckpoint =
-    /// 0` on every connection, a reopened one included), `journal_size_limit`
-    /// is set, and a checkpoint task of the store's own checkpoints the WAL
-    /// off the call path. [`Store::close`] stops the task.
+    /// Opens (or creates) the database at `path` as `serve` does (#378):
+    /// every connection with `wal_autocheckpoint = 0` and
+    /// `journal_size_limit` at [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT), and the
+    /// WAL's checkpoint task started on a connection of its own, so no
+    /// commit runs a checkpoint ([`crate::checkpoint`]). [`Store::close`]
+    /// stops the task. Other commands open with
+    /// [`open_with`](Self::open_with), which keeps SQLite's own
+    /// autocheckpoint.
     pub async fn open_serving(
-        _path: impl AsRef<Path>,
-        _durability: Durability,
+        path: impl AsRef<Path>,
+        durability: Durability,
     ) -> Result<SqliteStore, StoreError> {
-        todo!("#378: the builder opens the store for serve, with its checkpoint task")
+        Self::open_as(path.as_ref(), durability, BUSY_TIMEOUT, true).await
     }
 
     /// [`open_with`](Self::open_with), a write waiting at most `busy` for
@@ -534,10 +580,19 @@ impl SqliteStore {
         durability: Durability,
         busy: std::time::Duration,
     ) -> Result<SqliteStore, StoreError> {
-        private_store(path.as_ref())?;
-        create_private(path.as_ref())?;
+        Self::open_as(path.as_ref(), durability, busy, false).await
+    }
+
+    async fn open_as(
+        path: &Path,
+        durability: Durability,
+        busy: std::time::Duration,
+        serving: bool,
+    ) -> Result<SqliteStore, StoreError> {
+        private_store(path)?;
+        create_private(path)?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
@@ -559,21 +614,54 @@ impl SqliteStore {
                 }
             }
         };
+        let options = if serving {
+            serving_options(options)
+        } else {
+            options
+        };
         // All four connections are opened at once and kept, so the store's
         // descriptors do not grow with load (a count that grows is a leak).
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .min_connections(4)
-            .connect_with(options)
+            .connect_with(options.clone())
             .await
             .map_err(sql)?;
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
+        let shared = serving.then(|| Arc::new(Shared::new(wal_path(path))));
+        let writes = WriteTurn::new(busy, shared.clone());
+        let checkpoints = match shared {
+            // The task's connection is a fifth, with the same settings: a
+            // long checkpoint never holds a connection a write needs.
+            Some(shared) => Some(Arc::new(
+                Checkpointer::start(&options, shared, writes.clone()).await?,
+            )),
+            None => None,
+        };
         Ok(SqliteStore {
             pool,
-            writes: WriteTurn::new(busy),
+            writes,
+            checkpoints,
         })
+    }
+
+    /// Dates the WAL's Case 2 checkpoints and Case 1 warnings in
+    /// `wal_restart` with the host's clock (#266, #378), in a store `serve`
+    /// opened: `serve` gives the clock it dates everything with. Without
+    /// one they are counted and not dated. A clock already given stays.
+    pub fn date_wal_events(&self, clock: Arc<dyn callgate_proto::clock::Clock>) {
+        if let Some(shared) = self.writes.checkpoints.as_deref() {
+            shared.set_clock(clock);
+        }
+    }
+
+    /// `wal_restart`'s row: the store's totals of restarts, closes at R,
+    /// Case 2 checkpoints and Case 1 warnings, and when Case 2 and Case 1
+    /// last happened (#378).
+    pub async fn wal_counts(&self) -> Result<WalCounts, StoreError> {
+        crate::checkpoint::wal_counts(&self.pool).await
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -586,14 +674,43 @@ impl SqliteStore {
     /// counters and observed types), and so do the pending tools that
     /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
     /// `Err` when the busy timeout passed first.
-    pub(crate) async fn write_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
-        self.writes.take().await
+    ///
+    /// In a store `serve` opened, every [`BOUND_EVERY`](crate::checkpoint::BOUND_EVERY)th
+    /// turn first reads the size of `-wal`: past [`WAL_BOUND`] the writer
+    /// that holds the turn keeps the bound itself (Case 2, #378), since the
+    /// checkpoint task is then stopped or behind.
+    pub(crate) async fn write_turn(&self) -> Result<Turn<'_>, StoreError> {
+        let turn = self.writes.take().await?;
+        if let Some(shared) = self.writes.checkpoints.as_deref()
+            && shared.bound_due()
+            && let Some(bytes) = shared.wal_file_bytes()
+            && bytes > WAL_BOUND
+        {
+            shared.keep_bound(&self.pool, bytes).await;
+        }
+        Ok(turn)
     }
 
     /// This process's write turn, for another pool on the same file.
     pub(crate) fn turn(&self) -> WriteTurn {
         self.writes.clone()
     }
+}
+
+/// `options` as `serve` opens the store (#378): no connection checkpoints in
+/// its own commit, and the first commit after a restart cuts `-wal` back to
+/// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT).
+pub(crate) fn serving_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .pragma("wal_autocheckpoint", "0")
+        .pragma("journal_size_limit", crate::WAL_FILE_LIMIT.to_string())
+}
+
+/// `<path>-wal`, where SQLite keeps the WAL of the database at `path`.
+fn wal_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
 }
 
 pub(crate) fn sql(error: sqlx::Error) -> StoreError {
@@ -1168,6 +1285,12 @@ impl JournalReader {
         .map_err(sql)
     }
 
+    /// `wal_restart`'s row, as [`SqliteStore::wal_counts`] reads it; the
+    /// default in a store from before #378.
+    pub async fn wal_counts(&self) -> Result<WalCounts, StoreError> {
+        crate::checkpoint::wal_counts(&self.pool).await
+    }
+
     /// How many stored runs were claimed for a replay that stopped before
     /// it ended (A2 of the review of #280): claimed, with no answer kept,
     /// and past the claim's lease at `now_ms`. `resume_run` continues them.
@@ -1376,9 +1499,14 @@ impl Store for SqliteStore {
             .map_err(sql)
     }
 
-    /// Closes every connection. The last one to close checkpoints the WAL
-    /// and removes `-wal` and `-shm` (#131).
+    /// Stops the WAL's checkpoint task, if `serve` opened the store, letting
+    /// a checkpoint in flight finish and closing its connection; then
+    /// closes every other. The last one to close checkpoints the WAL and
+    /// removes `-wal` and `-shm` (#131).
     async fn close(&self) {
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.stop().await;
+        }
         self.pool.close().await;
     }
 }
