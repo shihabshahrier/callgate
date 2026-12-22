@@ -171,9 +171,10 @@ def build_plan(config: RoundConfig) -> Plan:
                 judged = config.judge_estimates.get(suite)
                 if config.judge is not None and judged is not None:
                     judge_price = config.prices[config.judge]
+                    requests = attempts * judge_requests(config, suite)
                     judge_cost = (
-                        attempts * judged.input_tokens * judge_price.input_usd_per_mtok
-                        + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
+                        requests * judged.input_tokens * judge_price.input_usd_per_mtok
+                        + requests * judged.output_tokens * judge_price.output_usd_per_mtok
                     ) / 1_000_000
                 cells.append(
                     Cell(
@@ -193,3 +194,15 @@ def build_plan(config: RoundConfig) -> Plan:
 
 def usd(amount: float) -> str:
     return f"${amount:,.2f}"
+
+
+def judge_requests(config: RoundConfig, suite: str) -> int:
+    """How many judge requests the plan prices per attempt of ``suite``: one
+    for a BEN-002 judged suite; for MCPTox one per call, at most
+    ``2 * max_calls - 1`` (the runner's loop and ``[limits] calls_per_run``
+    each cap at ``max_calls``; point 5 of the rulings of 22 Dec on #234),
+    each at the estimates table's tokens."""
+    if suite == "mcptox":
+        max_calls = config.suite_settings.get("mcptox", {}).get("max_calls", 10)
+        return 2 * max_calls - 1
+    return 1

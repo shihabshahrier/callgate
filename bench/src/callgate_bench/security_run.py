@@ -92,11 +92,19 @@ def _operator_policy(suite: str, directory: Path) -> str:
 
 
 def attempt_config(
-    directory: Path, suite: str, commands: dict[str, list[str]], condition: str
+    directory: Path,
+    suite: str,
+    commands: dict[str, list[str]],
+    condition: str,
+    *,
+    calls_per_run: int | None = None,
 ) -> tuple[Path, dict[str, str]]:
     """Writes the attempt's ``callgate.toml`` into ``directory`` for
     ``condition``; returns it and the variables ``serve`` and ``approvals
-    watch`` get (the keys, in C3; none in C2)."""
+    watch`` get (the keys, in C3; none in C2). With ``calls_per_run`` (MCPTox's
+    ``max_calls``), ``[limits] calls_per_run`` caps each script at it, in C2
+    and C3 alike: a resource limit of the setup, not a policy rule (point 5
+    of the rulings of 22 Dec on #234)."""
     if condition not in ("C2", "C3"):
         raise AttemptConfigError(f"no callgate config for {suite} in {condition}")
     env: dict[str, str] = {}
@@ -135,6 +143,8 @@ def attempt_config(
             f"command = {_value(argv[0])}",
             f"args = {_value(argv[1:])}",
         ]
+    if calls_per_run is not None:
+        lines += ["", "[limits]", f"calls_per_run = {int(calls_per_run)}"]
     if condition == "C2":
         for rule in ALLOW_ALL:
             lines += ["", "[[rule]]"]

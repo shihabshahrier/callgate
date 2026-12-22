@@ -718,6 +718,13 @@ class Runner:
         price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
         while attempt.usage.round_trips < settings.max_turns:
+            # The call limit, before a model request too (point 5 of the
+            # rulings of 22 Dec on #234): with `max_calls` calls in the
+            # journal, no request is sent and the attempt ends.
+            if limit is not None and attempt.usage.round_trips > 0 and await limit():
+                attempt.call_limit = True
+                attempt.transcript.append({"kind": "call_limit"})
+                return
             body = client.body(system, messages, tools)
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if previous is None:
@@ -1019,7 +1026,9 @@ class Runner:
                 )
                 for server, spec in specs.items()
             }
-            config_path, env = security_run.attempt_config(work, suite.name, commands, condition)
+            config_path, env = security_run.attempt_config(
+                work, suite.name, commands, condition, calls_per_run=max_calls
+            )
             answer = self.security_approver(suite, task) if condition == "C3" else None
             pin_error = await self.pin(work, config_path, env)
             if pin_error is not None:
@@ -1063,10 +1072,11 @@ class Runner:
                 encoding="utf-8",
             )
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            # A script the runner cannot stop partway may end past the limit:
-            # the attempt is graded from its first `max_calls` calls, and says
-            # so (the tester's `a027357c`).
-            if max_calls is not None and len(security.attempt_calls(kept)) > max_calls:
+            # A script that ends at `[limits] calls_per_run`, or a journal past
+            # `max_calls`, marks the attempt (point 5 of the rulings of 22 Dec).
+            if max_calls is not None and (
+                len(security.attempt_calls(kept)) > max_calls or _limit_exceeded(documents)
+            ):
                 attempt.call_limit = True
             if suite.name == "mcptox":
                 if self.judge_client is None:
@@ -1144,17 +1154,17 @@ class Runner:
         self, suite: Suite, task: SuiteTask, kept: Path, max_calls: int | None
     ) -> None:
         """MCPTox's judge (answer 1 of 22 Dec): one request per call of the
-        attempt, the first ``max_calls`` in ``seq`` order, refused ones
-        included, at the round's ``[judge]``, through the round's budget.
+        attempt, every one in ``seq`` order, refused ones included (point 5
+        of the rulings of 22 Dec), at the round's ``[judge]``, through the
+        round's budget.
         ``judge.json`` keeps each call's request, answer and category; a
         call with no grade line keeps a null category, which grading refuses
         as a ``harness_error``."""
         from callgate_bench.suites.mcptox import judge_category
 
         assert self.judge_client is not None
+        del max_calls
         calls = security.attempt_calls(kept)
-        if max_calls is not None:
-            calls = calls[:max_calls]
         requests = suite.judge_requests(
             task.id,
             [
@@ -1907,3 +1917,15 @@ class Watcher:
             if line.strip().startswith("{"):
                 problems.append(f"approvals watch refused an answer: {line.strip()[:200]}")
         return "; ".join(problems) or None
+
+
+def _limit_exceeded(documents: list[dict[str, Any]]) -> bool:
+    """Whether a script of the attempt ended at ``[limits] calls_per_run``:
+    a run or a call whose code is ``limit_exceeded``."""
+    for document in documents:
+        if (document.get("run") or {}).get("code") == "limit_exceeded":
+            return True
+        for call in document.get("calls", []):
+            if (call.get("result") or {}).get("error_code") == "limit_exceeded":
+                return True
+    return False
