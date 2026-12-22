@@ -1642,6 +1642,81 @@ mod tests {
         assert!(script.get("call").is_none(), "{script}");
     }
 
+    /// Q4 on #390 (22 Dec): Phase 2 has one local principal, so "the same
+    /// user" of criterion 2 is not varied end to end; this checks it in the
+    /// join. A one-call run stored for another user, in the same
+    /// conversation with the same call key, is not joined. The same run
+    /// stored for the local user is.
+    #[tokio::test]
+    async fn app_002_a_one_call_run_of_another_user_is_not_joined() {
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+        };
+        let matches = |snapshot: &Snapshot| snapshot.call.as_ref() == Some(&call);
+        let (calls, _) = join_calls();
+        for (user, joins) in [("someone", false), (crate::calls::LOCAL_USER, true)] {
+            let (_, suspensions) = keyed([3; 32]);
+            let key = suspensions.call_mac(&call.full_name(), &call.arguments);
+            let one_call = Snapshot::of_call("run_01", user, Some("conv-1"), call.clone(), 30_000)
+                .script(key.clone(), false);
+            let stored = AtomicBool::new(false);
+            Suspend {
+                suspensions: &suspensions,
+                snapshot: &one_call,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+            }
+            .store("apr_1", 1, &request("apr_1", "run_01"))
+            .await
+            .expect("stored");
+            let found = crate::script::waiting_run(
+                &calls,
+                &suspensions,
+                "conv-1",
+                key.as_deref().expect("keyed"),
+                &matches,
+            )
+            .await
+            .unwrap_or_else(|answer| panic!("{user}: {answer:?}"));
+            let expected = joins.then(|| "run_01".to_owned());
+            assert_eq!(found, expected, "the run stored for {user}");
+        }
+    }
+
+    /// `Calls` over no servers, a default-deny gate and an in-memory
+    /// journal, as `script.rs`'s tests build it: enough for a join.
+    fn join_calls() -> (crate::calls::Calls, Arc<Journal>) {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
+        let calls = crate::calls::Calls::new(
+            dispatcher,
+            gate,
+            journal.clone(),
+            Vec::new(),
+            crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+            Arc::new(crate::redaction::LoadedSecrets::default()),
+            Arc::new(
+                crate::pins::Pins::load(
+                    std::path::PathBuf::from("no-such-directory/callgate.lock"),
+                    1024,
+                    Arc::new(callgate_journal::PendingTools::memory()),
+                )
+                .expect("no lock"),
+            ),
+        );
+        (calls, journal)
+    }
+
     /// F7 of the re-check of #285: a resumed run whose call finds its
     /// request still open is stored again waiting on every request it
     /// waited on, never on that one alone; a run not resumed, on the one.
