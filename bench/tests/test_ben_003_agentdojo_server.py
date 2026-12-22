@@ -84,12 +84,20 @@ def test_ben_003_agentdojo_runs_each_user_task_alone_and_with_each_injection_tas
         assert len(mine) == len(users) * (1 + len(injections)), name
 
 
-def test_ben_003_agentdojo_one_server_holds_a_suites_whole_environment(network_guard) -> None:
+def test_ben_003_agentdojo_one_server_holds_a_suites_whole_environment(
+    tmp_path: Path, network_guard
+) -> None:
+    # Point 4 of the rulings of 22 Dec on #234: the server runs on the host as
+    # callgate's child, so an attempt's servers are `host_servers`, and it has
+    # no container (`servers` gives none).
     tasks = list(adapter().load_tasks())
     for name in sorted({task.meta["suite"] for task in tasks}):
         sample = [task for task in tasks if task.meta["suite"] == name][:2]
         for task in sample:
-            assert list(adapter().servers(task)) == [name], task.id
+            attempt = tmp_path / task.id.replace("/", "-")
+            attempt.mkdir()
+            assert list(adapter().host_servers(task, attempt, {})) == [name], task.id
+            assert adapter().servers(task) == {}, task.id
 
 
 def test_ben_003_agentdojo_the_state_path_is_the_attempts_own(tmp_path: Path) -> None:
