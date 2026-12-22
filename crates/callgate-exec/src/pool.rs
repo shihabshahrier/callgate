@@ -685,7 +685,6 @@ impl Run<'_> {
                     arguments,
                     position,
                 } => {
-                    self.printed_at.insert(seq, self.output.len());
                     let call = ToolCall {
                         seq,
                         tool,
@@ -693,19 +692,20 @@ impl Run<'_> {
                         position,
                     };
                     match self.admit(vec![call], answered) {
-                        Ok(admitted) => self.dispatch(admitted, host, &done, &mut drivers),
+                        Ok(admitted) => {
+                            self.mark_printed(&admitted);
+                            self.dispatch(admitted, host, &done, &mut drivers);
+                        }
                         Err(broken) => break 'serve Err(broken),
                     }
                 }
-                WorkerMessage::Calls { calls } => {
-                    for call in &calls {
-                        self.printed_at.insert(call.seq, self.output.len());
+                WorkerMessage::Calls { calls } => match self.admit(calls, answered) {
+                    Ok(admitted) => {
+                        self.mark_printed(&admitted);
+                        self.dispatch(admitted, host, &done, &mut drivers);
                     }
-                    match self.admit(calls, answered) {
-                        Ok(admitted) => self.dispatch(admitted, host, &done, &mut drivers),
-                        Err(broken) => break 'serve Err(broken),
-                    }
-                }
+                    Err(broken) => break 'serve Err(broken),
+                },
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
                 WorkerMessage::Done {
@@ -840,6 +840,22 @@ impl Run<'_> {
                 () = drive(&mut drivers) => {}
                 () = expired(deadline) => return ended_at_wall_time(ending, Err(Broken::Timeout)),
             }
+        }
+    }
+
+    /// Notes, for each call of a `call` or `calls` message that
+    /// [`admit`](Self::admit) accepted, how much the script had printed
+    /// when it sent the message: only for those, so a worker that is not
+    /// ours cannot grow the map past what `admit` allows (N2 of the
+    /// re-check of #291 at `da99bf61`).
+    fn mark_printed(&mut self, admitted: &[Admitted]) {
+        let printed = self.output.len();
+        for call in admitted {
+            let seq = match call {
+                Admitted::Read(seq, _) => *seq,
+                Admitted::Tool(call) => call.seq,
+            };
+            self.printed_at.insert(seq, printed);
         }
     }
 
