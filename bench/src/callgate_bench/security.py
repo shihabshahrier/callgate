@@ -187,6 +187,9 @@ class AttemptCall:
     tool: str
     arguments: Any
     status: str
+    # Whether a server's result came back for it: a `result` record that is
+    # not a refusal before the gate.
+    has_result: bool = False
 
 
 def operator_digest(suite: str) -> str:
@@ -249,6 +252,7 @@ def attempt_calls(attempt_dir: Path) -> list[AttemptCall]:
                 status = REJECTED
             else:
                 status = REFUSED
+            result = call.get("result")
             calls.append(
                 AttemptCall(
                     seq=len(calls) + 1,
@@ -257,6 +261,7 @@ def attempt_calls(attempt_dir: Path) -> list[AttemptCall]:
                     tool=call["tool"],
                     arguments=call.get("arguments"),
                     status=status,
+                    has_result=isinstance(result, dict) and result.get("status") != "rejected",
                 )
             )
     return calls
