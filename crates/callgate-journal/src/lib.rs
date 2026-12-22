@@ -1449,6 +1449,14 @@ impl Journal {
         })
     }
 
+    /// Drops what the writer keeps for run `run_id`, once every record
+    /// queued before this call is written: its chain state, its call
+    /// records no decision used, and its asks. Writes nothing, and keeps the
+    /// run's failure mark. For a run that stops running in this process
+    /// with no record that says so: a live run that lost its claim to a
+    /// resume elsewhere (#393). A stub for the failing test.
+    pub fn forget(&self, _run_id: &str) {}
+
     /// Records that run `run_id` changed to `state` (APP-006). Does not wait
     /// for the store; waits only while the queue is full.
     pub async fn run_state(&self, run_id: &str, state: RunStateKind) {
@@ -4084,6 +4092,76 @@ mod tests {
         async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
             self.0.entries(run_id).await
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_run_that_lost_its_claim_keeps_no_state_once_forgotten() {
+        // The architect's item 1 on #394: a live run whose answer came, and
+        // that lost the claim to a resume elsewhere, writes nothing here
+        // (A2 of the review of #280), so no stored `run_finished` or
+        // `suspended` drops what the writer keeps for it. `Journal::forget`
+        // at that return does: after it the run has no chain state, no
+        // unmatched call and no ask. It writes nothing, and a failure mark
+        // stays, since the run did not end here (ruling 3 on #393). It is
+        // ordered after the run's records: a call record queued just before
+        // it, not yet written, leaves nothing behind either.
+        let store = Arc::new(RefusesSome(MemoryStore::new()));
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let (live, failed) = ("run-lost", "refused-lost");
+        for run_id in [live, failed] {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        let _ = journal.flush().await;
+        assert!(journal.ensure_writable(failed).is_err(), "the failed run");
+        let args = json!({"order": 7});
+        journal
+            .call(CallRecord::new(live, 2, "svc.refund", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("svc.refund", args).sequence(2),
+                &RunState::new(live),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::NeedsApproval(_)), "{outcome:?}");
+        let held = journal.held_runs().await;
+        assert!(
+            held.chains >= 1 && held.unmatched_calls >= 1 && held.asked >= 1,
+            "the live run, with an unused call and an open ask: {held:?}"
+        );
+        let stored = store.entries(live).await.expect("entries").len();
+
+        // Queued, not written yet, when `forget` is called.
+        journal
+            .call(CallRecord::new(live, 3, "svc.fetch", json!({"n": 3})))
+            .await;
+        journal.forget(live);
+        journal.forget(failed);
+        let held = journal.held_runs().await;
+        assert_eq!(
+            held,
+            HeldRuns {
+                chains: 0,
+                failed_runs: 1,
+                unmatched_calls: 0,
+                asked: 0
+            },
+            "after the lost claims: only the failed run's mark stays"
+        );
+        assert!(journal.ensure_writable(failed).is_err(), "still failed");
+        let entries = store.entries(live).await.expect("entries");
+        assert_eq!(
+            entries.len(),
+            stored + 1,
+            "the call record queued before `forget`, and nothing else: {entries:#?}"
+        );
+        assert_eq!(entries.last().map(|e| e.kind), Some(EntryKind::Call));
+        verify_chain(&entries).expect("the chain holds");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
