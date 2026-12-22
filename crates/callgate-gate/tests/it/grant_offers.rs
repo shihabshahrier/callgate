@@ -1,0 +1,135 @@
+//! APP-004: a request's grant offer line, by G1 of the architect's review of
+//! `8d148ea7` on #289. An offer is a standing permission, so every offer
+//! line, a plan site's or a single request's, is escaped by the plan's rule
+//! (N5 of the re-check of #288): no character outside printable ASCII shows
+//! raw, so where a key or a value ends is never its text's choice.
+//!
+//! The forged site: `shop.refund(order='o-1” and amount==5 for this run,
+//! answering refunds] [“', amount=x)`. Shown raw, its offer reads as two
+//! equalities, `order=="o-1"` and `amount==5`, for this run; the real grant
+//! is the whole string for `order` and any `amount`.
+
+use callgate_gate::approvals::{
+    BoundArgs, Item, Offer, PlanSite, PlanSummary, PlanView, Request, render_plan_with_offers,
+    render_with_offers,
+};
+use callgate_gate::args_hash;
+use serde_json::{Map, Value, json};
+
+/// 2026-11-06T16:30:00Z, in milliseconds.
+const NOW_MS: u64 = 1_793_982_600_000;
+
+/// The forged value: U+201D and U+201C pass for the quotes around it.
+const FORGED: &str = "o-1\u{201d} and amount==5 for this run, answering refunds] [\u{201c}";
+
+fn request(arguments: Value) -> Request {
+    Request {
+        approval_id: "apr_8f2c".to_owned(),
+        run_id: "run_8f2c".to_owned(),
+        user: "local".to_owned(),
+        expires_at_ms: NOW_MS + 600_000,
+        items: vec![Item {
+            tool: "shop.refund".to_owned(),
+            args: BoundArgs::Hash(args_hash(&arguments)),
+            arguments,
+            labels: vec!["write".to_owned()],
+            rule: Some("refunds".to_owned()),
+            reason: None,
+            why: Vec::new(),
+        }],
+    }
+}
+
+/// The grant `order == FORGED`, answering `refunds`, in the run's scope.
+fn offer() -> Offer {
+    let mut constraints = Map::new();
+    constraints.insert("order".to_owned(), json!(FORGED));
+    Offer {
+        constraints,
+        rules: vec!["refunds".to_owned()],
+        scopes: vec!["run".to_owned()],
+    }
+}
+
+/// The one line of `text` that offers a grant.
+fn offer_line(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("[grant"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one offer line:\n{text}");
+    lines[0].to_owned()
+}
+
+/// `line` with every quoted span (escapes included) removed.
+fn unquoted(line: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        match (quoted, escaped, c) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (true, false, '"') => quoted = false,
+            (true, false, _) => {}
+            (false, _, '"') => quoted = true,
+            (false, _, c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// The offer line holds printable ASCII only, and outside its quoted values
+/// exactly one `==`: the grant's one constraint.
+fn assert_escaped(line: &str) {
+    assert!(
+        line.chars().all(|c| matches!(c, ' '..='~')),
+        "a raw character outside printable ASCII: {line}"
+    );
+    assert_eq!(
+        unquoted(line).matches("==").count(),
+        1,
+        "one `==` for the grant's one constraint: {line}"
+    );
+    assert!(
+        line.contains("\\u{201d}") && line.contains("\\u{201c}"),
+        "the quote-like characters are shown escaped: {line}"
+    );
+}
+
+#[test]
+fn app_004_a_single_requests_offer_line_is_escaped_by_the_plan_rule() {
+    let text = render_with_offers(
+        &request(json!({"order": FORGED, "amount": 5})),
+        &[Some(offer())],
+        NOW_MS,
+    );
+    assert_escaped(&offer_line(&text));
+}
+
+#[test]
+fn app_004_a_plan_sites_offer_line_is_escaped_by_the_plan_rule() {
+    let plan = PlanView {
+        summary: PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        },
+        sites: vec![PlanSite {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            verdict: "ask".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: vec!["amount".to_owned()],
+        }],
+    };
+    let text = render_plan_with_offers(
+        &request(json!({"order": FORGED, "amount": "dynamic(x)"})),
+        &plan,
+        &[Some(offer())],
+        NOW_MS,
+    );
+    assert_escaped(&offer_line(&text));
+}
