@@ -48,7 +48,7 @@ rpassword = "7.5.4"
 fs4 = { version = "1.1.0", default-features = false }
 # Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
 # numbers as the workspace's arbitrary-precision serde_json holds them.
-jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "0.65.0", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
@@ -109,6 +109,8 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt", "ansi", "env-filter"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
+# Protected paths compare NFKC-folded text (#297, the ruling on #309).
+unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
 monty = { version = "1.4.0", default-features = false }

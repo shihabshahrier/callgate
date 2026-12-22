@@ -33,6 +33,10 @@ struct Step {
     /// The job's `timeout-minutes`.
     timeout: Duration,
     run: Run,
+    /// Reported apart from the checks (the advisories, #343): what an
+    /// upstream event may turn red is not counted with what a change is
+    /// responsible for. It still fails the run when it fails.
+    apart: bool,
 }
 
 enum Run {
@@ -81,6 +85,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                     dir,
                     env: env.to_vec(),
                 },
+                apart: false,
             }
         };
     // The changelog checks run this binary, shown as `cargo xtask`.
@@ -95,6 +100,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             display: "git ls-files '*.snap.new' '*.pending-snap'".into(),
             timeout: minutes(30),
             run: Run::NoPendingSnapshots,
+            apart: false,
         },
         command(
             "fmt",
@@ -167,11 +173,12 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 ("RUST_BACKTRACE", "1"),
             ],
         ),
+        // Advisories are their own job (#343).
         command(
             "cargo-deny",
             minutes(10),
             "cargo",
-            &["deny", "--locked", "check"],
+            &["deny", "--locked", "check", "bans", "licenses", "sources"],
             None,
             &[],
         ),
@@ -184,10 +191,24 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ),
     ];
+    // #343: a finding fails only when the change from `base` touches
+    // dependencies; reported apart from the checks.
+    let mut advisories = command(
+        "advisories",
+        minutes(10),
+        xtask,
+        &["advisories", "--base", base],
+        None,
+        &[],
+    );
+    advisories.display = format!("cargo xtask advisories --base {base}");
+    advisories.apart = true;
+    steps.push(advisories);
     if bench {
+        // The bench job's `timeout-minutes` in ci.yml (#364).
         steps.push(command(
             "bench: build callgate for the real-run tests",
-            minutes(30),
+            minutes(60),
             "cargo",
             &[
                 "build",
@@ -204,7 +225,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: harness tests",
-            minutes(30),
+            minutes(60),
             "uv",
             &["run", "--locked", "pytest", "-q"],
             Some("bench"),
@@ -213,12 +234,20 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: lint the harness",
-            minutes(30),
+            minutes(60),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
             &[],
         ));
+        // The protected-path differential (GAT-002, the ruling on #309).
+        // The cases and seed are written out, as ci.yml writes them.
+        let mut differential = xtask_step(
+            "bench: protected-path differential",
+            &["protected-diff", "--cases", "100000", "--seed", "309"],
+        );
+        differential.timeout = minutes(60);
+        steps.push(differential);
     }
     // The harness conformance suite (BEN-005, #236).
     steps.push(command(
@@ -388,6 +417,8 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
     }
     let started = Instant::now();
     let mut failed = Vec::new();
+    // The advisories' own verdict, reported apart (#343).
+    let mut apart = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let began = Instant::now();
         let log = logs.join(format!("{:02}.log", index + 1));
@@ -408,6 +439,15 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         {
             println!("       {}", line.trim());
         }
+        if step.apart {
+            // Its findings, and whether the change touches dependencies.
+            for line in output
+                .lines()
+                .filter(|l| l.starts_with("advisories: ") || l.starts_with("warning: "))
+            {
+                apart.push(format!("{} {line}", step.name));
+            }
+        }
         if outcome != Outcome::Passed {
             for line in tail(&output, TAIL_LINES) {
                 println!("       {line}");
@@ -417,8 +457,17 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
     }
     let total = started.elapsed().as_secs_f64();
     println!("full output of each step: {}", logs.display());
+    let counted = steps.iter().filter(|step| !step.apart).count();
+    let failed_counted = steps
+        .iter()
+        .filter(|step| !step.apart && failed.contains(&step.name))
+        .count();
+    let failed_apart = failed.len() - failed_counted;
+    for line in &apart {
+        println!("apart from the checks: {line}");
+    }
     if failed.is_empty() {
-        println!("all {} checks passed in {total:.0} s", steps.len());
+        println!("all {counted} checks passed in {total:.0} s");
         if dirty {
             println!("but the tree has uncommitted changes: commit them and run again");
             return ExitCode::FAILURE;
@@ -426,9 +475,12 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         println!(
-            "{} of {} checks failed in {total:.0} s: {}",
-            failed.len(),
-            steps.len(),
+            "{failed_counted} of {counted} checks failed{} in {total:.0} s: {}",
+            if failed_apart > 0 {
+                ", and the advisories,"
+            } else {
+                ""
+            },
             failed.join(", ")
         );
         ExitCode::FAILURE
@@ -784,18 +836,27 @@ jobs:
         let steps = steps("<base>", "<head>", "xtask", true, true);
         let commands = ci_yml_commands();
         assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
+        // A command two jobs run (`uv run --locked pytest -q`, in bench and
+        // in conformance) is paired in order: the nth in ci.yml with the nth
+        // step that runs it, so each is held to its own job's timeout.
+        let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str()) {
                 continue;
             }
             let local = local_equivalent(&ci.command);
-            let Some(step) = steps.iter().find(|s| s.display == local) else {
+            let found = steps
+                .iter()
+                .enumerate()
+                .find(|(i, s)| s.display == local && !paired.contains(i));
+            let Some((index, step)) = found else {
                 panic!(
                     "ci.yml job `{}` runs `{}`, which `cargo xtask ci` does not run. Add a step \
                      for it, or add it to RUNNER_SETUP if it only sets up a GitHub runner.",
                     ci.job, ci.command
                 );
             };
+            paired.insert(index);
             assert_eq!(
                 step.timeout, ci.timeout,
                 "`{}` times out after its job `{}`'s timeout-minutes",

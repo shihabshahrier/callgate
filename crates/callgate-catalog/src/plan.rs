@@ -52,8 +52,14 @@ pub const MAX_NODES: usize = 1_000_000;
 pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
-/// Most characters of an expression a dynamic argument shows.
+/// Most characters of an expression a dynamic argument shows. The request
+/// cuts it there once the text is redacted, so a cut never leaves part of
+/// a secret (finding 3 of the review of #288).
 pub const MAX_DYNAMIC_CHARS: usize = 256;
+/// Most characters of an expression the extractor keeps for a dynamic
+/// argument: room past [`MAX_DYNAMIC_CHARS`] for a secret that starts before
+/// that cut to be redacted whole first.
+pub const MAX_DYNAMIC_SOURCE_CHARS: usize = 1_024;
 
 /// The tools a script can call: each server's tool names.
 pub type Tools = BTreeMap<String, BTreeSet<String>>;
@@ -100,6 +106,26 @@ impl Site {
         )
     }
 
+    /// The keys of the arguments not known under their keys before the
+    /// call runs: the dynamic ones; or, when some argument has no keyword
+    /// of its own (a position, a `**mapping`, or a keyword given twice;
+    /// findings 2 and 10 of the review of #288), every key and `**`, which
+    /// stands for arguments known under no key.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let opaque = self
+            .arguments
+            .iter()
+            .any(|(key, _)| key == "**" || key.starts_with('#') || !seen.insert(key.as_str()));
+        if !opaque {
+            return self.dynamic_keys();
+        }
+        let mut keys: BTreeSet<String> =
+            self.arguments.iter().map(|(key, _)| key.clone()).collect();
+        keys.insert("**".to_owned());
+        keys.into_iter().collect()
+    }
+
     /// The names of the arguments whose value is not known before the
     /// call runs.
     pub fn dynamic_keys(&self) -> Vec<String> {
@@ -117,7 +143,7 @@ pub enum Argument {
     /// A literal: its value as the worker sends it.
     Literal(Value),
     /// Known only when the call runs: the expression's text, cut at
-    /// [`MAX_DYNAMIC_CHARS`] characters.
+    /// [`MAX_DYNAMIC_SOURCE_CHARS`] characters.
     Dynamic(String),
 }
 
@@ -323,13 +349,21 @@ enum Ref {
 }
 
 /// The names the worker binds before the script runs, and those its
-/// imports bind, wherever they are.
-fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Ref> {
-    let mut names: HashMap<String, Ref> = tools
-        .keys()
-        .map(|server| (server.clone(), Ref::Server(server.clone())))
-        .collect();
-    names.insert("tools".into(), Ref::Tools);
+/// imports bind, wherever they are: each with everything it may refer to.
+/// A name bound again keeps what it was bound to before, so a call through
+/// it is a site of each tool it may be (finding 11 of the review of #288).
+fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Vec<Ref>> {
+    let mut names: HashMap<String, Vec<Ref>> = HashMap::new();
+    let mut bind = |name: &str, target: Ref| {
+        let refs = names.entry(name.to_owned()).or_default();
+        if !refs.contains(&target) {
+            refs.push(target);
+        }
+    };
+    for server in tools.keys() {
+        bind(server, Ref::Server(server.clone()));
+    }
+    bind("tools", Ref::Tools);
     let mut stack: Vec<&[Stmt]> = vec![body];
     while let Some(body) = stack.pop() {
         for stmt in body {
@@ -346,9 +380,7 @@ fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Ref> {
                             _ => None,
                         };
                         match (&alias.asname, target) {
-                            (Some(asname), Some(target)) => {
-                                names.insert(asname.as_str().to_owned(), target);
-                            }
+                            (Some(asname), Some(target)) => bind(asname.as_str(), target),
                             // `import tools.shop` binds `tools`.
                             (None, Some(_)) => {
                                 let first = full.split('.').next().unwrap_or(full);
@@ -357,7 +389,7 @@ fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Ref> {
                                 } else {
                                     Ref::Server(first.to_owned())
                                 };
-                                names.insert(first.to_owned(), bound);
+                                bind(first, bound);
                             }
                             _ => {}
                         }
@@ -383,7 +415,7 @@ fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Ref> {
                         };
                         if let Some(target) = target {
                             let bound = alias.asname.as_ref().unwrap_or(&alias.name);
-                            names.insert(bound.as_str().to_owned(), target);
+                            bind(bound.as_str(), target);
                         }
                     }
                 }
@@ -460,7 +492,7 @@ struct Walker<'a> {
     source: &'a str,
     lines: Lines<'a>,
     tools: &'a Tools,
-    names: HashMap<String, Ref>,
+    names: HashMap<String, Vec<Ref>>,
     plan: Plan,
     nodes: usize,
 }
@@ -641,26 +673,38 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// What `expr` refers to, when it names the `tools` module, a server's
-    /// module or a tool.
-    fn resolve(&self, expr: &Expr) -> Option<Ref> {
+    /// What `expr` may refer to, of the `tools` module, a server's module
+    /// and a tool: empty when it names none of them.
+    fn resolve(&self, expr: &Expr) -> Vec<Ref> {
         match expr {
-            Expr::Name(name) => self.names.get(name.id.as_str()).cloned(),
-            Expr::Attribute(attribute) => match self.resolve(&attribute.value)? {
-                Ref::Tools if self.tools.contains_key(attribute.attr.as_str()) => {
-                    Some(Ref::Server(attribute.attr.as_str().to_owned()))
+            Expr::Name(name) => self
+                .names
+                .get(name.id.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            Expr::Attribute(attribute) => {
+                let attr = attribute.attr.as_str();
+                let mut found = Vec::new();
+                for base in self.resolve(&attribute.value) {
+                    let next = match base {
+                        Ref::Tools if self.tools.contains_key(attr) => Ref::Server(attr.to_owned()),
+                        Ref::Server(server)
+                            if self
+                                .tools
+                                .get(&server)
+                                .is_some_and(|tools| tools.contains(attr)) =>
+                        {
+                            Ref::Tool(server, attr.to_owned())
+                        }
+                        _ => continue,
+                    };
+                    if !found.contains(&next) {
+                        found.push(next);
+                    }
                 }
-                Ref::Server(server)
-                    if self
-                        .tools
-                        .get(&server)
-                        .is_some_and(|tools| tools.contains(attribute.attr.as_str())) =>
-                {
-                    Some(Ref::Tool(server, attribute.attr.as_str().to_owned()))
-                }
-                _ => None,
-            },
-            _ => None,
+                found
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -669,7 +713,7 @@ impl Walker<'_> {
         // A reference to a tool or a tool module that is not a call's
         // callee cannot be followed; it is not walked into, so each counts
         // once.
-        if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) && self.resolve(expr).is_some() {
+        if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) && !self.resolve(expr).is_empty() {
             self.plan.unresolved += 1;
             return Ok(());
         }
@@ -677,12 +721,27 @@ impl Walker<'_> {
         let loop_ = context.max(Context::InLoop);
         match expr {
             Expr::Call(call) => {
-                match self.resolve(&call.func) {
-                    Some(Ref::Tool(server, tool)) => self.site(call, server, tool, context)?,
-                    Some(_) => self.plan.unresolved += 1,
-                    None => self.expr(&call.func, context)?,
+                let refs = self.resolve(&call.func);
+                if refs.is_empty() {
+                    self.expr(&call.func, context)?;
+                }
+                // A site of each tool the callee may be.
+                for target in refs {
+                    match target {
+                        Ref::Tool(server, tool) => self.site(call, server, tool, context)?,
+                        Ref::Tools | Ref::Server(_) => self.plan.unresolved += 1,
+                    }
                 }
                 self.arguments(&call.arguments, context)
+            }
+            // Monty runs `eval` and `exec`, so a tool call in their text is
+            // one the analysis cannot name. Each use of either name, called
+            // or not, is one unresolved reference; where an alias of it goes
+            // is not followed (finding 5 of the review of #288, and the
+            // architect's answer of 13 Dec).
+            Expr::Name(name) if matches!(name.id.as_str(), "eval" | "exec") => {
+                self.plan.unresolved += 1;
+                Ok(())
             }
             Expr::BoolOp(bool_op) => {
                 let _: &BoolOp = &bool_op.op;
@@ -815,7 +874,11 @@ impl Walker<'_> {
             let value = self.argument(&keyword.value);
             match &keyword.arg {
                 Some(name) => {
-                    literal &= matches!(value, Argument::Literal(_));
+                    // A keyword given twice is refused when the script runs;
+                    // its arguments are not known (finding 10 of the review
+                    // of #288).
+                    let repeated = arguments.iter().any(|(key, _)| key == name.as_str());
+                    literal &= !repeated && matches!(value, Argument::Literal(_));
                     arguments.push((name.as_str().to_owned(), value));
                 }
                 None => {
@@ -844,20 +907,34 @@ impl Walker<'_> {
         }
     }
 
-    /// The source text of `range`, cut at [`MAX_DYNAMIC_CHARS`]
-    /// characters.
+    /// The source text of `range`, cut at [`MAX_DYNAMIC_SOURCE_CHARS`]
+    /// characters: not redacted yet, so not cut to what is shown. A cut
+    /// text ends with [`CUT_MARK`] ([`cut_text`]).
     fn text(&self, range: TextRange) -> String {
         let text = self
             .source
             .get(range.start().to_usize()..range.end().to_usize())
             .unwrap_or("");
         let mut chars = text.chars();
-        let mut shown: String = chars.by_ref().take(MAX_DYNAMIC_CHARS).collect();
+        let mut shown: String = chars.by_ref().take(MAX_DYNAMIC_SOURCE_CHARS).collect();
         if chars.next().is_some() {
-            shown.push('…');
+            shown.push(CUT_MARK);
         }
         shown
     }
+}
+
+/// What ends an expression's text that [`MAX_DYNAMIC_SOURCE_CHARS`] cut:
+/// `…`, which no expression's own text ends with (it is no Python token
+/// outside a string, and a string ends with its quote).
+pub const CUT_MARK: char = '…';
+
+/// `text`, a dynamic argument's expression, without its [`CUT_MARK`] when
+/// the extractor cut it, else `None`. It was cut before anything was
+/// redacted, so whoever shows it drops the start of a secret at its end
+/// (R2 of the re-check of #288).
+pub fn cut_text(text: &str) -> Option<&str> {
+    text.strip_suffix(CUT_MARK)
 }
 
 /// `expr` as the JSON value the worker sends for it, when it is a literal:
@@ -1113,7 +1190,10 @@ mod tests {
         );
     }
 
-    /// A long dynamic expression is cut.
+    /// A long dynamic expression is cut. The extractor keeps up to
+    /// [`MAX_DYNAMIC_SOURCE_CHARS`]: the request cuts it to
+    /// [`MAX_DYNAMIC_CHARS`] once it is redacted (finding 3 of the review of
+    /// #288; the request's cut is tested in `callgate`'s approvals).
     #[test]
     fn app_001_a_dynamic_argument_is_cut() {
         let long = format!("x + {}", "1 + ".repeat(300));
@@ -1123,7 +1203,8 @@ mod tests {
             .expect("text")
             .to_owned();
         assert!(shown.ends_with("…)"), "{shown}");
-        assert!(shown.chars().count() <= MAX_DYNAMIC_CHARS + "dynamic(…)".len());
+        assert!(shown.chars().count() <= MAX_DYNAMIC_SOURCE_CHARS + "dynamic(…)".len());
+        assert!(shown.chars().count() > MAX_DYNAMIC_CHARS + "dynamic(…)".len());
     }
 
     /// Ruling 8: the parser's refusals and every bound are errors.
@@ -1159,6 +1240,38 @@ mod tests {
         );
     }
 
+    /// More than [`MAX_NODES`] syntax nodes is an error (finding 11 of the
+    /// review of #288): one tuple of that many names, within every other
+    /// bound.
+    #[test]
+    fn app_001_more_than_max_nodes_is_an_error() {
+        let wide = format!("x = ({})\n", "a,".repeat(MAX_NODES + 1));
+        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooLarge));
+    }
+
+    /// A name bound again keeps what it was bound to before (finding 11 of
+    /// the review of #288): `if False: import bank as shop` may never run,
+    /// so a call through `shop` is a site of each tool it may be. More
+    /// sites, never fewer.
+    #[test]
+    fn app_001_a_name_bound_again_is_a_site_of_each_tool() {
+        let mut tools = shop();
+        tools.insert("bank".into(), ["refund".to_owned()].into_iter().collect());
+        let plan = extract(
+            "if False:\n    import bank as shop\nshop.refund(order='o-1', amount=5)\n",
+            &tools,
+        )
+        .expect("a plan");
+        let mut on_line_3: Vec<&str> = plan
+            .sites
+            .iter()
+            .filter(|site| site.line == 3)
+            .map(|site| site.tool.as_str())
+            .collect();
+        on_line_3.sort_unstable();
+        assert_eq!(on_line_3, ["bank.refund", "shop.refund"], "{plan:?}");
+    }
+
     /// Hostile shapes that would overflow a walk's or a drop's stack
     /// without the chain bound: each is refused, or extracted, and never
     /// crashes.
@@ -1182,6 +1295,39 @@ mod tests {
             format!("x = 1{}\n", " if c else 1".repeat(MAX_CHAIN)),
         ] {
             assert!(extract(&code, &tools).is_ok(), "{}", &code[..40]);
+        }
+    }
+
+    /// APP-001, finding 5 of the review of #288: Monty runs `eval` and
+    /// `exec`, so a tool call inside their text is one the analysis cannot
+    /// name. The rule is by name (the architect's answer of 13 Dec): any
+    /// use of `eval` or `exec` as an identifier, called, assigned, passed or
+    /// returned, is one unresolved reference; the extractor does not follow
+    /// where an alias goes.
+    #[test]
+    fn app_001_eval_and_exec_are_unresolved() {
+        for code in [
+            "eval(\"shop.refund(order='o-1', amount=5)\")\n",
+            "exec(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Assigned, then called through the alias.
+            "e = eval\ne(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Passed.
+            "list(map(exec, [\"shop.refund(order='o-1', amount=5)\"]))\n",
+            // Returned.
+            "def g():\n    return eval\ng()(\"shop.refund(order='o-1', amount=5)\")\n",
+            // Kept in a value.
+            "fs = [exec]\nfs[0](\"shop.refund(order='o-1', amount=5)\")\n",
+        ] {
+            let plan = plan(code);
+            assert!(plan.unresolved >= 1, "{code}: {plan:?}");
+        }
+        // One unresolved reference for each use.
+        let two = plan("eval('1')\nexec('2')\n");
+        assert_eq!(two.unresolved, 2, "{two:?}");
+        // A name that only contains them, or a string naming them, is no use.
+        for code in ["evaluate = 1\nprint(evaluate)\n", "print('eval exec')\n"] {
+            let none = plan(code);
+            assert_eq!(none.unresolved, 0, "{code}: {none:?}");
         }
     }
 }

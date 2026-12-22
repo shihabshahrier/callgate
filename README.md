@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo/callgate-logo-dark.svg">
+    <img src="docs/assets/logo/callgate-logo.svg" alt="callgate" width="340">
+  </picture>
+</p>
+
 # callgate
 
 **Code mode you can ship.** callgate lets an AI agent write one script that calls many MCP tools, and it checks, approves, credentials and records every one of those calls.
@@ -11,10 +18,10 @@ Code mode (the model writes a script that calls tools, and only the result retur
 callgate is a model-neutral MCP proxy and library that removes that choice:
 
 - **One gate for every call**, direct or from code: default-deny rules on tools and arguments, data-flow labels (untrusted, private, egress, public, destructive), and run-level taint so injected content cannot quietly turn into a public write or an outgoing email.
-- **Approvals people read**: one plan preview per script, prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts.
+- **Approvals people read**: prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts, and, planned for Phase 2, one plan preview per script.
 - **Credentials stay out of the sandbox** and out of the model's context.
-- **A journal of every call**, with idempotent resume, partial-failure reports and replay.
-- **Sandboxed execution** in OS-isolated worker processes, with heavier tiers available.
+- **A journal of every call**, with idempotency keys, recorded results, resume of a run that waited for approval, and partial-failure reports; replay is planned for Phase 2.
+- **Sandboxed execution** in OS-isolated worker processes; heavier tiers are planned (Phase 5).
 
 ## Quickstart
 

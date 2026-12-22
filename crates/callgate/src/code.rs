@@ -15,12 +15,14 @@
 //! here, so a mistake comes back as a DX-002 `invalid_arguments` result the
 //! model can read, not as a protocol error.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
+    python_tool_stub_checked,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -120,7 +122,23 @@ impl CodeMode {
             )));
         }
         let names: Vec<&str> = hits.iter().map(|hit| hit.tool.as_str()).collect();
-        Ok(text_result(catalog.describe(&names, detail)))
+        // TYP-004: the hits' observed types, read before the stubs are
+        // written; `name` shows no type.
+        let mut observed = HashMap::new();
+        if detail != Detail::Name {
+            for full in &names {
+                if let Some((_, tool)) = catalog.tool(full)
+                    && let Some(found) = self.calls.observed(tool, full).await
+                {
+                    observed.insert((*full).to_owned(), found);
+                }
+            }
+        }
+        Ok(text_result(catalog.describe_observed(
+            &names,
+            detail,
+            &|full: &str| observed.get(full).cloned(),
+        )))
     }
 
     async fn get_tool(&self, name: &str) -> Result<CallToolResult, ModelError> {
@@ -138,19 +156,42 @@ impl CodeMode {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
             // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub_with(
-                    server,
-                    &shown,
-                    self.calls.note(server, tool).as_ref(),
-                    self.calls.lock_hash().as_deref(),
-                ))),
-                None => Err(unknown_tool(
-                    name,
-                    &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
-                    NEXT,
-                )),
-            },
+            Ok(Lookup::Offered(found, _)) => {
+                // TYP-004: a tool without an `outputSchema` shows the type
+                // its results gave, marked as observed.
+                let observed = self
+                    .calls
+                    .observed(&found, &format!("{server}.{tool}"))
+                    .await;
+                let note = with_observed(self.calls.note(server, tool), observed);
+                match self.calls.secrets().tools(vec![found]).pop() {
+                    Some(shown) => {
+                        let stub = python_tool_stub_checked(
+                            server,
+                            &shown,
+                            note.as_ref(),
+                            self.calls.lock_hash().as_deref(),
+                        );
+                        // A tool whose schema is too large to describe
+                        // (TYP-001, #349): its stub is `Any` and says to see
+                        // `get_tool`, so `get_tool` shows the schemas
+                        // themselves too, as listed and redacted. The stub's
+                        // own walk says so (F3 of the design review of #353).
+                        if stub.over_budget {
+                            return Ok(CallToolResult::success(vec![
+                                ContentBlock::text(stub.text),
+                                ContentBlock::text(schemas_shown(&shown)),
+                            ]));
+                        }
+                        Ok(text_result(stub.text))
+                    }
+                    None => Err(unknown_tool(
+                        name,
+                        &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
+                        NEXT,
+                    )),
+                }
+            }
             Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
             Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
@@ -178,8 +219,8 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
-        let found = match calls.lookup(server, tool).await {
-            Ok(Lookup::Offered(found)) => found,
+        let (found, listed_at) = match calls.lookup(server, tool).await {
+            Ok(Lookup::Offered(found, epoch)) => (found, epoch),
             Ok(Lookup::Quarantined(changed)) => {
                 let error = quarantined_tool(server, tool, &changed);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
@@ -213,14 +254,15 @@ impl CodeMode {
                 MODE,
                 name,
                 server,
-                &found,
+                (&found, Some(listed_at)),
                 call_arguments,
                 from,
                 None,
                 |run_id, result| {
                     // A kept result carries its run's taint, this call's
-                    // labels, to a script that reads it (GAT-004).
-                    let taint = calls.run_why(run_id);
+                    // labels, and its conversation's floor, to a script that
+                    // reads it (GAT-004; #332).
+                    let taint = calls.output_why(run_id);
                     let keep: Keep<'_> =
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint));
                     normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
@@ -229,15 +271,10 @@ impl CodeMode {
             .await
     }
 
-    async fn execute_code(
-        &self,
-        code: &str,
-        conversation: Option<&str>,
-        from: &CallContext,
-    ) -> CallToolResult {
-        self.scripts
-            .run(&self.calls, code, conversation, from)
-            .await
+    /// A script's run belongs to its request's conversation, which the
+    /// client names, never the model (ruling 1 on #209).
+    async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
+        self.scripts.run(&self.calls, code, from).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -257,6 +294,10 @@ impl CodeMode {
 
 #[async_trait]
 impl Surface for CodeMode {
+    async fn activity(&self, from: &CallContext) {
+        self.calls.conversation_activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         Ok(self.tools.clone())
     }
@@ -271,7 +312,7 @@ impl Surface for CodeMode {
             Some(approver) => {
                 let mode = self.clone();
                 approver
-                    .respond(from, Some(self), move |from| async move {
+                    .respond(from, Some(self), &*self.calls, move |from| async move {
                         Ok(mode.answer(request, &from).await)
                     })
                     .await
@@ -285,6 +326,12 @@ impl Surface for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
+        self.scripts
+            .next_open(&self.calls, run_id, approval_id)
+            .await
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();
@@ -320,10 +367,7 @@ impl CodeMode {
             Ok(MetaToolCall::CallTool { tool, arguments }) => {
                 Ok(self.call_tool(tool, arguments, from).await)
             }
-            Ok(MetaToolCall::ExecuteCode {
-                code,
-                conversation_id,
-            }) => Ok(self.execute_code(code, conversation_id, from).await),
+            Ok(MetaToolCall::ExecuteCode { code }) => Ok(self.execute_code(code, from).await),
             // Offered only where runs can wait for a person (APP-006).
             Ok(MetaToolCall::ResumeRun { .. }) if !self.scripts.resumes() => Err(unknown_tool(
                 RESUME_RUN,
@@ -339,6 +383,54 @@ impl CodeMode {
         let answer = answer.unwrap_or_else(|error| error_result(&error));
         self.calls.secrets().result(answer)
     }
+}
+
+/// `note`, with `observed` as the tool's observed return type (TYP-004).
+fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<Note> {
+    match observed {
+        None => note,
+        Some(observed) => Some(Note {
+            observed: Some(observed),
+            ..note.unwrap_or_default()
+        }),
+    }
+}
+
+/// The schemas of `tool` as callgate shows it (redacted): what `get_tool`
+/// adds for a tool whose stub could not describe them (#349). Each is one
+/// line of [`ascii_json`], after a label of callgate's own; the tool's
+/// name, the server's text, is not repeated here.
+fn schemas_shown(tool: &rmcp::model::Tool) -> String {
+    let mut text = format!(
+        "Its schemas, as its server lists them:\n\ninputSchema:\n{}",
+        ascii_json(&*tool.input_schema)
+    );
+    if let Some(output) = &tool.output_schema {
+        text.push_str(&format!("\n\noutputSchema:\n{}", ascii_json(&**output)));
+    }
+    text
+}
+
+/// `value` as compact JSON in ASCII: every character outside U+0020 to
+/// U+007E is written as `\uXXXX`, a surrogate pair above U+FFFF (F2 of the
+/// design review of #353). It shows all of a server's text and loses none,
+/// with no control, invisible or bidi character left raw, and is at most
+/// six times the compact JSON that `tool_schema_kb` bounds. JSON allows
+/// such characters only inside strings, where the escape means the same.
+fn ascii_json(value: &impl serde::Serialize) -> String {
+    let compact = serde_json::to_string(value).unwrap_or_default();
+    let mut out = String::with_capacity(compact.len());
+    for c in compact.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// A result with one text block.
@@ -413,12 +505,11 @@ pub enum MetaToolCall<'a> {
         /// Its arguments; `{}` when `None`.
         arguments: Option<&'a JsonObject>,
     },
-    /// `execute_code`.
+    /// `execute_code`. It takes no conversation id: the client names the
+    /// conversation, never the model (ruling 1 on #209).
     ExecuteCode {
         /// The script.
         code: &'a str,
-        /// The conversation it belongs to, when the client says.
-        conversation_id: Option<&'a str>,
     },
     /// `resume_run` (APP-006).
     ResumeRun {
@@ -487,18 +578,10 @@ impl<'a> MetaToolCall<'a> {
                 Ok(Self::CallTool { tool, arguments })
             }
             EXECUTE_CODE => {
-                let args = Args::of(
-                    EXECUTE_CODE,
-                    arguments,
-                    &["code", "language", "conversation_id"],
-                )?;
+                let args = Args::of(EXECUTE_CODE, arguments, &["code", "language"])?;
                 let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
                 args.language()?;
-                let conversation_id = args.string("conversation_id")?;
-                Ok(Self::ExecuteCode {
-                    code,
-                    conversation_id,
-                })
+                Ok(Self::ExecuteCode { code })
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
@@ -715,7 +798,11 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                 prints what you need. Use it for loops, filtering, joining results or more \
                 than two calls: large results stay in the script, and only what it prints \
                 comes back, with the run id and each call's status. Every call in the script \
-                is checked against the user's policy. The clock is frozen at the run's start.",
+                is checked against the user's policy. Independent calls can run at once: \
+                `a, b = await asyncio.gather(svc.x(), svc.y())`, at most 64 together, each \
+                call written inside `gather(...)`; a refused call raises at the `await` and \
+                the others' results are lost (no `return_exceptions`). The clock is frozen at \
+                the run's start.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -728,10 +815,6 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                         "enum": ["python"],
                         "default": "python",
                         "description": "The script's language."
-                    },
-                    "conversation_id": {
-                        "type": "string",
-                        "description": "The conversation this run belongs to, if the client tracks one."
                     }
                 },
                 "required": ["code"],
@@ -796,6 +879,35 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F2 of the design review of #353: `get_tool`'s schema block is
+    /// compact JSON in ASCII. Every character outside U+0020 to U+007E is
+    /// `\uXXXX`, a surrogate pair above U+FFFF, and the text parses back to
+    /// the value it shows, on one line.
+    #[test]
+    fn typ_001_ascii_json_escapes_everything_outside_printable_ascii() {
+        let text = "a\u{7f}b\u{85}c\u{200b}d\u{202e}e\u{e0041}f\"g\\h\ni\u{e9}";
+        let value = json!({"description": text, text: {"enum": [text]}});
+        let shown = ascii_json(&value);
+        assert!(
+            shown.chars().all(|c| (' '..='~').contains(&c)),
+            "a raw character: {shown:?}"
+        );
+        for escaped in [
+            "\\u007f",
+            "\\u0085",
+            "\\u200b",
+            "\\u202e",
+            "\\udb40\\udc41",
+            "\\u00e9",
+            "\\n",
+        ] {
+            assert!(shown.contains(escaped), "{escaped} is not in {shown}");
+        }
+        let back: Value = serde_json::from_str(&shown).expect("JSON");
+        assert_eq!(back, value);
+        assert!(!shown.contains('\n'));
+    }
 
     #[test]
     fn exp_002_the_meta_tools_are_valid_tools() {

@@ -143,7 +143,38 @@ pub fn assert_valid(run: &Run, file: &str) {
         "a valid config prints a line naming {file} on stdout; stdout:\n{}",
         run.stdout
     );
-    assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
+    assert_eq!(
+        without_protected_notes(&run.stderr),
+        "",
+        "a valid config prints nothing on stderr but the protected paths"
+    );
+}
+
+/// `stderr` without `check`'s notes on the protected paths (#297, criterion
+/// 3): each `note:` line and the indented paths under it; and without its
+/// warnings of protected files with short names, each with its hint (rule 7
+/// of the ruling on #309), which `protected_paths.rs` tests.
+pub fn without_protected_notes(stderr: &str) -> String {
+    let mut out = String::new();
+    let mut in_note = false;
+    for line in stderr.lines() {
+        if (line.contains(": note: ") && line.contains("protected")) || is_short_name_warning(line)
+        {
+            in_note = true;
+        } else if !(in_note && line.starts_with("  ")) {
+            in_note = false;
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// A `check` warning of a protected file whose name is short (rule 7 of the
+/// ruling on #309): `protected_paths.rs` tests it, so the other `check`
+/// tests set it aside, as they do the notes on the protected paths.
+pub fn is_short_name_warning(line: &str) -> bool {
+    line.contains(": warning: the protected file") && line.contains("has a short name")
 }
 
 /// A valid config with exactly one warning per `(file, line, text)` in
@@ -171,7 +202,7 @@ pub fn assert_valid_with_warnings_saying(run: &Run, file: &str, warnings: &[(&st
     let warning_lines: Vec<&str> = run
         .stderr
         .lines()
-        .filter(|l| l.contains(": warning:"))
+        .filter(|l| l.contains(": warning:") && !is_short_name_warning(l))
         .collect();
     assert_eq!(
         warning_lines.len(),

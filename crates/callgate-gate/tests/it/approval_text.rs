@@ -100,7 +100,7 @@ fn app_003_a_long_key_is_cut() {
     );
     assert!(line.starts_with(&"k".repeat(200)), "{line}");
     assert!(
-        line.contains("… (51000 more characters; callgate approvals show apr_8f2c)=v"),
+        line.contains("… (51000 more characters not shown)=v"),
         "{line}"
     );
 }
@@ -127,11 +127,7 @@ fn app_003_an_item_line_shows_at_most_50_arguments() {
 }
 
 fn taint(label: &str, tool: &str, run_id: Option<&str>) -> Taint {
-    Taint {
-        label: label.to_owned(),
-        tool: tool.to_owned(),
-        run_id: run_id.map(str::to_owned),
-    }
+    Taint::call(label, tool, run_id.map(str::to_owned))
 }
 
 /// Finding 13 on #241: `why` names the run that read each label. This

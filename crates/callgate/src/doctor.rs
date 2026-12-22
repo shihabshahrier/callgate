@@ -134,7 +134,6 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 enum Config {
     Loaded {
         loaded: Box<Loaded>,
-        bytes: Vec<u8>,
     },
     /// Why the checks that need it are skipped.
     Missing(String),
@@ -156,7 +155,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     };
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
-        Config::Loaded { loaded, bytes } => {
+        Config::Loaded { loaded } => {
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
@@ -180,9 +179,10 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             }
             secrets.test_panic_after_loading();
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
-            checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
+            let mut listed = BTreeMap::new();
+            checks.push(servers_check(&loaded, timeout, Some(store), &secrets, &mut listed).await);
             checks.push(secrets_check(&loaded, &opened, &read));
-            checks.push(policy_check(&loaded, &bytes));
+            checks.push(policy_check(&loaded, &listed, &secrets));
         }
         Config::Missing(why) => {
             for name in ["servers", "secrets", "policy"] {
@@ -239,6 +239,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // Every command that opens the store refuses it when its files
+            // are wider than 600, or others can reach callgate's own journal
+            // directory (#299, ruling (B)).
+            if let Some(problem) = loaded.journal.path.as_deref().and_then(|journal| {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::protected::journal_access(journal, Some(&loaded.path), &cwd).err()
+            }) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {problem}"));
+                check.status = Status::Fail;
+                check = check.fix(
+                    "make the journal's directory (`chmod 700`) and files (`chmod 600`) the \
+                     user's alone, as named; every command that opens the store refuses it \
+                     until they are",
+                );
+            }
             // `serve` refuses to start on a lock that does not parse (CON-004).
             if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
@@ -257,7 +272,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check,
                 Config::Loaded {
                     loaded: Box::new(loaded),
-                    bytes,
                 },
             )
         }
@@ -774,11 +788,14 @@ const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded
      definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
      maintainer why";
 
+/// `listed` gets each server that answered, with the tools of its listing
+/// that `serve` exposes (`listing::usable`).
 async fn servers_check(
     loaded: &Loaded,
     timeout: Duration,
     store: Option<Arc<dyn crate::secrets::SecretStore>>,
     secrets: &Arc<LoadedSecrets>,
+    listed: &mut BTreeMap<String, Vec<rmcp::model::Tool>>,
 ) -> Check {
     if loaded.servers.is_empty() {
         return Check::new("servers", Status::Ok, "the config names no servers")
@@ -855,10 +872,11 @@ async fn servers_check(
                     count(answer.tools, "tool"),
                     took(answer.round_trip)
                 ));
+                let usable = crate::listing::usable(name, answer.listed.clone());
                 let held: Vec<Value> = lock
                     .as_ref()
                     .map(|lock| {
-                        crate::listing::usable(name, answer.listed.clone())
+                        usable
                             .iter()
                             .filter_map(|tool| {
                                 let changed = lock.check(name, tool).summary()?;
@@ -887,6 +905,7 @@ async fn servers_check(
                             .collect()
                     })
                     .unwrap_or_default();
+                listed.insert(name.clone(), usable);
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
@@ -1235,16 +1254,150 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
     }
 }
 
+/// The tools a `when`-less `[[label]]` entry with a `*` labels with no
+/// sink, so that every preset reads them as reads (#346).
+#[derive(Debug)]
+struct WildcardReads {
+    /// The entry's pattern, as written.
+    pattern: String,
+    /// The listed tools it labels: those no more specific entry labels.
+    count: usize,
+    /// The names of those whose server does not mark them
+    /// `readOnlyHint: true`, redacted, sorted.
+    unmarked: Vec<String>,
+    /// Whether they are of more than one server.
+    servers: usize,
+}
+
+/// The most names a warning lists.
+const NAMED: usize = 5;
+
+impl WildcardReads {
+    fn warning(&self) -> String {
+        let mut names = self
+            .unmarked
+            .iter()
+            .take(NAMED)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = self.unmarked.len().saturating_sub(NAMED);
+        if rest > 0 {
+            names.push_str(&format!(" and {rest} more"));
+        }
+        let pattern = &self.pattern;
+        if self.count == 1 {
+            return format!(
+                "the entry for `{pattern}` gives no sink label, so the one tool it labels counts \
+                 as a read and the presets allow it; its server does not mark it read-only: \
+                 {names}"
+            );
+        }
+        let (whose, does) = if self.servers == 1 {
+            ("their server", "does")
+        } else {
+            ("their servers", "do")
+        };
+        format!(
+            "the entry for `{pattern}` gives no sink label, so its {} tools count as reads and \
+             the presets allow them; {whose} {does} not mark {} of them read-only: {names}",
+            self.count,
+            self.unmarked.len()
+        )
+    }
+
+    /// As `doctor --json`'s policy check lists it in `wildcard_reads`.
+    fn json(&self) -> Value {
+        json!({
+            "pattern": self.pattern,
+            "count": self.count,
+            "unmarked": self.unmarked.len(),
+            "tools": self.unmarked.iter().take(NAMED).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// #346: each `when`-less entry whose pattern has a `*` and whose labels
+/// have no sink, with the tools of `listed` it labels, when its server does
+/// not mark at least one of them read-only. Tools are resolved as `serve`
+/// resolves them, so a tool with a more specific entry is that entry's.
+/// `readOnlyHint` is read whatever `trust_annotations` says: a server that
+/// says a tool may write speaks against its own interest. A tool `serve`
+/// leaves out of its listing is not in `listed`.
+fn wildcard_reads(
+    loaded: &Loaded,
+    listed: &BTreeMap<String, Vec<rmcp::model::Tool>>,
+    secrets: &LoadedSecrets,
+) -> Vec<WildcardReads> {
+    let labels =
+        crate::tool_labels::ToolLabels::new(loaded.labels.clone(), loaded.trusted_servers.clone());
+    let mut entries: BTreeMap<String, (WildcardReads, std::collections::BTreeSet<&str>)> =
+        BTreeMap::new();
+    for (server, tools) in listed {
+        for tool in tools {
+            let resolved = labels.resolve(server, tool);
+            let Some(pattern) = resolved.entry() else {
+                continue;
+            };
+            if !pattern.contains('*') || !resolved.sinks().is_empty() {
+                continue;
+            }
+            let (entry, servers) = entries.entry(pattern.to_owned()).or_insert_with(|| {
+                (
+                    WildcardReads {
+                        pattern: pattern.to_owned(),
+                        count: 0,
+                        unmarked: Vec::new(),
+                        servers: 0,
+                    },
+                    std::collections::BTreeSet::new(),
+                )
+            });
+            entry.count += 1;
+            let read_only = tool
+                .annotations
+                .as_ref()
+                .and_then(|hints| hints.read_only_hint)
+                == Some(true);
+            if !read_only {
+                entry
+                    .unmarked
+                    .push(secrets.text(&format!("{server}.{}", tool.name)));
+                servers.insert(server.as_str());
+            }
+        }
+    }
+    entries
+        .into_values()
+        .filter(|(entry, _)| !entry.unmarked.is_empty())
+        .map(|(mut entry, servers)| {
+            entry.unmarked.sort();
+            entry.servers = servers.len();
+            entry
+        })
+        .collect()
+}
+
 /// The policy compiled and each preset is one callgate has (the config
-/// check would have failed otherwise, #149); lint: an `allow` rule that
-/// matches every tool without a `when`, and presets, which have no effect
-/// yet.
-fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+/// check would have failed otherwise, #149); lint: an operator's `allow`
+/// rule that matches every tool without a `when`. A preset's rules are
+/// gate.md's on purpose (`no-trifecta/base` is such a rule, with the
+/// preset's asks beside it), so they are not linted (GAT-006).
+fn policy_check(
+    loaded: &Loaded,
+    listed: &BTreeMap<String, Vec<rmcp::model::Tool>>,
+    secrets: &LoadedSecrets,
+) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
-    let presets = config::presets(bytes);
+    let presets = &loaded.presets;
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            !rule["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(callgate_policy::presets::ID_SEPARATOR))
+        })
         .filter(|rule| {
             let tools: Vec<&str> = rule["tools"]
                 .as_array()
@@ -1254,9 +1407,13 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
         })
         .filter_map(|rule| rule["id"].as_str().map(str::to_owned))
         .collect();
-    let details = json!({
+    let reads = wildcard_reads(loaded, listed, secrets);
+    let mut details = json!({
         "rules": rules.len(), "presets": presets, "broad_allows": broad,
     });
+    if !reads.is_empty() {
+        details["wildcard_reads"] = reads.iter().map(WildcardReads::json).collect();
+    }
     let mut warnings = Vec::new();
     let mut fixes = Vec::new();
     for id in &broad {
@@ -1267,23 +1424,102 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     if !broad.is_empty() {
         fixes.push("narrow its `tools`, or give it a `when`".to_owned());
     }
-    if !presets.is_empty() {
+    // #346: a wildcard entry with no sink label, over tools that may write.
+    warnings.extend(reads.iter().map(WildcardReads::warning));
+    if !reads.is_empty() {
+        fixes.push(
+            "add the sinks to the entry, give those tools entries of their own, or use `when` \
+             if you only meant to add a label"
+                .to_owned(),
+        );
+    }
+    // #297 criterion 5: a stdio server whose command, arguments or working
+    // directory (callgate's own, which it inherits) lie inside a protected
+    // directory would have every call naming its own files refused, and can
+    // reach callgate's files besides.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected = crate::protected::Protected::of(loaded, &cwd, home.as_deref());
+    let protected_dirs = protected.dirs_both();
+    let works_inside = crate::protected::inside(&cwd, &protected_dirs);
+    let inside: Vec<&str> = loaded
+        .servers
+        .iter()
+        .filter(|server| {
+            let Some(command) = server.command() else {
+                return false;
+            };
+            works_inside
+                || std::iter::once(command.to_path_buf())
+                    .chain(
+                        server
+                            .configured()
+                            .args
+                            .iter()
+                            .map(std::path::PathBuf::from),
+                    )
+                    .filter(|path| path.is_absolute() || path.components().count() > 1)
+                    .any(|path| crate::protected::inside(&cwd.join(path), &protected_dirs))
+        })
+        .map(|server| server.name())
+        .collect();
+    for name in &inside {
         warnings.push(format!(
-            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
-            presets.join(", ")
+            "server `{name}` runs from inside a protected directory (callgate's journal, \
+             secrets or state directory): every call that names a path there is refused"
         ));
-        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
+    }
+    if !inside.is_empty() {
+        fixes.push("move the server's program out of callgate's own directories".to_owned());
+    }
+    // Ruling (B) on #297 and the ruling on #309: a config, journal or
+    // secrets file kept in a shared directory (the project's, the home, an
+    // ancestor) has only callgate's own files protected there, not the
+    // directory; a server with file access can move them about (#313).
+    for shared in protected
+        .shared
+        .iter()
+        .filter(|shared| shared.what != "state")
+    {
+        warnings.push(format!(
+            "the {} is kept in `{}`, a directory shared with the project: callgate protects \
+             only its own files there, not the directory",
+            shared.what,
+            shown(&shared.dir, &cwd)
+        ));
+        fixes.push(match shared.what {
+            "config" => "keep the config in callgate's own config directory \
+                         (`callgate/callgate.toml` in the user config directory), which is \
+                         protected whole"
+                .to_owned(),
+            "secrets file" => "give the secrets file a directory of its own, such as the \
+                               default in the user config directory (`callgate/secrets.toml`)"
+                .to_owned(),
+            what => format!(
+                "give the {what} a directory of its own, such as the default in the user \
+                 data directory (`callgate/callgate-journal.db`)"
+            ),
+        });
     }
     if warnings.is_empty() {
-        return Check::new(
-            "policy",
-            Status::Ok,
+        let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
                 count(rules.len(), "rule")
-            ),
-        )
-        .details(details);
+            )
+        } else {
+            format!(
+                "{} compiled, with the {} {}, and no `[[rule]]` that allows everything",
+                count(rules.len(), "rule"),
+                if presets.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                presets.join(", ")
+            )
+        };
+        return Check::new("policy", Status::Ok, message).details(details);
     }
     Check::new("policy", Status::Warn, warnings.join("; "))
         .fix(fixes.join("; "))
@@ -1295,6 +1531,44 @@ mod tests {
     use callgate_journal::{SqliteStore, SuspendedRow, SuspendedStore};
 
     use super::*;
+
+    /// #346: the warning's words and its `--json` object, by its counts:
+    /// one tool, several of one server, several servers, and more than
+    /// five unmarked tools.
+    #[test]
+    fn dx_005_the_wildcard_warning_reads_by_its_counts() {
+        let reads = |count, unmarked: &[&str], servers| WildcardReads {
+            pattern: "crm.*".to_owned(),
+            count,
+            unmarked: unmarked.iter().map(|name| (*name).to_owned()).collect(),
+            servers,
+        };
+        assert_eq!(
+            reads(1, &["crm.wipe"], 1).warning(),
+            "the entry for `crm.*` gives no sink label, so the one tool it labels counts as a \
+             read and the presets allow it; its server does not mark it read-only: `crm.wipe`"
+        );
+        assert_eq!(
+            reads(3, &["crm.a", "crm.b"], 1).warning(),
+            "the entry for `crm.*` gives no sink label, so its 3 tools count as reads and the \
+             presets allow them; their server does not mark 2 of them read-only: `crm.a`, `crm.b`"
+        );
+        let many = [
+            "crm.a", "crm.b", "crm.c", "crm.d", "crm.e", "erp.f", "erp.g",
+        ];
+        let wide = reads(9, &many, 2);
+        assert_eq!(
+            wide.warning(),
+            "the entry for `crm.*` gives no sink label, so its 9 tools count as reads and the \
+             presets allow them; their servers do not mark 7 of them read-only: `crm.a`, \
+             `crm.b`, `crm.c`, `crm.d`, `crm.e` and 2 more"
+        );
+        assert_eq!(
+            wide.json(),
+            json!({"pattern": "crm.*", "count": 9, "unmarked": 7,
+                   "tools": ["crm.a", "crm.b", "crm.c", "crm.d", "crm.e"]})
+        );
+    }
 
     /// A config at `dir` whose journal is `dir/journal.db`, with `more`
     /// appended.
@@ -1324,6 +1598,7 @@ mod tests {
             lease_until_ms: 0,
             sealed: vec![1],
             answer: None,
+            also: Vec::new(),
         };
         store.put_suspended(&row).await.expect("stored");
     }

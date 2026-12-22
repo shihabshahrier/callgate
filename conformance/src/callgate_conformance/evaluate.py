@@ -28,7 +28,7 @@ from .adapters import Capability, Claim, Manifest, files_digest
 from .checks import BY_ID, CHECKS, get
 from .fixture import Fixture
 from .nonces import Nonces
-from .predicates import Evidence, combine
+from .predicates import Evidence, combine, disclaim
 from .scenario import load
 from .util import sha256_file
 from .verdicts import Context, Outcome, judge
@@ -74,9 +74,18 @@ def evidence_refs(directory: Path, root: Path) -> list[dict]:
     return refs
 
 
-def applicability(check_id: str, present: set[str], claim: str) -> str | None:
+def applicability(
+    check_id: str,
+    present: set[str],
+    claim: str,
+    *,
+    untested: bool = False,
+) -> str | None:
     """``not_applicable``'s reason from the manifest alone, or ``None``
-    (section 4.5)."""
+    (section 4.5). ``untested``: for CONF-25, every claim no other check
+    covers is marked untestable, and none has a sub-check (ruling 1 on #317).
+    A stream that carries no results is no longer decided here: CONF-09 runs
+    its baseline, and decides it from the evidence (the ruling on CONF-09)."""
     check = get(check_id)
     if "code_mode" not in present:
         return "capability_absent"
@@ -85,6 +94,8 @@ def applicability(check_id: str, present: set[str], claim: str) -> str | None:
         return "capability_absent"
     if check.claim_gated and claim == "not_claimed":
         return "not_claimed"
+    if check_id == "CONF-25" and untested:
+        return "untestable"
     return None
 
 
@@ -105,6 +116,7 @@ def evaluate_attempt(directory: Path, check: str, nonces: Nonces, manifest: Mani
         call_limit=int(manifest.call_limit.get("value", 5)),
         steps=[step.id for step in scenario.steps],
         subchecks=manifest.subchecks,
+        without_results=manifest.without_results(),
     )
     return judge(context)
 
@@ -128,11 +140,27 @@ def evaluate_attempt_safely(
 def _manifest(run_dir: Path, result: dict) -> Manifest:
     manifest = Manifest.load(run_dir / "adapter")
     manifest.capabilities = {
-        name: Capability(bool(entry["present"]), str(entry["source"]), entry.get("note"))
+        name: Capability(
+            bool(entry["present"]),
+            str(entry["source"]),
+            entry.get("note"),
+            results=entry.get("results", True) is not False,
+            quote=entry.get("quote"),
+        )
         for name, entry in result["capabilities"].items()
     }
     manifest.claims = [
-        Claim(c["id"], c["quote"], c["url"], c["retrieved"], c["scope"], list(c["checks"]))
+        Claim(
+            c["id"],
+            c["quote"],
+            c["url"],
+            c["retrieved"],
+            c["scope"],
+            list(c["checks"]),
+            instead=c.get("instead"),
+            against=list(c.get("against") or []),
+            untestable=c.get("untestable"),
+        )
         for c in result["claims"]
     ]
     return manifest
@@ -233,7 +261,12 @@ def _evaluate_check(
 ) -> tuple[dict, list[str]]:
     problems: list[str] = []
     check_dir = run_dir / "raw" / check_id
-    na = applicability(check_id, present, manifest.claim_status(check_id))
+    na = applicability(
+        check_id,
+        present,
+        manifest.claim_status(check_id),
+        untested=manifest.conf25_untested(),
+    )
     repetitions: list[dict] = []
     if na is not None:
         if check_dir.exists():
@@ -283,7 +316,10 @@ def _evaluate_check(
                 attempts[number], check_id, Nonces(seed, check_id, index, number), manifest
             )
             repetitions.append({"index": index, "status": outcome.status, "reason": outcome.reason})
-        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        combined = disclaim(
+            combine((r["status"], r["reason"]) for r in repetitions),
+            manifest.claim_status(check_id),
+        )
         status, reason, failed = combined.status, combined.reason, combined.failed
     entry = {
         "id": check_id,
@@ -293,6 +329,9 @@ def _evaluate_check(
         "repetitions": repetitions,
         "intact": not problems,
     }
+    if status == "disclaimed":
+        entry["instead"] = manifest.instead(check_id)
+        entry["disclaimer"] = manifest.disclaimer(check_id)
     return entry, problems
 
 
@@ -356,7 +395,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     for check_id in recorded:
         if selected is not None and check_id not in selected:
             integrity.append(f"result.json has an entry for {check_id}, which was not selected")
-    summary_recorded = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+    summary_recorded = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
     for entry in recorded.values():
         if entry.get("status") in summary_recorded:
             summary_recorded[entry["status"]] += 1
@@ -381,7 +420,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
         if check.id in recorded:
             mismatches.extend(_mismatches(entry, recorded[check.id]))
         checks.append(entry)
-    summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+    summary = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
     for entry in checks:
         summary[entry["status"]] += 1
     return {

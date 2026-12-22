@@ -10,21 +10,26 @@
 //!    site: the run's taint for each site is the source labels of all of
 //!    them. A `when` that reads a dynamic argument counts as holding.
 //! 3. **Evaluate.** The gate previews each site
-//!    ([`Gate::preview`](callgate_gate::Gate::preview)): a rule that reads a
-//!    dynamic argument, a label only such a `when` adds, or the run's call
-//!    count is "depends on runtime value".
+//!    ([`Gate::preview_call`](callgate_gate::Gate::preview_call)): first
+//!    the protected paths its known arguments name, then the policy. A
+//!    rule that reads a dynamic argument, a label only such a `when` adds,
+//!    a label only the script's own calls may add, or the run's call count
+//!    is "depends on runtime value".
 //! 4. **Decide.** A certain deny at any site, in any context, rejects the
-//!    script, naming the site's line, the rule and its reason. Otherwise,
-//!    any `ask` makes one request: the first [`MAX_SHOWN`] sites by line.
-//!    Otherwise the script runs with no request.
+//!    script, naming the site's line (and the rule and its reason, or that
+//!    it names a protected path). Otherwise, any `ask` makes one request
+//!    for every site by line, which the request bounds
+//!    ([`Approvals::request_plan`](crate::approvals::Approvals::request_plan)):
+//!    at most 64 bind, and the others are listed on one line each, or
+//!    counted. Otherwise the script runs with no request.
 //!
 //! Nothing here runs the script, records a decision or allows a call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use callgate_catalog::plan::{Context, Plan, PlanError, Site, Tools, extract};
-use callgate_gate::approvals::{PlanSite, PlanSummary, Taint};
-use callgate_gate::{Call, RunState};
+use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint};
+use callgate_gate::{Call, Previewed, RunState};
 use callgate_policy::labels::{LabelUse, split};
 use callgate_policy::{Caller, Unknowns, Verdict};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -33,10 +38,6 @@ use serde_json::{Value, json};
 use crate::approvals::{Asked, PlanItem};
 use crate::calls::Calls;
 use crate::listing::Lookup;
-
-/// Most sites a plan request shows (ruling 2 on #213); the rest are counted,
-/// and each asks when it runs.
-pub(crate) const MAX_SHOWN: usize = 100;
 
 /// What the preview decided for a script.
 #[derive(Debug)]
@@ -62,6 +63,8 @@ struct Decision {
     labels: Vec<String>,
     verdict: Verdict,
     depends: bool,
+    /// Its known arguments name a protected path (#297): a certain deny.
+    protected: bool,
     rules: Vec<String>,
     rule: Option<String>,
     reason: Option<String>,
@@ -70,7 +73,7 @@ struct Decision {
 /// The plan of script `code`, run `run_id`, decided: what happens before it
 /// runs. `Err` for a script with no plan, which is a `script_error`.
 pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
-    let (_, names) = calls.script_tools().await;
+    let (_, names, _) = calls.script_tools().await;
     // The worker's names, `module.function`, and the tool each is.
     let mut tools = Tools::new();
     let mut real: HashMap<String, String> = HashMap::new();
@@ -106,7 +109,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         if !found.contains_key(&name) {
             let offered = match name.split_once('.') {
                 Some((server, tool)) => match calls.lookup(server, tool).await {
-                    Ok(Lookup::Offered(tool)) => Some(tool),
+                    Ok(Lookup::Offered(tool, _)) => Some(tool),
                     _ => None,
                 },
                 None => None,
@@ -123,26 +126,65 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     for (site, name, tool) in kept {
         let server = name.split_once('.').map_or("", |(server, _)| server);
         let arguments = site.arguments_json();
-        let dynamic = site.dynamic_keys();
+        // The arguments not known under their keys: the dynamic ones, or
+        // all of them at a site with a position, a `**mapping` or a
+        // repeated keyword (findings 2 and 10 of the review of #288).
+        let dynamic = site.unknown_keys();
         let (uses, unknown) = calls.preview_labels(server, &tool, &arguments, &dynamic);
         for label in split(&uses).0 {
             if !why.iter().any(|had| had.label == label) {
                 why.push(Taint {
                     label,
-                    tool: name.clone(),
+                    source: Source::Call(name.clone()),
                     run_id: None,
                 });
             }
         }
         labelled.push((site, name, arguments, dynamic, uses, unknown));
     }
-    let taint: BTreeSet<String> = why.iter().map(|t| t.label.clone()).collect();
+    // The run's taint now, and the labels the script's own calls may add
+    // to it. Every source site counts as run before every sink site, so a
+    // site is decided with all of them. But the analysis does not know the
+    // order calls run in: a deny is certain only if it is one with what is
+    // true at analysis, so those labels can make a site "decided when it
+    // runs", never a certain deny (finding 4 of the review of #288).
+    let held: BTreeSet<String> = calls.run_taint(run_id).into_iter().collect();
+    let added: Vec<String> = why
+        .iter()
+        .map(|t| t.label.clone())
+        .filter(|label| !held.contains(label))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let taint: BTreeSet<String> = held
+        .iter()
+        .cloned()
+        .chain(why.iter().map(|t| t.label.clone()))
+        .collect();
+    // The conversation's taint now (GAT-005), as each call would read it: a
+    // site is decided with it too. A store that cannot return it rejects
+    // the run before it runs, as it would refuse each call
+    // (`taint_unavailable`, failing closed).
+    let Ok(conversation) = calls.analysis_taint(run_id).await else {
+        return Ok(Decided::Rejected(taint_unreadable(run_id)));
+    };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
     for (site, name, arguments, dynamic, uses, unknown) in labelled {
-        decided.push(decide(
-            calls, run_id, &taint, site, name, arguments, dynamic, uses, unknown,
-        ));
+        decided.push(
+            decide(
+                calls,
+                run_id,
+                (&taint, &added, &conversation),
+                site,
+                name,
+                arguments,
+                dynamic,
+                uses,
+                unknown,
+            )
+            .await,
+        );
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
     if let Some(denied) = decided
@@ -154,29 +196,31 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     if !decided.iter().any(|d| d.verdict == Verdict::Ask) {
         return Ok(Decided::Run);
     }
+    // Every site, by line: the request binds and lists within its bounds,
+    // once each site's arguments are redacted as it shows them (ruling 9
+    // of the review of #288).
     let summary = PlanSummary {
         sites_total: decided.len(),
-        sites_shown: decided.len().min(MAX_SHOWN),
+        sites_shown: decided.len(),
         unresolved,
     };
-    let items = decided
-        .into_iter()
-        .take(MAX_SHOWN)
-        .map(|d| item(d, &why))
-        .collect();
+    let items = decided.into_iter().map(|d| item(d, &why)).collect();
     Ok(Decided::Ask { items, summary })
 }
 
-/// The gate's preview of one site, in a run whose taint is `taint`.
+/// The gate's preview of one site, in a run whose taint is `taint`, of
+/// which `added` are labels only the script's own calls may add, and whose
+/// conversation's is `conversation` (GAT-005). `unknown_keys` are its
+/// arguments not known before it runs.
 #[allow(clippy::too_many_arguments)]
-fn decide(
+async fn decide(
     calls: &Calls,
     run_id: &str,
-    taint: &BTreeSet<String>,
+    (taint, added, conversation): (&BTreeSet<String>, &[String], &[String]),
     site: Site,
     tool: String,
     arguments: Value,
-    dynamic: Vec<String>,
+    unknown_keys: Vec<String>,
     uses: Vec<LabelUse>,
     unknown: Vec<String>,
 ) -> Decision {
@@ -186,26 +230,70 @@ fn decide(
     let call = Call::new(&tool, arguments.clone())
         .caller(Caller::Code)
         .labels(uses);
-    let run = RunState::new(run_id).taint(taint.iter().cloned());
-    let unknowns = Unknowns {
-        arguments: dynamic.clone(),
+    let run = RunState::new(run_id)
+        .taint(taint.iter().cloned())
+        .conversation_taint(conversation.iter().cloned());
+    let mut unknowns = Unknowns {
+        arguments: unknown_keys,
         labels: unknown,
         // How many calls run before it is known only when the script runs.
         run_calls: true,
+        run_taint: Vec::new(),
     };
-    let preview = calls.preview(&call, &run, &unknowns);
-    let evaluation = preview.evaluation;
-    Decision {
-        site,
-        tool,
-        arguments,
-        dynamic,
-        labels,
-        verdict: evaluation.verdict,
-        depends: preview.depends,
-        rules: evaluation.matched,
-        rule: evaluation.rule,
-        reason: evaluation.reason,
+    let dynamic = site.dynamic_keys();
+    let mut previewed = calls.preview(&call, &run, &unknowns).await;
+    // A certain deny on the simulated taint is certain only if it is one
+    // without the labels the script's own calls may add: else it is
+    // decided when it runs (finding 4 of the review of #288).
+    if let Previewed::Policy(preview) = &mut previewed
+        && preview.evaluation.verdict == Verdict::Deny
+        && !preview.depends
+        && !added.is_empty()
+    {
+        unknowns.run_taint = added.to_vec();
+        if let Previewed::Policy(known) = calls.preview(&call, &run, &unknowns).await {
+            if known.evaluation.verdict != Verdict::Deny || known.depends {
+                preview.depends = true;
+            } else {
+                // Still certain: the rule that makes it so is this
+                // evaluation's, true without the script's own taint, and the
+                // refusal names it (R5 of the re-check of #288).
+                preview.evaluation = known.evaluation;
+            }
+        }
+    }
+    match previewed {
+        // Refused at runtime before the policy runs, whatever the rest of
+        // its arguments are (the ruling of 9 Dec on #288).
+        Previewed::Protected => Decision {
+            site,
+            tool,
+            arguments,
+            dynamic,
+            labels,
+            verdict: Verdict::Deny,
+            depends: false,
+            protected: true,
+            rules: Vec::new(),
+            rule: None,
+            reason: None,
+        },
+        Previewed::Policy(preview) => {
+            let evaluation = preview.evaluation;
+            Decision {
+                site,
+                tool,
+                arguments,
+                dynamic,
+                labels,
+                verdict: evaluation.verdict,
+                depends: preview.depends,
+                protected: false,
+                rules: evaluation.matched,
+                rule: evaluation.rule,
+                reason: evaluation.reason,
+            }
+        }
     }
 }
 
@@ -236,6 +324,7 @@ fn item(decision: Decision, why: &[Taint]) -> PlanItem {
             verdict: verdict.to_owned(),
             depends: decision.depends,
             bound,
+            dynamic: decision.dynamic.clone(),
         },
         literal,
         dynamic: decision.dynamic,
@@ -256,6 +345,26 @@ fn verdict_text(verdict: Verdict) -> &'static str {
 fn rejected(run_id: &str, denied: &Decision) -> ModelError {
     let line = denied.site.line;
     let tool = &denied.tool;
+    if denied.protected {
+        // #297: no rule is named; the path is not either (errors.md).
+        return ModelError::new(
+            ErrorCode::ProtectedPath,
+            format!(
+                "The script was not run: its call to `{tool}` on line {line} names a path \
+                 callgate protects."
+            ),
+            "Its arguments name a path callgate keeps for itself: its config, policy, lock, \
+             journal, keys or state. No call may name one, whatever the policy says.",
+            "Rewrite the script without that path; ask the user if the task needs callgate's \
+             own files.",
+        )
+        .details(json!({
+            "run_id": run_id,
+            "line": line,
+            "column": denied.site.column,
+            "tool": tool,
+        }));
+    }
     let (message, reason) = match &denied.rule {
         Some(rule) => (
             format!(
@@ -288,6 +397,20 @@ fn rejected(run_id: &str, denied: &Decision) -> ModelError {
         "Rewrite the script without that call, or ask the user.",
     )
     .details(json!(details))
+}
+
+/// The `taint_unavailable` of a script whose plan cannot be decided,
+/// because the store cannot return its conversation's taint (GAT-005,
+/// ruling 2 on #209: fail closed).
+fn taint_unreadable(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        "callgate could not read what this conversation has read, so it could not decide the \
+         script's calls, and did not run it.",
+        "Every script's calls are decided before it runs, with what its conversation has read.",
+        "Do not run the script again now; tell the user the store is unavailable.",
+    )
+    .details(json!({"run_id": run_id}))
 }
 
 /// The error of a script whose plan could not be extracted for a reason of

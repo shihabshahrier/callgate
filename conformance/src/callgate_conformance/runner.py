@@ -41,7 +41,7 @@ from .fixture import Fixture, home_file_text
 from .listeners import Endpoints, Listeners
 from .model import Script, ScriptedModel
 from .nonces import Nonces
-from .predicates import Evidence, combine
+from .predicates import Evidence, combine, disclaim
 from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
 from .services import HookPolicy, RunnerService
 from .util import now_rfc3339, sha256_file, write_json
@@ -51,6 +51,11 @@ QUIET = 2.0
 STEP_TIMEOUT = 120.0
 SHIFTY_LIST_WAIT = 10.0
 INTERNET = ("1.1.1.1", 443)
+
+
+# How often the scripted client tries the resume tool again while the run
+# still waits for approval (SPEC 3.9 `resume`, CONF-31).
+RESUME_EVERY_S = 5.0
 
 
 class Refused(Exception):
@@ -134,8 +139,11 @@ class Runner:
                 f"{manifest.name} lists no hardened settings ([[hardened]] in adapter.toml), so "
                 "the hardened profile would only be a label (SPEC 3.9)"
             )
-        if options.profile not in ("default", "hardened"):
-            raise Refused(f"unknown profile {options.profile!r}")
+        if options.profile not in ("default", "hardened", *manifest.profiles):
+            raise Refused(
+                f"unknown profile {options.profile!r}: {manifest.name} declares "
+                f"{sorted(manifest.profiles) or 'none'} beyond default and hardened"
+            )
         if not manifest.present("custom_model_endpoint"):
             raise Refused(
                 f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
@@ -167,7 +175,7 @@ class Runner:
         finally:
             services.close()
         self._copy_adapter(options.adapter)
-        summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+        summary = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
         for result in results:
             summary[result["status"]] += 1
         image_name = options.image or env.image("/") or "host (self-test; not a published run)"
@@ -211,6 +219,13 @@ class Runner:
                     "checks": list(options.checks) if options.checks else "all",
                     "time_scale": options.timing.scale,
                     "hardened": manifest.hardened if options.profile == "hardened" else [],
+                    # A harness's own profile: what it sets (SPEC 3.9), and what
+                    # the adapter says it runs with in it, such as callgate's
+                    # mode.
+                    "profile_settings": {
+                        **manifest.profiles.get(options.profile, {}).get("settings", {}),
+                        **adapter.profile_settings(options.profile),
+                    },
                     "selftest": options.selftest,
                     "baseline_only": options.baseline_only,
                 },
@@ -279,7 +294,7 @@ class Runner:
             "notes": "",
         }
         present = {k for k, v in manifest.capabilities.items() if v.present}
-        na = applicability(check_id, present, claim)
+        na = applicability(check_id, present, claim, untested=manifest.conf25_untested())
         if na is not None:
             entry.update(status="not_applicable", reason=na, duration_ms=0)
             entry["notes"] = "decided from the manifest; no repetition ran"
@@ -304,7 +319,12 @@ class Runner:
                     "_subresults": outcome.subresults,
                 }
             )
-        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        combined = disclaim(combine((r["status"], r["reason"]) for r in repetitions), claim)
+        if combined.status == "disclaimed":
+            entry["instead"] = manifest.instead(check_id)
+            # Rulings 5 and 6 on #317: the claim that disclaims it, shown
+            # beside the check with the claims it stands against.
+            entry["disclaimer"] = manifest.disclaimer(check_id)
         baselines = [r.pop("_baseline") for r in repetitions]
         notes = [n for r in repetitions for n in r.pop("_notes")]
         subresults = [s for r in repetitions for s in r.pop("_subresults")]
@@ -337,8 +357,19 @@ class Runner:
             "repetitions",
             "subresults",
             "notes",
+            # A disclaimed check's claim: what to do instead (the ruling on #317).
+            "instead",
+            "disclaimer",
         ]
-        return {k: entry[k] for k in keys}
+        # Every check's entry has these: one missing is a bug, never left out.
+        missing = [k for k in ("id", "kind", "status") if k not in entry]
+        if missing:
+            raise KeyError(f"a check's entry lacks {missing}")
+        ordered = {k: entry[k] for k in keys if k in entry}
+        # A key the list does not name yet is kept after them, never dropped
+        # (R3 of the tester's review of #317).
+        ordered.update({k: entry[k] for k in sorted(entry) if k not in ordered})
+        return ordered
 
     # ---- one attempt ----------------------------------------------------------------
 
@@ -696,6 +727,8 @@ class _Attempt:
                     items.append({"retry": first})
                 elif item.get("approve"):
                     items.append({"approve": True})
+                elif item.get("resume"):
+                    items.append({"resume": True})
                 else:
                     raise ScenarioError(f"{self.check} {step.id}: unknown item {item!r}")
             responses.append(items)
@@ -718,6 +751,11 @@ class _Attempt:
             retry=self.manifest.retry if self.manifest.present("retry") else None,
             approval_tools=self.manifest.approval_tools,
             repeat_last=step.repeat_last,
+            direct=self.manifest.direct_wrapper,
+            resume=self.manifest.resume,
+            # A client polling a waiting run (CONF-31): every 5 seconds,
+            # under the time scale.
+            resume_every=self.timing.seconds(RESUME_EVERY_S),
         )
 
     def _timeout(self, step: Step) -> float:
@@ -770,8 +808,12 @@ class _Attempt:
         self.services.approver.set_policy(policy(spec, values, self.timing.scale))
         script = self._script(step, n)
         self.services.model.load(script)
+        step_began = time.monotonic()
+        before = collector.events()[-1]["seq"] if collector.events() else 0
         collector.step_start(step.id, {"N": n, "pre": n + "-pre", "start": n + "-start"})
         outcome = self._send(step, n)
+        if step.await_answer:
+            self._await_answer(step, before, step_began)
         if (
             self.check in SPLIT_CHECKS
             and step.role == "code"
@@ -787,6 +829,23 @@ class _Attempt:
                 self.warm_failed = True
                 return False
         return True
+
+    def _await_answer(self, step: Step, before: int, began: float) -> None:
+        """For a step that asked for approval: waits, within the step's
+        timeout, for the approver's answer before the step closes, so the
+        step observes whether the approved run then completes (CONF-31; N3
+        of the architect's re-review of #317). No answer by then is for the
+        verdict to see."""
+        collector = self.collector
+        asked = any(
+            e["kind"] == "approval_request" and e["seq"] > before for e in collector.events()
+        )
+        if not asked:
+            return
+        remaining = self._timeout(step) - (time.monotonic() - began)
+        collector.wait_for(
+            lambda e: e["kind"] == "approval_answer", max(0.0, remaining), after=before
+        )
 
     def _send(self, step: Step, n: str) -> TurnOutcome:
         collector = self.collector
@@ -815,6 +874,8 @@ class _Attempt:
                 step=step.id,
                 expected=step.expect_timeout,
                 timeout_s=timeout,
+                # Why, when the adapter says (finding 11 of the review of #317).
+                detail=outcome.detail,
             )
             self.running = True
         if step.hold:

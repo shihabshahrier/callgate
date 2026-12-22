@@ -99,6 +99,8 @@ struct Machine {
     home: PathBuf,
     cwd: PathBuf,
     path: String,
+    /// The umask every step runs with, when not the test's own (#299).
+    umask: Option<u32>,
     /// Every output of the run, by step, for the secret scan.
     outputs: Vec<(String, String)>,
     _dir: tempfile::TempDir,
@@ -107,6 +109,12 @@ struct Machine {
 
 impl Machine {
     fn new() -> Machine {
+        Self::with_umask(None)
+    }
+
+    /// A machine whose shell, and the client entry it starts, run with
+    /// `umask` (#299: a group-writable umask still gives private files).
+    fn with_umask(umask: Option<u32>) -> Machine {
         let dir = tempfile::tempdir().expect("scratch");
         let home = dir.path().join("home");
         let cwd = dir.path().join("work");
@@ -149,6 +157,7 @@ impl Machine {
             home,
             cwd,
             path: format!("{bin}:/usr/bin:/bin"),
+            umask,
             outputs: Vec::new(),
             _dir: dir,
             _mock: mock,
@@ -165,9 +174,13 @@ impl Machine {
 
     /// `line` through `sh -c`, as a user's shell runs it.
     fn sh(&mut self, line: &str) -> Output {
+        let run = match self.umask {
+            Some(umask) => format!("umask {umask:03o}; {line}"),
+            None => line.to_owned(),
+        };
         let output = Command::new("sh")
             .arg("-c")
-            .arg(line)
+            .arg(&run)
             .current_dir(&self.cwd)
             .env_clear()
             .env("HOME", &self.home)
@@ -299,8 +312,23 @@ async fn call_through_the_client_entry(machine: &mut Machine) -> (Vec<String>, V
         .map(|a| a.as_str().expect("a string argument"))
         .collect();
     let log = machine.home.join("..").join("client-serve.log");
-    let mut child = tokio::process::Command::new(command)
-        .args(&args)
+    // With a umask, the entry starts through a shell that sets it first.
+    let mut start = match machine.umask {
+        Some(umask) => {
+            let mut sh = tokio::process::Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("umask {umask:03o}; exec \"$0\" \"$@\""))
+                .arg(command)
+                .args(&args);
+            sh
+        }
+        None => {
+            let mut entry = tokio::process::Command::new(command);
+            entry.args(&args);
+            entry
+        }
+    };
+    let mut child = start
         .current_dir(&machine.cwd)
         .env_clear()
         .env("HOME", &machine.home)
@@ -362,8 +390,35 @@ async fn call_through_the_client_entry(machine: &mut Machine) -> (Vec<String>, V
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_001_readme_quickstart_runs_as_written() {
+    quickstart_runs(Machine::new()).await;
+}
+
+/// JRN-001 (#299, the architect's review): the README quickstart, run as
+/// written under a group-writable umask, still passes `doctor`: callgate
+/// makes its own directories and files private, whatever the umask.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_the_readme_quickstart_passes_doctor_under_umask_002() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = quickstart_runs(Machine::with_umask(Some(0o002))).await;
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let data = machine.home.join(".local/share/callgate");
+    assert_eq!(mode(&data), 0o700, "{}", data.display());
+    let journal = data.join("callgate-journal.db");
+    assert_eq!(mode(&journal), 0o600, "{}", journal.display());
+}
+
+/// The quickstart's steps on `machine`, checked as DX-001 checks them; the
+/// machine, for the caller to inspect.
+async fn quickstart_runs(mut machine: Machine) -> Machine {
     let blocks = quickstart();
-    let mut machine = Machine::new();
     let mut config: Option<PathBuf> = None;
     // What the quickstart has done, in order (criterion 1).
     let mut done: Vec<&str> = Vec::new();
@@ -413,10 +468,27 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                 .and_then(|rest| rest.split(" (").next())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| fail(init, "names no secrets file", &stderr));
-            std::fs::create_dir_all(secrets_file.parent().expect("a directory"))
-                .expect("the secrets file's directory");
+            let secrets_dir = secrets_file.parent().expect("a directory");
+            let made = !secrets_dir.exists();
+            std::fs::create_dir_all(secrets_dir).expect("the secrets file's directory");
+            let new = !secrets_file.exists();
             std::fs::write(&secrets_file, format!("\"{SECRET}\" = \"{TOKEN}\"\n"))
                 .expect("the token's line");
+            // A user's editor makes what it creates under the user's umask.
+            #[cfg(unix)]
+            if let Some(umask) = machine.umask {
+                use std::os::unix::fs::PermissionsExt;
+                let set = |path: &Path, mode: u32| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !umask))
+                        .expect("the umask's mode");
+                };
+                if made {
+                    set(secrets_dir, 0o777);
+                }
+                if new {
+                    set(&secrets_file, 0o666);
+                }
+            }
             done.push("init --secrets file, first run");
         }
         for line in &block.lines {
@@ -492,7 +564,10 @@ async fn dx_001_readme_quickstart_runs_as_written() {
                     fail(line, &format!("not `{}`", ok.trim_end()), &stdout);
                 }
                 let report = machine.json(line, "callgate check");
-                if keys(&report) != ["errors", "file", "rules", "servers", "valid", "warnings"]
+                if keys(&report)
+                    != [
+                        "errors", "file", "presets", "rules", "servers", "valid", "warnings",
+                    ]
                     || report["valid"] != true
                     || report["servers"] != 1
                 {
@@ -699,7 +774,10 @@ async fn dx_001_readme_quickstart_runs_as_written() {
             leaks.push(file.display().to_string());
         }
     }
-    let journal = machine.home.join(".local/share/callgate/journal.db");
+    let journal = machine
+        .home
+        .join(".local/share/callgate/callgate-journal.db");
     assert!(journal.exists(), "no journal at {}", journal.display());
     assert!(leaks.is_empty(), "the token is in:\n{}", leaks.join("\n"));
+    machine
 }

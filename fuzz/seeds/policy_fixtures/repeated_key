@@ -1,0 +1,7 @@
+[[fixture]]
+name = "a"
+name = "b"
+tool = "svc.a"
+arguments = { a = [[[[[[1]]]]]], t = 1979-05-27 }
+[fixture.expect]
+verdict = "maybe"
