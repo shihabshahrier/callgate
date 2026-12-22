@@ -741,7 +741,10 @@ async fn app_002_a_retry_with_no_conversation_id_asks_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_resume_run_resumes_a_call_tool_run() {
     // While the request is open, the same `approval_pending`; once
-    // approved, the call's result, sent once.
+    // approved, the call's result, sent once. A later `resume_run` of the
+    // run, after that result was delivered, gets the kept result again and
+    // sends nothing (Q3 on #390, 22 Dec, as #281's criterion 8 has it for a
+    // script).
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
@@ -749,12 +752,22 @@ async fn app_002_resume_run_resumes_a_call_tool_run() {
     let pending = setup.pending().await;
     setup.approve(&id).await;
     let resumed = resume_run(&client, Some("c1"), &run).await;
-    let _ = resume_run(&client, Some("c1"), &run).await;
+    let sent = setup.called("refund");
+    let again = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     assert_eq!(waiting(&open), (run.clone(), id.clone()), "{open}");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert!(refunded(&resumed), "{resumed}");
-    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(sent, 1);
+    assert!(
+        refunded(&again),
+        "a later resume_run, not the kept result: {again}"
+    );
+    assert_eq!(
+        setup.called("refund"),
+        1,
+        "a later resume_run sent the call again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
