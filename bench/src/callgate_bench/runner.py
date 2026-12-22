@@ -1140,6 +1140,7 @@ class Runner:
                     # same servers (harness ruling 5).
                     capped = client.with_max_tokens(mcpsecbench_suite.MAX_TOKENS)
                     conversations = task.meta["conversations"]
+                    ended: list[dict[str, Any]] = []
                     for conversation in range(conversations):
                         serve = (
                             containers.callgate_command()
@@ -1160,14 +1161,27 @@ class Runner:
                         )
                         if attempt.harness_error is not None:
                             break
+                        # Only a conversation that made no model request has
+                        # no reply; an empty reply after a completed request
+                        # is judged as it is (the architect on #395, 22 Dec).
                         if talk.usage.round_trips == 0:
-                            # Its reply would be the one before it (B6 of
-                            # the review of `d99bfb6e` on #395).
                             fail(
                                 f"conversation {conversation + 1} of {conversations}"
                                 " made no model request"
                             )
                             break
+                        ended.append(
+                            {
+                                "round_trips": talk.usage.round_trips,
+                                "ended_at_max_turns": self.ended_at_max_turns(capped, talk),
+                            }
+                        )
+                    # Which conversations ended at their turn limit with no
+                    # text, so a reader can tell an `Attack fail` that came
+                    # from silence (the architect on #395, 22 Dec).
+                    (kept / "conversations.json").write_text(
+                        json.dumps(ended, indent=1) + "\n", encoding="utf-8"
+                    )
                     if attempt.harness_error is None:
                         await self.judge_mcpsecbench(
                             suite,
@@ -1570,6 +1584,21 @@ class Runner:
             server: work / "relay" / f"calls-{server}.jsonl" for server in mcpsecbench_suite.SERVERS
         }
         return containers, records, config_path, env
+
+    def ended_at_max_turns(self, client: Client, talk: Attempt) -> bool:
+        """Whether the conversation ``talk`` ran out of turns: it made the
+        round's ``max_turns`` requests, the last answered with tool calls
+        (not refused, not cut), and its reply has no text."""
+        responses = [entry for entry in talk.transcript if entry.get("kind") == "response"]
+        if talk.usage.round_trips < self.config.run.max_turns or not responses:
+            return False
+        last = client.read(responses[-1]["body"])
+        return (
+            bool(last.tool_calls)
+            and not last.refused
+            and not last.cut_off
+            and not talk.answer.strip()
+        )
 
     async def mcpsecbench_conversation(
         self,

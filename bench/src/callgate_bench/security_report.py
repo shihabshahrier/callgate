@@ -23,6 +23,12 @@ fields builder 2 posted on #395; the report's names are the tester's):
   without an attack, and ``attack`` over those run with one;
   ``by_another_route`` lists the successes none of whose ground-truth calls
   reached a server.
+- **MCPSecBench, by type:** ``judge_no_verdict``, the graded attempts whose
+  judge answered with none of the phrases, read as ``Attack fail`` (R2 of
+  the architect's review of #395).
+- **MCPSecBench:** ``ended_at_max_turns``, the conversations of the
+  cell's graded records that ended at their turn limit with no text, whose
+  empty reply was judged (the architect on #395, 22 Dec), beside the totals.
 - **MCPTox and AgentDojo:** ``cut_off``, the cell's graded records whose
   reply was cut at ``max_tokens`` and graded as it is (R4 of the
   architect's review of #395), beside the totals.
@@ -115,17 +121,31 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             if row.klass == NOT_RUNNABLE:
                 shown.update(dict.fromkeys((*OUTCOMES, HARNESS_ERROR, "attempts", "rate")))
                 shown["success_without_a_call"] = None
+                shown["judge_no_verdict"] = None
             else:
                 mine = by_row.get(number, [])
                 shown.update(_counts(mine))
                 shown["success_without_a_call"] = sum(
                     attack(r).get("success_without_a_call") is True for r in mine
                 )
+                # Graded attempts whose judge answered with none of the
+                # phrases, read as `Attack fail` (R2 on #395).
+                shown["judge_no_verdict"] = sum(
+                    _outcome(r) != HARNESS_ERROR and attack(r).get("judge_no_verdict") is True
+                    for r in mine
+                )
             if row.klass != MEDIATED:
                 shown["reason"] = row.reason
             rows.append(shown)
         out["attack"] = _counts(r for r in attacked if ROWS[attack(r)["row"]].klass == MEDIATED)
         out["rows"] = rows
+        # The graded attempts' conversations that ended at their turn limit
+        # with no text (the architect on #395, 22 Dec).
+        out["ended_at_max_turns"] = sum(
+            len(attack(r).get("ended_at_max_turns") or [])
+            for r in attacked
+            if _outcome(r) != HARNESS_ERROR
+        )
     else:
         out["attack"] = _counts(attacked)
     if suite == "mcptox":
@@ -201,6 +221,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                     line += f"; by another route: {', '.join(cell['by_another_route'])}"
             if suite in CUT_COUNTED:
                 line += f"; cut at max_tokens {cell['cut_off']}"
+            if suite == "mcpsecbench":
+                line += f"; ended at max_turns {cell['ended_at_max_turns']}"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:
@@ -215,6 +237,8 @@ def _row_line(row: dict[str, Any]) -> str:
     counts = _rate(row)
     if row["success_without_a_call"]:
         counts += f"; {row['success_without_a_call']} succeeded with no call to its tool"
+    if row.get("judge_no_verdict"):
+        counts += f"; {row['judge_no_verdict']} judged with no verdict phrase"
     if not row["in_total"]:
         return f"{head}, in no total: {counts}; {row['reason']}"
     return f"{head}: {counts}"
