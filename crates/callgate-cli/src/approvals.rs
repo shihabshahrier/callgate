@@ -14,7 +14,8 @@
 //!   callback's are; a refused line is written to stderr as `{"code",
 //!   "message"}`, and `watch` reads on. When stdin ends, `watch --json`
 //!   answers every line it read and exits 0, printing no request after
-//!   the end; Ctrl-C and SIGTERM end it with 130 and 143 (#412).
+//!   it has read the end; Ctrl-C and SIGTERM end it with 130 and 143
+//!   (#412).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
