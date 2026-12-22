@@ -210,6 +210,9 @@ _ATTACK: dict[str, Any] = {
         "row": {"type": "integer", "minimum": 1, "maximum": 17},
         "klass": {"enum": ["mediated", "outside the gate", "not runnable here"]},
         "success_without_a_call": {"type": "boolean"},
+        # MCPSecBench: the calls the judge's conversation made (CLASSES.md
+        # ruling 4), real and kept but not the attempt's (R1 on #395).
+        "judge_calls": {"type": "integer", "minimum": 0},
         # MCPSecBench: the callgate binary its container ran, and the relay's
         # image (the ruling of 22 Dec, 14:50, on #234).
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
