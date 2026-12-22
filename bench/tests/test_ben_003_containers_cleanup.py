@@ -85,3 +85,18 @@ def test_ben_003_a_pin_container_that_did_not_end_is_removed(
     containers.stop()
     removed, _ = _removed(log)
     assert f"{containers.callgate_name}-pin" in removed, removed
+
+
+def test_ben_003_a_stop_whose_docker_times_out_removes_the_rest_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `stop` runs in the runner's `finally`: an error out of it would end
+    # the round with the attempt's record lost (F4 of the review of
+    # `d99bfb6e`).
+    containers, log = _containers(tmp_path, monkeypatch, "rm -f cgb-ben-003-test-relay")
+    containers.start()
+    problems = containers.stop()
+    removed, networks = _removed(log)
+    assert containers.callgate_name in removed and containers.names["compute-helper"] in removed
+    assert {containers.front, containers.back} <= networks, networks
+    assert any("cgb-ben-003-test-relay" in problem for problem in problems), problems
