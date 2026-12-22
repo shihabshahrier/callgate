@@ -2036,4 +2036,32 @@ mod tests {
         pending.remove("svc", "t").await.expect("the turn is free");
         pending.replace("svc", &[]).await.expect("the turn is free");
     }
+
+    /// #373 x APP-001 (#288): a plan's claim is a write, so it takes the
+    /// store's write turn like a spend, and never meets another write of
+    /// the same `serve` in SQLite's busy handler.
+    #[tokio::test]
+    async fn gat_005_a_plans_claim_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let busy = std::time::Duration::from_millis(250);
+        let store = SqliteStore::open_busy(&path, Durability::Process, busy)
+            .await
+            .expect("open");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            assert!(
+                crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                    .await
+                    .is_err(),
+                "a plan's claim went on while the store's writer held the turn"
+            );
+        }
+        assert!(
+            !crate::ApprovalStore::claim_approval(&store, "apr-1", 0)
+                .await
+                .expect("the turn is free"),
+            "no such request: nothing to claim"
+        );
+    }
 }

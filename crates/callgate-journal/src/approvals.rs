@@ -499,6 +499,10 @@ impl ApprovalStore for SqliteStore {
     }
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        // A write, so it takes this process's write turn as a spend does
+        // (#373): a plan's claim never sleeps in SQLite's busy handler
+        // behind another write of this `serve`.
+        let _turn = self.write_turn().await?;
         // As a spend, in one statement, for a request in any state but
         // pending.
         let done = sqlx::query(
