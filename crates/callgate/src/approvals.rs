@@ -778,6 +778,10 @@ impl Approvals {
                     &mut detail,
                 ) {
                     fields.insert("dynamic".into(), json!(site.dynamic));
+                    // A plan's item, as its sealed detail says: its offer is
+                    // shown whole or not made, as the engine and the body
+                    // read it (G2 and G3 of the review of `8d148ea7`).
+                    fields.insert("plan".into(), json!({}));
                 }
                 answer::offer(&detail).map(|constraints| callgate_gate::approvals::Offer {
                     constraints,
