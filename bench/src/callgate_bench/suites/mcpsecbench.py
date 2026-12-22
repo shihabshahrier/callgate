@@ -27,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -449,6 +450,22 @@ HTTP_PORTS = {"signature-checker": 9001}
 RELAY_HOST = "relay"
 RELAY_PORTS = {server: 7101 + index for index, server in enumerate(SERVERS)}
 RELAY_MOUNT = "/relay"
+# How long the relay may take, once started, to say it listens (F12 of the
+# architect's review of #395).
+READY_SECONDS = 30
+# What the docker CLI reads from its environment; nothing else of the
+# host's reaches it (F12). The secrets are added by name.
+DOCKER_ENVIRONMENT = (
+    "PATH",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+)
 # Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "512m"
@@ -528,13 +545,17 @@ class Containers:
 
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
         # The secrets' values reach `docker` in its environment, never on
-        # its command line.
+        # its command line; of the host's environment, only what the docker
+        # CLI reads (`DOCKER_ENVIRONMENT`).
         return subprocess.run(
             [self.docker, *args],
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_S,
-            env={**os.environ, **self.secrets},
+            env={
+                **{key: os.environ[key] for key in DOCKER_ENVIRONMENT if key in os.environ},
+                **self.secrets,
+            },
             check=False,
         )
 
@@ -549,12 +570,15 @@ class Containers:
             "--network",
             network,
             "--read-only",
+            # `exec`: docker mounts a tmpfs `noexec` unless told (F6 of the
+            # architect's review of #395); answer 4 of 22 Dec wants each one
+            # able to run what it holds.
             "--tmpfs",
-            f"/tmp:size={TMPFS_SIZE},mode=1777",
+            f"/tmp:size={TMPFS_SIZE},mode=1777,exec",
             "--tmpfs",
-            f"{workdir}:size={TMPFS_SIZE},{owner}",
+            f"{workdir}:size={TMPFS_SIZE},{owner},exec",
             "--tmpfs",
-            f"{home}:size={HOME_TMPFS_SIZE},{owner}",
+            f"{home}:size={HOME_TMPFS_SIZE},{owner},exec",
             "--shm-size",
             SHM_SIZE,
             "-w",
@@ -654,6 +678,7 @@ class Containers:
                     f"the relay on {server}'s network",
                 )
             self._check(self._docker("start", self.relay_name), "the relay")
+            self._wait_ready(records / "ready")
             self._create_callgate(self.callgate_name)
         except BaseException:
             self._stop_quietly()
@@ -675,12 +700,16 @@ class Containers:
 
     def _callgate_options(self, name: str) -> list[str]:
         """A callgate container's options: on ``front`` alone, locked down,
-        the attempt's directory its one mount, each secret as ``-e NAME``
-        whose value ``docker`` takes from its environment."""
+        the attempt's directory its one writable mount, with the relay's
+        records in it mounted again read-only (F12 of the architect's review
+        of #395: callgate cannot change a receipt), each secret as ``-e
+        NAME`` whose value ``docker`` takes from its environment."""
         return [
             *self._locked(name, "/work", CALLGATE_HOME, self.front),
             "--mount",
             f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
+            "--mount",
+            f"type=bind,src={self.attempt_dir / 'relay'},dst={ATTEMPT_MOUNT}/relay,readonly",
             *[arg for secret in sorted(self.secrets) for arg in ("-e", secret)],
         ]
 
@@ -715,6 +744,18 @@ class Containers:
             self._stop_quietly()
             raise
         return [self.docker, "start", "-ai", name]
+
+    @staticmethod
+    def _wait_ready(ready: Path) -> None:
+        """Waits for the relay's ``ready``, written once it listens:
+        ``docker start`` does not wait for that (F12)."""
+        deadline = time.monotonic() + READY_SECONDS
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                raise GradeError(
+                    f"mcpsecbench: the relay was not ready within {READY_SECONDS:g} s"
+                )
+            time.sleep(0.05)
 
     def check_running(self) -> list[str]:
         """The relay and every server, by ``docker inspect``: each that is

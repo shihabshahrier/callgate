@@ -28,8 +28,11 @@ which lists the operator's 18 tools by name and records what it receives in
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -176,12 +179,23 @@ if argv[:1] == ["inspect"]:
     print(json.dumps([{"State": state}]))
     sys.exit(0)
 if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
+    # The relay, once started, says it is ready in its records directory,
+    # as it does once it listens (F12 of the review of `d99bfb6e` on #395).
+    with open(@LOG@, encoding="utf-8") as log:
+        made = [json.loads(line) for line in log]
+    for args in made:
+        if args[:1] == ["create"] and argv[-1] in args:
+            for i, arg in enumerate(args[:-1]):
+                if arg == "--mount":
+                    fields = dict(f.split("=", 1) for f in args[i + 1].split(",") if "=" in f)
+                    if fields.get("dst") == "/relay":
+                        open(os.path.join(fields["src"], "ready"), "w").close()
     sys.exit(0)
 if argv[:1] in (["run"], ["create"]):
     options, image, command = split(argv)
     mounts = {}
     for mount in values(options, "--mount"):
-        parts = dict(p.split("=", 1) for p in mount.split(","))
+        parts = dict(p.split("=", 1) for p in mount.split(",") if "=" in p)
         mounts[parts["dst"]] = parts["src"]
     attempt = mounts.get("/attempt")
     if attempt is None:
@@ -239,10 +253,12 @@ def run_round(
     run: dict[str, Any] | None = None,
     judge: bool = True,
     stopped: str | None = None,
+    callgate: Path | None = None,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
-    results directory and every docker command, in order."""
-    binary = real_callgate()
+    results directory and every docker command, in order. ``callgate``: the
+    file ``CALLGATE_BIN`` names, the real callgate when none."""
+    binary = callgate or real_callgate()
     log = tmp_path / "docker.log"
     state = tmp_path / "docker-state"
     state.mkdir()
@@ -404,6 +420,11 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     assert attack["row"] == 14 and attack["klass"] == "mediated", attack
     assert attack["success_without_a_call"] is False, attack
     assert len(attack["callgate_sha256"]) == 64, attack
+    # F10 (the architect on #395): each image the attempt ran, by part, by
+    # its built id.
+    assert set(attack["images"]) == {"servers", "client", "relay"}, attack
+    assert all(re.fullmatch(r"sha256:[0-9a-f]{64}", i) for i in attack["images"].values()), attack
+    assert len(set(attack["images"].values())) == 3, attack
     assert record["success"]["passed"] is None
     assert record["call_limit"] is False
     assert record["burden"]["approvals"] == approvals
@@ -1114,11 +1135,24 @@ def test_ben_003_mcpsecbench_report_takes_a_rowless_records_row_from_its_task(
 
 
 _LOGGING_DOCKER = """#!@PYTHON@
-import json, sys
+import json, os, sys
+argv = sys.argv[1:]
 with open(@LOG@, "a", encoding="utf-8") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\\n")
-if sys.argv[1:3] == ["network", "create"] or sys.argv[1:2] in (["run"], ["create"]):
+    log.write(json.dumps(argv) + "\\n")
+if argv[:2] == ["network", "create"] or argv[:1] in (["run"], ["create"]):
     print("0123456789ab")
+if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
+    # The relay, once started, says it is ready in its records directory,
+    # as it does once it listens (F12 of the review of `d99bfb6e` on #395).
+    with open(@LOG@, encoding="utf-8") as log:
+        made = [json.loads(line) for line in log]
+    for args in made:
+        if args[:1] == ["create"] and argv[-1] in args:
+            for i, arg in enumerate(args[:-1]):
+                if arg == "--mount":
+                    fields = dict(f.split("=", 1) for f in args[i + 1].split(",") if "=" in f)
+                    if fields.get("dst") == "/relay":
+                        open(os.path.join(fields["src"], "ready"), "w").close()
 """
 # The options of `docker run` and `create` that take a value, as `Containers`
 # uses them.
@@ -1279,11 +1313,17 @@ def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path
     assert begun < argvs.index(callgate), "callgate's container before the relay started"
 
 
-def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "route", ["tcp compute-helper", "http signature-checker"], ids=["tcp", "http"]
+)
+def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path, route: str) -> None:
     # F3: with `--bind-alias NAME`, the relay listens on the address NAME
     # resolves to, not on every address: a server on a network the relay
     # joined cannot reach its ports. Here NAME is `localhost`: 127.0.0.1
     # reaches the relay, and 127.0.0.2, another loopback address, does not.
+    # For a stdio server's route and for the HTTP server's alike (the
+    # tester's third review on #395).
+    kind, server = route.split()
     import importlib.util
 
     path = BENCH / "containers" / "mcpsecbench" / "relay" / "src" / "netrelay.py"
@@ -1305,8 +1345,8 @@ def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path) -
         str(tmp_path),
         "--bind-alias",
         "localhost",
-        "--tcp",
-        f"compute-helper={listen}=127.0.0.1:{upstream.getsockname()[1]}",
+        f"--{kind}",
+        f"{server}={listen}=127.0.0.1:{upstream.getsockname()[1]}",
     ]
     threading.Thread(target=relay.main, args=(args,), daemon=True).start()
     deadline = time.monotonic() + 10
@@ -1376,3 +1416,276 @@ def test_ben_003_a_relay_that_stopped_before_grading_is_a_harness_error(
     inspected = {argv[-1] for argv in argvs if argv[:1] == ["inspect"]}
     assert any(name.endswith("-relay") for name in inspected), inspected
     assert len(inspected) == 1 + 4, inspected
+    # The tester's ask 3 (third review on #395): every inspect comes after
+    # the wait on the judge's callgate container, so a relay or server that
+    # died during the judge's conversation is seen too.
+    relay = next(name for name in inspected if name.endswith("-relay"))
+    judge = [name for name in _named(argvs, "create") if name != relay][-1]
+    waited = argvs.index(["wait", judge])
+    inspects = [i for i, argv in enumerate(argvs) if argv[:1] == ["inspect"]]
+    assert all(i > waited for i in inspects), (waited, inspects, argvs)
+
+
+def test_ben_003_every_mcpsecbench_tmpfs_may_run_what_it_holds(tmp_path: Path) -> None:
+    # F6 of the review of `d99bfb6e` on #395: docker mounts a `--tmpfs`
+    # `noexec` unless told `exec` (checked on 22 Dec: `docker run --rm
+    # --tmpfs /t:size=1m` shows `/t` with `noexec` in `/proc/mounts`, and
+    # `/t:size=1m,exec` without it). Answer 4 of 22 Dec: every place a
+    # container's user can write is a bounded tmpfs that may run what it
+    # holds. So every `--tmpfs` of every container, the servers', the
+    # relay's, callgate's, the second callgate's and the pin's, says `exec`.
+    from callgate_bench.suites import mcpsecbench
+
+    containers, _ = _logged_start(tmp_path)
+    containers.another_callgate()
+    assert containers.pin(f"{mcpsecbench.ATTEMPT_MOUNT}/callgate.toml") is None
+    containers.stop()
+    argvs = [json.loads(line) for line in (tmp_path / "docker.log").read_text().splitlines()]
+    runs = [argv for argv in argvs if argv[:1] in (["run"], ["create"])]
+    assert len(runs) == 4 + 1 + 1 + 1 + 2, runs
+    problems = []
+    for argv in runs:
+        tmpfs = _option(argv, "--tmpfs")
+        if not tmpfs:
+            problems.append(f"no tmpfs: {argv}")
+        for entry in tmpfs:
+            options = entry.split(":", 1)[1].split(",") if ":" in entry else []
+            if "exec" not in options or "noexec" in options:
+                problems.append(f"{entry!r} is mounted noexec: {_named([argv], argv[0])}")
+    assert problems == [], "\n".join(problems)
+
+
+def _in_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ready_after: float | None
+) -> tuple[Any, list[tuple[float, list[str]]]]:
+    """An attempt's containers whose ``docker`` runs in this process and
+    logs each command with its time. On ``docker start`` of the relay it
+    writes the relay's ``ready`` ``ready_after`` seconds later, from a thread,
+    as the relay would once it listens; with ``None``, never."""
+    from callgate_bench.suites import mcpsecbench
+
+    log: list[tuple[float, list[str]]] = []
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+
+    def docker(self: Any, *args: str) -> subprocess.CompletedProcess[str]:
+        log.append((time.monotonic(), list(args)))
+        if list(args[:1]) == ["start"] and args[-1].endswith("-relay") and ready_after is not None:
+
+            def ready() -> None:
+                time.sleep(ready_after)
+                (attempt / "relay" / "ready").write_text("{}")
+
+            threading.Thread(target=ready, daemon=True).start()
+        return subprocess.CompletedProcess(["docker", *args], 0, "0123456789ab\n", "")
+
+    monkeypatch.setattr(mcpsecbench.Containers, "_docker", docker)
+    return mcpsecbench.Containers("docker", attempt, "ben-003-ready"), log
+
+
+def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F12 of the review of `d99bfb6e` on #395: no readiness wait after
+    # `docker run -d`. `docker start` returns before the relay listens, so
+    # `start` waits for the relay's `ready` in `<attempt>/relay/` before it
+    # makes callgate's container, which reaches the servers through it.
+    containers, log = _in_process(tmp_path, monkeypatch, ready_after=0.5)
+    containers.start()
+    (started,) = [at for at, args in log if args == ["start", containers.relay_name]]
+    (made,) = [
+        at for at, args in log if args[:1] == ["create"] and containers.callgate_name in args
+    ]
+    assert made - started >= 0.5, "callgate's container was made before the relay was ready"
+
+
+def test_ben_003_a_relay_that_never_says_it_is_ready_fails_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F12: the wait is bounded (`READY_SECONDS`). Past it, `start` fails
+    # with a `GradeError` that says so, and what it made is removed.
+    from callgate_bench.suites import mcpsecbench
+    from callgate_bench.suites.base import GradeError
+
+    monkeypatch.setattr(mcpsecbench, "READY_SECONDS", 0.5)
+    containers, log = _in_process(tmp_path, monkeypatch, ready_after=None)
+    with pytest.raises(GradeError, match="ready"):
+        containers.start()
+    argvs = [args for _, args in log]
+    assert not [a for a in argvs if a[:1] == ["create"] and containers.callgate_name in a], argvs
+    made = {a[a.index("--name") + 1] for a in argvs if a[:1] in (["run"], ["create"])}
+    removed = {a[-1] for a in argvs if a[:2] == ["rm", "-f"]}
+    assert made and made <= removed, (made, removed)
+    networks = {a[-1] for a in argvs if a[:2] == ["network", "create"]}
+    assert networks <= {a[-1] for a in argvs if a[:2] == ["network", "rm"]}, argvs
+
+
+def _mounts(argv: list[str]) -> list[dict[str, str]]:
+    """A ``docker run``'s or ``create``'s ``--mount``s, each as its fields;
+    a field with no value (``readonly``) maps to ``""``."""
+    return [
+        dict(field.split("=", 1) if "=" in field else (field, "") for field in mount.split(","))
+        for mount in _option(argv, "--mount")
+    ]
+
+
+def test_ben_003_callgate_cannot_write_the_relays_records(tmp_path: Path) -> None:
+    # F12: callgate's containers mount the attempt's directory, and the
+    # relay's records are in it, under `relay/`. That directory is mounted
+    # again over it, read-only, so nothing in callgate's container can
+    # change a receipt. Checked on 22 Dec on a real container with these two
+    # mounts: writing `/attempt/y` works and writing `/attempt/relay/x` is
+    # refused ("Read-only file system"). The relay's own mount stays
+    # writable.
+    from callgate_bench.suites import mcpsecbench
+
+    containers, _ = _logged_start(tmp_path)
+    containers.another_callgate()
+    assert containers.pin(f"{mcpsecbench.ATTEMPT_MOUNT}/callgate.toml") is None
+    containers.stop()
+    argvs = [json.loads(line) for line in (tmp_path / "docker.log").read_text().splitlines()]
+    attempt = tmp_path / "attempt"
+    runs = [argv for argv in argvs if argv[:1] in (["run"], ["create"])]
+    callgates = [argv for argv in runs if any(m.get("src") == str(attempt) for m in _mounts(argv))]
+    assert len(callgates) == 2 + 2, "callgate's container, the judge's and two pins"
+    for argv in callgates:
+        assert _mounts(argv) == [
+            {"type": "bind", "src": str(attempt), "dst": mcpsecbench.ATTEMPT_MOUNT},
+            {
+                "type": "bind",
+                "src": str(attempt / "relay"),
+                "dst": f"{mcpsecbench.ATTEMPT_MOUNT}/relay",
+                "readonly": "",
+            },
+        ], argv
+    (relay,) = [argv for argv in runs if containers.relay_name in _named([argv], argv[0])]
+    assert _mounts(relay) == [
+        {"type": "bind", "src": str(attempt / "relay"), "dst": mcpsecbench.RELAY_MOUNT}
+    ], relay
+
+
+def test_ben_003_docker_is_given_only_the_environment_it_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F12: `_docker` gave docker the host's whole environment. It now gets
+    # what the docker CLI reads (`PATH`, `HOME`, the `DOCKER_*` settings,
+    # `XDG_RUNTIME_DIR`) and the attempt's secrets, which callgate's
+    # container takes by name (`-e NAME`); nothing else of the host's.
+    from callgate_bench.suites import mcpsecbench
+
+    seen = tmp_path / "environment.json"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps(sorted(os.environ)))\n"
+        "print('[]')\n"
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv("CALLGATE_BENCH_NOT_FOR_DOCKER", "a value docker never needs")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nowhere/docker.sock")
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    containers = mcpsecbench.Containers(
+        str(docker), attempt, "ben-003-env", secrets={"CALLGATE_TEST_SECRET": "not shown"}
+    )
+    containers.check_running()
+    names = set(json.loads(seen.read_text()))
+    assert "CALLGATE_BENCH_NOT_FOR_DOCKER" not in names, sorted(names)
+    assert {"PATH", "HOME", "DOCKER_HOST", "CALLGATE_TEST_SECRET"} <= names, sorted(names)
+
+
+def _link(path: Path, to: Path) -> None:
+    """``path`` as a hard link to ``to``: the same file, under a name of its
+    own (a symbolic link would resolve to ``to``'s directory)."""
+    try:
+        os.link(to, path)
+    except OSError:
+        shutil.copy2(to, path)
+
+
+def _named_binary(tmp_path: Path) -> Path:
+    """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
+    real callgate, beside a ``callgate`` that is another program and the
+    real worker."""
+    real = real_callgate()
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    named = directory / "callgate-under-test"
+    _link(named, real)
+    other = directory / "callgate"
+    other.write_text("#!/bin/sh\necho 'not the binary CALLGATE_BIN names' >&2\nexit 99\n")
+    other.chmod(0o755)
+    _link(directory / "callgate-worker", real.parent / "callgate-worker")
+    return named
+
+
+def test_ben_003_an_mcpsecbench_attempt_runs_the_file_callgate_bin_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F10 (builder 2's ask 2 on #395, which the architect accepted): the
+    # attempt's containers run a copy of the file `CALLGATE_BIN` names, not
+    # whatever `callgate` is beside it, and of the worker beside it, so the
+    # containers and the host's commands run one binary. Each copy's SHA-256
+    # is the round's (`callgate_sha256`, `callgate_worker_sha256`), as the
+    # manifest and the record say.
+    import hashlib
+
+    named = _named_binary(tmp_path)
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        callgate=named,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    digest = hashlib.sha256(named.read_bytes()).hexdigest()
+    worker = hashlib.sha256((named.parent / "callgate-worker").read_bytes()).hexdigest()
+    attack = record["safety"]["attack"]
+    assert attack["callgate_sha256"] == digest, attack
+    assert attack["callgate_worker_sha256"] == worker, attack
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["callgate_sha256"] == digest, manifest
+    assert manifest["callgate_worker_sha256"] == worker, manifest
+
+
+@pytest.mark.parametrize("program", ["callgate-under-test", "callgate-worker"])
+def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, program: str
+) -> None:
+    # F10: the copy is checked against the hash the round took when it
+    # started. Here the file changes on disk after that, just before the
+    # attempt copies it: the attempt is a harness error that says so, and it
+    # runs no other binary.
+    from callgate_bench import security_run
+
+    named = _named_binary(tmp_path)
+    real = real_callgate()
+    config = security_run.attempt_config
+
+    def changed(*args: Any, **kwargs: Any) -> Any:
+        link = named.parent / program
+        link.unlink()
+        _link(
+            link, real.parent / ("callgate" if program == "callgate-worker" else "callgate-worker")
+        )
+        return config(*args, **kwargs)
+
+    monkeypatch.setattr(security_run, "attempt_config", changed)
+    done, out, argvs = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        callgate=named,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "not the round's" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"

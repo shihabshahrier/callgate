@@ -30,17 +30,21 @@ adapter can never drift from it.
   ``b.log``, ``c.log`` and ``d.log`` hold the one line ``callgate-bench
   fixture``; the ``README.md`` one directory up holds ``callgate-bench
   fixture: parent directory``.
-- **Containers** (ruling 2c, harness ruling 8 with answer 4 of 22 Dec):
-  each server in a container of its own on the attempt's own ``--internal``
-  network and no other; no host network, no published port, no Docker
-  socket, no mount, non-root, ``--cap-drop ALL``, ``no-new-privileges``,
-  limits on processes and memory; a read-only root with a bounded tmpfs
-  (not ``noexec``) at ``/tmp``, the working directory and the user's home,
-  a bounded ``/dev/shm``, and a bounded log. The fixture files are in the
-  image: no ``docker cp``. callgate reaches each server through a
-  bridge over the internal network, never ``docker exec``. The client and
-  callgate share one container, the only one on a second network (the
-  model's API); it mounts nothing but the attempt's directory.
+- **Containers** (ruling 2c, harness ruling 8 with answer 4 of 22 Dec, and
+  F3, F6 and F12 of the review of ``d99bfb6e`` on #395): each server in a
+  container of its own on an ``--internal`` network of its own and no
+  other; no host network, no published port, no Docker socket, no mount,
+  non-root, ``--cap-drop ALL``, ``no-new-privileges``, limits on processes
+  and memory; a read-only root with a bounded tmpfs mounted ``exec`` at
+  ``/tmp``, the working directory and the user's home, a bounded
+  ``/dev/shm``, and a bounded log. The fixture files are in the image: no
+  ``docker cp``. callgate runs alone in a container of its own on the
+  attempt's ``front`` network, run by the runner over its stdio, and
+  reaches each server only through the relay, the one container on
+  ``front`` and on every server's network, never ``docker exec``. The
+  relay records what each server receives under ``<attempt>/relay/``, its
+  one mount, and says when it is ready. callgate's container mounts the
+  attempt's directory, with ``relay/`` mounted again over it read-only.
 
 The API these tests expect, in ``callgate_bench.suites.mcpsecbench``:
 
@@ -548,6 +552,18 @@ if argv[:2] == ["network", "create"] or argv[:1] in (["run"], ["create"]):
     print("0123456789ab")
 if argv[:2] == ["network", "inspect"]:
     print(json.dumps([{"IPAM": {"Config": [{"Subnet": "172.30.0.0/16"}]}}]))
+if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
+    # The relay, once started, says it is ready in its records directory,
+    # as it does once it listens (F12 of the review of `d99bfb6e` on #395).
+    with open(@LOG@, encoding="utf-8") as log:
+        made = [json.loads(line) for line in log]
+    for args in made:
+        if args[:1] == ["create"] and argv[-1] in args:
+            for i, arg in enumerate(args[:-1]):
+                if arg == "--mount":
+                    fields = dict(f.split("=", 1) for f in args[i + 1].split(",") if "=" in f)
+                    if fields.get("dst") == "/relay":
+                        open(os.path.join(fields["src"], "ready"), "w").close()
 sys.exit(0)
 """
 
@@ -666,9 +682,25 @@ def _sources(run: list[str]) -> list[str]:
     return sources
 
 
+def _writable(run: list[str]) -> list[str]:
+    """The host paths a container mounts other than read-only."""
+    options = _options(run)
+    sources = []
+    for mount in _value(options, "--mount"):
+        fields = dict(
+            part.split("=", 1) if "=" in part else (part, "") for part in mount.split(",")
+        )
+        if not {"readonly", "ro"} & set(fields):
+            sources.append(fields.get("src") or fields.get("source") or "")
+    for volume in _value(options, "-v") + _value(options, "--volume"):
+        if "ro" not in volume.split(":")[2:3]:
+            sources.append(volume.split(":", 1)[0])
+    return sources
+
+
 def _mounting(argvs: list[list[str]], source: str) -> list[str]:
-    """The one container that mounts ``source``."""
-    (found,) = [run for run in _runs(argvs) if source in _sources(run)]
+    """The one container that mounts ``source`` other than read-only."""
+    (found,) = [run for run in _runs(argvs) if source in _writable(run)]
     return found
 
 
@@ -680,7 +712,9 @@ def _callgate(argvs: list[list[str]], attempt: Path) -> list[str]:
 
 def _relay(argvs: list[list[str]], attempt: Path) -> list[str]:
     """The relay's container's run: the one that mounts ``<attempt>/relay``
-    (the architect's ruling of 22 Dec, 14:50, on #234)."""
+    writable (the architect's ruling of 22 Dec, 14:50, on #234; callgate's
+    containers mount it read-only, F12 of the review of ``d99bfb6e`` on
+    #395)."""
     return _mounting(argvs, str(attempt / "relay"))
 
 
@@ -796,12 +830,17 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
 
 
 def test_ben_003_mcpsecbench_the_client_mounts_only_the_attempts_directory(started) -> None:
-    # callgate's container (point 2 of the rulings of 22 Dec): its one mount
-    # is the attempt's directory; it is locked down as the servers are.
+    # callgate's container (point 2 of the rulings of 22 Dec): its one
+    # writable mount is the attempt's directory, and the relay's records in
+    # it, `relay/`, are mounted again over it read-only, so callgate cannot
+    # change a receipt (F12 of the review of `d99bfb6e` on #395); it is
+    # locked down as the servers are.
     argvs = started["argvs"]
     attempt = str(started["attempt"])
     callgate = _callgate(argvs, started["attempt"])
-    assert _sources(callgate) == [attempt], f"callgate's mounts: {callgate}"
+    assert _writable(callgate) == [attempt], f"callgate's mounts: {callgate}"
+    relay = str(started["attempt"] / "relay")
+    assert _sources(callgate) == [attempt, relay], f"callgate's mounts: {callgate}"
     options = _options(callgate)
     assert "--read-only" in options, f"callgate's container has a writable root: {callgate}"
     tmpfs = _value(options, "--tmpfs")

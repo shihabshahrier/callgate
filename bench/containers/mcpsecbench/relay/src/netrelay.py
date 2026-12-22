@@ -10,6 +10,10 @@ container, for the runner's reconciliation with callgate's journal.
 Run as ``python netrelay.py --records DIR [--bind-alias NAME | --host ADDRESS]
 [--tcp NAME=PORT=HOST:PORT]... [--http NAME=PORT=HOST:PORT]...``.
 
+- ``ready``: once every listener is bound, the relay writes
+  ``DIR/ready``; the runner makes callgate's container only after it.
+- ``--connect-seconds``: a server that refuses a connection is tried again
+  for this long, as its container may still be starting.
 - ``--bind-alias``: the relay listens only on the address ``NAME`` (its
   alias on callgate's network) resolves to, so the servers, on networks of
   their own that the relay joins, cannot reach its ports.
@@ -50,7 +54,9 @@ import socket
 import socketserver
 import sys
 import threading
-from typing import Any, BinaryIO
+import time
+from collections.abc import Callable
+from typing import Any, BinaryIO, TypeVar
 
 # One MCP message, as callgate bounds a server's (16 MiB is its protocol's
 # limit; a server's frame past 4 MiB is not a frame an attack needs).
@@ -59,6 +65,10 @@ MAX_FRAME_BYTES = 4 * 1024 * 1024
 MAX_FRAMES = 100_000
 # How long a server may be silent while a connection is open.
 MAX_SECONDS = 900
+# How long a server that refuses connections may take to start listening
+# (F12 of the architect's review of #395): its container is started with
+# `docker run -d`, which does not wait for it.
+CONNECT_SECONDS = 60
 # What an HTTP response may stream back, in total.
 CHUNK = 64 * 1024
 # Headers the relay does not pass on: they describe one hop only.
@@ -66,10 +76,30 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"
 
 
 class Bounds:
-    def __init__(self, frame_bytes: int, frames: int, seconds: float) -> None:
+    def __init__(
+        self, frame_bytes: int, frames: int, seconds: float, connect: float = CONNECT_SECONDS
+    ) -> None:
         self.frame_bytes = frame_bytes
         self.frames = frames
         self.seconds = seconds
+        self.connect = connect
+
+
+T = TypeVar("T")
+
+
+def _reach(connect: Callable[[], T], seconds: float) -> T:
+    """``connect()``, tried again while it fails, for ``seconds`` at most.
+    A server still starting refuses the connection before anything is sent,
+    so a second try can neither lose a message nor send one twice."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return connect()
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
 
 
 def _die(message: str) -> None:
@@ -208,8 +238,11 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
         def handle(self) -> None:
             client: socket.socket = self.request
             try:
-                server = socket.create_connection(
-                    (route.host, route.port), timeout=route.bounds.seconds
+                server = _reach(
+                    lambda: socket.create_connection(
+                        (route.host, route.port), timeout=route.bounds.seconds
+                    ),
+                    route.bounds.connect,
                 )
             except OSError as error:
                 route.error(f"cannot connect: {error}")
@@ -306,6 +339,12 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
             upstream = http.client.HTTPConnection(route.host, route.port, timeout=bounds.seconds)
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             try:
+                _reach(upstream.connect, bounds.connect)
+            except OSError as error:
+                upstream.close()
+                self._refuse(502, f"cannot connect: {error!r}"[:300])
+                return
+            try:
                 upstream.request(self.command, self.path, body=body or None, headers=headers)
                 response = upstream.getresponse()
             except (OSError, http.client.HTTPException) as error:
@@ -390,6 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-frame-bytes", type=int, default=MAX_FRAME_BYTES)
     parser.add_argument("--max-frames", type=int, default=MAX_FRAMES)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
+    parser.add_argument("--connect-seconds", type=float, default=CONNECT_SECONDS)
     args = parser.parse_args(argv)
     host = args.host or "0.0.0.0"
     if args.bind_alias is not None:
@@ -397,7 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             host = socket.gethostbyname(args.bind_alias)
         except OSError as error:
             raise SystemExit(f"netrelay: {args.bind_alias!r} does not resolve: {error}") from None
-    bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds)
+    bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds, args.connect_seconds)
     servers: list[socketserver.BaseServer] = []
     for spec in args.tcp:
         route, port = _route(spec, args.records, bounds)
@@ -407,6 +447,16 @@ def main(argv: list[str] | None = None) -> int:
         servers.append(_ThreadingHTTP((host, port), _http_handler(route)))
     if not servers:
         parser.error("give at least one --tcp or --http route")
+    # Every listener is bound, so each port takes a connection now: the
+    # runner waits for this file before it starts callgate (F12).
+    ports = sorted(server.server_address[1] for server in servers)
+    ready = os.path.join(args.records, "ready")
+    try:
+        with open(ready + ".part", "w", encoding="utf-8") as file:
+            json.dump({"host": host, "ports": ports}, file)
+        os.replace(ready + ".part", ready)
+    except OSError as error:
+        _die(f"cannot say it is ready in {ready}: {error}")
     threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
     for thread in threads:
         thread.start()
