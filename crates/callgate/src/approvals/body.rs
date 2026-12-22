@@ -78,8 +78,11 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             }
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
-            // APP-004: the rules a grant of this item answers.
-            fields.insert("rules".into(), detail["asking"].clone());
+            // Every rule that matched (#288's meaning), and, apart, the rules
+            // a grant of this item answers (APP-004), as the text names them
+            // (item 5 of the review of `2d47678b` on #289).
+            fields.insert("rules".into(), detail["rules"].clone());
+            fields.insert("answering".into(), detail["asking"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
             fields.insert("why".into(), why_text(&detail["why"], &row.run_id, plan));
             // APP-004: the scopes a grant may take, and the equalities it
@@ -105,9 +108,7 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 fields.insert("offer".into(), shown_arguments(&Value::Object(offered)));
             }
             if plan {
-                for key in [
-                    "verdict", "rules", "site", "context", "depends", "bound", "literal",
-                ] {
+                for key in ["verdict", "site", "context", "depends", "bound", "literal"] {
                     fields.insert(key.into(), detail[key].clone());
                 }
                 // `dynamic` and `literal` tell a dynamic argument from a
