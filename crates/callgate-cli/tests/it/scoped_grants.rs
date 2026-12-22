@@ -3478,7 +3478,6 @@ async fn app_004_the_mcp_form_grants_the_plan_site_it_names() {
     let granted_none = rows(&setup).await;
     let ran_none = setup.received("create_pull_request").len();
     let answer = complete(once(&client, retry(execute(), &state, grant("3"))).await);
-    let granted = rows(&setup).await;
     drop(client);
     if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
         let _ = child.start_kill();
@@ -3508,13 +3507,27 @@ async fn app_004_the_mcp_form_grants_the_plan_site_it_names() {
     assert_ne!(answer["isError"], json!(true), "{answer}");
     assert_eq!(setup.received("list_repos").len(), 2, "{answer}");
     assert_eq!(setup.received("create_pull_request").len(), 1, "{answer}");
-    let granted: Vec<(u32, String, String)> = granted
+    // A run's grant ends with its run, so the journal says what was made.
+    let entries = journal_entries(setup.path()).await;
+    let granted: Vec<(Value, Value, Value, Value)> = grant_records(&entries)
         .into_iter()
-        .map(|row| (row.item, row.tool, row.scope))
+        .map(|g| {
+            (
+                g["tool"].clone(),
+                g["constraints"].clone(),
+                g["scope"].clone(),
+                g["channel"].clone(),
+            )
+        })
         .collect();
     assert_eq!(
         granted,
-        [(3, "gh.create_pull_request".to_owned(), "run".to_owned())],
+        [(
+            json!("gh.create_pull_request"),
+            json!({"owner": "acme"}),
+            json!("run"),
+            json!("mcp")
+        )],
         "site 3 alone is granted"
     );
 }
