@@ -3676,6 +3676,145 @@ mod tests {
         }
     }
 
+    /// A small plan whose offers escape badly, as parts the size rule writes
+    /// from: a bound site with `"` and `\\`, one scope; a listed site with
+    /// labels and a value outside ASCII (the line writes `\\u{…}`, which JSON
+    /// escapes again), two scopes; a bound site of mixed kinds, two scopes.
+    async fn priced_parts(engine: &Approvals) -> Parts {
+        let site = |line: usize,
+                    arguments: Value,
+                    bound: bool,
+                    dynamic: &[&str],
+                    labels: &[&str],
+                    scopes: &[&str]| {
+            let mut item = plan_item(line, arguments, "once", bound, dynamic);
+            item.asked.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+            item.asked.scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+            item
+        };
+        let items = vec![
+            site(1, json!({"q": "\"\\\"\\\\"}), true, &[], &[], &["run"]),
+            site(
+                2,
+                json!({"k": "ключ😀\u{202e}", "n": "dynamic(x)"}),
+                false,
+                &["n"],
+                &["egress", "public"],
+                &["run", "conversation"],
+            ),
+            site(
+                3,
+                json!({"a": 1, "b": true, "c": "x\ny\t\"z\""}),
+                true,
+                &[],
+                &["write"],
+                &["run", "conversation"],
+            ),
+        ];
+        let mut asked = Vec::new();
+        let mut sites = Vec::new();
+        for item in items {
+            asked.push(item.asked);
+            sites.push(PlanItemSite {
+                site: item.site,
+                literal: item.literal,
+                dynamic: item.dynamic,
+            });
+        }
+        let plan = PlanParts {
+            sites,
+            summary: PlanSummary {
+                sites_total: 3,
+                sites_shown: 3,
+                unresolved: 0,
+            },
+            script: "code".to_owned(),
+        };
+        engine
+            .prepare_parts("run_1", Kind::Plan, asked, Some(plan), NOW_MS)
+            .expect("parts")
+    }
+
+    /// The body's length when only the items in `keep` keep their offers.
+    fn body_with(engine: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+        let mut details = parts.details.clone();
+        for index in &parts.offering {
+            if let Value::Object(fields) = &mut details[*index] {
+                if keep.contains(index) {
+                    fields.remove("offer_left_out");
+                } else {
+                    fields.insert("offer_left_out".into(), json!(true));
+                }
+            }
+        }
+        let (text, row) = engine.request_row(
+            &parts.request,
+            parts.plan.as_ref(),
+            &parts.items,
+            &details,
+            &parts.args,
+            parts.kind,
+            parts.now_ms,
+        );
+        (text, body::request_body(&row).to_string().len())
+    }
+
+    /// Item 1 of the architect's comment on #289 (16:29): an offer's price
+    /// is an upper bound on what it adds to the body, so the size rule's
+    /// prefix never needs the loop's one-offer-fewer check: for each
+    /// offering item, the body with only it offering, less the body with
+    /// none, is at most its `offer_cost`.
+    #[tokio::test]
+    async fn app_004_an_offers_price_is_at_least_what_it_adds_to_the_body() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let parts = priced_parts(engine).await;
+            assert_eq!(parts.offering, [0, 1, 2], "{name}");
+            let (_, none) = body_with(engine, &parts, &[]);
+            for index in &parts.offering {
+                let cost = offer_cost(
+                    &parts.request,
+                    parts.plan.as_ref(),
+                    &parts.items[*index],
+                    &parts.details[*index],
+                    *index,
+                );
+                let (_, only) = body_with(engine, &parts, &[*index]);
+                assert!(
+                    only - none <= cost,
+                    "{name}: item {}'s offer adds {} bytes, priced {cost}",
+                    index + 1,
+                    only - none
+                );
+            }
+        }
+    }
+
+    /// Item 2 of the architect's comment on #289 (16:29): when the size rule
+    /// leaves every offer out, the text does not say "Sites after 0".
+    #[tokio::test]
+    async fn app_004_the_size_notice_says_when_no_site_offers() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let parts = priced_parts(engine).await;
+            let (text, _) = body_with(engine, &parts, &[]);
+            assert!(
+                text.contains(
+                    "No site offers a grant: the request is at its size limit (3 left out)"
+                ),
+                "{name}: {text}"
+            );
+            assert!(!text.contains("Sites after 0"), "{name}: {text}");
+            let (text, _) = body_with(engine, &parts, &[0]);
+            assert!(
+                text.contains(
+                    "Sites after 1 offer no grant: the request is at its size limit (2 left out)"
+                ),
+                "{name}: {text}"
+            );
+        }
+    }
+
     const SUMMARY: PlanSummary = PlanSummary {
         sites_total: 5,
         sites_shown: 4,
