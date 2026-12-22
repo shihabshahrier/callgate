@@ -610,7 +610,9 @@ async fn jrn_004_matrix_a_scripts_call_is_recorded(
         )
         .await
         .expect("open the store");
-    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM results")
+    // Sequence 0 is where a run keeps its stubs (JRN-005); the calls'
+    // rows are past it.
+    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM results WHERE sequence > 0")
         .fetch_one(&pool)
         .await
         .expect("count");
@@ -999,8 +1001,10 @@ async fn app_006_matrix_a_suspended_run_resumes_and_makes_its_call_once(
     #[values(Transport::Stdio, Transport::Http)] transport: Transport,
 ) {
     // Code mode only: passthrough has no scripts, so nothing to suspend.
-    // With `short_wait = "0s"` a script that asks suspends at once and
-    // answers `approval_pending`; once approved (the terminal channel),
+    // The script's plan is approved first (APP-001); its refund is in a
+    // loop, so the plan does not bind it and it is asked when it runs
+    // (APP-002). With `short_wait = "0s"` that ask suspends the run at once
+    // and answers `approval_pending`; once approved (the terminal channel),
     // `resume_run` makes the refund, once.
     let matrix = Matrix::new(
         Mode::Code,
@@ -1010,15 +1014,12 @@ async fn app_006_matrix_a_suspended_run_resumes_and_makes_its_call_once(
          [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
     );
     let (child, client) = matrix.serve(transport, revision).await;
-    let waiting = raw_call(
+    let (waiting, _) = past_its_plan(
+        &matrix,
         &client,
-        "execute_code",
-        json!({"code": "print(svc.read())\nprint(svc.refund())\n"}),
+        "print(svc.read())\nfor _ in range(1):\n    print(svc.refund())\n",
     )
     .await;
-    let Answer::Result(waiting) = waiting else {
-        panic!("execute_code: {}", waiting.text())
-    };
     assert_eq!(
         waiting["structuredContent"]["code"], "approval_pending",
         "{waiting}"
@@ -1111,4 +1112,26 @@ async fn crd_003_matrix_a_numeric_secret_in_a_json_result_is_redacted(
         matrix.received("read"),
         if mode == Mode::Code { 2 } else { 1 }
     );
+}
+
+/// `execute_code` of `code`, its plan request approved through the
+/// terminal channel once it is pending (APP-001: a script with an `ask`
+/// site waits live for its plan): the answer, and the plan's run id.
+async fn past_its_plan(matrix: &Matrix, client: &Client, code: &str) -> (Value, String) {
+    let peer = client.peer().clone();
+    let request = CallToolRequestParams::new("execute_code").with_arguments(
+        json!({"code": code})
+            .as_object()
+            .expect("an object")
+            .clone(),
+    );
+    let call =
+        tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(request)).await });
+    let (_, run_id) = crate::support::approve_plan(|args| matrix.callgate(args)).await;
+    let answer = call
+        .await
+        .expect("task")
+        .unwrap_or_else(|_| panic!("execute_code: no answer in time"))
+        .unwrap_or_else(|e| panic!("execute_code: {e}"));
+    (serde_json::to_value(answer).expect("json"), run_id)
 }
