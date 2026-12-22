@@ -226,6 +226,11 @@ impl Setup {
 
     /// `callgate approvals watch <args>`, its stdin and stdout piped.
     pub(crate) fn watch(&self, args: &[&str]) -> Child {
+        self.watch_from(args, Stdio::piped())
+    }
+
+    /// `callgate approvals watch <args>` reading `stdin`, its stdout piped.
+    pub(crate) fn watch_from(&self, args: &[&str], stdin: Stdio) -> Child {
         let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
         watch
             .args(["approvals", "watch"])
@@ -234,7 +239,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.path())
-            .stdin(Stdio::piped())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -697,6 +702,265 @@ pub(crate) fn contains(bytes: &[u8], needle: &str) -> bool {
     bytes
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
+}
+
+// --- how `watch` ends (#412) -----------------------------------------------------------------
+
+/// How long `watch` may take to end once its input ends or a signal reaches
+/// it: far more than it needs, for a loaded machine.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// The lines `watch --json` prints.
+type Printed = tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>;
+
+/// `watch`'s exit status, once it ends within [`ENDS_WITHIN`] after `what`.
+async fn ended(watch: &mut Child, what: &str) -> std::process::ExitStatus {
+    match tokio::time::timeout(ENDS_WITHIN, watch.wait()).await {
+        Ok(status) => status.expect("wait for watch"),
+        Err(_) => {
+            let _ = watch.start_kill();
+            let _ = watch.wait().await;
+            panic!("watch did not end within {ENDS_WITHIN:?} after {what}");
+        }
+    }
+}
+
+/// The next request `watch --json` prints, within [`LIMIT`].
+async fn next_request(printed: &mut Printed) -> Value {
+    let line = tokio::time::timeout(LIMIT, printed.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("not a JSON request ({e}): {line}"))
+}
+
+/// Every line `watch` printed after the last one read, once it has ended.
+async fn the_rest(printed: &mut Printed) -> Vec<String> {
+    let mut rest = Vec::new();
+    while let Some(line) = tokio::time::timeout(LIMIT, printed.next_line())
+        .await
+        .expect("stdout closed in time")
+        .expect("read")
+    {
+        rest.push(line);
+    }
+    rest
+}
+
+/// A call's outcome: its error code, or its text when it succeeded.
+fn outcome(answer: &Answer) -> String {
+    answer.error_code().unwrap_or_else(|| text(answer))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_ends_with_exit_0_when_its_stdin_ends() {
+    // #412, criterion 1: a program that drives `watch --json` ends it by
+    // closing its stdin, and gets 0. Nothing is pending here, and nothing
+    // was read.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    drop(watch.stdin.take().expect("stdin"));
+    let status = ended(&mut watch, "its stdin ended").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
+    assert_eq!(the_rest(&mut printed).await, Vec::<String>::new());
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_applies_every_answer_it_read_before_its_stdin_ended() {
+    // #412, criteria 1 and 2: two answers are written and stdin is closed at
+    // once after them, the last answer with no newline (`read_lines` passes
+    // it on as a line). Each is applied before `watch --json` exits 0: read
+    // as soon as it has exited, the store holds both, so nothing is pending,
+    // and each call has the outcome its answer gave.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let mut stdin = watch.stdin.take().expect("stdin");
+
+    let first = call_in_background_with(&client, "refund", json!({"order": "o-1"}));
+    let second = call_in_background_with(&client, "refund", json!({"order": "o-2"}));
+    let approved = id_of(&next_request(&mut printed).await);
+    let denied = id_of(&next_request(&mut printed).await);
+    stdin
+        .write_all(
+            format!(
+                "{}\n{}",
+                json!({"id": approved, "answer": "approve"}),
+                json!({"id": denied, "answer": "deny"})
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("the answers");
+    drop(stdin);
+    let status = ended(&mut watch, "its stdin ended").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
+    let pending = setup.pending();
+    assert!(
+        pending.is_empty(),
+        "an answer read before the end was not applied by the exit: {pending:?}"
+    );
+    assert_eq!(the_rest(&mut printed).await, Vec::<String>::new());
+
+    let mut outcomes = vec![
+        outcome(&first.await.expect("task")),
+        outcome(&second.await.expect("task")),
+    ];
+    outcomes.sort();
+    assert_eq!(outcomes, ["approval_denied", "refunded"]);
+    assert_eq!(setup.received("refund"), 1, "made once, for the approval");
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_prints_no_request_once_its_stdin_ended() {
+    // #412, criterion 3: once stdin has ended, nothing can answer a request,
+    // so `watch --json` writes none. A request asked after the end is not
+    // printed, and stays pending.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    drop(watch.stdin.take().expect("stdin"));
+
+    let call = call_in_background(&client, "refund");
+    let id = id_of(&setup.one_pending().await);
+    // Eight of `watch`'s looks at the store (one each 250 ms).
+    match tokio::time::timeout(Duration::from_secs(2), printed.next_line()).await {
+        Ok(Ok(Some(line))) => {
+            panic!("watch --json printed a request after its stdin ended: {line}")
+        }
+        Ok(Ok(None)) | Err(_) => {}
+        Ok(Err(error)) => panic!("read: {error}"),
+    }
+    let status = ended(&mut watch, "its stdin ended").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
+    assert_eq!(
+        setup.pending().len(),
+        1,
+        "the end of input decided the request"
+    );
+
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    stop(child, client).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_ends_on_sigterm_with_143_and_on_sigint_with_130() {
+    // #412, criterion 4: SIGTERM and SIGINT end `watch --json` at once, its
+    // stdin still open, with 128 and the signal's number as a shell reports
+    // a process a signal ended (143, 130), as `tools` and `doctor` do, and
+    // the shared `interrupted` error as the `--json` document. A signal
+    // decides nothing: the request shown stays pending.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let call = call_in_background(&client, "refund");
+    for (signal, code) in [("TERM", 143), ("INT", 130)] {
+        let mut watch = setup.watch(&["--json"]);
+        let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+        let _stdin = watch.stdin.take().expect("stdin");
+        // A request shown: `watch` is in its loop, its handlers in place.
+        let request = next_request(&mut printed).await;
+        assert_eq!(request["kind"], "call", "{request}");
+        let pid = watch.id().expect("a pid").to_string();
+        let sent = std::process::Command::new("kill")
+            .args([format!("-{signal}"), pid])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill -{signal}: {sent}");
+        let status = ended(&mut watch, &format!("SIG{signal}")).await;
+        assert_eq!(status.code(), Some(code), "SIG{signal}: {status}");
+        let rest = the_rest(&mut printed).await;
+        let [document] = rest.as_slice() else {
+            panic!("SIG{signal}: not one document after the request: {rest:?}")
+        };
+        let document: Value = serde_json::from_str(document).expect("a JSON document");
+        assert_eq!(document["error"]["code"], "interrupted", "{document}");
+        assert_eq!(setup.pending().len(), 1, "SIG{signal} decided the request");
+    }
+
+    let id = id_of(&setup.one_pending().await);
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    stop(child, client).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_exits_1_when_its_stdin_cannot_be_read() {
+    // #412: only the end of input is an end as asked. Input that cannot be
+    // read (a directory: reading it fails with EISDIR) ends `watch --json`
+    // with 1 and `io_error`, so a program can tell the two apart.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let directory = std::fs::File::open(setup.path()).expect("open the directory");
+    let mut watch = setup.watch_from(&["--json"], Stdio::from(directory));
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let status = ended(&mut watch, "its stdin failed").await;
+    assert_eq!(status.code(), Some(1), "watch --json: {status}");
+    let rest = the_rest(&mut printed).await;
+    let [document] = rest.as_slice() else {
+        panic!("not one document: {rest:?}")
+    };
+    let document: Value = serde_json::from_str(document).expect("a JSON document");
+    assert_eq!(document["error"]["code"], "io_error", "{document}");
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_the_interactive_watch_ends_at_its_next_question_once_its_input_ended() {
+    // #412, criterion 5: the interactive `watch` is unchanged, and this pins
+    // what it does at the end of its input. It watches on, then shows the
+    // next request and its question, finds no answer, and exits 0, leaving
+    // the request pending.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&[]);
+    let mut stdout = watch.stdout.take().expect("stdout");
+    drop(watch.stdin.take().expect("stdin"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        watch.try_wait().expect("try_wait").is_none(),
+        "the interactive watch ended before it asked anything"
+    );
+
+    let call = call_in_background(&client, "refund");
+    let status = ended(&mut watch, "its question found no input").await;
+    assert_eq!(status.code(), Some(0), "watch: {status}");
+    let mut shown = String::new();
+    tokio::time::timeout(LIMIT, stdout.read_to_string(&mut shown))
+        .await
+        .expect("stdout closed in time")
+        .expect("read");
+    assert!(
+        shown.contains("svc.refund"),
+        "watch showed no request: {shown:?}"
+    );
+    assert!(
+        shown.contains("[a]pprove, [d]eny, [g]rant for this run, [s]kip? "),
+        "watch asked nothing: {shown:?}"
+    );
+    let pending = setup.pending();
+    assert_eq!(pending.len(), 1, "the end of input decided the request");
+
+    assert_eq!(
+        setup
+            .callgate(&["approvals", "deny", &id_of(&pending[0])])
+            .code,
+        Some(0)
+    );
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    stop(child, client).await;
 }
 
 // --- the local callback ------------------------------------------------------------------------
