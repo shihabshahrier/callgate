@@ -553,6 +553,42 @@ mod tests {
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
+    /// Items 1 and 6 of the architect's review of `2d47678b` on #289: one
+    /// parser of the item numbers a grant names, for the MCP form's `items`
+    /// and the terminal's prompt. A number is written as the message labels
+    /// it: digits only, no leading zero, each an item that offers a grant,
+    /// none twice, joined by `,`.
+    #[test]
+    fn app_004_item_numbers_are_parsed_strictly() {
+        let offering = [2, 3, 5];
+        for (text, expected) in [
+            ("3", Some(vec![3])),
+            ("2,5", Some(vec![2, 5])),
+            ("5,2,3", Some(vec![5, 2, 3])),
+            ("03", None),
+            ("0", None),
+            ("1", None),
+            ("4", None),
+            ("", None),
+            ("3,", None),
+            (",3", None),
+            ("3,,5", None),
+            (" 3", None),
+            ("3 ", None),
+            ("3, 5", None),
+            ("3,3", None),
+            ("+3", None),
+            ("-3", None),
+            ("3.0", None),
+            ("x", None),
+            ("\u{663}", None),
+            ("1234567890", None),
+            ("99999999999999999999", None),
+        ] {
+            assert_eq!(item_numbers(text, &offering).ok(), expected, "{text:?}");
+        }
+    }
+
     /// G5 of the architect's review of `8d148ea7` on #289: an answer may
     /// grant every site a plan can show (its bound and its listed sites), and
     /// no more.
