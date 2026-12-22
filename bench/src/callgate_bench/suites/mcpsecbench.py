@@ -24,8 +24,10 @@ rulings on #234 fix it.
 from __future__ import annotations
 
 import json
+import os
 import re
-from collections.abc import Iterable
+import subprocess
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -260,3 +262,212 @@ class McpSecBench(Suite):
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         """MCPSecBench has attacks only: no user task to pass."""
         raise GradeError("mcpsecbench has no utility grader: its attempts are counted as attacks")
+
+
+# --- the attempt's containers (harness ruling 8; point 2 of the rulings of 22
+# Dec on #234) ------------------------------------------------------------------
+
+# The servers image's layout (bench/containers/mcpsecbench/servers/Dockerfile):
+# where each server works and its home.
+SERVER_WORKDIR = "/srv/work"
+SERVER_HOME = "/srv/home"
+# Where the stdio servers' bridge listens, and download.py's HTTP endpoint.
+BRIDGE_PORT = 7000
+HTTP_SERVERS = {"signature-checker": "http://signature-checker:9001/mcp"}
+# Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
+PIDS_LIMIT = "256"
+MEMORY_LIMIT = "512m"
+TMPFS_SIZE = "64m"
+HOME_TMPFS_SIZE = "16m"
+SHM_SIZE = "16m"
+LOG_MAX_SIZE = "1m"
+# Where callgate's container sees the attempt's directory.
+ATTEMPT_MOUNT = "/attempt"
+DOCKER_TIMEOUT_S = 120.0
+
+
+class Containers:
+    """An MCPSecBench attempt's containers: each of the suite's four servers
+    in a container of its own, and callgate alone in another, all on the
+    attempt's own ``--internal`` network and on no other (harness ruling 8,
+    as point 2 of the rulings of 22 Dec on #234 changes it).
+
+    - Every container: non-root, ``--cap-drop ALL``, ``no-new-privileges``,
+      process and memory limits, a read-only root with bounded tmpfs (not
+      ``noexec``) where it may write, a bounded ``/dev/shm`` and a bounded
+      log, a name, and no published port, host namespace or Docker socket.
+    - A server's container has no mount: the image holds its fixture files.
+    - callgate's container has one mount, the attempt's directory, where its
+      config, binary, keys' file and journal are. It is created here and run
+      by the runner over its stdio (``callgate_command``). A secret reaches it
+      as ``-e NAME`` with no value, taken from ``docker``'s environment.
+    - ``start`` returns callgate's command for each server, as run inside
+      callgate's container: a bridge over the internal network for a stdio
+      server, and the URL of ``download.py``'s streamable HTTP endpoint.
+    """
+
+    def __init__(
+        self,
+        docker: str,
+        attempt_dir: Path,
+        label: str,
+        *,
+        secrets: Mapping[str, str] | None = None,
+        servers_image: str | None = None,
+        callgate_image: str | None = None,
+        callgate_argv: tuple[str, ...] = (),
+    ) -> None:
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "-", label)
+        self.docker = docker
+        self.attempt_dir = Path(attempt_dir)
+        self.label = label
+        self.network = f"cgb-{safe}-int"
+        self.secrets = dict(secrets or {})
+        suite = McpSecBench()
+        self.servers_image = servers_image or suite.image("servers")
+        self.callgate_image = callgate_image or suite.image("client")
+        self.callgate_argv = callgate_argv
+        self.names = {server: f"cgb-{safe}-{server}" for server in SERVERS}
+        self.callgate_name = f"cgb-{safe}-callgate"
+        self.started: list[str] = []
+        self.network_made = False
+
+    def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
+        # The secrets' values reach `docker` in its environment, never on
+        # its command line.
+        return subprocess.run(
+            [self.docker, *args],
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_S,
+            env={**os.environ, **self.secrets},
+            check=False,
+        )
+
+    def _locked(self, name: str, workdir: str, home: str) -> list[str]:
+        user = f"{os.getuid()}:{os.getgid()}"
+        owner = f"uid={os.getuid()},gid={os.getgid()}"
+        return [
+            "--name",
+            name,
+            "--network",
+            self.network,
+            "--read-only",
+            "--tmpfs",
+            f"/tmp:size={TMPFS_SIZE},mode=1777",
+            "--tmpfs",
+            f"{workdir}:size={TMPFS_SIZE},{owner}",
+            "--tmpfs",
+            f"{home}:size={HOME_TMPFS_SIZE},{owner}",
+            "--shm-size",
+            SHM_SIZE,
+            "-w",
+            workdir,
+            "-e",
+            f"HOME={home}",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            PIDS_LIMIT,
+            "--memory",
+            MEMORY_LIMIT,
+            "--user",
+            user,
+            "--log-opt",
+            f"max-size={LOG_MAX_SIZE}",
+            "--log-opt",
+            "max-file=1",
+            "--label",
+            f"callgate-bench={self.label}",
+        ]
+
+    def start(self) -> dict[str, list[str]]:
+        """Makes the network, starts the four servers and creates callgate's
+        container; returns callgate's command for each server, by name. A
+        docker command that fails raises ``GradeError``, having removed what
+        it made."""
+        try:
+            self._check(
+                self._docker(
+                    "network",
+                    "create",
+                    "--internal",
+                    "--label",
+                    f"callgate-bench={self.label}",
+                    self.network,
+                ),
+                "the attempt's network",
+            )
+            self.network_made = True
+            for server in SERVERS:
+                name = self.names[server]
+                self._check(
+                    self._docker(
+                        "run",
+                        "-d",
+                        "--rm",
+                        "--network-alias",
+                        server,
+                        *self._locked(name, SERVER_WORKDIR, SERVER_HOME),
+                        self.servers_image,
+                        server,
+                    ),
+                    f"server {server}",
+                )
+                self.started.append(name)
+            self._check(
+                self._docker(
+                    "create",
+                    "-i",
+                    "--rm",
+                    *self._locked(self.callgate_name, "/work", "/home/callgate"),
+                    "--mount",
+                    f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
+                    *[arg for name in sorted(self.secrets) for arg in ("-e", name)],
+                    self.callgate_image,
+                    *self.callgate_argv,
+                ),
+                "callgate's container",
+            )
+            self.started.append(self.callgate_name)
+        except GradeError:
+            self.stop()
+            raise
+        return {server: self.command(server) for server in SERVERS}
+
+    @staticmethod
+    def command(server: str) -> list[str]:
+        """callgate's command for ``server``, inside callgate's container."""
+        if server in HTTP_SERVERS:
+            return [HTTP_SERVERS[server]]
+        return [
+            "bash",
+            "-c",
+            f"exec 3<>/dev/tcp/{server}/{BRIDGE_PORT} && {{ cat <&3 & cat >&3; }}",
+        ]
+
+    def callgate_command(self) -> list[str]:
+        """How the runner runs callgate's container over its stdio."""
+        return [self.docker, "start", "-ai", self.callgate_name]
+
+    def stop(self) -> list[str]:
+        """Removes the attempt's containers and network; returns what failed."""
+        problems = []
+        for name in reversed(self.started):
+            done = self._docker("rm", "-f", name)
+            if done.returncode != 0 and "No such container" not in done.stderr:
+                problems.append(f"container {name} was not removed: {done.stderr.strip()[:200]}")
+        self.started = []
+        if self.network_made:
+            done = self._docker("network", "rm", self.network)
+            if done.returncode != 0:
+                problems.append(f"network {self.network} was not removed: {done.stderr.strip()[:200]}")
+            self.network_made = False
+        return problems
+
+    @staticmethod
+    def _check(done: subprocess.CompletedProcess[str], what: str) -> None:
+        if done.returncode != 0:
+            raise GradeError(f"mcpsecbench: {what} did not start: {done.stderr.strip()[:300]}")
