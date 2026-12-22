@@ -3395,3 +3395,126 @@ async fn app_004_an_offer_line_is_escaped_as_a_plans_site_line_is() {
     offer_lines_hold(&plan, "a plan");
     assert!(setup.received("create_pull_request").is_empty());
 }
+
+// --- G4 of the architect's review of 8d148ea7: the MCP form grants the sites it names ---------
+
+/// The MCP form's field that lists the items a grant answer grants, as
+/// site numbers (`"2,5"`): G4's shape, accepted on #289 (11:27, 22 Dec).
+/// The name is the tester's; a builder who prefers another changes it
+/// here, in a `test-change:`.
+const FORM_ITEMS: &str = "items";
+
+/// A plan whose first two sites are reads `reads` allows, and whose third,
+/// a pull request with a dynamic title, asks.
+const THIRD_ASKS: &str = "t = 'x' + 'y'\n\
+                          gh.list_repos(page=1)\n\
+                          gh.list_repos(page=2)\n\
+                          gh.create_pull_request(owner='acme', title=t)\n";
+
+/// `serve --stdio` for a 2026-07-28 client that answers `input_required`.
+async fn serve_answering(
+    setup: &Setup,
+) -> (
+    Child,
+    rmcp::service::RunningService<RoleClient, rmcp::model::ClientConfig>,
+) {
+    let mut child = setup
+        .command(&["serve", "--stdio"], &[])
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle(
+            crate::approval_mcp::answering_client(),
+            transport,
+            Revision::V2026_07_28.lifecycle(),
+        ),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_the_mcp_form_grants_the_plan_site_it_names() {
+    // G4 of the architect's review of 8d148ea7 on #289: on every channel a
+    // grant choice names its site with the label the message uses, and
+    // grants that site and no other. A plan's first site does not ask and
+    // its third does: the MCP form offers the third's grant, a number that
+    // is not an offering site is `invalid_answer` and grants nothing, and
+    // `"3"` approves the plan and grants site 3 for the run.
+    use crate::approval_mcp::{code, complete, input_required, object, once, retry, the_request};
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "channels = [\"terminal\"]",
+        "channels = [\"mcp\", \"terminal\"]",
+    );
+    let (mut child, client) = serve_answering(&setup).await;
+    let execute = || {
+        CallToolRequestParams::new("execute_code")
+            .with_arguments(object(json!({"code": THIRD_ASKS})))
+    };
+    let asked = input_required(once(&client, execute()).await);
+    let (message, state) = the_request(&asked);
+    let requests =
+        serde_json::to_value(asked.input_requests.as_ref().expect("requests")).expect("json");
+    let schema = &requests["approval"]["params"]["requestedSchema"];
+    let grant = |items: &str| {
+        json!({"action": "accept",
+               "content": {"answer": "grant", "scope": "run", FORM_ITEMS: items}})
+    };
+    let mut refused = Vec::new();
+    for items in ["2", "1", "4", "0", "3,3", "3,2", " 3", "3,", "x"] {
+        let answer = complete(once(&client, retry(execute(), &state, grant(items))).await);
+        refused.push((items, code(&answer)));
+    }
+    let granted_none = rows(&setup).await;
+    let ran_none = setup.received("create_pull_request").len();
+    let answer = complete(once(&client, retry(execute(), &state, grant("3"))).await);
+    let granted = rows(&setup).await;
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+
+    assert!(message.contains("Plan approval needed"), "{message}");
+    assert!(
+        message.contains("[grant 3: allow gh.create_pull_request"),
+        "{message}"
+    );
+    assert!(!message.contains("[grant 1:"), "{message}");
+    assert!(!message.contains("[grant 2:"), "{message}");
+    assert_eq!(
+        schema["properties"][FORM_ITEMS]["type"], "string",
+        "the form has no field for the sites a grant grants: {schema}"
+    );
+    for (items, code) in &refused {
+        assert_eq!(
+            code.as_deref(),
+            Some("invalid_answer"),
+            "{items:?} was taken"
+        );
+    }
+    assert!(granted_none.is_empty(), "{granted_none:?}");
+    assert_eq!(ran_none, 0, "an invalid answer ran the script");
+    let answer = serde_json::to_value(answer).expect("json");
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(setup.received("list_repos").len(), 2, "{answer}");
+    assert_eq!(setup.received("create_pull_request").len(), 1, "{answer}");
+    let granted: Vec<(u32, String, String)> = granted
+        .into_iter()
+        .map(|row| (row.item, row.tool, row.scope))
+        .collect();
+    assert_eq!(
+        granted,
+        [(3, "gh.create_pull_request".to_owned(), "run".to_owned())],
+        "site 3 alone is granted"
+    );
+}
