@@ -1250,6 +1250,57 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_deadline() {
+    // The ruling on F2 of the re-check of #291 (option 1), for
+    // `resume_run`: `serve` is killed while the run waits live, and the
+    // request is approved. Until the row's wall-time deadline passes,
+    // `resume_run` answers `run_resuming`, retryable no later than the
+    // deadline, and sends and replays nothing. Once the clock is past it,
+    // `resume_run` resumes the run with the uninterrupted output, and no
+    // call is sent twice.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::new("5m", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    let (approval, run_id) = setup.one_pending().await;
+    kill(child, client).await;
+    started.abort();
+    assert_eq!(setup.received("refund"), 0, "sent before its approval");
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let deadline = deadline_within_the_hour(&setup, &run_id).await;
+    let early = resume(&client, &run_id).await;
+    assert_still_running(
+        &early,
+        &run_id,
+        deadline - T1_MS,
+        "resume_run before the deadline",
+    );
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "resume_run before the deadline sent the refund"
+    );
+    assert!(
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Replayed)
+            .await
+            .is_empty(),
+        "resume_run before the deadline replayed the run"
+    );
+
+    setup.set_clock(&past(deadline));
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(output(&resumed), expected, "the output");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+    sent_at_most_once(&setup, &run_id, "resume_run").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
     // Criterion 7 (I7) for the `requestState` that resumes a suspended run,
     // signed under `callgate.resume-key` and single use (Q3 on #280):
