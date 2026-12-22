@@ -99,7 +99,9 @@ const SEAL_INLINE_BYTES: usize = 64 * 1024;
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// At most one error event per this interval for records written on the
-/// defensive no-MAC-key path (#70).
+/// defensive no-MAC-key path (#70). The records after the last event are
+/// said by the next one, so a last burst stays unsaid until a record comes
+/// after the interval; the counter has them, as for the full-queue warning.
 const NO_MAC_KEY_ERROR_INTERVAL: Duration = Duration::from_secs(60);
 
 // --- records ---------------------------------------------------------------------
@@ -1135,8 +1137,8 @@ struct Shared {
 }
 
 impl Shared {
-    /// Counts a `what` (a call, a rejected call, a decision) written with
-    /// arguments redacted and no MAC key, and logs an error at most once per
+    /// Counts a `what` (a call, a rejected call, a decision, a result)
+    /// written redacted and with no MAC key, and logs an error at most once per
     /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
     /// argument value (#70).
     fn count_no_mac_key(&self, what: &'static str) {
@@ -1149,8 +1151,8 @@ impl Shared {
             tracing::error!(
                 record = what,
                 records = *since,
-                "the journal wrote records with redacted arguments and no MAC key, so with \
-                 neither a hash nor a MAC of them: a bug, since startup refuses this"
+                "the journal wrote redacted records with no MAC key, so with neither a hash \
+                 nor a MAC of their arguments or result: a bug, since startup refuses this"
             );
             *last = Some(Instant::now());
             *since = 0;
@@ -1510,9 +1512,9 @@ impl Journal {
         self.shared.queue_waits.load(Ordering::Relaxed)
     }
 
-    /// How many redacted calls, rejected calls and decisions were written
-    /// with no MAC key, so with neither a hash nor a MAC of their arguments
-    /// (#70). Startup refuses redaction without the MAC key (#60), so any
+    /// How many redacted calls, rejected calls, decisions and results were
+    /// written with no MAC key, so with neither a hash nor a MAC of their
+    /// arguments or result (#70). Startup refuses redaction without the MAC key (#60), so any
     /// count is a bug: a bug metric, which OPS-003 exports as
     /// `callgate_journal_redacted_without_mac_key_total`.
     pub fn redacted_without_mac_key(&self) -> u64 {
@@ -2016,6 +2018,9 @@ impl Writer {
                                 "result_mac".into(),
                                 json!(mac(&key, canonical.as_bytes())),
                             );
+                        } else {
+                            // The defensive path: a bug metric (#70).
+                            self.shared.count_no_mac_key("result");
                         }
                     } else {
                         fields.insert(
