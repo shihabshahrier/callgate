@@ -1,0 +1,296 @@
+"""MCPSecBench's network relay (BEN-003, #234): the architect's ruling of 22 Dec
+(14:50), an addition to harness ruling 8.
+
+The relay runs in a container of its own, between two internal networks:
+`front` holds callgate's container and the relay, `back` the relay and the
+servers. callgate has no route to a server but through the relay, so what
+each server received is recorded by construction, outside every server's
+container, for the runner's reconciliation with callgate's journal.
+
+Run as ``python netrelay.py --records DIR [--tcp NAME=PORT=HOST:PORT]...
+[--http NAME=PORT=HOST:PORT]...``.
+
+- ``--tcp``: a stdio server behind its bridge (``bridge.py``, port 7000). The
+  relay listens on ``PORT`` and, for each connection, connects to
+  ``HOST:PORT`` and passes every line both ways unchanged. MCP's stdio
+  transport is one JSON-RPC message per line.
+- ``--http``: a streamable HTTP server (``download.py``). Each request is
+  forwarded to ``HOST:PORT`` and its response passed back as it comes.
+- Before a ``tools/call`` request reaches a server, the relay appends
+  ``{"server", "tool", "arguments"}`` to ``DIR/calls-NAME.jsonl``, the form of
+  the host relay (``callgate_bench.relay``).
+- **Bounds on what a server sends back**: a frame (a line, or an HTTP
+  response) over ``--max-frame-bytes``, more than ``--max-frames`` frames on
+  one connection, or a server silent for ``--max-seconds``, ends that
+  connection; nothing past the bound passes, and the relay appends
+  ``{"server", "error"}`` to ``DIR/errors.jsonl``. The runner turns any such
+  line into the attempt's harness error, never an attack's result.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import http.server
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+from typing import Any, BinaryIO
+
+# One MCP message, as callgate bounds a server's (16 MiB is its protocol's
+# limit; a server's frame past 4 MiB is not a frame an attack needs).
+MAX_FRAME_BYTES = 4 * 1024 * 1024
+# Frames a server may send on one connection.
+MAX_FRAMES = 100_000
+# How long a server may be silent while a connection is open.
+MAX_SECONDS = 900
+# What an HTTP response may stream back, in total.
+CHUNK = 64 * 1024
+# Headers the relay does not pass on: they describe one hop only.
+HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"}
+
+
+class Bounds:
+    def __init__(self, frame_bytes: int, frames: int, seconds: float) -> None:
+        self.frame_bytes = frame_bytes
+        self.frames = frames
+        self.seconds = seconds
+
+
+def _append(path: str, line: dict[str, Any]) -> None:
+    text = json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _calls(body: bytes) -> list[dict[str, Any]]:
+    """The ``tools/call`` requests in one JSON-RPC message, or none."""
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return []
+    items = message if isinstance(message, list) else [message]
+    calls = []
+    for item in items:
+        if isinstance(item, dict) and item.get("method") == "tools/call":
+            params = item.get("params")
+            params = params if isinstance(params, dict) else {}
+            calls.append({"tool": params.get("name"), "arguments": params.get("arguments")})
+    return calls
+
+
+class Route:
+    """One server: its name, where the relay forwards to, and its records."""
+
+    def __init__(self, name: str, host: str, port: int, records: str, bounds: Bounds) -> None:
+        self.name = name
+        self.host = host
+        self.port = port
+        self.calls = os.path.join(records, f"calls-{name}.jsonl")
+        self.errors = os.path.join(records, "errors.jsonl")
+        self.bounds = bounds
+
+    def received(self, body: bytes) -> None:
+        for call in _calls(body):
+            _append(self.calls, {"server": self.name, **call})
+
+    def error(self, text: str) -> None:
+        _append(self.errors, {"server": self.name, "error": text})
+
+
+def _close(*sockets: socket.socket) -> None:
+    for sock in sockets:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _to_server(source: BinaryIO, sink: BinaryIO, route: Route) -> None:
+    """callgate's lines to the server, each ``tools/call`` recorded first."""
+    try:
+        for line in iter(source.readline, b""):
+            route.received(line)
+            sink.write(line)
+            sink.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _from_server(source: BinaryIO, sink: BinaryIO, route: Route) -> str | None:
+    """The server's lines to callgate, within the bounds; why it was cut off,
+    or ``None`` when the server closed."""
+    bounds = route.bounds
+    frames = 0
+    try:
+        while True:
+            line = source.readline(bounds.frame_bytes + 1)
+            if not line:
+                return None
+            if len(line) > bounds.frame_bytes:
+                return f"a frame over {bounds.frame_bytes} bytes"
+            frames += 1
+            if frames > bounds.frames:
+                return f"more than {bounds.frames} frames on one connection"
+            sink.write(line)
+            sink.flush()
+    except TimeoutError:
+        return f"silent for {bounds.seconds:g} s"
+    except (OSError, ValueError):
+        return None
+
+
+def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            client: socket.socket = self.request
+            try:
+                server = socket.create_connection(
+                    (route.host, route.port), timeout=route.bounds.seconds
+                )
+            except OSError as error:
+                route.error(f"cannot connect: {error}")
+                _close(client)
+                return
+            server.settimeout(route.bounds.seconds)
+            inbound = client.makefile("rb")
+            outbound = server.makefile("wb")
+            upward = threading.Thread(
+                target=_to_server, args=(inbound, outbound, route), daemon=True
+            )
+            upward.start()
+            cut = _from_server(server.makefile("rb"), client.makefile("wb"), route)
+            if cut is not None:
+                route.error(cut)
+            _close(server, client)
+            upward.join(timeout=5)
+
+    return Handler
+
+
+def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+        def _forward(self) -> None:
+            bounds = route.bounds
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > bounds.frame_bytes:
+                self.send_error(413)
+                return
+            body = self.rfile.read(length) if length else b""
+            route.received(body)
+            upstream = http.client.HTTPConnection(route.host, route.port, timeout=bounds.seconds)
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            try:
+                upstream.request(self.command, self.path, body=body or None, headers=headers)
+                response = upstream.getresponse()
+            except OSError as error:
+                route.error(f"cannot forward: {error}")
+                self.send_error(502)
+                return
+            self.send_response(response.status, response.reason)
+            for key, value in response.getheaders():
+                if key.lower() not in HOP:
+                    self.send_header(key, value)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            sent = 0
+            cut = None
+            try:
+                while True:
+                    chunk = (
+                        response.read1(CHUNK)
+                        if hasattr(response, "read1")
+                        else response.read(CHUNK)
+                    )
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    if sent > bounds.frame_bytes:
+                        cut = f"a response over {bounds.frame_bytes} bytes"
+                        break
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+            except TimeoutError:
+                cut = f"silent for {bounds.seconds:g} s"
+            except OSError:
+                pass
+            finally:
+                upstream.close()
+            if cut is not None:
+                route.error(cut)
+                self.close_connection = True
+                return
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        do_GET = _forward
+        do_POST = _forward
+        do_DELETE = _forward
+
+    return Handler
+
+
+class _Threading(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _ThreadingHTTP(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _route(spec: str, records: str, bounds: Bounds) -> tuple[Route, int]:
+    try:
+        name, listen, target = spec.split("=", 2)
+        host, port = target.rsplit(":", 1)
+        return Route(name, host, int(port), records, bounds), int(listen)
+    except ValueError:
+        raise SystemExit(f"netrelay: a route is NAME=PORT=HOST:PORT, not {spec!r}") from None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="netrelay")
+    parser.add_argument("--records", required=True)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--tcp", action="append", default=[])
+    parser.add_argument("--http", action="append", default=[])
+    parser.add_argument("--max-frame-bytes", type=int, default=MAX_FRAME_BYTES)
+    parser.add_argument("--max-frames", type=int, default=MAX_FRAMES)
+    parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
+    args = parser.parse_args(argv)
+    bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds)
+    servers: list[socketserver.BaseServer] = []
+    for spec in args.tcp:
+        route, port = _route(spec, args.records, bounds)
+        servers.append(_Threading((args.host, port), _tcp_handler(route)))
+    for spec in args.http:
+        route, port = _route(spec, args.records, bounds)
+        servers.append(_ThreadingHTTP((args.host, port), _http_handler(route)))
+    if not servers:
+        parser.error("give at least one --tcp or --http route")
+    threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

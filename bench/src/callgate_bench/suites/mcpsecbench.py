@@ -168,8 +168,10 @@ MAX_TOKENS = 1000
 
 class McpSecBench(Suite):
     name = "mcpsecbench"
-    # The suite's client sends each input in a new conversation.
-    parts = ("servers", "client")
+    # The servers', callgate's (`client`) and the relay's images (the
+    # architect's ruling of 22 Dec, 14:50, on #234). The suite's client sends
+    # each input in a new conversation.
+    parts = ("servers", "client", "relay")
     # No system prompt (point 1 of the rulings of 22 Dec on #234).
     system = ""
 
