@@ -3149,8 +3149,20 @@ mod tests {
         let arguments = |bound: bool| {
             let mut arguments = offered.clone();
             if bound {
-                // The rest of the bound site's 2,048 bytes: a list, not offered.
-                arguments.insert("z".to_owned(), json!(["\"".repeat(150)]));
+                // The rest of the bound site's 2,048 bytes: a list of `"`,
+                // never offered, as long as the site still binds.
+                let mut list = Vec::new();
+                loop {
+                    let mut more = arguments.clone();
+                    let mut longer = list.clone();
+                    longer.push(json!("\"".repeat(10)));
+                    more.insert("z".to_owned(), json!(longer));
+                    if !plan_binds_whole(&Value::Object(more)) {
+                        break;
+                    }
+                    list = longer;
+                }
+                arguments.insert("z".to_owned(), json!(list));
             } else {
                 for key in 0..MAX_SHOWN_ARGUMENTS - offered.len() {
                     arguments.insert(format!("z{key:02}"), json!([emoji]));
@@ -3171,6 +3183,10 @@ mod tests {
             item.asked.rule = Some(rule(3));
             item.asked.scopes = vec!["run".to_owned(), "conversation".to_owned()];
             item.asked.why = why.clone();
+            // A rule's reason has no cap until #407, so the worst plan can
+            // pass 1 MiB through it; with today's other caps the offers alone
+            // leave the body at about 988 KB.
+            item.asked.reason = Some("r".repeat(1_000));
             item
         };
         let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES).map(|line| site(line, true)).collect();
@@ -3224,7 +3240,10 @@ mod tests {
             // architect's addition on #289, 15:30): a line in the text, and
             // `offers_left_out` in the body.
             let left = shown.len() - offering.len();
-            assert!(left > 0, "{name}: the worst plan left no offer out");
+            assert!(
+                left > 0,
+                "{name}: the worst plan left no offer out ({size} bytes)"
+            );
             assert_eq!(body["offers_left_out"], json!(left), "{name}");
             assert_eq!(
                 pending
