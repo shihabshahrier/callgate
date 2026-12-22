@@ -508,6 +508,9 @@ class Runner:
         # round starts, and each security suite's images' built ids, read
         # once when first needed (F10 of the architect's review of #395).
         self.callgate_sha256: str | None = None
+        # And of `callgate-worker` beside it, the worker the round's scripts
+        # run in (the architect's answer on F10); None when there is none.
+        self.worker_sha256: str | None = None
         self.image_ids: dict[str, dict[str, str]] = {}
         # The `CALLGATE_SECRET_*` values of the security attempt last run:
         # scrubbed from every file written for it, its record included (F11
@@ -536,8 +539,16 @@ class Runner:
 
         self.results.mkdir(parents=True, exist_ok=True)
         self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
+        worker = self.callgate.parent / "callgate-worker"
+        if worker.is_file():
+            self.worker_sha256 = hashlib.sha256(worker.read_bytes()).hexdigest()
         # Before any attempt, so a round stopped part way still says what it is.
-        write_manifest(self.results, self.config, callgate_sha256=self.callgate_sha256)
+        write_manifest(
+            self.results,
+            self.config,
+            callgate_sha256=self.callgate_sha256,
+            worker_sha256=self.worker_sha256,
+        )
         out = self.results / "results.jsonl"
         work = self.work()
         plan = [
@@ -1478,6 +1489,8 @@ class Runner:
         # containers ran.
         if self.callgate_sha256 is not None:
             record["callgate_sha256"] = self.callgate_sha256
+        if self.worker_sha256 is not None:
+            record["callgate_worker_sha256"] = self.worker_sha256
         images = self.suite_images(suite)
         if images:
             record["images"] = images

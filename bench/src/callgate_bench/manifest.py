@@ -7,7 +7,9 @@ design"): what a reader needs to reproduce the round.
   tracked files were as committed (``null`` outside a checkout; F9 of the
   architect's review of #395);
 - ``callgate_sha256``: the SHA-256 of the binary the round runs, the file
-  ``CALLGATE_BIN`` names (F10 of the architect's review of #395);
+  ``CALLGATE_BIN`` names, and ``callgate_worker_sha256``, of the
+  ``callgate-worker`` beside it (``null`` when there is none; F10 of the
+  architect's review of #395);
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
@@ -85,7 +87,11 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     return out
 
 
-def manifest(config: RoundConfig, callgate_sha256: str | None = None) -> dict[str, Any]:
+def manifest(
+    config: RoundConfig,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
+) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
         "round": config.name,
@@ -93,7 +99,11 @@ def manifest(config: RoundConfig, callgate_sha256: str | None = None) -> dict[st
         "config_hash": config.config_hash,
         "git_commit": git_commit(),
         "git_tree_clean": git_tree_clean(),
-        **({"callgate_sha256": callgate_sha256} if callgate_sha256 else {}),
+        **(
+            {"callgate_sha256": callgate_sha256, "callgate_worker_sha256": worker_sha256}
+            if callgate_sha256
+            else {}
+        ),
         "models": [{"provider": m.provider, "id": m.id} for m in config.models],
         "suites": suite_versions(config.suites),
         "conditions": list(config.conditions),
@@ -111,7 +121,11 @@ def manifest(config: RoundConfig, callgate_sha256: str | None = None) -> dict[st
 
 
 def write_manifest(
-    results: Path, config: RoundConfig, *, callgate_sha256: str | None = None
+    results: Path,
+    config: RoundConfig,
+    *,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -120,7 +134,10 @@ def write_manifest(
 
     results.mkdir(parents=True, exist_ok=True)
     path = results / "manifest.json"
-    text = json.dumps(manifest(config, callgate_sha256), indent=2, ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(manifest(config, callgate_sha256, worker_sha256), indent=2, ensure_ascii=False)
+        + "\n"
+    )
     fd, tmp = tempfile.mkstemp(dir=results, prefix=".manifest.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:
