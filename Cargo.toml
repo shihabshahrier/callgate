@@ -176,3 +176,11 @@ opt-level = 3
 
 [profile.dev.package.poly1305]
 opt-level = 3
+
+# The catalog's search is optimized in test builds too, for the same reason:
+# DIS-001's budget test (p99 under 5 ms over 5,000 tools) runs on every pull
+# request (#415), and a debug build of the search takes about 6 ms, every
+# batch alike, on a quiet box. Its index and scoring are the crate's own
+# code, with std's generic `HashMap` compiled in it.
+[profile.dev.package.callgate-catalog]
+opt-level = 3
