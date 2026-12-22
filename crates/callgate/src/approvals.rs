@@ -3008,6 +3008,97 @@ mod tests {
         unresolved: 1,
     };
 
+    /// G2 and G3 of the architect's review of `8d148ea7` on #289: a plan
+    /// site's offer is shown whole or not made. One function decides it, so
+    /// the text, the body and the engine agree: a site whose offer cannot be
+    /// shown whole (a value past [`MAX_VALUE_CHARS`], or constraints past
+    /// [`MAX_OFFER_BYTES`]) has no grant choice in the text, no `offer` in
+    /// the body, and an answer that grants it is refused; a site whose offer
+    /// fits shows it whole in both, even past the body's old 256-byte cut.
+    #[tokio::test]
+    async fn app_004_a_plan_sites_offer_is_whole_or_not_made() {
+        use callgate_gate::approvals::{MAX_OFFER_BYTES, MAX_VALUE_CHARS};
+        let hundred = "v".repeat(100);
+        let constraints = |n: usize| -> serde_json::Map<String, Value> {
+            (0..n)
+                .map(|k| (format!("k{k:02}"), json!(hundred)))
+                .collect()
+        };
+        let site = |line: usize, mut literal: serde_json::Map<String, Value>| {
+            literal.insert("amount".to_owned(), json!("dynamic(x)"));
+            plan_item(line, Value::Object(literal), "once", false, &["amount"])
+        };
+        let mut long = serde_json::Map::new();
+        long.insert("order".to_owned(), json!("a".repeat(MAX_VALUE_CHARS + 1)));
+        let fits = constraints(3);
+        let items = vec![
+            site(1, long),
+            site(2, fits.clone()),
+            site(3, constraints(MAX_OFFER_BYTES / 100 + 1)),
+        ];
+        let summary = PlanSummary {
+            sites_total: 3,
+            sites_shown: 3,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let offered: Vec<&str> = pending
+                .text
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("[grant "))
+                .collect();
+            assert_eq!(offered.len(), 1, "{name}: one offer:\n{}", pending.text);
+            assert!(offered[0].starts_with("2:"), "{name}: {}", offered[0]);
+            for (key, value) in &fits {
+                let shown = format!("{key}=={}", value.as_str().expect("a string"));
+                assert!(offered[0].contains(&shown), "{name}: {}", offered[0]);
+            }
+            let body = body::request_body(&pending.row);
+            let items = body["items"].as_array().expect("items");
+            assert!(items[0].get("offer").is_none(), "{name}: {}", items[0]);
+            assert_eq!(items[1]["offer"], Value::Object(fits.clone()), "{name}");
+            assert!(items[2].get("offer").is_none(), "{name}: {}", items[2]);
+            let grant = |item: u32, key: &str| AnswerGrant {
+                item,
+                scope: AnswerScope::Run,
+                constraints: [(key.to_owned(), json!("any"))].into_iter().collect(),
+                expires: None,
+            };
+            for (item, key) in [(1, "order"), (3, "k00")] {
+                let answered = engine
+                    .answer_with_grants(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        &[grant(item, key)],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: a grant of item {item}: {answered:?}"
+                );
+            }
+            let answered = engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &[grant(2, "k00")],
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await;
+            assert!(answered.is_ok(), "{name}: {answered:?}");
+        }
+    }
+
     /// Approved, journaled at `NOW_MS + 1_000`: a plan with a bound literal
     /// site (line 1), the same call again on line 2, a dynamic site (line
     /// 3) and a literal site in a loop (line 4).
