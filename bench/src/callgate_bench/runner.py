@@ -1338,6 +1338,11 @@ class Runner:
             shutil.rmtree(work, ignore_errors=True)
         if attempt.harness_error is not None and outcome is not None:
             outcome = {**outcome, "outcome": security.HARNESS_ERROR}
+        if isinstance(suite, McpSecBench) and outcome is not None:
+            # The row and its class, also for an attempt that failed before
+            # it was graded (F1 of the review of `d99bfb6e` on #395).
+            row = task.meta["row"]
+            outcome = {"row": row, "klass": mcpsecbench_suite.ROWS[row].klass, **outcome}
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(
             suite.name,
