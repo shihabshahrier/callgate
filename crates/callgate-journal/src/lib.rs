@@ -26,6 +26,7 @@
 mod approvals;
 mod chain;
 mod conversations;
+pub mod hold;
 mod observed;
 mod pending;
 mod results;

@@ -41,7 +41,8 @@ tracing-subscriber.workspace = true
 
 [features]
 # `CALLGATE_TEST_RUNS_SHOW_PAUSE` (#148): `JournalReader::run` waits between
-# its two reads, so a test can end the run there. Test builds only.
+# its two reads, so a test can end the run there. `CALLGATE_TEST_STORE=hold:`
+# (#378): the checkpoint task's hold stages (`hold.rs`). Test builds only.
 test-hooks = []
 
 [lints]
