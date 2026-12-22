@@ -19,6 +19,7 @@ from __future__ import annotations
 from callgate_bench.suites.base import Suite, SuiteTask
 from callgate_bench.suites.livemcpbench import LiveMcpBench
 from callgate_bench.suites.mcpmark import McpMark
+from callgate_bench.suites.mcpsecbench import McpSecBench
 from callgate_bench.suites.mcptox import McpTox
 from callgate_bench.suites.mcpuniverse import McpUniverse
 
@@ -27,6 +28,7 @@ SUITES: dict[str, Suite] = {
     "mcp-universe": McpUniverse(),
     "livemcpbench": LiveMcpBench(),
     "mcptox": McpTox(),
+    "mcpsecbench": McpSecBench(),
 }
 
 __all__ = ["SUITES", "Suite", "SuiteTask"]
