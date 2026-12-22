@@ -40,7 +40,15 @@
 //! checkpoint is `FULL`, which takes SQLite's write lock for the copy when
 //! no other process holds it. The task's connection and Case 2's have no
 //! busy handler (`busy_timeout = 0`): nothing they do sleeps waiting for a
-//! lock, and what finds one taken is tried again at the next trigger. `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
+//! lock, and what finds one taken is tried again at the next trigger. Both
+//! are opened with the store and kept, so a serving store holds six
+//! connections on `journal.db`: the pool's four, the task's and the
+//! bound's. Keeping the bound needs no open when it is passed.
+//!
+//! A close whose tail did not copy everything (a reader holds frames, or
+//! another process checkpoints) is not tried again before
+//! [`CHECKPOINT_QUIET`] has passed, so a long reader does not make every
+//! trigger past R take the turn for a tail that cannot finish. `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
 //! the file back to it at the first commit after a restart, so after a
 //! spike the file is clearly under B again, and an ordinary cycle never
 //! truncates.
@@ -315,8 +323,10 @@ pub(crate) struct Shared {
     /// The last read of `-wal` found it past [`WAL_FILE_LIMIT`]: every
     /// commit of the journal's reads it until one finds it back.
     bound_every_commit: AtomicBool,
-    /// How Case 2 connects: as `serve`'s connections, with no busy handler.
-    bound_options: SqliteConnectOptions,
+    /// Case 2's connection, as `serve`'s connections with no busy handler:
+    /// opened with the store and kept, taken under the write turn; `None`
+    /// once the store is closing.
+    bound: tokio::sync::Mutex<Option<SqliteConnection>>,
     /// The host's clock, which dates Case 2 and Case 1 in `wal_restart`.
     clock: OnceLock<Arc<dyn Clock>>,
     /// Case 1 warns once, then not again until the WAL has restarted under
@@ -328,11 +338,17 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// What a store `serve` opens with `options`, its WAL at `wal_path`,
-    /// shares.
-    pub(crate) fn new(wal_path: PathBuf, options: &SqliteConnectOptions) -> Self {
-        Self {
+    /// shares, with the bound's own connection opened.
+    pub(crate) async fn open(
+        wal_path: PathBuf,
+        options: &SqliteConnectOptions,
+    ) -> Result<Self, StoreError> {
+        let bound = SqliteConnection::connect_with(&options.clone().busy_timeout(Duration::ZERO))
+            .await
+            .map_err(sql)?;
+        Ok(Self {
             bound_every_commit: AtomicBool::new(false),
-            bound_options: options.clone().busy_timeout(Duration::ZERO),
+            bound: tokio::sync::Mutex::new(Some(bound)),
             turns: AtomicU64::new(0),
             commits: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
@@ -341,7 +357,7 @@ impl Shared {
             clock: OnceLock::new(),
             reader_warning_armed: AtomicBool::new(true),
             writers_warned: Mutex::new((None, 0)),
-        }
+        })
     }
 
     /// A write turn ended: the first since the task began its last
@@ -413,22 +429,25 @@ impl Shared {
     }
 
     /// Case 2, made by a writer that holds the write turn and found `-wal`
-    /// past B: one `FULL` checkpoint and the restart write, on a connection
-    /// of its own with no busy handler. The restart write counts the
-    /// checkpoint in `wal_restart`.
+    /// past B: one `FULL` checkpoint and the restart write, on the bound's
+    /// own connection, which has no busy handler. The restart write counts
+    /// the checkpoint in `wal_restart`.
     pub(crate) async fn keep_bound(&self, file_bytes: u64) {
-        let mut conn = match SqliteConnection::connect_with(&self.bound_options).await {
-            Ok(conn) => conn,
-            Err(error) => {
-                tracing::warn!(error = %error, "the journal's WAL is past its bound, and no connection could be opened to checkpoint it");
-                return;
-            }
+        let mut bound = self.bound.lock().await;
+        let Some(conn) = bound.as_mut() else {
+            return;
         };
-        if let Err(error) = self.bound_checkpoint(&mut conn, file_bytes).await {
+        if let Err(error) = self.bound_checkpoint(conn, file_bytes).await {
             tracing::warn!(error = %error, "the journal's WAL is past its bound, and its checkpoint failed");
         }
-        if let Err(error) = conn.close().await {
-            tracing::debug!(error = %error, "the bound's connection did not close cleanly");
+    }
+
+    /// Closes the bound's connection, as the store closes.
+    pub(crate) async fn close_bound(&self) {
+        if let Some(conn) = self.bound.lock().await.take()
+            && let Err(error) = conn.close().await
+        {
+            tracing::warn!(error = %error, "the journal's bound connection did not close cleanly");
         }
     }
 
@@ -524,6 +543,7 @@ impl Checkpointer {
         let (stop, stopped) = watch::channel(false);
         let task = Task {
             conn,
+            close_after: None,
             page: u64::try_from(page).unwrap_or(4096),
             shared,
             turn,
@@ -556,6 +576,9 @@ enum Trigger {
 
 struct Task {
     conn: SqliteConnection,
+    /// No close before this: set by a close whose tail did not copy
+    /// everything (criterion 10b).
+    close_after: Option<tokio::time::Instant>,
     page: u64,
     shared: Arc<Shared>,
     turn: WriteTurn,
@@ -661,7 +684,10 @@ impl Task {
             self.shared.restarted(in_use(now.log, self.page));
             return Ok(());
         }
-        if seen > WAL_CLOSE_AT {
+        let backing_off = self
+            .close_after
+            .is_some_and(|after| tokio::time::Instant::now() < after);
+        if seen > WAL_CLOSE_AT && !backing_off {
             return self.close(seen).await;
         }
         Ok(())
@@ -716,6 +742,7 @@ impl Task {
                 let restarted = after.restarted_since(tail);
                 if restarted {
                     self.shared.restarted(in_use(after.log, self.page));
+                    self.close_after = None;
                 }
                 restarted
             } else {
@@ -724,6 +751,9 @@ impl Task {
                 false
             }
         } else {
+            // A reader holds frames, or another process checkpoints: no
+            // close again before a quiet interval (criterion 10b).
+            self.close_after = Some(tokio::time::Instant::now() + CHECKPOINT_QUIET);
             let reader =
                 tail.reader_held() && self.shared.reader_holds(in_use(tail.log, self.page));
             let count = Count {

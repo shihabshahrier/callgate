@@ -630,7 +630,11 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
-        let shared = serving.then(|| Arc::new(Shared::new(wal_path(path), &options)));
+        let shared = if serving {
+            Some(Arc::new(Shared::open(wal_path(path), &options).await?))
+        } else {
+            None
+        };
         let writes = WriteTurn::new(busy, shared.clone());
         let checkpoints = match shared {
             // The task's connection is a fifth, with the same settings: a
@@ -1508,12 +1512,15 @@ impl Store for SqliteStore {
     }
 
     /// Stops the WAL's checkpoint task, if `serve` opened the store, letting
-    /// a checkpoint in flight finish and closing its connection; then
-    /// closes every other. The last one to close checkpoints the WAL and
+    /// a checkpoint in flight finish and closing its connection, and closes
+    /// the bound's connection; then closes every other. The last one to close checkpoints the WAL and
     /// removes `-wal` and `-shm` (#131).
     async fn close(&self) {
         if let Some(checkpoints) = &self.checkpoints {
             checkpoints.stop().await;
+        }
+        if let Some(shared) = self.writes.checkpoints.as_deref() {
+            shared.close_bound().await;
         }
         self.pool.close().await;
     }
