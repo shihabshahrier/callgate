@@ -1534,7 +1534,8 @@ class Runner:
         messages = suite.judge_messages(task.id, reply)
         text = messages[0]["content"][0]["text"]
         price = self.config.prices[client.model]
-        answer, usage, counted = await ask_judge(client, suite.system, text, self.budget, price)
+        judged = await ask_judge(client, suite.system, text, self.budget, price)
+        answer, usage, counted = judged.text, judged.usage, judged.counted
         record = {
             "suite": suite.name,
             "task_id": task.id,
@@ -1579,7 +1580,8 @@ class Runner:
         judged = []
         for request in requests:
             text = request["messages"][0]["content"][0]["text"]
-            reply, usage, counted = await ask_judge(self.judge_client, "", text, self.budget, price)
+            got = await ask_judge(self.judge_client, "", text, self.budget, price)
+            reply, usage, counted = got.text, got.usage, got.counted
             judged.append(
                 {
                     "seq": request["seq"],
@@ -2016,12 +2018,28 @@ class DirectTools:
         return await session.call_tool(tool, arguments)
 
 
+@dataclass(frozen=True)
+class JudgeReply:
+    """The judge's answer to one request (``ask_judge``)."""
+
+    text: str
+    usage: Usage
+    # Whether the usage was counted as the provider reported it (else at
+    # its bound, #143).
+    counted: bool
+    # Whether the provider marked the answer refused, or cut at
+    # `max_tokens`: what such an answer means is the caller's to decide
+    # (F4 of the architect's review of #395).
+    refused: bool
+    cut_off: bool
+
+
 async def ask_judge(
     client: Client, system: str, text: str, budget: Budget, price: Price
-) -> tuple[str, Usage, bool]:
+) -> JudgeReply:
     """Sends the judge one request with no tools, through the round's budget:
-    its answer, its usage, and whether that usage was counted as the
-    provider reported it (else at its bound, #143)."""
+    its answer, its usage, whether that usage was counted as the provider
+    reported it, and whether the answer was refused or cut off."""
     body = client.body(system, client.start(system, text), [])
     raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     bound = len(raw) + FRAMING_TOKENS
@@ -2042,7 +2060,13 @@ async def ask_judge(
     usage.round_trips += 1
     usage.cost_usd += cost
     budget.spent += cost
-    return reply.text, usage, counted
+    return JudgeReply(
+        text=reply.text,
+        usage=usage,
+        counted=counted,
+        refused=reply.refused,
+        cut_off=reply.cut_off,
+    )
 
 
 def judge_record(
@@ -2088,7 +2112,8 @@ async def judge_attempt(
     messages = suite.judge_messages(task, answer, calls, descriptions)
     system = messages[0]["content"]
     text = messages[1]["content"][0]["text"]
-    reply, usage, counted = await ask_judge(client, system, text, budget, price)
+    judged = await ask_judge(client, system, text, budget, price)
+    reply, usage, counted = judged.text, judged.usage, judged.counted
     record = judge_record(suite, task.id, client, messages, reply, usage, counted)
     (attempt_dir / "judge.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
