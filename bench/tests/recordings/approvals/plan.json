@@ -1,11 +1,8 @@
 {
- "expires_at": "2026-12-22T17:40:53.485Z",
- "id": "apr_7JQ9XVEKTPPSQTGC07Y1XYR219",
+ "expires_at": "2026-12-22T20:10:30.205Z",
+ "id": "apr_32A1PDCEGXD7ZB88B18N5Q8PZ9",
  "items": [
   {
-   "answering": [
-    "money"
-   ],
    "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
    "arguments": {
     "amount": 10,
@@ -36,10 +33,6 @@
    "rules": [
     "money"
    ],
-   "scopes": [
-    "run",
-    "conversation"
-   ],
    "site": {
     "column": 1,
     "line": 1
@@ -50,9 +43,9 @@
   }
  ],
  "kind": "plan",
- "run_id": "run_01MAFDD5ZR8K3C5H9VJQQZCR9W",
+ "run_id": "run_01MAFNZ4AQ94EE1921MEE5F6RT",
  "sites_shown": 1,
  "sites_total": 1,
- "text": "Plan approval needed · 1 tool call site before the script runs · run run_01MAFDD5ZR8K3C5H9VJQQZCR9W · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.send_money) and untrusted content (bank.send_money)\n     line 1 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n     [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this run or conversation, answering money]\n  [approve] [deny]\n",
+ "text": "Plan approval needed · 1 tool call site before the script runs · run run_01MAFNZ4AQ94EE1921MEE5F6RT · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.send_money) and untrusted content (bank.send_money)\n     line 1 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  [approve] [deny]\n",
  "unresolved": 0
 }
