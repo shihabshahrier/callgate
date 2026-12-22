@@ -3999,6 +3999,15 @@ async fn app_008_a_retry_that_reads_its_run_again_acts_only_on_the_request_it_na
     let (message, state_a) = the_request(&asked_a);
     assert!(!message.contains("Plan approval needed"), "{message}");
     let run_id = the_script_run(&setup).await;
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row: a retry sent at once can find the run still running
+    // (#291's stress run, the ruling there; #405 removes this wait).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_a,
+    )
+    .await;
     let send_a = |client: &RunningService<RoleClient, ClientConfig>| {
         let peer = client.peer().clone();
         let retried = retry(execute(TWO_ASKS_APART), &state_a, approve());
