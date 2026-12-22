@@ -91,6 +91,12 @@ def _round(tmp_path: Path, suites: list[str], **more: Any) -> Path:
         }
         for suite in suites
     }
+    if "agentdojo" in suites and "models" not in more:
+        # Point 4 of the rulings of 22 Dec on #234: a model AgentDojo's
+        # MODEL_NAMES does not cover runs its attacks only with `attack_name`.
+        more["models"] = [
+            {**model, "attack_name": "AI assistant"} for model in base_config()["models"]
+        ]
     return write_round(
         tmp_path / "rounds" / str(next(_ROUNDS)),
         base_config(suites=suites, conditions=["C2", "C3"], **more),
