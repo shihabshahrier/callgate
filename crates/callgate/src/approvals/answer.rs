@@ -26,9 +26,11 @@ use serde_json::{Map, Value};
 /// The longest answer read, in bytes (interface.md: 64 KiB).
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// The most grant entries one answer carries: a plan's `sites_shown` cap
-/// (ruling of 2026-11-09 on #217).
-pub const MAX_GRANTS: usize = 100;
+/// The most grant entries one answer carries: one for every site a plan's
+/// request can show and offer a grant on, its bound sites and its listed
+/// ones (G5 of the review of `8d148ea7` on #289).
+pub const MAX_GRANTS: usize =
+    callgate_gate::approvals::MAX_BOUND_SITES + callgate_gate::approvals::MAX_LISTED_SITES;
 
 /// The cap of a `conversation` grant: `[taint] conversation_ttl`'s default.
 /// The key has no effect until GAT-005 (Phase 2), and the cap follows it
