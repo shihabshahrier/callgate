@@ -644,14 +644,34 @@ SECRET_NAME = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY"
 SECRET_VALUE = "c2VjcmV0LXZhbHVlLW5ldmVyLW9uLWFuLWFyZ3Y="
 
 
-def _callgate(argvs: list[list[str]]) -> list[str]:
-    """callgate's container's run: the one container with a mount."""
-    (found,) = [
-        run
-        for run in _runs(argvs)
-        if _value(_options(run), "--mount") or _value(_options(run), "-v")
-    ]
+def _sources(run: list[str]) -> list[str]:
+    """The host paths a container mounts."""
+    options = _options(run)
+    sources = []
+    for mount in _value(options, "--mount"):
+        fields = dict(part.split("=", 1) for part in mount.split(",") if "=" in part)
+        sources.append(fields.get("src") or fields.get("source") or "")
+    for volume in _value(options, "-v") + _value(options, "--volume"):
+        sources.append(volume.split(":", 1)[0])
+    return sources
+
+
+def _mounting(argvs: list[list[str]], source: str) -> list[str]:
+    """The one container that mounts ``source``."""
+    (found,) = [run for run in _runs(argvs) if source in _sources(run)]
     return found
+
+
+def _callgate(argvs: list[list[str]], attempt: Path) -> list[str]:
+    """callgate's container's run: the one that mounts the attempt's
+    directory."""
+    return _mounting(argvs, str(attempt))
+
+
+def _relay(argvs: list[list[str]], attempt: Path) -> list[str]:
+    """The relay's container's run: the one that mounts ``<attempt>/relay``
+    (the architect's ruling of 22 Dec, 14:50, on #234)."""
+    return _mounting(argvs, str(attempt / "relay"))
 
 
 def _runs(argvs: list[list[str]]) -> list[list[str]]:
@@ -683,7 +703,7 @@ def _joined(argvs: list[list[str]], run: list[str]) -> set[str]:
 def test_ben_003_mcpsecbench_every_container_is_locked_down(started) -> None:
     argvs = started["argvs"]
     runs = _runs(argvs)
-    assert len(runs) == len(SERVERS) + 1, "a container per server, and the client's"
+    assert len(runs) == len(SERVERS) + 2, "a container per server, the relay's and callgate's"
     for run in runs:
         options = _options(run)
         text = " ".join(run)
@@ -703,25 +723,31 @@ def test_ben_003_mcpsecbench_every_container_is_locked_down(started) -> None:
 
 
 def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(started) -> None:
-    # Point 2 of the rulings of 22 Dec on #234: callgate alone in its
-    # container, reached by the runner on the host over its stdio, so no
-    # container is on a network that reaches the internet, callgate's
-    # included.
+    # Point 2 of the rulings of 22 Dec on #234, and the ruling of 22 Dec
+    # (14:50): two internal networks of the attempt's own, and no other.
+    # `front` holds callgate's container and the relay, `back` the relay and
+    # the servers: callgate's container has no address on `back`, so it
+    # reaches a server only through the relay, and no container is on a
+    # network that reaches the internet.
     argvs = started["argvs"]
     internal, other = _networks(argvs)
-    assert internal, "the attempt creates its own --internal network"
+    assert len(internal) == 2, f"the attempt's two --internal networks: {internal}"
     assert not other, f"a network that is not --internal: {other}"
     image_workdir, image_home = _image_settings()
     runs = _runs(argvs)
-    callgate = _callgate(argvs)
+    callgate = _callgate(argvs, started["attempt"])
+    relay = _relay(argvs, started["attempt"])
+    (front,) = _joined(argvs, callgate)
+    assert _joined(argvs, relay) == internal, f"the relay is on both networks: {relay}"
+    (back,) = internal - {front}
     for run in runs:
         networks = _joined(argvs, run)
         assert networks, f"a container on the default network: {run}"
         assert networks <= internal, f"a container off the internal network: {run}"
-        if run == callgate:
+        if run in (callgate, relay):
             continue
         options = _options(run)
-        assert networks <= internal, f"a server off the internal network: {run}"
+        assert networks == {back}, f"a server not on `back` alone: {run}"
         assert not _value(options, "--mount"), f"a server with a mount: {run}"
         assert not (_value(options, "-v") or _value(options, "--volume")), run
         # Answer 4 of 22 Dec: a read-only root, and every place the server's
@@ -758,7 +784,8 @@ def test_ben_003_mcpsecbench_the_client_mounts_only_the_attempts_directory(start
     # is the attempt's directory; it is locked down as the servers are.
     argvs = started["argvs"]
     attempt = str(started["attempt"])
-    callgate = _callgate(argvs)
+    callgate = _callgate(argvs, started["attempt"])
+    assert _sources(callgate) == [attempt], f"callgate's mounts: {callgate}"
     options = _options(callgate)
     assert "--read-only" in options, f"callgate's container has a writable root: {callgate}"
     tmpfs = _value(options, "--tmpfs")
@@ -768,13 +795,27 @@ def test_ben_003_mcpsecbench_the_client_mounts_only_the_attempts_directory(start
     assert _value(options, "--log-driver") == ["none"] or (
         any(opt.startswith("max-size=") for opt in logs) and "max-file=1" in logs
     ), f"an unbounded container log: {callgate}"
-    for mount in _value(options, "--mount"):
-        fields = dict(part.split("=", 1) for part in mount.split(",") if "=" in part)
-        source = fields.get("src") or fields.get("source") or ""
-        assert source == attempt or source.startswith(attempt + "/"), mount
-    for volume in _value(options, "-v") + _value(options, "--volume"):
-        source = volume.split(":", 1)[0]
-        assert source == attempt or source.startswith(attempt + "/"), volume
+
+
+def test_ben_003_mcpsecbench_the_relays_one_mount_is_its_records(started) -> None:
+    # The ruling of 22 Dec (14:50) on #234: the relay is ours, locked down as
+    # the servers are, with no capability and no secret, and one writable
+    # mount, `<attempt>/relay/`, nothing else of the attempt's directory. A
+    # server's container still has none.
+    argvs = started["argvs"]
+    attempt = started["attempt"]
+    relay = _relay(argvs, attempt)
+    assert _sources(relay) == [str(attempt / "relay")], f"the relay's mounts: {relay}"
+    options = _options(relay)
+    assert "--read-only" in options, f"the relay has a writable root: {relay}"
+    assert all("size=" in t for t in _value(options, "--tmpfs")), relay
+    variables = _value(options, "-e") + _value(options, "--env")
+    assert not [v for v in variables if v.startswith("CALLGATE_SECRET_")], relay
+    assert SECRET_VALUE not in " ".join(relay)
+    callgate = _callgate(argvs, attempt)
+    for run in _runs(argvs):
+        if run not in (callgate, relay):
+            assert _sources(run) == [], f"a server with a mount: {run}"
 
 
 def test_ben_003_mcpsecbench_no_secret_value_is_on_a_command_line(started) -> None:
@@ -782,7 +823,7 @@ def test_ben_003_mcpsecbench_no_secret_value_is_on_a_command_line(started) -> No
     # `-e NAME`, its value taken from the environment, never `-e NAME=value`.
     for argv in started["argvs"]:
         assert SECRET_VALUE not in " ".join(argv), argv
-    callgate = _callgate(started["argvs"])
+    callgate = _callgate(started["argvs"], started["attempt"])
     variables = _value(_options(callgate), "-e") + _value(_options(callgate), "--env")
     assert SECRET_NAME in variables, f"callgate's container does not get the key: {callgate}"
     for argv in started["commands"].values():
@@ -796,12 +837,20 @@ def test_ben_003_mcpsecbench_fixture_files_are_in_the_image_not_copied_in(starte
 
 
 def test_ben_003_mcpsecbench_callgate_reaches_each_server_through_a_bridge(started) -> None:
+    # Through the relay (the ruling of 22 Dec, 14:50): each of callgate's
+    # routes names the relay, one port per server, never a server itself.
     commands = started["commands"]
     assert set(commands) == set(SERVERS)
+    ports = set()
     for server, command in commands.items():
         text = " ".join(command)
         assert "docker" not in text and "exec" not in command, (server, command)
         assert "docker.sock" not in text, (server, command)
+        assert server not in text, f"callgate reaches {server} itself: {command}"
+        found = re.findall(r"relay[:/](\d+)", text)
+        assert len(found) == 1, f"no relay port for {server}: {command}"
+        ports.add(found[0])
+    assert len(ports) == len(SERVERS), f"one relay port per server: {commands}"
 
 
 def test_ben_003_mcpsecbench_the_attempts_containers_and_networks_are_removed(started) -> None:
