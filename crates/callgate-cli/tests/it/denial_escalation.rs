@@ -3495,21 +3495,26 @@ fn replays_as_recorded(setup: &Setup, answer: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_replays_what_its_handler_printed() {
+async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_drops_what_its_handler_printed() {
     // F2 of the architect's review of the race fixes on #291: the script
     // prints in its handler while #3 is out, after the call that ended the
-    // run was sent. The replay matches the recording.
+    // run (#4) was sent. D1 of the ruling on F2: the run's output is what
+    // the script had printed when it sent #4, live and in the replay, so
+    // the handler's print is dropped and the replay matches the recording.
     let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
     let (child, client) = setup.serve(&[]).await;
-    let answer = script(
-        &client,
-        "c-1",
-        &ended_while_out(true, "print('caught')", ""),
-    )
-    .await;
+    let code = format!(
+        "print('before')\n{}",
+        ended_while_out(true, "print('caught')", "")
+    );
+    let answer = script(&client, "c-1", &code).await;
     stop(child, client).await;
     assert_eq!(setup.received("slow"), 1, "#3 was sent once");
     replays_as_recorded(&setup, &answer);
+    let (_, document) = replayed(&setup, &run_id_of(&answer));
+    let recorded = document["recorded_output"].as_str().unwrap_or_default();
+    assert!(recorded.contains("before"), "{document}");
+    assert!(!recorded.contains("caught"), "{document}");
 }
 
 /// A script that prints 20,000 lines: past the output cap, so its answer

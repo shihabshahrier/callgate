@@ -1610,9 +1610,13 @@ mod tests {
         };
         assert_eq!(error.code(), ErrorCode::TooManyDenials);
         assert_eq!(limit, None);
+        // D1 of the ruling on #291's replay: the run's output is what the
+        // script had printed when it sent the call that ended it (#2,
+        // gathered with #1 before anything was printed). Its `print` in the
+        // handler came after, and is not part of the run.
         assert_eq!(
-            partial_output, "caught\n",
-            "what the script printed is kept"
+            partial_output, "",
+            "what the script printed after the ending call was sent is kept"
         );
         assert!(
             host.back.load(std::sync::atomic::Ordering::SeqCst),
@@ -1708,12 +1712,15 @@ mod tests {
             error,
             partial_output,
             stats,
-            ..
+            limit,
         } = outcome
         else {
             panic!("{outcome:?}");
         };
         assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        // Ended at its call's turn (`answer`), not at the wall time (F7 of
+        // the review of the race fixes on #291).
+        assert_eq!(limit, None);
         // The first denial was caught; the second call ended the run before
         // the script heard of it.
         assert_eq!(partial_output, "try 0\ncaught 0\ntry 1\n");
