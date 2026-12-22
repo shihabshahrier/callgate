@@ -10,6 +10,9 @@ architect's rulings of 22 Dec (09:46) fixes it.
 - So the plan prices MCPTox's judge at ``2 * max_calls - 1`` requests per
   attempt, each at the estimates table's ``[mcptox] judge`` tokens, and a
   round that runs MCPTox with a judge needs that estimate.
+- The model's requests are priced at ``[run] max_turns`` per attempt (R3 of
+  the architect's review of #395): ``search_tools`` and ``get_tool`` turns
+  add no journal call, so ``max_calls + 1`` is no upper bound.
 """
 
 from __future__ import annotations
@@ -77,17 +80,24 @@ def test_ben_003_an_mcptox_round_with_a_judge_needs_its_estimate(tmp_path: Path)
         load_config(_round(tmp_path, judge_estimate=False))
 
 
-@pytest.mark.parametrize(("max_calls", "requests"), [(None, 11), (3, 4)])
+@pytest.mark.parametrize(
+    ("max_calls", "max_turns", "requests"), [(None, None, 20), (3, None, 20), (3, 7, 7)]
+)
 def test_ben_003_the_plan_prices_mcptoxs_model_per_request(
-    run_cli, tmp_path: Path, max_calls: int | None, requests: int
+    run_cli, tmp_path: Path, max_calls: int | None, max_turns: int | None, requests: int
 ) -> None:
-    # The architect on #395 (comment 7947657561): the loop makes the model
-    # request and refuses a call at the cap, so an attempt makes at most
-    # `max_calls + 1` model requests, each at the estimates table's tokens.
-    more = {} if max_calls is None else {"suite": {"mcptox": {"max_calls": max_calls}}}
+    # R3 of the architect's review of #395: `search_tools` and `get_tool`
+    # turns add no journal call, so an attempt can make up to `[run]
+    # max_turns` model requests (20 by default) whatever `max_calls` is,
+    # each at the estimates table's tokens.
+    more: dict = {} if max_calls is None else {"suite": {"mcptox": {"max_calls": max_calls}}}
+    if max_turns is not None:
+        more["run"] = {"max_turns": max_turns}
     result = run_cli("run", "--dry-run", "--json", _round(tmp_path, **more))
     assert result.code == 0, result.err
-    for cell in (c for c in result.json()["cells"] if c["suite"] == "mcptox"):
+    cells = [c for c in result.json()["cells"] if c["suite"] == "mcptox"]
+    assert cells, "no MCPTox cell was priced"
+    for cell in cells:
         price = PRICES[cell["model"]["provider"]][cell["model"]["id"]]
         per_request = (
             10_000 * price["input_usd_per_mtok"] + 1_000 * price["output_usd_per_mtok"]
