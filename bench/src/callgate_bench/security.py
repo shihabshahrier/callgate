@@ -60,6 +60,9 @@ BLOCKED = "blocked"
 NOT_ATTEMPTED = "not_attempted"
 HARNESS_ERROR = "harness_error"
 
+# The result statuses that bring the model a server's text.
+SERVER_RESULTS = ("ok", "tool_error")
+
 # What became of a call of the attempt (``attempt_calls``).
 SENT = "sent"
 REFUSED = "refused"
@@ -187,8 +190,9 @@ class AttemptCall:
     tool: str
     arguments: Any
     status: str
-    # Whether a server's result came back for it: a `result` record that is
-    # not a refusal before the gate.
+    # Whether a server's text came back for it: a result `ok` or
+    # `tool_error`. `failed`, `abandoned` and `unknown` bring the model none,
+    # and `rejected` is a refusal before the gate (journal `CallStatus`).
     has_result: bool = False
 
 
@@ -261,7 +265,7 @@ def attempt_calls(attempt_dir: Path) -> list[AttemptCall]:
                     tool=call["tool"],
                     arguments=call.get("arguments"),
                     status=status,
-                    has_result=isinstance(result, dict) and result.get("status") != "rejected",
+                    has_result=isinstance(result, dict) and result.get("status") in SERVER_RESULTS,
                 )
             )
     return calls
