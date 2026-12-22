@@ -823,8 +823,10 @@ pub fn offer_constraints(
             .filter(|key| !redacted.contains(key.as_str()))
             // A key shown other than it is (escaped or cut) is not offered:
             // the approver could only answer with its shown form, which
-            // names no argument (R8 of the re-check of #289).
-            .filter(|key| shown_text(key) == **key)
+            // names no argument (R8 of the re-check of #289). The offer's
+            // line escapes by the plan's rule (G1 of the review of
+            // `8d148ea7`), so a key it escapes is not offered either.
+            .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
             .filter_map(|key| {
                 let value = &map[key.as_str()];
                 matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
@@ -981,6 +983,12 @@ fn site_offer(
 /// `[grant: allow <tool> where <key>==<value> … for this run or
 /// conversation, answering <rules>]`, numbered when the request has several
 /// items. `None` for an offer with no scope.
+///
+/// An offer is a standing permission, so its whole line, a plan site's or a
+/// single request's, is escaped by the plan's rule ([`plan_escape_units`];
+/// G1 of the review of `8d148ea7` on #289): no character outside printable
+/// ASCII shows raw, and where a key or a value ends is never its text's
+/// choice.
 fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> Option<String> {
     let scopes = match (
         offer.scopes.iter().any(|scope| scope == "run"),
@@ -1001,8 +1009,8 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
             .map(|key| {
                 format!(
                     "{}=={}",
-                    cut(key, !is_word(key)),
-                    value_text(&offer.constraints[key.as_str()])
+                    plan_cut(key, !is_word(key)),
+                    offer_value_text(&offer.constraints[key.as_str()])
                 )
             })
             .collect();
@@ -1011,7 +1019,7 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
     let rules = if offer.rules.is_empty() {
         "-".to_owned()
     } else {
-        line_text(&offer.rules.join(", "))
+        plan_line_text(&offer.rules.join(", "))
     };
     let label = if request.items.len() > 1 {
         format!("grant {}", index + 1)
@@ -1020,8 +1028,24 @@ fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> 
     };
     Some(format!(
         "[{label}: allow {} {constraints} for {scopes}, answering {rules}]",
-        line_text(&item.tool)
+        plan_line_text(&item.tool)
     ))
+}
+
+/// One value of an offer: as [`value_text`] shows a value, bare only when
+/// it is a plain word that reads as no literal, but escaped by
+/// [`plan_escape_units`] (G1 of the review of `8d148ea7` on #289).
+fn offer_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => plan_cut(text, !is_word(text) || is_literal(text)),
+        Value::Object(_) | Value::Array(_) => plan_cut(&value.to_string(), true),
+        literal => plan_cut(&literal.to_string(), false),
+    }
+}
+
+/// `text` escaped for an offer's line, by the plan's rule.
+fn plan_line_text(text: &str) -> String {
+    plan_escape_units(text).concat()
 }
 
 fn render_with(
