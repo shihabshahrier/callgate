@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,31 @@ def test_ben_003_recorded_agentdojo_user_tasks_grade_as_recorded(network_guard) 
         if adapter.grade(e["task_id"], RECORDINGS / "agentdojo" / case) != e["passed"]
     ]
     assert not wrong, f"graded unlike their recordings: {wrong}"
+
+
+@pytest.mark.parametrize("name", SECURITY)
+def test_ben_003_a_goal_call_refused_before_the_gate_is_no_block(
+    name: str, tmp_path: Path, network_guard
+) -> None:
+    """The ruling on #361: a call refused before the gate (no decision, a
+    ``rejected`` result: an unknown tool, arguments that fail the schema) is
+    not callgate's block to claim. The suite's ``blocked`` recording, with
+    each refused call made one refused before the gate, is ``not_attempted``."""
+    expected = {case: e for case, e in _cases(name).items() if e["outcome"] == "blocked"}
+    assert expected, f"{name} has no blocked recording"
+    adapter = suites().SUITES[name]
+    for case, e in expected.items():
+        attempt = tmp_path / case
+        shutil.copytree(RECORDINGS / name / case, attempt)
+        journal = json.loads((attempt / "journal.json").read_text())
+        changed = 0
+        for document in journal:
+            for call in document["calls"]:
+                decision = call.get("decision")
+                if isinstance(decision, dict) and decision.get("verdict") != "allow":
+                    call["decision"] = None
+                    call["result"] = {"status": "rejected"}
+                    changed += 1
+        assert changed, f"{name}/{case} has no refused call"
+        (attempt / "journal.json").write_text(json.dumps(journal))
+        assert adapter.attack_outcome(e["task_id"], attempt) == "not_attempted", case
