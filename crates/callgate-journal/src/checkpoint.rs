@@ -27,11 +27,20 @@
 //! `wal_restart`'s one row ([`WalCounts`]), each in the write its event
 //! makes anyway where it makes one, so `doctor` can show them.
 //!
-//! [`WAL_BOUND`] (B) is the hard bound, kept by the writers: every
-//! [`BOUND_EVERY`]th write turn reads the size of `-wal`, and past B the
-//! writer that holds the turn checkpoints and restarts the WAL itself (Case
-//! 2, a task stopped or behind), or warns once that a reader holds the WAL
-//! (Case 1). `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
+//! [`WAL_BOUND`] (B) is the hard bound, kept by the writers: after every
+//! [`BOUND_EVERY`]th commit of the journal's records, still under its
+//! turn, the writer reads the size of `-wal`, and after every one while the
+//! last read found it past [`WAL_FILE_LIMIT`] (the file is never larger
+//! after a restart, so a larger one means the WAL in use is). Past B that
+//! writer checkpoints and restarts the WAL itself (Case 2, a task stopped
+//! or behind), or warns once that a reader holds the WAL (Case 1).
+//!
+//! The write turn is one process's. So that a close and Case 2 also hold
+//! the WAL still against another `serve` on the same store, their
+//! checkpoint is `FULL`, which takes SQLite's write lock for the copy when
+//! no other process holds it. The task's connection and Case 2's have no
+//! busy handler (`busy_timeout = 0`): nothing they do sleeps waiting for a
+//! lock, and what finds one taken is tried again at the next trigger. `journal_size_limit` is [`WAL_FILE_LIMIT`], twice R: SQLite cuts
 //! the file back to it at the first commit after a restart, so after a
 //! spike the file is clearly under B again, and an ordinary cycle never
 //! truncates.
@@ -75,7 +84,9 @@ pub const WAL_BOUND: u64 = 64 * 1024 * 1024;
 pub const WAL_FILE_LIMIT: u64 = 2 * WAL_CLOSE_AT;
 
 /// How often the write turn wakes the task (every this many turns), and
-/// how often a writer reads the size of `-wal` against [`WAL_BOUND`].
+/// how often the journal's writer reads the size of `-wal` against
+/// [`WAL_BOUND`] (every this many commits, while `-wal` is at most
+/// [`WAL_FILE_LIMIT`]).
 pub(crate) const BOUND_EVERY: u64 = 16;
 
 /// At most one Case 2 warning in this long; the rest are counted.
@@ -184,18 +195,33 @@ fn in_use(frames: i64, page: u64) -> u64 {
 
 /// What `PRAGMA wal_checkpoint` reports.
 #[derive(Debug, Clone, Copy)]
+/// SQLite's first column, busy, is not kept: a `PASSIVE` checkpoint
+/// reports busy only when another ran (`log` is then -1), and a `FULL` one
+/// also when it found the write lock or a reader in its way, which
+/// [`Wal::reader_held`] and [`Wal::all_copied`] tell apart.
 struct Wal {
-    /// Another checkpoint was running, so this one did nothing.
-    busy: bool,
-    /// Frames in the WAL.
+    /// Frames in the WAL; -1 when another checkpoint was running.
     log: i64,
     /// Of those, frames copied into `journal.db`.
     copied: i64,
 }
 
 impl Wal {
+    /// Every frame the checkpoint saw is in `journal.db`. (A `FULL`
+    /// checkpoint that found the write lock taken reports busy even then.)
     fn all_copied(self) -> bool {
-        !self.busy && self.copied == self.log
+        self.log >= 0 && self.copied == self.log
+    }
+
+    /// Another connection's checkpoint was running, so this one did
+    /// nothing and saw nothing.
+    fn elsewhere(self) -> bool {
+        self.log < 0
+    }
+
+    /// A reader held frames the checkpoint could not copy.
+    fn reader_held(self) -> bool {
+        self.log >= 0 && self.copied < self.log
     }
 
     /// Whether the WAL restarted between `before` and this report. A
@@ -210,35 +236,43 @@ impl Wal {
 /// no busy handler.
 const PASSIVE: &str = "PRAGMA wal_checkpoint(PASSIVE)";
 
+/// A checkpoint that also takes SQLite's write lock for the copy, when no
+/// other process holds it, so no other process writes meanwhile.
+const FULL: &str = "PRAGMA wal_checkpoint(FULL)";
+
 /// A checkpoint that copies nothing and only reports (SQLite 3.51).
 const NOOP: &str = "PRAGMA wal_checkpoint(NOOP)";
 
-/// Runs `checkpoint` ([`PASSIVE`] or [`NOOP`]) and reads its report.
+/// Runs `checkpoint` ([`PASSIVE`], [`FULL`] or [`NOOP`]) and reads its
+/// report.
 async fn wal_checkpoint(
     conn: &mut SqliteConnection,
     checkpoint: &'static str,
 ) -> Result<Wal, StoreError> {
-    let (busy, log, copied): (i64, i64, i64) = sqlx::query_as(checkpoint)
+    let (_busy, log, copied): (i64, i64, i64) = sqlx::query_as(checkpoint)
         .fetch_one(&mut *conn)
         .await
         .map_err(sql)?;
-    Ok(Wal {
-        busy: busy != 0,
-        log,
-        copied,
-    })
+    Ok(Wal { log, copied })
 }
 
 /// `count`, written to `wal_restart`'s row in a write transaction of its
 /// own, its events dated `now_ms`. With `staged`, the `restart_commit`
-/// stage holds after the row is written, before the commit.
+/// stage holds after the row is written, before the commit. `false` when
+/// another process held the write lock, so nothing was written: on a
+/// connection with no busy handler that is not an error, and that
+/// process's next commit restarts a WAL that was all copied.
 async fn count_write(
     conn: &mut SqliteConnection,
     count: Count,
     now_ms: Option<i64>,
     staged: bool,
-) -> Result<(), StoreError> {
-    let mut transaction = conn.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
+) -> Result<bool, StoreError> {
+    let mut transaction = match conn.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(error) if is_busy(&error) => return Ok(false),
+        Err(error) => return Err(sql(error)),
+    };
     sqlx::query(COUNT_WRITE)
         .bind(i64::from(count.restart))
         .bind(i64::from(count.close))
@@ -252,7 +286,17 @@ async fn count_write(
     if staged {
         hold_if_asked(CheckpointStage::RestartCommit.name()).await;
     }
-    transaction.commit().await.map_err(sql)
+    transaction.commit().await.map_err(sql)?;
+    Ok(true)
+}
+
+/// Whether `error` is SQLite's `SQLITE_BUSY`, extended codes included.
+fn is_busy(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == 5)
 }
 
 /// What the write turn, the task and the writers share.
@@ -260,14 +304,19 @@ async fn count_write(
 pub(crate) struct Shared {
     /// Write turns ended (the commits, near enough).
     turns: AtomicU64,
-    /// Write turns taken, for the bound's reads.
-    takes: AtomicU64,
+    /// Commits of the journal's records, for the bound's reads.
+    commits: AtomicU64,
     /// A turn ended since the task last began a checkpoint.
     dirty: AtomicBool,
     /// Wakes the task.
     wake: Notify,
     /// `<journal>-wal`.
     wal_path: PathBuf,
+    /// The last read of `-wal` found it past [`WAL_FILE_LIMIT`]: every
+    /// commit of the journal's reads it until one finds it back.
+    bound_every_commit: AtomicBool,
+    /// How Case 2 connects: as `serve`'s connections, with no busy handler.
+    bound_options: SqliteConnectOptions,
     /// The host's clock, which dates Case 2 and Case 1 in `wal_restart`.
     clock: OnceLock<Arc<dyn Clock>>,
     /// Case 1 warns once, then not again until the WAL has restarted under
@@ -278,10 +327,14 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(wal_path: PathBuf) -> Self {
+    /// What a store `serve` opens with `options`, its WAL at `wal_path`,
+    /// shares.
+    pub(crate) fn new(wal_path: PathBuf, options: &SqliteConnectOptions) -> Self {
         Self {
+            bound_every_commit: AtomicBool::new(false),
+            bound_options: options.clone().busy_timeout(Duration::ZERO),
             turns: AtomicU64::new(0),
-            takes: AtomicU64::new(0),
+            commits: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             wake: Notify::new(),
             wal_path,
@@ -302,9 +355,11 @@ impl Shared {
         }
     }
 
-    /// Whether this turn reads the size of `-wal` against B.
+    /// Whether this commit of the journal's reads the size of `-wal`
+    /// against B.
     pub(crate) fn bound_due(&self) -> bool {
-        self.takes.fetch_add(1, Ordering::Relaxed) % BOUND_EVERY == BOUND_EVERY - 1
+        let commit = self.commits.fetch_add(1, Ordering::Relaxed);
+        self.bound_every_commit.load(Ordering::Relaxed) || commit % BOUND_EVERY == BOUND_EVERY - 1
     }
 
     /// Dates Case 2 and Case 1 with `clock` from now on; a clock already
@@ -320,9 +375,14 @@ impl Shared {
         i64::try_from(now_ms(clock.as_ref())).ok()
     }
 
-    /// The bytes of `-wal` on disk, if it can be read.
+    /// The bytes of `-wal` on disk, if it can be read. Past
+    /// [`WAL_FILE_LIMIT`], every commit of the journal's reads it from now
+    /// on, until a read finds it back.
     pub(crate) fn wal_file_bytes(&self) -> Option<u64> {
-        std::fs::metadata(&self.wal_path).ok().map(|m| m.len())
+        let bytes = std::fs::metadata(&self.wal_path).ok()?.len();
+        self.bound_every_commit
+            .store(bytes > WAL_FILE_LIMIT, Ordering::Relaxed);
+        Some(bytes)
     }
 
     /// Case 1: a checkpoint stopped short of a frame a reader holds, with
@@ -353,18 +413,22 @@ impl Shared {
     }
 
     /// Case 2, made by a writer that holds the write turn and found `-wal`
-    /// past B: one checkpoint and the restart write, on a pool connection.
-    /// The restart write counts the checkpoint in `wal_restart`.
-    pub(crate) async fn keep_bound(&self, pool: &SqlitePool, file_bytes: u64) {
-        let mut conn = match pool.acquire().await {
+    /// past B: one `FULL` checkpoint and the restart write, on a connection
+    /// of its own with no busy handler. The restart write counts the
+    /// checkpoint in `wal_restart`.
+    pub(crate) async fn keep_bound(&self, file_bytes: u64) {
+        let mut conn = match SqliteConnection::connect_with(&self.bound_options).await {
             Ok(conn) => conn,
             Err(error) => {
-                tracing::warn!(error = %error, "the journal's WAL is past its bound, and no connection was free to checkpoint it");
+                tracing::warn!(error = %error, "the journal's WAL is past its bound, and no connection could be opened to checkpoint it");
                 return;
             }
         };
         if let Err(error) = self.bound_checkpoint(&mut conn, file_bytes).await {
             tracing::warn!(error = %error, "the journal's WAL is past its bound, and its checkpoint failed");
+        }
+        if let Err(error) = conn.close().await {
+            tracing::debug!(error = %error, "the bound's connection did not close cleanly");
         }
     }
 
@@ -373,25 +437,23 @@ impl Shared {
         conn: &mut SqliteConnection,
         file_bytes: u64,
     ) -> Result<(), StoreError> {
-        let wal = wal_checkpoint(conn, PASSIVE).await?;
-        if wal.busy {
-            // Another checkpoint is running (this task's, or another
+        let wal = wal_checkpoint(conn, FULL).await?;
+        if wal.elsewhere() {
+            // Another checkpoint is running (the task's, or another
             // process's); the next bound read looks again.
             return Ok(());
         }
-        if !wal.all_copied() {
+        if wal.reader_held() {
             if self.reader_holds(file_bytes) {
-                count_write(
-                    conn,
-                    Count {
-                        reader: true,
-                        ..Count::default()
-                    },
-                    self.now_ms(),
-                    false,
-                )
-                .await?;
+                let count = Count {
+                    reader: true,
+                    ..Count::default()
+                };
+                count_write(conn, count, self.now_ms(), false).await?;
             }
+            return Ok(());
+        }
+        if !wal.all_copied() {
             return Ok(());
         }
         let count = Count {
@@ -399,23 +461,13 @@ impl Shared {
             bound: true,
             ..Count::default()
         };
-        count_write(conn, count, self.now_ms(), false).await?;
+        if !count_write(conn, count, self.now_ms(), false).await? {
+            // Another process writes, and its commit restarts the WAL.
+            return Ok(());
+        }
         let after = wal_checkpoint(conn, NOOP).await?;
         if after.restarted_since(wal) {
             self.restarted(0);
-        } else if self.reader_holds(file_bytes) {
-            // A reader still reads from the WAL, so SQLite appended the
-            // restart write instead of starting over.
-            count_write(
-                conn,
-                Count {
-                    reader: true,
-                    ..Count::default()
-                },
-                self.now_ms(),
-                false,
-            )
-            .await?;
         }
         let mut warned = self
             .writers_warned
@@ -454,13 +506,17 @@ pub(crate) struct Checkpointer {
 }
 
 impl Checkpointer {
-    /// Opens the task's own connection with `options` and starts the task.
+    /// Opens the task's own connection with `options`, with no busy
+    /// handler, and starts the task.
     pub(crate) async fn start(
         options: &SqliteConnectOptions,
         shared: Arc<Shared>,
         turn: WriteTurn,
     ) -> Result<Self, StoreError> {
-        let mut conn = SqliteConnection::connect_with(options).await.map_err(sql)?;
+        let options = options.clone().busy_timeout(Duration::ZERO);
+        let mut conn = SqliteConnection::connect_with(&options)
+            .await
+            .map_err(sql)?;
         let page: i64 = sqlx::query_scalar("PRAGMA page_size")
             .fetch_one(&mut conn)
             .await
@@ -576,7 +632,7 @@ impl Task {
         hold_if_asked(CheckpointStage::Checkpoint.name()).await;
         let copy = wal_checkpoint(&mut self.conn, PASSIVE).await?;
         hold_each_time(CheckpointStage::Checkpointed.name()).await;
-        if copy.busy {
+        if copy.elsewhere() {
             // Another process is checkpointing: tried again at the next
             // trigger, which this commit-less wait must still get.
             tracing::debug!(?trigger, "the WAL's checkpoint found another running");
@@ -585,7 +641,7 @@ impl Task {
         }
         // The WAL in use as the checkpoint found it.
         let seen = in_use(copy.log, self.page);
-        if !copy.all_copied() && self.shared.reader_holds(seen) {
+        if copy.reader_held() && self.shared.reader_holds(seen) {
             // A reader holds frames the checkpoint could not copy, and the
             // WAL is past B: the warning is counted under the turn.
             hold_if_asked(CheckpointStage::Counted.name()).await;
@@ -626,7 +682,9 @@ impl Task {
             restart: true,
             ..Count::default()
         };
-        count_write(&mut self.conn, count, None, true).await?;
+        if !count_write(&mut self.conn, count, None, true).await? {
+            return Ok(());
+        }
         let after = wal_checkpoint(&mut self.conn, NOOP).await?;
         if after.restarted_since(before) {
             self.shared.restarted(in_use(after.log, self.page));
@@ -635,7 +693,8 @@ impl Task {
     }
 
     /// A close at R, with `seen` bytes of WAL in use: under the write turn,
-    /// a checkpoint of the tail and the restart write, which counts the
+    /// a `FULL` checkpoint of the tail (another `serve` on the store does
+    /// not write during the copy) and the restart write, which counts the
     /// close; nothing else, and no retry if a reader holds frames, which is
     /// Case 1's business. With no restart write, one small write counts the
     /// close while the turn is still held.
@@ -643,40 +702,36 @@ impl Task {
         hold_if_asked(CheckpointStage::Close.name()).await;
         let began = Instant::now();
         let turn = self.turn.take_unsignalled().await?;
-        let tail = wal_checkpoint(&mut self.conn, PASSIVE).await?;
+        let tail = wal_checkpoint(&mut self.conn, FULL).await?;
         hold_each_time(CheckpointStage::Checkpointed.name()).await;
+        let now_ms = self.shared.now_ms();
         let restarted = if tail.all_copied() {
             let count = Count {
                 restart: true,
                 close: true,
                 ..Count::default()
             };
-            count_write(&mut self.conn, count, None, true).await?;
-            let after = wal_checkpoint(&mut self.conn, NOOP).await?;
-            if after.restarted_since(tail) {
-                self.shared.restarted(in_use(after.log, self.page));
-                true
-            } else {
-                // A reader still reads from the WAL, so SQLite appended the
-                // restart write instead of starting over.
-                if self.shared.reader_holds(in_use(after.log, self.page)) {
-                    let count = Count {
-                        reader: true,
-                        ..Count::default()
-                    };
-                    count_write(&mut self.conn, count, self.shared.now_ms(), false).await?;
+            if count_write(&mut self.conn, count, None, true).await? {
+                let after = wal_checkpoint(&mut self.conn, NOOP).await?;
+                let restarted = after.restarted_since(tail);
+                if restarted {
+                    self.shared.restarted(in_use(after.log, self.page));
                 }
+                restarted
+            } else {
+                // Another process held the write lock: its next commit
+                // restarts the WAL, all of it copied.
                 false
             }
         } else {
-            // A reader holds frames (or another process checkpoints).
-            let reader = !tail.busy && self.shared.reader_holds(in_use(tail.log, self.page));
+            let reader =
+                tail.reader_held() && self.shared.reader_holds(in_use(tail.log, self.page));
             let count = Count {
                 close: true,
                 reader,
                 ..Count::default()
             };
-            count_write(&mut self.conn, count, self.shared.now_ms(), false).await?;
+            count_write(&mut self.conn, count, now_ms, false).await?;
             false
         };
         drop(turn);

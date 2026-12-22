@@ -630,7 +630,7 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
-        let shared = serving.then(|| Arc::new(Shared::new(wal_path(path))));
+        let shared = serving.then(|| Arc::new(Shared::new(wal_path(path), &options)));
         let writes = WriteTurn::new(busy, shared.clone());
         let checkpoints = match shared {
             // The task's connection is a fifth, with the same settings: a
@@ -674,21 +674,27 @@ impl SqliteStore {
     /// counters and observed types), and so do the pending tools that
     /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
     /// `Err` when the busy timeout passed first.
-    ///
-    /// In a store `serve` opened, every [`BOUND_EVERY`](crate::checkpoint::BOUND_EVERY)th
-    /// turn first reads the size of `-wal`: past [`WAL_BOUND`] the writer
-    /// that holds the turn keeps the bound itself (Case 2, #378), since the
-    /// checkpoint task is then stopped or behind.
     pub(crate) async fn write_turn(&self) -> Result<Turn<'_>, StoreError> {
-        let turn = self.writes.take().await?;
+        self.writes.take().await
+    }
+
+    /// After a commit of the journal's records, with the write turn still
+    /// held (`_turn`), in a store `serve` opened: every
+    /// [`BOUND_EVERY`](crate::checkpoint::BOUND_EVERY)th commit reads the
+    /// size of `-wal`, and every one while the last read found it past
+    /// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT). Past [`WAL_BOUND`] this
+    /// writer keeps the bound itself (Case 2, #378), since the checkpoint
+    /// task is then stopped or behind, so the commit that took the WAL past
+    /// B is the one that brings it back. The journal's records are the
+    /// writes that grow the WAL; the store's other writers read nothing.
+    async fn keep_bound_after(&self, _turn: &Turn<'_>) {
         if let Some(shared) = self.writes.checkpoints.as_deref()
             && shared.bound_due()
             && let Some(bytes) = shared.wal_file_bytes()
             && bytes > WAL_BOUND
         {
-            shared.keep_bound(&self.pool, bytes).await;
+            shared.keep_bound(bytes).await;
         }
-        Ok(turn)
     }
 
     /// This process's write turn, for another pool on the same file.
@@ -1438,7 +1444,7 @@ impl Store for SqliteStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await?;
+        let turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
         for row in results {
             let sequence = i64::try_from(row.sequence)
@@ -1468,7 +1474,9 @@ impl Store for SqliteStore {
             .await
             .map_err(sql)?;
         }
-        transaction.commit().await.map_err(sql)
+        transaction.commit().await.map_err(sql)?;
+        self.keep_bound_after(&turn).await;
+        Ok(())
     }
 
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
