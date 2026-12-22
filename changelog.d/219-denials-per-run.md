@@ -27,10 +27,12 @@
   conversation is refused with `too_many_denials`, whatever the policy says; a script is
   refused before any worker is used. The count is kept with the conversation's taint, so it
   survives a restart and expires after `[taint] conversation_ttl`; a person approving any
-  request in the conversation sets it back to 0. The conversation is the one the request named,
-  or the one minted for a stateless request that named none, so a stateless client that never
-  sends a conversation id has no conversation denial limit (`serve` logs this once). `callgate
-  check` no longer warns about the key. A run counts in the conversation it started in, whoever
+  request in the conversation sets it back to 0. A script whose plan (APP-001) a person denies,
+  that expires, or that cannot be asked counts once, however many calls the plan lists, and an
+  approved plan sets the count back to 0. The conversation is the one the request named, or the
+  one minted for a stateless request that named none, so a stateless client that never sends a
+  conversation id has no conversation denial limit (`serve` logs this once). `callgate check`
+  no longer warns about the key. A run counts in the conversation it started in, whoever
   resumes it. A stored run whose requests were refused is ended without a resume: at once when
   `serve`'s own channel (`mcp`, `callback`) stores the denial, and within 10 s, by a sweep
   `serve` runs at its start and every 10 s, when the request expires or is denied through

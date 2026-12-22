@@ -600,6 +600,26 @@ impl Calls {
         self.add_denial(run_id, &key, &tool).await;
     }
 
+    /// Run `run_id`'s plan request, refused with `error`, which ends the
+    /// run before any worker ran it (APP-001 with APP-008; ruling 3 on the
+    /// merge of #288 into #291): a person's deny, its expiry, or no request
+    /// that could be made (`approval_denied`, `approval_expired`,
+    /// `approval_unavailable`). A plan is one request, so it is one denial
+    /// in the run's own conversation, of `tool`, the plan's first asking
+    /// site, however many sites it lists. The caller counts it where the
+    /// refusal ends the run, which happens once: a `requestState` retry
+    /// that does not end it counts nothing. It does not touch
+    /// `denials_per_run`: no call was made.
+    pub(crate) async fn count_refused_plan(&self, run_id: &str, error: &ModelError, tool: &str) {
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        self.add_denial(run_id, &key, tool).await;
+    }
+
     /// A refused request of a stored run that ended unreplayed (F1 of the
     /// design review of #291): one denial of `tool` in `key`, the
     /// conversation the run started in. Never in a principal's.
@@ -611,9 +631,10 @@ impl Calls {
     }
 
     /// A person approved a request of run `run_id` (APP-008; ruling 2 on
-    /// #219): the run's own conversation ([`denial_key`](Self::denial_key))
+    /// #219), its plan's included (ruling 3 on the merge of #288 into
+    /// #291): the run's own conversation ([`denial_key`](Self::denial_key))
     /// counts its denials from none again, and no other.
-    async fn reset_denials(&self, run_id: &str) {
+    pub(crate) async fn reset_denials(&self, run_id: &str) {
         let Some(key) = self.denial_key(run_id) else {
             return;
         };

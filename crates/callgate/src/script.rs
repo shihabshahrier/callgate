@@ -455,9 +455,12 @@ impl Scripts {
         }
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, code).await {
-            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
-            _ => false,
+        let (same, tool) = match crate::plan::analyze(calls, run_id, code).await {
+            Ok(Decided::Ask { items, summary }) => (
+                engine.plan_matches(&row, &items, &summary),
+                asking_tool(&items),
+            ),
+            _ => (false, String::new()),
         };
         if !same {
             calls.leave(run_id);
@@ -486,10 +489,17 @@ impl Scripts {
                 approval_id: approval_id.to_owned(),
             }),
         };
+        // Claimed once, so its refusal counts once in the run's
+        // conversation, and its approval resets it once (APP-008; ruling 3
+        // on the merge of #288): a retry that finds it claimed counts
+        // nothing.
         if let Some(refused) = refused {
-            let answer = error_result(&plan_refused(run_id, &refused));
+            let error = plan_refused(run_id, &refused);
+            calls.count_refused_plan(run_id, &error, &tool).await;
+            let answer = error_result(&error);
             return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
         }
+        calls.reset_denials(run_id).await;
         calls.planned(run_id, approval_id);
         calls
             .journal()
@@ -542,12 +552,14 @@ impl Scripts {
             }
             Ok(Decided::Run) => {}
             Ok(Decided::Ask { items, summary }) => {
+                // A refused plan counts once in the run's conversation, and
+                // an approved one resets it (APP-008; ruling 3 on the merge
+                // of #288).
+                let tool = asking_tool(&items);
                 let Some(approver) = calls.approver() else {
-                    return refuse(
-                        plan_refused(run_id, &PlanAnswer::Unavailable),
-                        RunEnd::Denied,
-                    )
-                    .await;
+                    let error = plan_refused(run_id, &PlanAnswer::Unavailable);
+                    calls.count_refused_plan(run_id, &error, &tool).await;
+                    return refuse(error, RunEnd::Denied).await;
                 };
                 journal
                     .run_state(run_id, RunStateKind::AwaitingPlanApproval)
@@ -563,6 +575,7 @@ impl Scripts {
                     .await;
                 match answer {
                     PlanAnswer::Approved { approval_id } => {
+                        calls.reset_denials(run_id).await;
                         calls.planned(run_id, &approval_id);
                         approved = Some(approval_id);
                     }
@@ -572,7 +585,9 @@ impl Scripts {
                         return Err(error_result(&plan_claimed(run_id, &approval_id)));
                     }
                     refused => {
-                        return refuse(plan_refused(run_id, &refused), RunEnd::Denied).await;
+                        let error = plan_refused(run_id, &refused);
+                        calls.count_refused_plan(run_id, &error, &tool).await;
+                        return refuse(error, RunEnd::Denied).await;
                     }
                 }
             }
@@ -3627,6 +3642,18 @@ async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>
         }
     })
     .await;
+}
+
+/// The tool a refused plan counts its one denial of (ruling 3 on the merge
+/// of #288 into #291): its first site that asks, in the order the plan
+/// lists them, or its first site when none does.
+fn asking_tool(items: &[crate::approvals::PlanItem]) -> String {
+    items
+        .iter()
+        .find(|item| item.asked.verdict == "ask")
+        .or_else(|| items.first())
+        .map(|item| item.asked.tool.clone())
+        .unwrap_or_default()
 }
 
 /// `executor_unavailable`.
