@@ -3039,3 +3039,260 @@ async fn app_004_an_unsealed_revoke_warns_under_quiet() {
     assert!(quiet.stdout.is_empty(), "{}", quiet.stdout);
     assert!(quiet.stderr.contains("not sealed"), "{}", quiet.stderr);
 }
+
+// --- plan preview and grants together (the rulings of 22 Dec on #289) ------------------------
+
+/// `execute_code` with `code` in `conversation`, on a task of its own: the
+/// tool result as JSON.
+fn script_in(client: &Client, conversation: &str, code: &str) -> JoinHandle<Value> {
+    let peer = client.peer().clone();
+    let mut params = CallToolRequestParams::new("execute_code").with_arguments(
+        serde_json::Map::from_iter([("code".to_owned(), json!(code))]),
+    );
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.callgate/conversation".into(), json!(conversation));
+    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tool result");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_live_grant_answers_a_call_its_plan_site_binds_and_the_site_stays_unspent() {
+    // Ruling 1: one call spends one authority. A conversation grant and a
+    // site of the run's approved plan that binds both cover the first call
+    // to `create_pull_request`: the grant answers it, with one decision,
+    // and the site stays unspent. The grant is revoked while the run waits
+    // on another call, and a later call with the site's exact arguments is
+    // then answered by the site, with no request.
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    // The grant, from a call the plan cannot follow (the alias).
+    let first = script_in(
+        &client,
+        "c-1",
+        "pr = gh.create_pull_request\npr(owner='acme', title='t')\n",
+    );
+    let request = watch.next().await;
+    watch
+        .grant(&request, "conversation", &["owner", "title"], None)
+        .await;
+    let first = first.await.expect("task");
+    let id = setup
+        .grants()
+        .first()
+        .and_then(|g| g["grant_id"].as_str().or_else(|| g["id"].as_str()))
+        .unwrap_or_else(|| panic!("no grant listed: {first}"))
+        .to_owned();
+
+    // Line 1 binds; line 2 asks at runtime (its name is dynamic); line 4,
+    // in a loop, has line 1's exact arguments and binds nothing itself.
+    let script = script_in(
+        &client,
+        "c-1",
+        "gh.create_pull_request(owner='acme', title='t')\n\
+         gh.update_repo(name='si' + 'te')\n\
+         for _ in range(1):\n\
+         \x20   gh.create_pull_request(owner='acme', title='t')\n\
+         print('done')\n",
+    );
+    let plan = watch.next().await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    watch
+        .answer(json!({"id": plan["id"], "answer": "approve"}))
+        .await;
+    let update = watch.next().await;
+    assert_eq!(update["items"][0]["tool"], "gh.update_repo", "{update}");
+    let revoked = setup.callgate(&["grants", "revoke", &id]);
+    watch
+        .answer(json!({"id": update["id"], "answer": "approve"}))
+        .await;
+    let extra = watch.another(Duration::from_secs(5)).await;
+    if let Some(extra) = &extra {
+        watch.deny(extra).await;
+    }
+    let answer = script.await.expect("task");
+    stop(child, client).await;
+
+    assert_eq!(revoked.code, Some(0), "grants revoke: {}", revoked.stderr);
+    assert!(
+        extra.is_none(),
+        "the site was spent, so a call it binds asked: {extra:?}"
+    );
+    assert!(
+        answer["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("done")),
+        "{answer}"
+    );
+    assert_eq!(setup.received("create_pull_request").len(), 3);
+    // The plan's run: the one that called `update_repo`.
+    let entries = journal_entries(setup.path()).await;
+    let run = entries
+        .iter()
+        .find(|e| e.kind == EntryKind::Call && e.data["tool"] == "gh.update_repo")
+        .map(|e| e.run_id.clone())
+        .expect("the plan's run");
+    let prs: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e.run_id == run && e.kind == EntryKind::Call)
+        .filter(|e| e.data["tool"] == "gh.create_pull_request")
+        .map(|e| &e.data["sequence"])
+        .collect();
+    assert_eq!(prs.len(), 2, "{prs:?}");
+    let decided: Vec<Vec<&Value>> = prs
+        .iter()
+        .map(|sequence| {
+            entries
+                .iter()
+                .filter(|e| {
+                    e.run_id == run
+                        && e.kind == EntryKind::Decision
+                        && e.data["sequence"] == **sequence
+                })
+                .map(|e| &e.data)
+                .collect()
+        })
+        .collect();
+    assert_eq!(decided[0].len(), 1, "one decision: {:?}", decided[0]);
+    assert_eq!(decided[0][0]["verdict"], "allow", "{}", decided[0][0]);
+    assert_eq!(decided[0][0]["allowed_by"], "grant", "{}", decided[0][0]);
+    assert_eq!(decided[0][0]["grant_id"], json!(id), "{}", decided[0][0]);
+    // The site's answer is journaled as #288 journals it: the gate's ask,
+    // then the allow it answered (`allowed_by: "plan"`).
+    assert!(
+        decided[1]
+            .iter()
+            .any(|d| d["verdict"] == "allow" && d["allowed_by"] == "plan"),
+        "allowed by the plan: {:?}",
+        decided[1]
+    );
+    assert!(
+        decided[1]
+            .iter()
+            .all(|d| d["allowed_by"] != "grant" && d["verdict"] != "deny"),
+        "{:?}",
+        decided[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_for_a_plan_site_that_does_not_ask_or_with_a_deny_is_invalid() {
+    // Ruling 2: only a plan site that asks offers a grant, and a grant goes
+    // with `approve` only. A grant for the site that is allowed, and a
+    // `deny` that carries a grant, are each `invalid_answer`, and the
+    // request stays pending: a plain approval decides it after them.
+    use crate::approval_flows::{answer, callback_setup, free_port, receiver};
+
+    let receiver = receiver(0).await;
+    let listen = format!("127.0.0.1:{}", free_port());
+    let setup = callback_setup(&receiver, &listen, "[\"callback\"]", "60s");
+    let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+    let script = script_in_background(
+        &client,
+        "svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n",
+    );
+    let plan: Value =
+        serde_json::from_slice(&receiver.delivery(1).await.body).expect("a JSON request");
+    let id = plan["id"].as_str().expect("id").to_owned();
+    let item_of = |tool: &str| {
+        plan["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["tool"] == tool))
+            .map(|i| i["item"].clone())
+            .unwrap_or_else(|| panic!("no item for {tool}: {plan}"))
+    };
+    let (ping, refund) = (item_of("svc.ping"), item_of("svc.refund"));
+
+    let not_asking = json!({"id": id, "answer": "approve",
+                            "grants": [{"item": ping, "scope": "run", "constraints": {}}]});
+    let (not_asking_status, not_asking_body) = answer(&listen, &id, &not_asking).await;
+    let with_deny = json!({"id": id, "answer": "deny",
+                           "grants": [{"item": refund, "scope": "run", "constraints": {}}]});
+    let (deny_status, deny_body) = answer(&listen, &id, &with_deny).await;
+    let (status, body) = answer(&listen, &id, &json!({"id": id, "answer": "approve"})).await;
+    let done = script.await.expect("task");
+    stop(child, client).await;
+
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    assert_eq!(
+        (not_asking_status, not_asking_body["code"].clone()),
+        (400, json!("invalid_answer")),
+        "a grant for a site that does not ask: {not_asking_body}"
+    );
+    assert_eq!(
+        (deny_status, deny_body["code"].clone()),
+        (400, json!("invalid_answer")),
+        "a grant with a deny: {deny_body}"
+    );
+    assert_eq!(status, 204, "the request stayed pending: {body}");
+    assert!(text(&done).contains("done"), "{}", text(&done));
+    assert_eq!(setup.received("refund"), 1);
+    let made: Vec<Entry> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Grant)
+        .collect();
+    assert!(made.is_empty(), "{made:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_plan_sites_offer_holds_its_literal_arguments_only_and_follows_its_site() {
+    // Ruling 2: a plan site that asks offers a grant on its literal
+    // top-level arguments: never a dynamic one, whose shown value is its
+    // expression, and never a redacted one. The request's text shows the
+    // offer on the line after that site's, answering the site's rules.
+    let token = Keys::env()
+        .into_iter()
+        .find(|(k, _)| *k == "CALLGATE_SECRET_SVC_TOKEN")
+        .map(|(_, v)| v)
+        .expect("the test's token");
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        &format!(
+            "owner = 'ac' + 'me'\n\
+             gh.create_pull_request(owner=owner, title='literal', body='{token}')\n"
+        ),
+    );
+    let plan = watch.next().await;
+    watch.deny(&plan).await;
+    let _ = script.await;
+    stop(child, client).await;
+
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let item = plan["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["tool"] == "gh.create_pull_request"))
+        .unwrap_or_else(|| panic!("the site's item: {plan}"));
+    let offer = &item["offer"];
+    assert_eq!(offer["title"], "literal", "the literal argument: {item}");
+    assert!(offer.get("owner").is_none(), "a dynamic argument: {offer}");
+    assert!(offer.get("body").is_none(), "a redacted value: {offer}");
+    let text = plan["text"].as_str().unwrap_or_default();
+    assert!(!text.contains(token), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    let site = lines
+        .iter()
+        .position(|line| line.contains("line 2") && line.contains("gh.create_pull_request"))
+        .unwrap_or_else(|| panic!("the site's line: {text}"));
+    let offered = lines.get(site + 1).copied().unwrap_or_default();
+    assert!(
+        offered.contains("[grant")
+            && offered.contains("gh.create_pull_request")
+            && offered.contains("title==")
+            && offered.contains("answering prs"),
+        "the offer follows its site: {text}"
+    );
+    assert!(
+        !offered.contains("owner==") && !offered.contains("body=="),
+        "{offered}"
+    );
+}
