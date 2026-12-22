@@ -443,6 +443,22 @@ fn offer_cost(
     escaped(&json!(line)) + r#","offer":"#.len() + escaped(&shown) + escaped(&json!(scopes)) + 16
 }
 
+/// What a request is written from, before the size rule
+/// ([`Approvals::prepare_parts`]).
+struct Parts {
+    approval_id: String,
+    expires_at_ms: u64,
+    request: Request,
+    plan: Option<PlanParts>,
+    items: Vec<Asked>,
+    details: Vec<Value>,
+    args: Vec<BoundArgs>,
+    kind: Kind,
+    now_ms: u64,
+    /// The items that offer a grant, in order, before the size rule.
+    offering: Vec<usize>,
+}
+
 /// Whether approving `row` mints a token for `item`: every item of a
 /// call's request, and a plan's sites that bind their call (APP-001). The
 /// `bound` flag is in the item's sealed detail, so it cannot be changed in
@@ -742,14 +758,18 @@ impl Approvals {
         Ok(pending)
     }
 
-    fn prepare_with(
+    /// What request `run_id`'s text and row are written from (APP-003,
+    /// APP-001, APP-004): its id and expiry, the request the gate renders,
+    /// each item's sealed detail, built once, and the items that offer a
+    /// grant before the size rule ([`prepare_with`](Self::prepare_with)).
+    fn prepare_parts(
         &self,
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
         mut plan: Option<PlanParts>,
         now_ms: u64,
-    ) -> Result<Pending, RequestError> {
+    ) -> Result<Parts, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
@@ -888,6 +908,40 @@ impl Approvals {
             })
             .map(|(index, _)| index)
             .collect();
+        Ok(Parts {
+            approval_id,
+            expires_at_ms,
+            request,
+            plan,
+            items,
+            details,
+            args,
+            kind,
+            now_ms,
+            offering,
+        })
+    }
+
+    fn prepare_with(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        plan: Option<PlanParts>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let Parts {
+            approval_id,
+            expires_at_ms,
+            request,
+            plan,
+            items,
+            mut details,
+            args,
+            kind,
+            now_ms,
+            offering,
+        } = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
         let (mut text, mut row) = self.request_row(
             &request,
             plan.as_ref(),
