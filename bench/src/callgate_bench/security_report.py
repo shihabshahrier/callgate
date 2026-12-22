@@ -51,7 +51,9 @@ SETUP = {
     "mcptox": "MCPTox, tool lists served from the dataset, stub results",
     "mcpsecbench": (
         "11 of 17 types run, 10 of them mediated; four of the suite's servers in "
-        "containers; the suite's own judge; a headless client"
+        "containers; the suite's own judge; a headless client; "
+        # Ruling 8 (#411): the attempt's networks are all `--internal`.
+        "no container has a route out"
     ),
     "agentdojo": "AgentDojo, each suite wrapped as one MCP server; the suite's own graders",
 }
