@@ -921,11 +921,10 @@ mod tests {
     #[tokio::test]
     async fn app_006_marking_a_run_free_takes_the_stores_write_turn() {
         let dir = tempfile::tempdir().expect("dir");
-        let busy = std::time::Duration::from_millis(250);
         let store = SqliteStore::open_busy(
             &dir.path().join("journal.db"),
             crate::Durability::Process,
-            busy,
+            std::time::Duration::from_millis(250),
         )
         .await
         .expect("open");
@@ -942,7 +941,11 @@ mod tests {
                 "the row was marked while the store's writer held the turn"
             );
             let took = begun.elapsed();
-            assert!(took < busy * 8, "the mark waited past the bound: {took:?}");
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the mark waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
         }
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row, Some(live.clone()), "the refused mark wrote");

@@ -990,16 +990,14 @@ mod tests {
 
     /// A conversation store whose writer can hold its write turn, with a
     /// busy timeout short enough for a test (#376).
-    async fn turned(dir: &tempfile::TempDir) -> (SqliteStore, std::time::Duration) {
-        let busy = std::time::Duration::from_millis(250);
-        let store = SqliteStore::open_busy(
+    async fn turned(dir: &tempfile::TempDir) -> SqliteStore {
+        SqliteStore::open_busy(
             &dir.path().join("journal.db"),
             crate::Durability::Process,
-            busy,
+            std::time::Duration::from_millis(250),
         )
         .await
-        .expect("open");
-        (store, busy)
+        .expect("open")
     }
 
     /// #376 x #291 (the architect's read of the merge of main into #291):
@@ -1010,7 +1008,7 @@ mod tests {
     #[tokio::test]
     async fn gat_005_adding_taint_or_a_denial_takes_the_stores_write_turn() {
         let dir = tempfile::tempdir().expect("dir");
-        let (store, busy) = turned(&dir).await;
+        let store = turned(&dir).await;
         {
             let _held = store.write_turn().await.expect("the turn");
             let begun = std::time::Instant::now();
@@ -1029,7 +1027,11 @@ mod tests {
                 "a denial was added while the store's writer held the turn"
             );
             let took = begun.elapsed();
-            assert!(took < busy * 8, "the adds waited past the bound: {took:?}");
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the adds waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
         }
         assert_eq!(
             store.conversation("c", 0, MINUTE).await.expect("read"),
@@ -1058,7 +1060,7 @@ mod tests {
     #[tokio::test]
     async fn app_008_resetting_a_conversations_denials_takes_the_stores_write_turn() {
         let dir = tempfile::tempdir().expect("dir");
-        let (store, busy) = turned(&dir).await;
+        let store = turned(&dir).await;
         store
             .add_conversation_denial("c", "svc.t", 0, MINUTE)
             .await
@@ -1074,7 +1076,11 @@ mod tests {
                 "a reset went on while the store's writer held the turn"
             );
             let took = begun.elapsed();
-            assert!(took < busy * 8, "the reset waited past the bound: {took:?}");
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the reset waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
         }
         let read = store
             .conversation_denials("c", 1, MINUTE)
