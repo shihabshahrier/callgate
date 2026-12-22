@@ -81,6 +81,11 @@ const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
 
 /// Default of [`JournalConfig::write_timeout`] (`[journal] write_timeout`).
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most runs whose chain state (next index, last hash) the writer keeps
+/// between writes (#393). Past it the cache is cleared after a write, and
+/// each run's head is read from the store again at its next record.
+const MAX_CHAINS: usize = 4_096;
+
 /// Bounds of [`JournalConfig::write_timeout`].
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
@@ -1120,7 +1125,14 @@ struct Shared {
     queue_waits: AtomicU64,
     /// When the last full-queue warning was logged, and the waits since.
     queue_warning: Mutex<(Option<Instant>, u64)>,
-    /// Runs whose records the store refused.
+    /// Runs whose records the store refused: each one's next call is
+    /// refused here (no audit, no action). A mark is dropped once this
+    /// process stores the run's `run_finished` (#393), and the set has no
+    /// cap. So a run that failed here, suspended, and was then resumed and
+    /// ended by another process keeps its mark until this process exits:
+    /// a store failure while the run ran here is rare, and the mark stays
+    /// rather than let a later resume here write to a run whose records
+    /// were refused.
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
@@ -1142,6 +1154,10 @@ enum Item {
         body: Body,
     },
     Flush(oneshot::Sender<()>),
+    /// What the writer holds for runs, once every record before it is
+    /// written (#393, criterion 4).
+    #[cfg(test)]
+    Held(oneshot::Sender<HeldRuns>),
 }
 
 enum Body {
@@ -1184,6 +1200,12 @@ impl Journal {
     /// A journal over `store`. Starts the writer task, so it must be called
     /// inside a tokio runtime (of either flavour).
     pub fn new(store: Arc<dyn Store>, config: JournalConfig) -> Self {
+        Self::with_chain_cap(store, config, MAX_CHAINS)
+    }
+
+    /// [`new`](Self::new), with the writer keeping the chain state of at
+    /// most `max_chains` runs between writes. Tests use a small cap.
+    fn with_chain_cap(store: Arc<dyn Store>, config: JournalConfig, max_chains: usize) -> Self {
         let capacity = config.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
@@ -1201,6 +1223,7 @@ impl Journal {
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config: config.clone(),
             chains: HashMap::new(),
+            max_chains,
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
         };
@@ -1602,7 +1625,9 @@ impl Journal {
     /// call is written. A stub for #393's failing test: the builder reports
     /// the writer's state.
     async fn held_runs(&self) -> HeldRuns {
-        todo!("#393 criterion 4: report the runs the writer and `failed_runs` hold state for")
+        let (done, held) = oneshot::channel();
+        self.push(Item::Held(done), false);
+        held.await.expect("the writer answers")
     }
 }
 
@@ -1638,8 +1663,14 @@ struct Writer {
     store: Arc<dyn Store>,
     write_timeout: Duration,
     config: JournalConfig,
-    /// Per run: the next index and the last hash, once known.
+    /// Per run: the next index and the last hash, once known. A cache of
+    /// the store's heads: another process may append to a run too, and an
+    /// append the store refuses because an index is taken rebuilds the
+    /// run's records on the stored head (#393). Dropped once the run's
+    /// `run_finished` or `suspended` state is stored.
     chains: HashMap<String, (u64, Option<String>)>,
+    /// The most runs `chains` keeps between writes ([`MAX_CHAINS`]).
+    max_chains: usize,
     /// Per run: call records no decision has used yet, by sequence.
     unmatched_calls: HashMap<String, HashMap<u64, Unmatched>>,
     /// Per run: the calls whose ask waits for its answer, by the ask's
@@ -1728,6 +1759,11 @@ impl Writer {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(());
                     }
+                    #[cfg(test)]
+                    Item::Held(done) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        let _ = done.send(self.held());
+                    }
                 }
             }
             self.write(segment).await;
@@ -1790,23 +1826,111 @@ impl Writer {
             group.waiting.extend(waiting);
         }
 
-        for group in groups {
-            let result = self
-                .within_timeout(
-                    self.store
-                        .append_with_results(&group.entries, &group.results),
-                )
-                .await
-                .map_err(|error| error.to_string());
-            if let Err(message) = &result {
-                // Not stored, or not known to be: the cached chain state may be
-                // wrong now; reload it from the store next time.
-                self.chains.remove(&group.run_id);
-                self.fail(&group.run_id, message);
+        for mut group in groups {
+            let mut result = self.append(&group).await;
+            // Another process appended to the run after this one read its
+            // head (#393): the group is built again on the stored head, once.
+            // Any other failure, or a second one, fails the run.
+            if result.as_ref().is_err_and(StoreError::is_index_taken) {
+                result = match self.rebuild(&mut group).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            run_id = %group.run_id,
+                            "a record of run {} was built on a head another process stored",
+                            group.run_id
+                        );
+                        self.append(&group).await
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            let result = result.map_err(|error| error.to_string());
+            match &result {
+                Err(message) => {
+                    // Not stored, or not known to be: the cached chain state
+                    // may be wrong now; reload it from the store next time.
+                    self.chains.remove(&group.run_id);
+                    self.fail(&group.run_id, message);
+                }
+                Ok(()) => self.forget(&group),
             }
             for done in group.waiting {
                 let _ = done.send(result.clone());
             }
+        }
+        // A cache, cleared only between writes: never while a group is
+        // built or waits to be appended (ruling 1 on #393).
+        if self.chains.len() > self.max_chains {
+            self.chains.clear();
+        }
+    }
+
+    /// Stores `group`'s entries and results, all or none.
+    async fn append(&self, group: &Group) -> Result<(), StoreError> {
+        self.within_timeout(
+            self.store
+                .append_with_results(&group.entries, &group.results),
+        )
+        .await
+    }
+
+    /// Builds `group`'s entries again on the run's head as the store holds
+    /// it: each entry's index, `prev_hash` and hash, its data unchanged.
+    async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
+        let stored = self
+            .within_timeout(self.store.entries(&group.run_id))
+            .await?;
+        let (mut index, mut prev_hash) = stored
+            .last()
+            .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
+        for entry in &mut group.entries {
+            let hash = entry_hash(
+                &entry.run_id,
+                index,
+                entry.kind,
+                &entry.data,
+                prev_hash.as_deref(),
+            );
+            entry.index = index;
+            entry.prev_hash = prev_hash;
+            entry.hash = hash.clone();
+            prev_hash = Some(hash);
+            index += 1;
+        }
+        self.chains.insert(group.run_id.clone(), (index, prev_hash));
+        Ok(())
+    }
+
+    /// Drops what the writer keeps for `group`'s run once the group, now
+    /// stored, ends or suspends it (#393, criterion 4): its chain state,
+    /// which its next record reads from the store again, and, once its
+    /// `run_finished` is stored, its failure mark. A stored suspension
+    /// keeps the mark (ruling 3 on #393).
+    fn forget(&mut self, group: &Group) {
+        let finished = group
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished);
+        let suspended = group.entries.iter().any(|entry| {
+            entry.kind == EntryKind::RunState
+                && entry.data["state"] == RunStateKind::Suspended.as_str()
+        });
+        if finished || suspended {
+            self.chains.remove(&group.run_id);
+        }
+        if finished {
+            lock(&self.shared.failed_runs).remove(&group.run_id);
+        }
+    }
+
+    /// The runs the writer and `failed_runs` hold state for.
+    #[cfg(test)]
+    fn held(&self) -> HeldRuns {
+        HeldRuns {
+            chains: self.chains.len(),
+            failed_runs: lock(&self.shared.failed_runs).len(),
+            unmatched_calls: self.unmatched_calls.len(),
+            asked: self.asked.len(),
         }
     }
 
@@ -1948,11 +2072,21 @@ impl Writer {
                 self.replayed_data(&replayed, at_ms),
                 None,
             ),
-            Body::RunState(state) => (
-                EntryKind::RunState,
-                json!({"state": state.as_str(), "at_ms": at_ms}),
-                None,
-            ),
+            Body::RunState(state) => {
+                // A stored run is resumed by re-admitting each call that
+                // asked (`Body::Readmit`), here or in another process, so
+                // nothing kept from before its suspension is read again
+                // (#393, criterion 4).
+                if state == RunStateKind::Suspended {
+                    self.unmatched_calls.remove(run_id);
+                    self.asked.remove(run_id);
+                }
+                (
+                    EntryKind::RunState,
+                    json!({"state": state.as_str(), "at_ms": at_ms}),
+                    None,
+                )
+            }
             Body::Result(result) if result.status == CallStatus::Abandoned => {
                 let data = json!({
                     "sequence": result.sequence,
@@ -3895,6 +4029,40 @@ mod tests {
             ]
         );
         verify_chain(&entries).expect("the chain holds");
+    }
+
+    #[tokio::test]
+    async fn jrn_001_a_segment_with_more_runs_than_the_chain_cap_keeps_every_chain_whole() {
+        // Ruling 1 on #393: the writer's chain cache is cleared only between
+        // writes, never while a group is built. A cap of 4, and one segment
+        // (a current-thread runtime: the writer runs only at the flush)
+        // with 10 runs, their records interleaved. Then one more record
+        // each, after the cache was cleared. Every chain is whole.
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::with_chain_cap(store.clone(), JournalConfig::default(), 4);
+        let runs: Vec<String> = (0..10).map(|n| format!("run-{n}")).collect();
+        for run_id in &runs {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+        }
+        for run_id in &runs {
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        journal.flush().await.expect("the segment is stored");
+        assert_eq!(journal.held_runs().await.chains, 0, "10 runs, a cap of 4");
+        for run_id in &runs {
+            journal
+                .call(CallRecord::new(run_id, 2, "svc.fetch", json!({"n": 2})))
+                .await;
+        }
+        journal.flush().await.expect("the next records are stored");
+        assert!(journal.held_runs().await.chains <= 4);
+        for run_id in &runs {
+            let entries = store.entries(run_id).await.expect("entries");
+            assert_eq!(entries.len(), 3, "{run_id}: {entries:#?}");
+            verify_chain(&entries).expect("the chain holds");
+        }
     }
 
     /// Refuses every append holding a call record of a run whose id starts
