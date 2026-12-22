@@ -4111,13 +4111,27 @@ async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own
         })
     };
 
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row (#291's stress run; #405 removes these waits).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_a,
+    )
+    .await;
     let r2 = spawn(&client_x, &state_a);
     reached(&hold.join("claim_take-held"), "R2's take").await;
     let asked_b = input_required(spawn(&client_y, &state_a).await.expect("R1"));
     let (_, state_b) = the_request(&asked_b);
     assert_ne!(state_b, state_a, "R1's replay did not ask B");
     // B's ask waits live for the short wait, then stores the run: R3 is
-    // sent once it is stored, unclaimed.
+    // sent once it is stored and free, and unclaimed.
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_b,
+    )
+    .await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while claimed(&setup, &run_id).await != Some(false) {
         assert!(
