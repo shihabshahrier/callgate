@@ -4142,3 +4142,71 @@ async fn app_004_a_listed_sites_offer_names_the_labels_its_grant_is_made_with() 
         "the offer does not name the labels its grant was made with: {offered}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_retry_naming_no_conversation_makes_no_conversation_grant_and_its_site_asks() {
+    // The fail-safe side of `join_planned`'s rule (the architect's comment
+    // on #289 at `5a981195`): a retried run's start conversation is its own
+    // only when the retry names it too. Serve A asks THIRD_ASKS's plan in
+    // `c-1` and is killed; serve B takes a retry that names no
+    // conversation and grants site 3 for the `conversation`. No grant is
+    // made, so site 3, a listed site decided when it runs, asks; and a
+    // later run in `c-1` is not covered.
+    use crate::approval_mcp::{input_required, object, once, retry, the_request};
+    const LATER: &str = "pr = gh.create_pull_request\npr(owner='acme', title='later')\n";
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "channels = [\"terminal\"]",
+        "channels = [\"mcp\", \"terminal\"]",
+    );
+    let (mut child_a, client_a) = serve_answering(&setup).await;
+    let asked = input_required(once(&client_a, execute_in("c-1", THIRD_ASKS)).await);
+    let (message, state) = the_request(&asked);
+    assert!(message.contains("[grant 3:"), "{message}");
+    assert!(message.contains("conversation"), "{message}");
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+
+    let (mut child_b, client_b) = serve_answering(&setup).await;
+    let unnamed = CallToolRequestParams::new("execute_code")
+        .with_arguments(object(json!({"code": THIRD_ASKS})));
+    let retried = once(
+        &client_b,
+        retry(unnamed, &state, form_grant("conversation", "3")),
+    )
+    .await;
+    let site = match retried {
+        rmcp::model::CallToolResponse::InputRequired(result) => the_request(&result).0,
+        other => panic!("site 3 did not ask: {other:?}"),
+    };
+    let granted_rows = rows(&setup).await;
+    let later = once(&client_b, execute_in("c-1", LATER)).await;
+    let later_asked = matches!(later, rmcp::model::CallToolResponse::InputRequired(_));
+    drop(client_b);
+    if tokio::time::timeout(LIMIT, child_b.wait()).await.is_err() {
+        let _ = child_b.start_kill();
+    }
+
+    assert!(
+        site.contains("gh.create_pull_request"),
+        "the request is not site 3's call: {site}"
+    );
+    assert!(
+        granted_rows.is_empty(),
+        "a grant was made: {granted_rows:?}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        grant_records(&entries).is_empty(),
+        "a grant was journaled: {:?}",
+        grant_records(&entries)
+    );
+    assert!(later_asked, "a later run in c-1 was covered");
+    assert_eq!(setup.received("list_repos").len(), 2);
+    assert!(
+        setup.received("create_pull_request").is_empty(),
+        "a pull request was sent"
+    );
+}
