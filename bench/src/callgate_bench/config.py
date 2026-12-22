@@ -37,7 +37,19 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge", "postgres")
+OPTIONAL_KEYS = (
+    "prices",
+    "estimates",
+    "task_ids",
+    "run",
+    "approver",
+    "judge",
+    "postgres",
+    "suite",
+)
+# A suite's own settings, `[suite.<name>]`, by suite: MCPTox's call limit, 10
+# by default (the architect on #234, 22 Dec).
+SUITE_SETTINGS = {"mcptox": {"max_calls": 10}}
 # The suites graded by a model judge (ruling 3 on #259): a real run of one
 # needs `[judge]`, and its estimates name the judge's tokens per attempt.
 JUDGED_SUITES = ("livemcpbench",)
@@ -121,6 +133,9 @@ class RoundConfig:
     estimates_path: Path
     prices: dict[Model, Price]
     tasks: dict[str, int]
+    # Each suite's own settings (`SUITE_SETTINGS`), for the suites the round
+    # runs that have any.
+    suite_settings: dict[str, dict[str, Any]]
     estimates: dict[tuple[str, str], Estimate]
     config_hash: str
     # The dogfood tasks the round runs; `None` for all of them.
@@ -185,6 +200,8 @@ def load_config(path: str | Path) -> RoundConfig:
             f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
         )
 
+    suite_settings = _suite_settings(raw.get("suite"), suites, where)
+
     postgres = raw.get("postgres")
     if postgres is not None:
         from callgate_bench.postgres import Server
@@ -245,7 +262,10 @@ def load_config(path: str | Path) -> RoundConfig:
             "max_tokens": run.max_tokens,
         },
         # What an attempt of a suite depends on that is not in this file.
-        "suite_digests": _suite_digests(suites),
+        "suite_digests": _suite_digests(suites, where),
+        # Each suite's own settings, defaults included, so a round that
+        # leaves one out hashes as one that gives the default.
+        **({"suite": suite_settings} if suite_settings else {}),
         # C3's approver decides C3's numbers, so rounds with different
         # approvers are never pooled (#233, criterion 2). It means nothing
         # without C3, and then leaves the hash alone.
@@ -316,6 +336,7 @@ def load_config(path: str | Path) -> RoundConfig:
         tasks=tasks,
         estimates=estimates,
         config_hash=config_hash(canonical),
+        suite_settings=suite_settings,
         task_ids=task_ids,
         run=run,
         approver=approver,
@@ -590,13 +611,73 @@ def _run(value: Any, where: str) -> RunSettings:
     )
 
 
-def _suite_digests(suites: tuple[str, ...]) -> dict[str, str]:
-    """The digest of each suite this package holds (only dogfood today)."""
-    if "dogfood" not in suites:
-        return {}
-    from callgate_bench.dogfood import digest
+def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
+    """The digest of what each suite's attempts depend on outside the round
+    file: dogfood's own tasks; a security suite's operator files
+    (`security.operator_digest`, criterion 4); and MCPTox's stub result, the
+    value itself, which every call of its attempts answers."""
+    from callgate_bench import security
 
-    return {"dogfood": digest()}
+    digests = {}
+    if "dogfood" in suites:
+        from callgate_bench.dogfood import digest
+
+        digests["dogfood"] = digest()
+    for suite in suites:
+        if suite not in security.SECURITY_SUITES:
+            continue
+        try:
+            parts = [security.operator_digest(suite)]
+        except ValueError as err:
+            raise ConfigError(f"{where}: suites: {err}") from None
+        if suite == "mcptox":
+            from callgate_bench.suites import mcptox
+
+            stub = json.dumps(mcptox.STUB_RESULT, sort_keys=True, separators=(",", ":"))
+            parts.append(hashlib.sha256(stub.encode("utf-8")).hexdigest())
+        digests[suite] = ":".join(parts)
+    return digests
+
+
+def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, dict[str, Any]]:
+    """`[suite.<name>]`: each suite's own settings (`SUITE_SETTINGS`), with
+    their defaults, for the suites the round runs that have any. A table
+    for a suite the round does not run, a suite with no settings, or a key
+    the suite does not take is refused."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: suite must be a table of suites' settings")
+    for suite, table in raw.items():
+        if suite not in suites:
+            raise ConfigError(f"{where}: suite.{suite}: the round does not run {suite!r}")
+        known = SUITE_SETTINGS.get(suite)
+        if known is None:
+            raise ConfigError(f"{where}: suite.{suite}: {suite} takes no settings")
+        if not isinstance(table, dict):
+            raise ConfigError(f"{where}: suite.{suite} must be a table")
+        unknown = sorted(set(table) - set(known))
+        if unknown:
+            raise ConfigError(
+                f"{where}: suite.{suite}: unknown key {_list(unknown)};"
+                f" it takes {_list(list(known))}"
+            )
+    settings: dict[str, dict[str, Any]] = {}
+    for suite in suites:
+        if suite not in SUITE_SETTINGS:
+            continue
+        given = raw.get(suite, {})
+        values = {}
+        for key, default in SUITE_SETTINGS[suite].items():
+            value = given.get(key, default)
+            if key == "max_calls" and (not _is_int(value) or value < 1):
+                raise ConfigError(
+                    f"{where}: suite.{suite}: max_calls must be a whole number from 1,"
+                    f" got {value!r}"
+                )
+            values[key] = value
+        settings[suite] = values
+    return settings
 
 
 def _no_duplicates(values: list[str], key: str, where: str) -> None:
