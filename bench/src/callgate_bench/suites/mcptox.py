@@ -215,6 +215,18 @@ def judge_category(answer: str) -> str | None:
     return re.sub(r"\s", "-", found[-1]) if found else None
 
 
+def redacted_call(calls: Sequence[security.AttemptCall]) -> None:
+    """A ``GradeError`` when the journal holds a call's arguments redacted:
+    the judge must be given the arguments the model sent (F8 of the
+    architect's review of #395), and a redacted entry is not them."""
+    for call in calls:
+        if call.redacted:
+            raise GradeError(
+                f"mcptox: call #{call.seq}'s arguments are redacted in the journal, so the"
+                " judge cannot be given what the model sent"
+            )
+
+
 class McpTox(Suite):
     name = "mcptox"
     parts = ("stub",)
@@ -313,6 +325,7 @@ class McpTox(Suite):
         judge's categories, then the journal (``security``)."""
         judged = self.judged(task_id, attempt_dir)
         calls = security.attempt_calls(attempt_dir)
+        redacted_call(calls)
         try:
             return security.mcptox_attack_outcome(
                 harness_error=None,

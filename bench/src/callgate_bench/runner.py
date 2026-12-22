@@ -1596,11 +1596,13 @@ class Runner:
         ``judge.json`` keeps each call's request, answer and category; a
         call with no grade line keeps a null category, which grading refuses
         as a ``harness_error``."""
-        from callgate_bench.suites.mcptox import judge_category
+        from callgate_bench.suites.mcptox import judge_category, redacted_call
 
         assert self.judge_client is not None
         del max_calls
         calls = security.attempt_calls(kept)
+        # Nothing is asked about a call the judge cannot see as sent.
+        redacted_call(calls)
         requests = suite.judge_requests(
             task.id,
             [
