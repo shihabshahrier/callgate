@@ -53,11 +53,26 @@ fn scenario() -> Scenario {
         "description": "Takes one plain argument.",
         "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}
     });
+    // Item 3 of the review of `ca192107` on #401: properties named as a
+    // plan site's markers for a position (`#1`) and a mapping (`**`); the
+    // stub names them `_1` and `__`.
+    let odd = json!({
+        "name": "odd",
+        "description": "Takes arguments named like a site's markers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "#1": {"type": "string"},
+                "**": {"type": "string"},
+                "to": {"type": "string"}
+            }
+        }
+    });
     Scenario::from_json(
         &json!({
             "name": "svc",
-            "tools": [send, plain],
-            "responses": {"send": "echo", "plain": "echo"}
+            "tools": [send, plain, odd],
+            "responses": {"send": "echo", "plain": "echo", "odd": "echo"}
         })
         .to_string(),
     )
@@ -65,12 +80,25 @@ fn scenario() -> Scenario {
 }
 
 /// Every call allowed, but: a deny on `args.from == "x"`, a deny on
-/// `args["pull-request"] == 7` and an ask on `args.from == "y"`.
+/// `args["pull-request"] == 7`, an ask on `args.from == "y"`, an ask on
+/// every `svc.odd`, and a deny on its `args["#1"] == "x"`.
 const POLICY: &str = r##"
 [[rule]]
 id      = "calls"
 tools   = ["svc.*"]
 verdict = "allow"
+
+[[rule]]
+id      = "ask-odd"
+tools   = ["svc.odd"]
+verdict = "ask"
+
+[[rule]]
+id      = "not-odd-x"
+tools   = ["svc.odd"]
+when    = '"#1" in args && args["#1"] == "x"'
+verdict = "deny"
+reason  = "Nothing odd is x."
 
 [[rule]]
 id      = "not-from-x"
@@ -639,4 +667,93 @@ async fn typ_001_each_tool_is_mapped_with_its_own_table_around_a_quarantined_one
             ("second".to_owned(), json!({"class": "b"})),
         ]
     );
+}
+
+// --- item 3 of the review of `ca192107`: properties named like a site's markers ------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_properties_named_like_a_sites_markers_are_shown_bound_and_sent_as_named() {
+    // `svc.odd` takes `#1`, `**` and `to`; its stub names the first two `_1`
+    // and `__` (the tester's ask on #401: the mapping is what turns them into
+    // keys that read as a position and a mapping). The plan's site is
+    // literal and asks, so approving the plan binds it: it is shown, bound
+    // and sent under the property names, and no marker reading of its keys
+    // makes it a site with arguments known only when it runs.
+    let setup = Setup::previewing();
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let peer = client.peer().clone();
+    let script = tokio::spawn(async move {
+        let Value::Object(arguments) =
+            json!({"code": "print(sorted(svc.odd(_1='a', __='b', to='c')))\n"})
+        else {
+            unreachable!()
+        };
+        tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("a tool result")
+    });
+    let line = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    let id = request["id"].as_str().expect("the request's id").to_owned();
+    let approved = setup.callgate(&["approvals", "approve", &id]);
+    assert_eq!(
+        approved.code,
+        Some(0),
+        "approvals approve: {}",
+        approved.stderr
+    );
+    let answer = serde_json::to_value(script.await.expect("the script's task")).expect("json");
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+
+    assert_eq!(request["kind"], "plan", "{request}");
+    let items = request["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{request}");
+    let sent = json!({"#1": "a", "**": "b", "to": "c"});
+    assert_eq!(items[0]["arguments"], sent, "{request}");
+    assert_eq!(items[0]["bound"], json!(true), "the site binds: {request}");
+    assert_eq!(
+        items[0]["dynamic"],
+        json!([]),
+        "no argument is dynamic: {request}"
+    );
+    assert_eq!(output(&answer), "['#1', '**', 'to']\n", "{answer}");
+    assert_eq!(setup.received(), [("odd".to_owned(), sent)]);
+    assert_eq!(
+        setup.pending(),
+        Vec::<Value>::new(),
+        "the call was allowed by the plan, with no request of its own"
+    );
+
+    // Nor is the preview's decision: a rule on `args["#1"]` reads the site's
+    // literal `#1` as an argument, so the deny is certain and the script is
+    // refused before it runs, not when the call is made.
+    let (child, client) = setup.serve().await;
+    let denied = run(
+        &client,
+        "try:\n\
+         \x20   svc.odd(_1='x')\n\
+         except PermissionError:\n\
+         \x20   print('denied when it ran')\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(denied["isError"], json!(true), "{denied}");
+    assert_eq!(denied["structuredContent"]["code"], "denied", "{denied}");
+    assert!(denied.to_string().contains("Nothing odd is x."), "{denied}");
+    assert!(
+        !denied.to_string().contains("denied when it ran"),
+        "decided when it ran, not at the preview: {denied}"
+    );
+    assert_eq!(setup.received().len(), 1, "{:?}", setup.received());
 }
