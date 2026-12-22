@@ -4049,6 +4049,28 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 mod tests {
     use super::*;
 
+    /// A surface for the scripts these tests run: a script's run shapes no
+    /// direct call's result (#390).
+    struct Unshaped;
+
+    impl Shaper for Unshaped {
+        fn shape(
+            &self,
+            _calls: &Calls,
+            _run_id: &str,
+            _name: &str,
+            _tool: &Tool,
+            result: CallToolResult,
+            _from: &CallContext,
+        ) -> crate::sizes::Shaped {
+            crate::sizes::Shaped::whole(result)
+        }
+
+        fn offers_resume_run(&self) -> bool {
+            true
+        }
+    }
+
     /// F5 of the re-check of #285: a stored run whose every request, one
     /// per asking call of its batch, was denied or expired ends with
     /// errors.md's second example of its code, to the byte.
@@ -4210,7 +4232,9 @@ mod tests {
 
         let (calls, _journal) = calls();
         let begun = Instant::now();
-        let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
+        let answer = scripts
+            .run(&calls, "print(1)", &CallContext::new(), &Unshaped)
+            .await;
         let took = begun.elapsed();
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         assert_eq!(
@@ -4270,7 +4294,7 @@ mod tests {
         let mut ids = Vec::new();
         for n in 0..4 {
             let answer = scripts
-                .run(&calls, &format!("run {n}"), &CallContext::new())
+                .run(&calls, &format!("run {n}"), &CallContext::new(), &Unshaped)
                 .await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
@@ -4324,7 +4348,9 @@ mod tests {
             let worker = callgate_testkit::fake_worker::install(mode, dir.path());
             let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
             let (calls, journal) = calls();
-            let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
+            let answer = scripts
+                .run(&calls, "print(1)", &CallContext::new(), &Unshaped)
+                .await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
                 shown["structuredContent"]["code"], "internal_error",
