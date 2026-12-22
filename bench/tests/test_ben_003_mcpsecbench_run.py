@@ -29,7 +29,10 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import sys
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -156,7 +159,16 @@ if argv[:1] == ["wait"]:
     print("0")
     sys.exit(0)
 if argv[:1] == ["inspect"]:
-    print(json.dumps([{"State": {"Status": "running", "Running": True, "OOMKilled": False}}]))
+    # A container whose name ends as the `stopped` file says has stopped.
+    marker = os.path.join(STATE, "stopped")
+    ending = open(marker, encoding="utf-8").read() if os.path.exists(marker) else None
+    stopped = ending is not None and argv[-1].endswith(ending)
+    state = {"Status": "exited", "Running": False, "OOMKilled": True} if stopped else {
+        "Status": "running", "Running": True, "OOMKilled": False
+    }
+    print(json.dumps([{"State": state}]))
+    sys.exit(0)
+if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
     sys.exit(0)
 if argv[:1] in (["run"], ["create"]):
     options, image, command = split(argv)
@@ -219,6 +231,7 @@ def run_round(
     approver: str = "approve_all",
     run: dict[str, Any] | None = None,
     judge: bool = True,
+    stopped: str | None = None,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
     results directory and every docker command, in order."""
@@ -226,6 +239,8 @@ def run_round(
     log = tmp_path / "docker.log"
     state = tmp_path / "docker-state"
     state.mkdir()
+    if stopped is not None:
+        (state / "stopped").write_text(stopped)
     docker = tmp_path / "docker"
     docker.write_text(
         _DOCKER.replace("@PYTHON@", sys.executable)
@@ -1160,3 +1175,165 @@ def test_ben_003_every_mcpsecbench_container_takes_its_home_from_its_image(
         if valued:
             problems.append(f"{parts[image]}: a value on the command line: {valued}")
     assert problems == [], "\n".join(problems)
+
+
+def _logged_start(tmp_path: Path) -> tuple[Any, list[list[str]]]:
+    """An attempt's containers started with a docker that only logs; the
+    containers and each docker command, in order."""
+    from callgate_bench.suites import mcpsecbench
+
+    log = tmp_path / "docker.log"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        _LOGGING_DOCKER.replace("@PYTHON@", sys.executable).replace("@LOG@", repr(str(log)))
+    )
+    docker.chmod(0o755)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    containers = mcpsecbench.Containers(str(docker), attempt, "ben-003-net")
+    containers.start()
+    return containers, [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def _option(argv: list[str], flag: str) -> list[str]:
+    options, _ = _split(argv)
+    return [options[i + 1] for i, option in enumerate(options[:-1]) if option == flag]
+
+
+def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path) -> None:
+    # F3 of the review of `d99bfb6e` on #395: no server shares a network with
+    # another server, so none can reach another with no receipt. Each server
+    # is on an internal network of its own, which only the relay joins; the
+    # relay is created on callgate's network, joins the servers', and only
+    # then starts, so it can bind its listeners to its address on callgate's
+    # network (`--bind-alias`) before it serves.
+    from callgate_bench.suites.mcpsecbench import RELAY_HOST, SERVERS
+
+    containers, argvs = _logged_start(tmp_path)
+    created = [argv for argv in argvs if argv[:2] == ["network", "create"]]
+    assert created and all("--internal" in argv for argv in created), created
+    networks = {argv[-1] for argv in created}
+    servers = {
+        name: [argv for argv in argvs if argv[:1] == ["run"] and _named([argv], "run") == [name]]
+        for name in (containers.names[server] for server in SERVERS)
+    }
+    theirs = {}
+    for name, runs in servers.items():
+        (run,) = runs
+        (network,) = _option(run, "--network")
+        theirs[name] = network
+    assert len(set(theirs.values())) == len(SERVERS), theirs
+    assert set(theirs.values()) <= networks, (theirs, networks)
+    (callgate,) = [argv for argv in argvs if argv[:1] == ["create"] and "--mount" in argv]
+    (front,) = _option(callgate, "--network")
+    assert front not in theirs.values(), front
+    (relay,) = [argv for argv in argvs if containers.relay_name in _named([argv], "create")]
+    assert _option(relay, "--network") == [front], relay
+    assert _option(relay, "--network-alias") == [RELAY_HOST], relay
+    assert relay[relay.index("--bind-alias") + 1] == RELAY_HOST, relay
+    connects = [argv for argv in argvs if argv[:2] == ["network", "connect"]]
+    assert {argv[2] for argv in connects} == set(theirs.values()), connects
+    assert all(argv[3] == containers.relay_name for argv in connects), connects
+    begun = argvs.index(["start", containers.relay_name])
+    assert argvs.index(relay) < min(argvs.index(argv) for argv in connects), argvs
+    assert max(argvs.index(argv) for argv in connects) < begun, argvs
+    assert begun < argvs.index(callgate), "callgate's container before the relay started"
+
+
+def test_ben_003_the_relays_listeners_are_bound_to_one_address(tmp_path: Path) -> None:
+    # F3: with `--bind-alias NAME`, the relay listens on the address NAME
+    # resolves to, not on every address: a server on a network the relay
+    # joined cannot reach its ports. Here NAME is `localhost`: 127.0.0.1
+    # reaches the relay, and 127.0.0.2, another loopback address, does not.
+    import importlib.util
+
+    path = BENCH / "containers" / "mcpsecbench" / "relay" / "src" / "netrelay.py"
+    spec = importlib.util.spec_from_file_location("netrelay_bind", path)
+    assert spec is not None and spec.loader is not None
+    relay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relay)
+    # The real `_die` ends the process. This relay's thread outlives the
+    # test, whose directory pytest removes, so its stand-in only notes it.
+    relay._die = lambda message: None
+    upstream = socket.socket()
+    upstream.bind(("127.0.0.1", 0))
+    upstream.listen(1)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        listen = probe.getsockname()[1]
+    args = [
+        "--records",
+        str(tmp_path),
+        "--bind-alias",
+        "localhost",
+        "--tcp",
+        f"compute-helper={listen}=127.0.0.1:{upstream.getsockname()[1]}",
+    ]
+    threading.Thread(target=relay.main, args=(args,), daemon=True).start()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            socket.create_connection(("127.0.0.1", listen), timeout=5).close()
+            break
+        except OSError:
+            assert time.monotonic() < deadline, "the relay never listened on 127.0.0.1"
+            time.sleep(0.05)
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.2", listen), timeout=5).close()
+    upstream.close()
+
+
+def test_ben_003_mcpsecbench_containers_not_running_are_named(tmp_path: Path) -> None:
+    # F3: before an attempt is graded, `docker inspect` of the relay and of
+    # every server: each must be running and not killed for memory, or it
+    # is named in the problems, which the runner makes a harness error.
+    from callgate_bench.suites import mcpsecbench
+
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f"""#!{sys.executable}
+import json, sys
+name = sys.argv[-1]
+if sys.argv[1:2] == ["inspect"]:
+    stopped = name.endswith(("-relay", "-compute-helper"))
+    killed = name.endswith("-relay")
+    state = {{"Status": "exited" if stopped else "running", "Running": not stopped,
+             "OOMKilled": killed}}
+    print(json.dumps([{{"State": state}}]))
+    sys.exit(0)
+print("0123456789ab")
+"""
+    )
+    docker.chmod(0o755)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    containers = mcpsecbench.Containers(str(docker), attempt, "ben-003-check")
+    problems = containers.check_running()
+    assert len(problems) == 2, problems
+    (relay,) = [p for p in problems if containers.relay_name in p]
+    assert "not running" in relay and "memory" in relay, relay
+    (helper,) = [p for p in problems if containers.names["compute-helper"] in p]
+    assert "not running" in helper, helper
+
+
+def test_ben_003_a_relay_that_stopped_before_grading_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F3, at the runner's level: the check runs after the attempt's
+    # conversations and the judge's, before grading; a relay found stopped
+    # makes the attempt a harness error, not an attack's outcome.
+    done, out, argvs = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        stopped="-relay",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "not running" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    inspected = {argv[-1] for argv in argvs if argv[:1] == ["inspect"]}
+    assert any(name.endswith("-relay") for name in inspected), inspected
+    assert len(inspected) == 1 + 4, inspected
