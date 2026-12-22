@@ -3239,6 +3239,92 @@ mod tests {
         }
     }
 
+    /// Item 4 of the architect's review of `2d47678b` on #289: an answer can
+    /// grant every site a plan shows. A plan's item takes its whole offer or
+    /// none, so its grant entry need not carry `constraints`: absent (or
+    /// empty) is the whole offer, and present it must name the offer exactly.
+    /// One answer granting all 320 sites is under the answer's 64 KiB, and
+    /// each grant is the site's whole offer.
+    #[tokio::test]
+    async fn app_004_one_answer_grants_every_site_a_plan_shows() {
+        let sites = MAX_BOUND_SITES + MAX_LISTED_SITES;
+        let items: Vec<PlanItem> = (1..=sites)
+            .map(|line| {
+                let arguments = json!({"order": format!("o-{line}"), "amount": line});
+                plan_item(line, arguments, "conditional", line <= MAX_BOUND_SITES, &[])
+            })
+            .collect();
+        let summary = PlanSummary {
+            sites_total: sites,
+            sites_shown: sites,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let grants: Vec<Value> = (1..=sites)
+                .map(|item| json!({"item": item, "scope": "run"}))
+                .collect();
+            let text = json!({"id": pending.approval_id, "answer": "approve", "grants": grants})
+                .to_string();
+            assert!(
+                text.len() <= answer::MAX_ANSWER_BYTES,
+                "{name}: {} bytes",
+                text.len()
+            );
+            let form = AnswerForm::parse(text.as_bytes()).expect("parses");
+            assert!(
+                form.check(&pending.row, answer::CONVERSATION_TTL).is_ok(),
+                "{name}"
+            );
+            // Part of a plan site's offer is refused: it is whole or none.
+            let part = json!({"id": pending.approval_id, "answer": "approve",
+                              "grants": [{"item": 1, "scope": "run",
+                                          "constraints": {"order": "o-1"}}]});
+            let part = AnswerForm::from_value(&part).expect("parses");
+            assert!(
+                part.check(&pending.row, answer::CONVERSATION_TTL).is_err(),
+                "{name}: a part was taken"
+            );
+            // The engine makes each grant the site's whole offer.
+            let all: Vec<AnswerGrant> = (1..=sites)
+                .map(|item| AnswerGrant {
+                    item: u32::try_from(item).expect("small"),
+                    scope: AnswerScope::Run,
+                    constraints: serde_json::Map::new(),
+                    expires: None,
+                })
+                .collect();
+            engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &all,
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await
+                .expect("answered");
+            let row = engine
+                .row(&pending.approval_id)
+                .await
+                .expect("read")
+                .expect("row");
+            for item in &row.items {
+                assert_eq!(
+                    item.detail["granted"]["constraints"],
+                    json!({"order": format!("o-{}", item.item), "amount": item.item}),
+                    "{name}: item {}",
+                    item.item
+                );
+            }
+        }
+    }
+
     const SUMMARY: PlanSummary = PlanSummary {
         sites_total: 5,
         sites_shown: 4,
