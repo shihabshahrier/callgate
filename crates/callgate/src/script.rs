@@ -432,6 +432,7 @@ impl Scripts {
             return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
         }
         calls.planned(run_id, approval_id);
+        calls.make_plan_grants(run_id, approval_id).await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -500,6 +501,7 @@ impl Scripts {
                 match answer {
                     PlanAnswer::Approved { approval_id } => {
                         calls.planned(run_id, &approval_id);
+                        calls.make_plan_grants(run_id, &approval_id).await;
                         approved = Some(approval_id);
                     }
                     // A retry on another `serve` claimed the plan, and the
