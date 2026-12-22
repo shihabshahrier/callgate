@@ -1835,7 +1835,8 @@ per   = "20/h"
             .await
             .expect("decided");
         assert_eq!(allowed.approved, Some(Approved::NotUsed(Verdict::Allow)));
-        assert_eq!(allowed.allowed_by, None);
+        // The policy's rules allowed it, not the approval (ruling 3 on #214).
+        assert_eq!(allowed.allowed_by.as_deref(), Some("rule"));
 
         // A spent budget refuses the call before anyone is asked: the
         // approval is not used.
