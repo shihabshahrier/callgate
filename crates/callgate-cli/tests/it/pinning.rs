@@ -545,6 +545,95 @@ async fn typ_001_search_tools_and_get_tool_name_a_tool_as_its_module_def_does(
     );
 }
 
+/// #404, the offered `get-issue` and the changed `get_issue` of the tests
+/// above, in either listing order, served and pinned as they are there.
+fn shadowing_pair(offered_first: bool) -> Project {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.");
+    let changed = tool("get_issue", "Changed since its pin.");
+    let pinned = tool("get_issue", "As it was pinned.");
+    let (served, pinned) = if offered_first {
+        (vec![offered.clone(), changed], vec![offered, pinned])
+    } else {
+        (vec![changed, offered.clone()], vec![pinned, offered])
+    };
+    Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    )
+}
+
+/// The name a stub's first `def` has.
+fn def_name(stub: &str) -> String {
+    stub.split("def ")
+        .nth(1)
+        .and_then(|rest| rest.split('(').next())
+        .unwrap_or_else(|| panic!("no def: {stub}"))
+        .to_owned()
+}
+
+/// #404, criterion 3's second half: the changed tool's bare `def`, under
+/// the name its server's one naming gives it (`get_issue`, an identifier
+/// already, in either order), is refused as quarantined when a script calls
+/// it, and nothing reaches the server. The script catches the refusal and
+/// goes on.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_a_scripts_call_to_the_quarantined_tools_def_is_refused_as_quarantined(
+    #[case] offered_first: bool,
+) {
+    let project = shadowing_pair(offered_first);
+    let (_serve, client) = project.serve().await;
+    let script = "try:\n    svc.get_issue(n=1)\n    print(\"sent\")\n\
+                  except Exception as e:\n    print(\"caught\", e)\nprint(\"after\")\n";
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "the run went on: {output}");
+    assert!(output.contains("caught"), "{output}");
+    assert!(output.contains("tool_quarantined"), "{output}");
+    assert!(!output.contains("sent"), "{output}");
+    assert!(output.contains("after"), "{output}");
+    let reached = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(reached, 0, "a call reached the server: {output}");
+}
+
+/// #404's added criterion, for the operator's view: `callgate tools show`
+/// names a tool as `get_tool` and the run's module do, in either order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_callgate_tools_show_names_a_tool_as_get_tool_does(#[case] offered_first: bool) {
+    let project = shadowing_pair(offered_first);
+    let shown = project.callgate(&["tools", "show", "svc.get-issue", "--json"]);
+    assert_eq!(shown.code, Some(0), "{}\n{}", shown.stdout, shown.stderr);
+    let shown: Value = serde_json::from_str(&shown.stdout).expect("tools show --json");
+    let stub = shown["stub"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no stub: {shown:#}"));
+    let (_serve, client) = project.serve().await;
+    let got = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+    assert_eq!(
+        def_name(stub),
+        def_name(&got),
+        "tools show: {stub}\nget_tool: {got}"
+    );
+}
+
 // --- criterion 2: what the pin covers ---------------------------------------------------------
 
 /// A change to any one pinned field quarantines the tool (ruling 5:

@@ -1474,4 +1474,88 @@ mod tests {
             "the run's lookups list nothing: only its stubs' listing"
         );
     }
+
+    /// #404, criterion 2: each tool a server lists has at most one `def` in
+    /// the run's module, under the name the run's `names` map to it. An
+    /// offered `get-issue`, a changed `get_issue` and a new `get.issue`, in
+    /// each order: the offered and the changed tool each have exactly one
+    /// `def`, and the new one has none and no name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_004_each_listed_tool_has_one_def_under_the_name_the_run_maps_to_it() {
+        let named = |name: &str, description: &str| -> Tool {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "description": description,
+                "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+            }))
+            .expect("tool")
+        };
+        let offered = named("get-issue", "Gets an issue.");
+        let changed = named("get_issue", "Changed since its pin.");
+        let new = named("get.issue", "Listed, never pinned.");
+        let orders = [
+            [&offered, &changed, &new],
+            [&changed, &offered, &new],
+            [&new, &changed, &offered],
+        ];
+        for order in orders {
+            let scenario = callgate_testkit::stdio::Scenario::from_json(
+                &serde_json::json!({"name": "svc", "tools": order}).to_string(),
+            )
+            .expect("a scenario");
+            let mock = callgate_testkit::stdio::StdioMock::new(&scenario);
+            let config = callgate_mcp::ServerConfig::stdio("svc", mock.program()).args(mock.args());
+            let dispatcher = Arc::new(Dispatcher::new(vec![config]).expect("dispatcher"));
+            let dir = tempfile::tempdir().expect("dir");
+            let mut pinned = callgate_catalog::lock::Lock::new();
+            pinned.insert("svc.get-issue", definition(&offered));
+            pinned.insert(
+                "svc.get_issue",
+                definition(&named("get_issue", "As it was pinned.")),
+            );
+            std::fs::write(dir.path().join("callgate.lock"), pinned.text()).expect("write");
+            let pins = Pins::load(
+                dir.path().join("callgate.lock"),
+                1 << 20,
+                Arc::new(PendingTools::memory()),
+            )
+            .expect("pins");
+            let listings = Listings::new(
+                dispatcher.clone(),
+                vec!["svc".to_owned()],
+                Arc::new(LoadedSecrets::default()),
+                Arc::new(pins),
+            );
+            let (stubs, names, _) = listings.script_tools().await;
+            let order: Vec<&str> = order.iter().map(|tool| tool.name.as_ref()).collect();
+            let defs: Vec<&str> = stubs
+                .lines()
+                .filter_map(|line| line.strip_prefix("def "))
+                .filter_map(|rest| rest.split('(').next())
+                .collect();
+            let mut mapped: Vec<(&str, &str)> = names
+                .iter()
+                .map(|(function, tool)| {
+                    let function = function.strip_prefix("svc.").expect("module svc");
+                    (tool.as_str(), function)
+                })
+                .collect();
+            mapped.sort_unstable();
+            let tools: Vec<&str> = mapped.iter().map(|(tool, _)| *tool).collect();
+            assert_eq!(
+                tools,
+                ["svc.get-issue", "svc.get_issue"],
+                "{order:?}: the new tool has no name"
+            );
+            let mut sorted = defs.clone();
+            sorted.sort_unstable();
+            let mut functions: Vec<&str> = mapped.iter().map(|(_, function)| *function).collect();
+            functions.sort_unstable();
+            assert_eq!(
+                sorted, functions,
+                "{order:?}: one def for each name, and none other\n{stubs}"
+            );
+            dispatcher.shutdown().await;
+        }
+    }
 }
