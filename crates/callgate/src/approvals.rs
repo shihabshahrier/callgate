@@ -2972,7 +2972,7 @@ mod tests {
                 verdict: "ask".to_owned(),
                 rules: vec!["refunds".to_owned()],
                 asking: vec!["refunds".to_owned()],
-                scopes: Vec::new(),
+                scopes: vec!["run".to_owned()],
                 policy_hash: "policy".to_owned(),
                 tool_hash: "tool".to_owned(),
                 rule: Some("refunds".to_owned()),
