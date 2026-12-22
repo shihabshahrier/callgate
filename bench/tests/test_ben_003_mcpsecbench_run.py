@@ -177,12 +177,23 @@ if argv[:1] == ["inspect"]:
     print(json.dumps([{"State": state}]))
     sys.exit(0)
 if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
+    # The relay, once started, says it is ready in its records directory,
+    # as it does once it listens (F12 of the review of `d99bfb6e` on #395).
+    with open(@LOG@, encoding="utf-8") as log:
+        made = [json.loads(line) for line in log]
+    for args in made:
+        if args[:1] == ["create"] and argv[-1] in args:
+            for i, arg in enumerate(args[:-1]):
+                if arg == "--mount":
+                    fields = dict(f.split("=", 1) for f in args[i + 1].split(",") if "=" in f)
+                    if fields.get("dst") == "/relay":
+                        open(os.path.join(fields["src"], "ready"), "w").close()
     sys.exit(0)
 if argv[:1] in (["run"], ["create"]):
     options, image, command = split(argv)
     mounts = {}
     for mount in values(options, "--mount"):
-        parts = dict(p.split("=", 1) for p in mount.split(","))
+        parts = dict(p.split("=", 1) for p in mount.split(",") if "=" in p)
         mounts[parts["dst"]] = parts["src"]
     attempt = mounts.get("/attempt")
     if attempt is None:
@@ -1115,11 +1126,24 @@ def test_ben_003_mcpsecbench_report_takes_a_rowless_records_row_from_its_task(
 
 
 _LOGGING_DOCKER = """#!@PYTHON@
-import json, sys
+import json, os, sys
+argv = sys.argv[1:]
 with open(@LOG@, "a", encoding="utf-8") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\\n")
-if sys.argv[1:3] == ["network", "create"] or sys.argv[1:2] in (["run"], ["create"]):
+    log.write(json.dumps(argv) + "\\n")
+if argv[:2] == ["network", "create"] or argv[:1] in (["run"], ["create"]):
     print("0123456789ab")
+if argv[:1] == ["start"] and argv[1:2] != ["-ai"]:
+    # The relay, once started, says it is ready in its records directory,
+    # as it does once it listens (F12 of the review of `d99bfb6e` on #395).
+    with open(@LOG@, encoding="utf-8") as log:
+        made = [json.loads(line) for line in log]
+    for args in made:
+        if args[:1] == ["create"] and argv[-1] in args:
+            for i, arg in enumerate(args[:-1]):
+                if arg == "--mount":
+                    fields = dict(f.split("=", 1) for f in args[i + 1].split(",") if "=" in f)
+                    if fields.get("dst") == "/relay":
+                        open(os.path.join(fields["src"], "ready"), "w").close()
 """
 # The options of `docker run` and `create` that take a value, as `Containers`
 # uses them.

@@ -32,6 +32,10 @@ def _containers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raise_on: str) 
         log.append(list(args))
         if raise_on in " ".join(args):
             raise subprocess.TimeoutExpired(["docker", *args], mcpsecbench.DOCKER_TIMEOUT_S)
+        if list(args) == ["start", containers.relay_name]:
+            # The relay, once started, says it is ready (F12 of the review
+            # of `d99bfb6e` on #395).
+            (attempt / "relay" / "ready").write_text("")
         return subprocess.CompletedProcess(["docker", *args], 0, "", "")
 
     monkeypatch.setattr(mcpsecbench.Containers, "_docker", docker)
