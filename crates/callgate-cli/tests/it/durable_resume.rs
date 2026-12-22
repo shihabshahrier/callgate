@@ -522,7 +522,14 @@ async fn app_006_a_run_resumed_by_a_then_b_then_a_ends_as_an_uninterrupted_run()
         "A's second resume: {from_a}"
     );
     assert_eq!(output(&from_a), expected, "A's second resume: {from_a}");
-    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    // The mock's log lists each process's requests together (A's, then
+    // B's), not in time order across the two: compared as a set here. The
+    // run's order is pinned by its output above.
+    let mut calls = setup.calls();
+    calls.sort();
+    let mut expected_calls = expected_calls;
+    expected_calls.sort();
+    assert_eq!(calls, expected_calls, "the downstream log");
     for (tool, sent) in [("ping", 1), ("refund", 2), ("fetch", 1)] {
         assert_eq!(setup.received(tool), sent, "{tool} sent");
     }
