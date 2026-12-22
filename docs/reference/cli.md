@@ -235,7 +235,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
  "approvals": [], "grants": [], "output": "Crash on start\n"}
 ```
 
-- `run.state` is the run's current state (runtime.md, "Run lifecycle"), and `run.states` lists each `run_state` record in order, its `at_ms` shown as `at` in RFC 3339 UTC, as `started_at` is (#213). `run.code` is `run_finished`'s `code`, or `null`; a run that `too_many_denials` ended has status `denied` (#219).
+- `run.state` is the run's current state (runtime.md, "Run lifecycle"): its end's state once it ended, else its last `run_state`, else `running`. `run.states` lists each `run_state` record in order, its `at_ms` shown as `at` in RFC 3339 UTC, as `started_at` is (#213); a run with none has no `states`. `run.plan` is `run_started`'s `plan`, such as `{"state": "skipped", "cause": "no_channel"}`, when it has one; the text view shows it as `plan: skipped (no_channel)`. `run.code` is `run_finished`'s `code`, or `null`; a run that `too_many_denials` ended has status `denied` (#219).
 - `status` maps the states: `waiting` for `awaiting_plan_approval`, `awaiting_call_approval` and `suspended`; `running` for `analyzing` and `running`; `ok`, `error` and `denied` for `done`, `failed` and `denied`. `runs list --status waiting` finds runs waiting for an approval.
 - `decision` is the call's last decision. When the call asked first, it also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own decision record (#238 item 2).
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
@@ -298,11 +298,11 @@ Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`)
 
 ### `callgate approvals approve <ID> [--config <FILE>] [--json]`
 
-Approves the pending request `ID` (`apr_…`), and prints the id. The call is then made once. A run id is refused, with a hint naming that run's pending approval id.
+Approves the pending request `ID` (`apr_…`), and prints the id. For a call's request, the call is then made once. For a plan's (APP-001), the script runs, and each site the plan binds allows one call with its tool and arguments until the plan's `timeout` from now; every other call is decided when it runs. A run id is refused, with a hint naming that run's pending approval id.
 
 ### `callgate approvals deny <ID> [--config <FILE>] [--json]`
 
-Denies the pending request `ID`, and prints the id. The call is never made, and the model gets `approval_denied`.
+Denies the pending request `ID`, and prints the id. For a call's request, the call is never made, and the model gets `approval_denied`. For a plan's, the script never runs and no call is made, and the model gets `approval_denied`.
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 

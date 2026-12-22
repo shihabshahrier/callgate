@@ -47,6 +47,7 @@ mod output;
 mod parallel_calls;
 mod passthrough;
 mod pinning;
+mod plan_preview;
 mod policy_test;
 mod presets;
 mod progress;

@@ -26,11 +26,11 @@
 //!   run's call answers from the request it asked the first time
 //!   ([`Ask::resume`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_gate::approvals::{KeyRing, Taint};
+use callgate_gate::approvals::{KeyRing, PlanSummary, Taint};
 use callgate_gate::{Answered, Decision, Refused};
 use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind};
 use callgate_mcp::{CallContext, ClientAsk};
@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, Pending, PermitError};
+use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem};
 use crate::suspend::{Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -114,6 +114,38 @@ pub(crate) struct Ask<'a> {
     pub(crate) resume: Option<&'a str>,
 }
 
+/// A script's plan to ask about, before it runs (APP-001): one request
+/// for its call sites.
+pub(crate) struct PlanAsk<'a> {
+    pub(crate) run_id: &'a str,
+    /// The sites shown, at most 64 bound and 256 listed (ruling 9 of the
+    /// review of #288), in the order of their lines.
+    pub(crate) items: Vec<PlanItem>,
+    /// The whole script's counts.
+    pub(crate) summary: PlanSummary,
+    /// The script, whose MAC the request keeps.
+    pub(crate) script: &'a str,
+    /// The call that brought the script, whose client can be asked.
+    pub(crate) client: Option<&'a CallContext>,
+}
+
+/// How a plan's request ended (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanAnswer {
+    /// A person approved it: its bound sites permit their calls
+    /// ([`Approvals::permit_plan`]).
+    Approved { approval_id: String },
+    /// A person denied it.
+    Denied { approval_id: String },
+    /// Nobody answered before it expired.
+    Expired { approval_id: String },
+    /// A `requestState` retry on another `serve` claimed the plan first,
+    /// and goes on with it there: this one does nothing more.
+    Elsewhere { approval_id: String },
+    /// No request could be made or read.
+    Unavailable,
+}
+
 /// How an ask ended.
 #[derive(Debug)]
 pub(crate) enum Waited {
@@ -178,6 +210,10 @@ pub(crate) struct Approver {
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
+    /// The waits whose answer was taken in this process (APP-001): a plan
+    /// answered through the `mcp` channel elsewhere belongs to the retry
+    /// that carried the answer, which runs its script on its own `serve`.
+    answered_here: Mutex<HashSet<String>>,
 }
 
 impl Approver {
@@ -190,6 +226,7 @@ impl Approver {
             mcp: None,
             resume_keys: None,
             waiting: Mutex::new(HashMap::new()),
+            answered_here: Mutex::new(HashSet::new()),
         }
     }
 
@@ -236,6 +273,7 @@ impl Approver {
     /// stored in this process.
     pub(crate) fn answered(&self, approval_id: &str) {
         if let Some(woken) = lock(&self.waiting).get(approval_id) {
+            lock(&self.answered_here).insert(approval_id.to_owned());
             woken.notify_one();
         }
     }
@@ -552,11 +590,88 @@ impl Approver {
     /// [`wait`](Self::wait), where an answer taken in this process wakes it
     /// at once.
     async fn waited(&self, approval_id: &str, short_wait: Option<Instant>) -> WaitEnd {
+        self.waited_here(approval_id, short_wait).await.0
+    }
+
+    /// [`waited`](Self::waited), and whether the answer was taken in this
+    /// process (APP-001).
+    async fn waited_here(&self, approval_id: &str, short_wait: Option<Instant>) -> (WaitEnd, bool) {
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
         let end = self.wait(approval_id, &woken, short_wait).await;
         lock(&self.waiting).remove(approval_id);
-        end
+        let here = lock(&self.answered_here).remove(approval_id);
+        (end, here)
+    }
+
+    /// The answer to `ask`, a script's plan (APP-001; gate.md, "Plan
+    /// preview", step 4): one request for its sites goes out on every
+    /// channel, and the script waits for it before any worker runs it. The
+    /// wait holds no worker, so the run is never stored for it: it waits
+    /// live until the answer or `[approvals] timeout`. Once it is decided,
+    /// the plan is claimed ([`Approvals::claim_plan`]): a 2026-07-28 client's
+    /// retry on another `serve` may have claimed it first, and goes on there
+    /// ([`PlanAnswer::Elsewhere`]). The claimer journals the decided request,
+    /// once.
+    pub(crate) async fn ask_plan(self: &Arc<Self>, ask: PlanAsk<'_>) -> PlanAnswer {
+        let pending = match self
+            .engine
+            .request_plan(
+                ask.run_id,
+                ask.items,
+                ask.summary,
+                ask.script,
+                self.engine.now_ms(),
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
+                return PlanAnswer::Unavailable;
+            }
+        };
+        let approval_id = pending.approval_id.clone();
+        let sent = self.send_out(&pending, ask.client, false, true);
+        let (end, here) = self.waited_here(&approval_id, None).await;
+        drop(sent);
+        match end {
+            // A 2026-07-28 client's retry carried the answer to another
+            // `serve`, which runs the script there once it claims the plan
+            // (ruling on #288): this wait leaves it to that retry, whose
+            // client gets the result.
+            WaitEnd::Decided(row) if row.channel.as_deref() == Some("mcp") && !here => {
+                PlanAnswer::Elsewhere { approval_id }
+            }
+            WaitEnd::Decided(row) => {
+                // A decided plan whose row changed in the store answers
+                // nothing (N3 of the re-check of #288): journaled as
+                // `approval_invalid`, as a call's is, and no call is made.
+                if !self.engine.seals_hold(&row, self.engine.now_ms()).await {
+                    return PlanAnswer::Unavailable;
+                }
+                match self.engine.claim_plan(&approval_id).await {
+                    Ok(true) => {}
+                    Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                    Err(error) => {
+                        tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
+                        return PlanAnswer::Unavailable;
+                    }
+                }
+                self.engine
+                    .journal_decided(&row, self.engine.now_ms())
+                    .await;
+                match row.state {
+                    ApprovalState::Approved => PlanAnswer::Approved { approval_id },
+                    ApprovalState::Denied => PlanAnswer::Denied { approval_id },
+                    ApprovalState::Expired => PlanAnswer::Expired { approval_id },
+                    ApprovalState::Pending => PlanAnswer::Unavailable,
+                }
+            }
+            // Expired here, and journaled with it.
+            WaitEnd::ExpiredHere => PlanAnswer::Expired { approval_id },
+            WaitEnd::Unavailable | WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
+        }
     }
 
     /// The answer to a resumed run's pending call, from the request it

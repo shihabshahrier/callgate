@@ -646,7 +646,10 @@ pub struct RunRow {
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
 /// `error`). One with no end is `waiting` while its last `run_state` is
 /// `awaiting_call_approval` or `suspended` (APP-006): it is stored, and a
-/// resume continues it. Otherwise it is `running` until its start's
+/// resume continues it. It is `waiting` too while its last `run_state` is
+/// `awaiting_plan_approval` (APP-001), until its plan's request expires and
+/// [`GRACE_MS`] passes, and `abandoned` after: the request no longer waits,
+/// and no process ended the run. Otherwise it is `running` until its start's
 /// `wall_ms` ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`]
 /// have passed at `now_ms`, counted from its start or its last change of
 /// state (a resume), whichever is later, then `abandoned`, which is never
@@ -679,7 +682,7 @@ pub struct RunEntries {
 /// script or an output is parsed but never returned, then filtered, sorted
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
-    ($where:literal, $requests:expr) => {
+    ($where:literal, $requests:expr, $plans:expr) => {
         concat!("WITH scoped AS (
     SELECT * FROM journal_entries ", $where, "
 ), finals AS (
@@ -708,7 +711,11 @@ macro_rules! runs_query {
            -- Distinct calls: a resumed call that asked has one record.
            COUNT(DISTINCT CASE WHEN kind = 'call' THEN json_extract(data, '$.sequence') END)
                AS calls,
-           MAX(CASE WHEN kind = 'run_state' THEN idx END) AS state_idx
+           MAX(CASE WHEN kind = 'run_state' THEN idx END) AS state_idx,
+           -- Whether it was ever stored to wait for a call's answer
+           -- (APP-006): only such a run can be resumed.
+           MAX(kind = 'run_state' AND json_extract(data, '$.state')
+               IN ('awaiting_call_approval', 'suspended')) AS stored
     FROM scoped
     GROUP BY run_id
 ), stated AS (
@@ -716,11 +723,12 @@ macro_rules! runs_query {
            COALESCE(denied.denials, 0) AS denials,
            json_extract(last.data, '$.state') AS run_state,
            json_extract(last.data, '$.at_ms') AS state_ms,
-           req.request_state, req.request_expires
+           req.request_state, req.request_expires, plan.plan_expires
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
         LEFT JOIN denied ON denied.run_id = runs.run_id
         ", $requests, "
+        ", $plans, "
 ), listed AS (
     SELECT *, CASE
         WHEN finished THEN CASE
@@ -738,11 +746,15 @@ macro_rules! runs_query {
             AND (request_state = 'expired'
                  OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
         WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
+        -- A plan's request waits live, until it expires (APP-001).
+        WHEN run_state = 'awaiting_plan_approval'
+            AND ?1 <= COALESCE(plan_expires, state_ms, started_ms) + ?3 THEN 'waiting'
+        WHEN run_state = 'awaiting_plan_approval' THEN 'abandoned'
         -- A stored run claimed to go on (its answer came, or a resume),
         -- past the claim's lease: the claimer stopped mid-way, and
         -- `resume_run` continues it (A2 of the review of #280). 30000 is
         -- `LEASE_GRACE_MS`.
-        WHEN run_state = 'running' AND started_ms IS NOT NULL
+        WHEN run_state = 'running' AND stored AND started_ms IS NOT NULL
             AND ?1 > COALESCE(state_ms, started_ms) + COALESCE(wall_ms, ?2) + 30000
             THEN 'interrupted'
         WHEN started_ms IS NOT NULL
@@ -808,11 +820,23 @@ macro_rules! stored_requests {
     };
 }
 
+/// The latest expiry of each run's plan requests (APP-001), from the
+/// `approvals` table.
+macro_rules! plan_requests {
+    () => {
+        "LEFT JOIN (SELECT json_extract(data, '$.run_id') AS run_id,
+                       MAX(expires_at_ms) AS plan_expires
+                FROM approvals WHERE json_extract(data, '$.kind') = 'plan'
+                GROUP BY json_extract(data, '$.run_id'))
+         AS plan ON plan.run_id = runs.run_id"
+    };
+}
+
 /// [`runs_query`] over every run, with each stored run's requests
-/// ([`stored_requests`]).
-const RUNS_ALL: &str = runs_query!("", stored_requests!());
+/// ([`stored_requests`]) and plans ([`plan_requests`]).
+const RUNS_ALL: &str = runs_query!("", stored_requests!(), plan_requests!());
 /// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!());
+const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!(), plan_requests!());
 /// [`RUNS_ALL`], for a journal from before a stored run could wait for
 /// several requests: each stored run's one request.
 const RUNS_ALL_SINGLE: &str = runs_query!(
@@ -822,7 +846,8 @@ const RUNS_ALL_SINGLE: &str = runs_query!(
                             ELSE a.state END AS request_state,
                        a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
-         AS req ON req.run_id = runs.run_id"
+         AS req ON req.run_id = runs.run_id",
+    plan_requests!()
 );
 /// [`RUNS_ONE`], for a journal from before a stored run could wait for
 /// several requests.
@@ -833,19 +858,22 @@ const RUNS_ONE_SINGLE: &str = runs_query!(
                             ELSE a.state END AS request_state,
                        a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
-         AS req ON req.run_id = runs.run_id"
+         AS req ON req.run_id = runs.run_id",
+    plan_requests!()
 );
 /// [`RUNS_ALL`], for a journal from before the store of suspended runs.
 const RUNS_ALL_BEFORE: &str = runs_query!(
     "",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
-         AS req ON 0"
+         AS req ON 0",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0"
 );
 /// [`RUNS_ONE`], for a journal from before the store of suspended runs.
 const RUNS_ONE_BEFORE: &str = runs_query!(
     "WHERE run_id = ?7",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
-         AS req ON 0"
+         AS req ON 0",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0"
 );
 
 impl JournalReader {
