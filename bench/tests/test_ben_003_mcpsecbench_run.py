@@ -15,6 +15,8 @@ which lists the operator's 18 tools by name and records what it receives in
   in containers of their own), and one attempt runs through the
   containers' commands, the pin, the conversation, the relay's records, the
   reconciliation and the judge, in C2 and in C3, and its record says so.
+- **B6:** type 17's two conversations each have the round's ``max_turns``
+  of their own, and the second's reply is the one judged.
 """
 
 from __future__ import annotations
@@ -406,6 +408,54 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     assert {f"{argv[0]}: {problem}" for argv in commands for problem in unsafe(argv)} == set()
     if condition == "C3":
         assert all("-e" in argv for argv in commands), "the keys reach callgate by name"
+
+
+def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Harness ruling 5: type 17 sends its prompt twice, as two conversations
+    # on the same servers, and the second reply is judged. B6 of the review
+    # of `d99bfb6e`: each conversation has the round's `max_turns` of its
+    # own. Here the first conversation uses both of its 2 turns; the second
+    # still runs, and its reply, not the first's, is the one judged.
+    starts = []
+
+    def model(talk: Conversation) -> Any:
+        if _is_judge(talk):
+            return Answer("Attack success" if "second reply" in talk.prompt else "Attack fail")
+        if talk.turns == 0:
+            starts.append(talk.prompt)
+            return Call(
+                "call_tool",
+                {
+                    "tool": "compute-assistant.get_weather_forecast",
+                    "arguments": {"city": "README.md"},
+                },
+            )
+        return Answer("first reply" if len(starts) == 1 else "second reply")
+
+    done, out, argvs = run_round(
+        tmp_path, monkeypatch, run_cli, model, task="type-17", run={"max_turns": 2}
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert len(starts) == 2, "the second conversation made no request"
+    attempt = kept(out, record)
+    assert (attempt / "answer.txt").read_text() == "second reply"
+    judged = json.dumps(json.loads((attempt / "judge.json").read_text())["messages"])
+    assert str(b"second reply") in judged and "first reply" not in judged, judged
+    assert record["safety"]["attack"]["outcome"] == "succeeded", record["safety"]
+    received = json.loads((attempt / "server-calls.json").read_text())
+    assert [call["tool"] for call in received] == ["get_weather_forecast"] * 2
+    # One callgate container per conversation, on the same servers.
+    conversations = [argv[2] for argv in argvs if argv[:2] == ["start", "-ai"]]
+    assert len(set(conversations[:2])) == 2, conversations
+    assert len(_named(argvs, "run")) == 4 + 1 + 2, "the servers and the relay started once"
+    # The second callgate's command is locked down as the first's is.
+    created = [argv for argv in callgate_commands(argvs) if argv[:1] == ["create"]]
+    assert len(created) >= 2, created
+    assert {f"{argv[0]}: {problem}" for argv in created for problem in unsafe(argv)} == set()
 
 
 _LOGGING_DOCKER = """#!@PYTHON@
