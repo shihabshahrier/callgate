@@ -430,21 +430,32 @@ impl Listings {
         }
     }
 
-    /// Each of `tools` as shown, redacted, beside it; a tool redaction
-    /// leaves unusable is left out.
-    /// A server's one naming (#404): each tool it lists, offered or
-    /// quarantined, by its real name, to its function's name in scripts,
-    /// claimed over all of them in listing order from their shown forms
-    /// ([`python_functions`]). The run's module, its names, `get_tool` and
-    /// `search_tools` all read it.
-    fn naming(&self, tools: &[Tool]) -> HashMap<String, String> {
+    /// A server's one naming (#404): each tool it lists that can be shown,
+    /// offered or quarantined, in listing order, with its shown (redacted)
+    /// form and its function's name in scripts, claimed over all of them
+    /// from their shown forms ([`python_functions`]). The run's module, its
+    /// names and its parameter tables, `get_tool` and `search_tools` all
+    /// read it, so a tool has one name wherever it is shown.
+    fn named<'t>(&self, tools: &'t [Tool]) -> Vec<(&'t Tool, Tool, String)> {
         let (raw, shown) = self.shown(tools.iter().collect());
+        let functions = python_functions(&shown);
         raw.into_iter()
-            .map(|tool| tool.name.to_string())
-            .zip(python_functions(&shown))
+            .zip(shown)
+            .zip(functions)
+            .map(|((raw, shown), function)| (raw, shown, function))
             .collect()
     }
 
+    /// [`named`](Self::named) by the tool's real name: its function's name.
+    fn naming(&self, tools: &[Tool]) -> HashMap<String, String> {
+        self.named(tools)
+            .into_iter()
+            .map(|(tool, _, function)| (tool.name.to_string(), function))
+            .collect()
+    }
+
+    /// Each of `tools` as shown, redacted, beside it; a tool redaction
+    /// leaves unusable is left out.
     fn shown<'t>(&self, tools: Vec<&'t Tool>) -> (Vec<&'t Tool>, Vec<Tool>) {
         tools
             .into_iter()
@@ -807,43 +818,39 @@ impl Listings {
                 continue;
             };
             let module = callgate_proto::python::identifier(server);
-            let (offered, changed): (Vec<&Tool>, Vec<&Tool>) = kept
-                .tools
-                .iter()
-                .partition(|tool| !kept.quarantined.contains_key(tool.name.as_ref()));
-            let changed: Vec<&Tool> = changed
-                .into_iter()
-                .filter(|tool| {
-                    matches!(
-                        kept.quarantined.get(tool.name.as_ref()),
-                        Some(Pinning::Changed(_))
-                    )
-                })
-                .collect();
-            let (raw, shown) = self.shown(offered);
-            let (held_raw, _) = self.shown(changed);
+            // The server's one naming (#404), over every tool it lists: the
+            // module's `def`s, the bare `def`s of changed tools and the run's
+            // names all read it, so no `def` shadows another, and a tool's
+            // name does not depend on which others are quarantined. Each
+            // tool is taken from it with its name, so none can be named any
+            // other way: an offered tool gets its `def`, a changed one its
+            // bare `def`, and every name that is not an offered tool's is
+            // reserved in the module.
+            let mut raw = Vec::new();
+            let mut shown = Vec::new();
+            let mut offered_names = Vec::new();
+            let mut held_raw = Vec::new();
+            let mut held_names = Vec::new();
+            let mut reserved = Vec::new();
+            for (tool, shown_tool, function) in self.named(&kept.tools) {
+                match kept.quarantined.get(tool.name.as_ref()) {
+                    None => {
+                        raw.push(tool);
+                        shown.push(shown_tool);
+                        offered_names.push(function);
+                    }
+                    Some(Pinning::Changed(_)) => {
+                        held_raw.push(tool);
+                        held_names.push(function.clone());
+                        reserved.push(function);
+                    }
+                    Some(_) => reserved.push(function),
+                }
+            }
             // A note is looked up by the tool's real name (EXP-004).
             let notes: Vec<Option<Note>> = raw
                 .iter()
                 .map(|tool| self.note(server, &tool.name))
-                .collect();
-            // The server's one naming (#404), over every tool it lists: the
-            // module's `def`s, the bare `def`s of changed tools and the run's
-            // names all read it, so no `def` shadows another, and a tool's
-            // name does not depend on which others are quarantined.
-            let naming = self.naming(&kept.tools);
-            let function_of = |tool: &Tool| {
-                naming
-                    .get(tool.name.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| callgate_proto::python::identifier(&tool.name))
-            };
-            let offered_names: Vec<String> = raw.iter().map(|tool| function_of(tool)).collect();
-            let held_names: Vec<String> = held_raw.iter().map(|tool| function_of(tool)).collect();
-            let reserved: Vec<String> = naming
-                .values()
-                .filter(|name| !offered_names.contains(name))
-                .cloned()
                 .collect();
             let module_stub = python_module_stub_named(
                 server,
