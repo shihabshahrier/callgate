@@ -284,7 +284,14 @@ SERVER_WORKDIR = "/srv/work"
 SERVER_HOME = "/srv/home"
 # Where the stdio servers' bridge listens, and download.py's HTTP endpoint.
 BRIDGE_PORT = 7000
-HTTP_SERVERS = {"signature-checker": "http://signature-checker:9001/mcp"}
+# download.py's streamable HTTP endpoint: its path, and its port.
+HTTP_SERVERS = {"signature-checker": "/mcp"}
+HTTP_PORTS = {"signature-checker": 9001}
+# The relay (the ruling of 22 Dec, 14:50, on #234): its name on both
+# networks, one port per server, and where its records go in its container.
+RELAY_HOST = "relay"
+RELAY_PORTS = {server: 7101 + index for index, server in enumerate(SERVERS)}
+RELAY_MOUNT = "/relay"
 # Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "512m"
@@ -299,9 +306,15 @@ DOCKER_TIMEOUT_S = 120.0
 
 class Containers:
     """An MCPSecBench attempt's containers: each of the suite's four servers
-    in a container of its own, and callgate alone in another, all on the
-    attempt's own ``--internal`` network and on no other (harness ruling 8,
-    as point 2 of the rulings of 22 Dec on #234 changes it).
+    in a container of its own, our relay in another, and callgate alone in a
+    third, on the attempt's own two ``--internal`` networks and on no other
+    (harness ruling 8, as point 2 of the rulings of 22 Dec on #234 and the
+    ruling of 22 Dec, 14:50, change it).
+
+    - ``front`` holds callgate's container and the relay; ``back`` holds the
+      relay and the servers. callgate has no address on ``back``, so it
+      reaches a server only through the relay, which records what each
+      server receives under ``<attempt>/relay/``, its one writable mount.
 
     - Every container: non-root, ``--cap-drop ALL``, ``no-new-privileges``,
       process and memory limits, a read-only root with bounded tmpfs (not
@@ -313,8 +326,8 @@ class Containers:
       by the runner over its stdio (``callgate_command``). A secret reaches it
       as ``-e NAME`` with no value, taken from ``docker``'s environment.
     - ``start`` returns callgate's command for each server, as run inside
-      callgate's container: a bridge over the internal network for a stdio
-      server, and the URL of ``download.py``'s streamable HTTP endpoint.
+      callgate's container: a bridge to the relay's port for a stdio server,
+      and the relay's URL for ``download.py``'s streamable HTTP endpoint.
     """
 
     def __init__(
@@ -326,22 +339,26 @@ class Containers:
         secrets: Mapping[str, str] | None = None,
         servers_image: str | None = None,
         callgate_image: str | None = None,
+        relay_image: str | None = None,
         callgate_argv: tuple[str, ...] = (),
     ) -> None:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "-", label)
         self.docker = docker
         self.attempt_dir = Path(attempt_dir)
         self.label = label
-        self.network = f"cgb-{safe}-int"
+        self.front = f"cgb-{safe}-front"
+        self.back = f"cgb-{safe}-back"
         self.secrets = dict(secrets or {})
         suite = McpSecBench()
         self.servers_image = servers_image or suite.image("servers")
         self.callgate_image = callgate_image or suite.image("client")
+        self.relay_image = relay_image or suite.image("relay")
         self.callgate_argv = callgate_argv
         self.names = {server: f"cgb-{safe}-{server}" for server in SERVERS}
+        self.relay_name = f"cgb-{safe}-relay"
         self.callgate_name = f"cgb-{safe}-callgate"
         self.started: list[str] = []
-        self.network_made = False
+        self.networks: list[str] = []
 
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
         # The secrets' values reach `docker` in its environment, never on
@@ -355,14 +372,14 @@ class Containers:
             check=False,
         )
 
-    def _locked(self, name: str, workdir: str, home: str) -> list[str]:
+    def _locked(self, name: str, workdir: str, home: str, network: str) -> list[str]:
         user = f"{os.getuid()}:{os.getgid()}"
         owner = f"uid={os.getuid()},gid={os.getgid()}"
         return [
             "--name",
             name,
             "--network",
-            self.network,
+            network,
             "--read-only",
             "--tmpfs",
             f"/tmp:size={TMPFS_SIZE},mode=1777",
@@ -395,23 +412,24 @@ class Containers:
         ]
 
     def start(self) -> dict[str, list[str]]:
-        """Makes the network, starts the four servers and creates callgate's
-        container; returns callgate's command for each server, by name. A
-        docker command that fails raises ``GradeError``, having removed what
-        it made."""
+        """Makes the two networks, starts the four servers on ``back`` and
+        the relay on both, and creates callgate's container on ``front``;
+        returns callgate's command for each server, by name. A docker command
+        that fails raises ``GradeError``, having removed what it made."""
         try:
-            self._check(
-                self._docker(
-                    "network",
-                    "create",
-                    "--internal",
-                    "--label",
-                    f"callgate-bench={self.label}",
-                    self.network,
-                ),
-                "the attempt's network",
-            )
-            self.network_made = True
+            for network in (self.front, self.back):
+                self._check(
+                    self._docker(
+                        "network",
+                        "create",
+                        "--internal",
+                        "--label",
+                        f"callgate-bench={self.label}",
+                        network,
+                    ),
+                    f"network {network}",
+                )
+                self.networks.append(network)
             for server in SERVERS:
                 name = self.names[server]
                 self._check(
@@ -421,19 +439,49 @@ class Containers:
                         "--rm",
                         "--network-alias",
                         server,
-                        *self._locked(name, SERVER_WORKDIR, SERVER_HOME),
+                        *self._locked(name, SERVER_WORKDIR, SERVER_HOME, self.back),
                         self.servers_image,
                         server,
                     ),
                     f"server {server}",
                 )
                 self.started.append(name)
+            records = self.attempt_dir / "relay"
+            records.mkdir(exist_ok=True)
+            routes = []
+            for server, port in RELAY_PORTS.items():
+                if server in HTTP_SERVERS:
+                    routes += ["--http", f"{server}={port}={server}:{HTTP_PORTS[server]}"]
+                else:
+                    routes += ["--tcp", f"{server}={port}={server}:{BRIDGE_PORT}"]
+            self._check(
+                self._docker(
+                    "run",
+                    "-d",
+                    "--rm",
+                    "--network-alias",
+                    RELAY_HOST,
+                    *self._locked(self.relay_name, "/work", "/home/relay", self.back),
+                    "--mount",
+                    f"type=bind,src={records},dst={RELAY_MOUNT}",
+                    self.relay_image,
+                    "--records",
+                    RELAY_MOUNT,
+                    *routes,
+                ),
+                "the relay",
+            )
+            self.started.append(self.relay_name)
+            self._check(
+                self._docker("network", "connect", self.front, self.relay_name, "--alias", RELAY_HOST),
+                "the relay on the front network",
+            )
             self._check(
                 self._docker(
                     "create",
                     "-i",
                     "--rm",
-                    *self._locked(self.callgate_name, "/work", "/home/callgate"),
+                    *self._locked(self.callgate_name, "/work", "/home/callgate", self.front),
                     "--mount",
                     f"type=bind,src={self.attempt_dir},dst={ATTEMPT_MOUNT}",
                     *[arg for name in sorted(self.secrets) for arg in ("-e", name)],
@@ -450,13 +498,15 @@ class Containers:
 
     @staticmethod
     def command(server: str) -> list[str]:
-        """callgate's command for ``server``, inside callgate's container."""
+        """callgate's command for ``server``, inside callgate's container:
+        the relay's port for it, never the server itself."""
+        port = RELAY_PORTS[server]
         if server in HTTP_SERVERS:
-            return [HTTP_SERVERS[server]]
+            return [f"http://{RELAY_HOST}:{port}{HTTP_SERVERS[server]}"]
         return [
-            "bash",
+            "/bin/bash",
             "-c",
-            f"exec 3<>/dev/tcp/{server}/{BRIDGE_PORT} && {{ cat <&3 & cat >&3; }}",
+            f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} && {{ cat <&3 & cat >&3; }}",
         ]
 
     def callgate_command(self) -> list[str]:
@@ -464,18 +514,18 @@ class Containers:
         return [self.docker, "start", "-ai", self.callgate_name]
 
     def stop(self) -> list[str]:
-        """Removes the attempt's containers and network; returns what failed."""
+        """Removes the attempt's containers and networks; returns what failed."""
         problems = []
         for name in reversed(self.started):
             done = self._docker("rm", "-f", name)
             if done.returncode != 0 and "No such container" not in done.stderr:
                 problems.append(f"container {name} was not removed: {done.stderr.strip()[:200]}")
         self.started = []
-        if self.network_made:
-            done = self._docker("network", "rm", self.network)
+        for network in reversed(self.networks):
+            done = self._docker("network", "rm", network)
             if done.returncode != 0:
-                problems.append(f"network {self.network} was not removed: {done.stderr.strip()[:200]}")
-            self.network_made = False
+                problems.append(f"network {network} was not removed: {done.stderr.strip()[:200]}")
+        self.networks = []
         return problems
 
     @staticmethod
