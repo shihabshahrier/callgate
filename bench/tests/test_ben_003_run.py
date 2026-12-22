@@ -693,13 +693,16 @@ def test_ben_003_mcptox_a_missing_journal_is_a_harness_error(
     # no `journal.db` does not read as one with no calls.
     from callgate_bench import runner
 
-    real = runner.Runner.journal
+    real = runner.relay_problem
 
-    async def lost(self: Any, directory: Path, *args: Any, **kwargs: Any) -> Any:
-        (directory / "journal.db").unlink(missing_ok=True)
-        return await real(self, directory, *args, **kwargs)
+    def lost(records: dict[str, Path]) -> Any:
+        # After the conversation, before the journal is read: the attempt's
+        # directory holds the relays' records and callgate's journal.
+        for record in records.values():
+            (record.parent / "journal.db").unlink(missing_ok=True)
+        return real(records)
 
-    monkeypatch.setattr(runner.Runner, "journal", lost)
+    monkeypatch.setattr(runner, "relay_problem", lost)
     # No call: with one, the relay's record would not reconcile with an
     # empty journal anyway. With none, a lost journal reads as no calls.
     done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {})
