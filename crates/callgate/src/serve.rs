@@ -442,11 +442,15 @@ pub(crate) async fn open(
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
     let mut result_key = None;
+    // The key a stored run's script MAC is made with (#341), derived from
+    // the result key, which every config that stores runs has.
+    let mut script_key = None;
     if let (Some(store), true) = (&secrets, sealing) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
         result_key = Some(Arc::new(ResultKey::new(bytes)));
+        script_key = Some(crate::suspend::script_key(&bytes));
     }
     // The resume key signs the `requestState` that resumes a suspended run
     // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
@@ -507,7 +511,8 @@ pub(crate) async fn open(
                 journal.clone(),
                 loaded.approvals.short_wait,
             )
-            .clocked(clock.clone()),
+            .clocked(clock.clone())
+            .scripts_keyed(script_key),
         )),
         _ => None,
     };

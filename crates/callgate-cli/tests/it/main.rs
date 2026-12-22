@@ -60,6 +60,7 @@ mod redteam;
 mod repeated_key_paths;
 mod repeated_keys;
 mod replay;
+mod resubmission;
 mod resume_key;
 mod run_taint;
 mod runs;

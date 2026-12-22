@@ -275,6 +275,19 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// `text`, a rendered request, with a line before its last that tells the
+/// person what to give the assistant once they answer: `resume_run
+/// <run_id>` (#341, criterion 9). The run id is callgate's own, in the form
+/// `is_run_id` checks, so it needs no escaping.
+fn with_resume_line(text: String, run_id: &str) -> String {
+    let line = format!("  then tell the assistant: resume_run {run_id}\n");
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match body.rfind('\n') {
+        Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
+        None => format!("{line}{text}"),
+    }
+}
+
 /// An approver's answer to a whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -589,7 +602,7 @@ impl Approvals {
         Ok(pending)
     }
 
-    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// Stores `pending`, a request [`prepare_for`](Self::prepare_for) made: from
     /// now on it can be answered.
     pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
         self.store.insert_approval(&pending.row).await?;
@@ -597,9 +610,12 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
-    /// pending, without storing it: a suspendable run is stored first, under
-    /// the request's id (APP-006, ruling 4 on #218), and only then the
-    /// request ([`insert`](Self::insert)).
+    /// pending, without storing it: a suspendable run and its requests are
+    /// stored together, in one transaction, under the request's id (APP-006,
+    /// ruling 4 on #218, N1 of the re-check of #368); outside a stored run,
+    /// [`insert`](Self::insert) stores it. Asks use
+    /// [`prepare_for`](Self::prepare_for).
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         run_id: &str,
@@ -607,7 +623,22 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms)
+        self.prepare_with(run_id, kind, items, None, now_ms, false)
+    }
+
+    /// [`prepare`](Self::prepare), for a run that is stored while it waits
+    /// when `resumable`: its text then also says what to give the assistant,
+    /// `resume_run <run_id>`, so a person can lead a client that lost the
+    /// answer back to the run (#341, criterion 9).
+    pub(crate) fn prepare_for(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
+        self.prepare_with(run_id, kind, items, None, now_ms, resumable)
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
@@ -645,7 +676,7 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
+        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, false)?;
         self.insert(&pending).await?;
         Ok(pending)
     }
@@ -657,6 +688,7 @@ impl Approvals {
         items: Vec<Asked>,
         mut plan: Option<PlanParts>,
         now_ms: u64,
+        resumable: bool,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
@@ -728,7 +760,7 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = match &plan {
+        let mut text = match &plan {
             Some(plan) => render_plan(
                 &request,
                 &PlanView {
@@ -739,6 +771,9 @@ impl Approvals {
             ),
             None => render(&request, now_ms),
         };
+        if resumable {
+            text = with_resume_line(text, run_id);
+        }
         let script_mac = plan.as_ref().map(|plan| {
             callgate_gate::approvals::sign_for(
                 &self.keys,
@@ -1244,33 +1279,6 @@ impl Approvals {
         }
     }
 
-    /// Withdraws request `pending`, stored and still pending: it is made
-    /// expired now, by compare-and-set, and journaled so, as a request
-    /// nobody can answer any more. A batch whose requests could not all be
-    /// stored withdraws those that were, so nobody is asked about a run
-    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
-    /// `false` when it was answered first.
-    pub(crate) async fn withdraw(
-        &self,
-        pending: &Pending,
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        let journal = self.journal()?;
-        let mut row = pending.row.clone();
-        row.state = ApprovalState::Expired;
-        row.decided_ms = Some(now_ms);
-        if !self.store.decide_approval(&row, now_ms).await? {
-            return Ok(false);
-        }
-        if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            let failures = self.failures(&row.approval_id).await;
-            journal
-                .approval(record(&row, &bindings, now_ms, failures))
-                .await;
-        }
-        Ok(true)
-    }
-
     /// Expires request `approval_id` if it is still pending at its expiry,
     /// `now_ms` or before, by compare-and-set, and journals it with response
     /// `expired`: the wait of the call that asked does, in its own process
@@ -1291,13 +1299,29 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Whether every item of `row` is sealed as callgate made it, checked
+    /// and nothing written: for a listing, which reads only (N3 of the
+    /// re-check of #368). The record of a row that fails is written by
+    /// whoever next acts on that request, under the run's claim.
+    pub(crate) fn seals_hold_read_only(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.bindings(row, now_ms).is_ok()
+    }
+
     /// The binding of each of `row`'s items, in order, once its seal is
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
     /// `approval_invalid`.
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
-        let checked = row
-            .items
+        let checked = self.bindings(row, now_ms);
+        if let Err(invalid) = checked {
+            self.invalid(row, invalid).await;
+        }
+        checked
+    }
+
+    /// [`sealed`](Self::sealed)'s check, journaling nothing.
+    fn bindings(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        row.items
             .iter()
             .map(|item| {
                 let bound = stored_binding(row, item).map_err(|_| Invalid::Tampered)?;
@@ -1311,11 +1335,7 @@ impl Approvals {
                 )?;
                 Ok(bound)
             })
-            .collect::<Result<Vec<_>, Invalid>>();
-        if let Err(invalid) = checked {
-            self.invalid(row, invalid).await;
-        }
-        checked
+            .collect()
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
@@ -1564,6 +1584,19 @@ mod tests {
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;
+
+    /// #341, criterion 9: a stored run's request says what to give the
+    /// assistant, on the line before its choices.
+    #[test]
+    fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let shown = with_resume_line(text.to_owned(), "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8");
+        assert_eq!(
+            shown,
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
+             resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
 
     /// A store that can edit an item's binding as it reads the request
     /// back, as a write to the store's file would.
@@ -2062,74 +2095,6 @@ mod tests {
                 Err(PermitError::NotApproved(ApprovalState::Denied)),
                 "{name}"
             );
-        }
-    }
-
-    /// `withdraw` expires a pending request at once, journaled as expired,
-    /// and an answer after it is refused; a request answered first stays
-    /// as it was answered (F7 of the re-check of #285).
-    #[tokio::test]
-    async fn exe_006_withdraw_expires_a_pending_request_at_once() {
-        for (name, fixture) in fixtures().await {
-            let engine = &fixture.engine;
-            let pending = requested(&fixture).await;
-            let answered = requested(&fixture).await;
-            engine
-                .answer(
-                    &answered.approval_id,
-                    Answer::Approve,
-                    "local",
-                    "terminal",
-                    NOW_MS,
-                )
-                .await
-                .expect("approved");
-            assert_eq!(engine.withdraw(&pending, NOW_MS).await, Ok(true), "{name}");
-            assert_eq!(
-                engine.withdraw(&pending, NOW_MS).await,
-                Ok(false),
-                "{name}: once"
-            );
-            assert_eq!(
-                engine.withdraw(&answered, NOW_MS).await,
-                Ok(false),
-                "{name}: an answered request stays answered"
-            );
-            for (id, state) in [
-                (&pending.approval_id, ApprovalState::Expired),
-                (&answered.approval_id, ApprovalState::Approved),
-            ] {
-                let row = fixture
-                    .store
-                    .approval(id)
-                    .await
-                    .expect("read")
-                    .expect("stored");
-                assert_eq!(row.state, state, "{name}: {id}");
-            }
-            assert_eq!(
-                engine
-                    .answer(
-                        &pending.approval_id,
-                        Answer::Approve,
-                        "local",
-                        "terminal",
-                        NOW_MS
-                    )
-                    .await,
-                Err(AnswerError::Decided(ApprovalState::Expired)),
-                "{name}"
-            );
-            let expired: Vec<Value> = fixture
-                .records("run_1")
-                .await
-                .into_iter()
-                .filter(|(kind, data)| {
-                    *kind == EntryKind::Approval && data["response"] == "expired"
-                })
-                .map(|(_, data)| data["approval_id"].clone())
-                .collect();
-            assert_eq!(expired, [json!(pending.approval_id)], "{name}");
         }
     }
 

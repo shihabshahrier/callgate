@@ -160,6 +160,9 @@ fn charge_rows(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
+    /// A row was read and does not decode, as opposed to a store that
+    /// could not be read (N2 of the re-check of #368).
+    undecodable: bool,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -239,7 +242,22 @@ impl StoreError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            undecodable: false,
         }
+    }
+
+    /// A row that was read and does not decode.
+    pub fn undecodable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            undecodable: true,
+        }
+    }
+
+    /// Whether a row was read and does not decode: retrying cannot help,
+    /// as it can when the store could not be read.
+    pub fn is_undecodable(&self) -> bool {
+        self.undecodable
     }
 }
 
@@ -262,6 +280,9 @@ pub struct MemoryStore {
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
+    suspended_scripts: Mutex<crate::suspended::MemoryScripts>,
+    suspended_joins: Mutex<Vec<crate::suspended::SuspendedJoin>>,
+    suspended_refusals: Mutex<HashMap<String, u64>>,
 }
 
 #[async_trait]
@@ -311,6 +332,28 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::suspended::MemorySuspended> {
         self.suspended.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_scripts(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::suspended::MemoryScripts> {
+        self.suspended_scripts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_joins(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<crate::suspended::SuspendedJoin>> {
+        self.suspended_joins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_refusals(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.suspended_refusals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -1163,6 +1206,24 @@ impl JournalReader {
             .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
+    /// The resubmissions that joined stored run `run_id` (#341, criterion
+    /// 7), oldest first, at most [`crate::MAX_JOINS_SHOWN`]. A journal from
+    /// before them has none.
+    pub async fn suspended_joins(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::SuspendedJoin>, StoreError> {
+        let table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'suspended_joins'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table.is_none() {
+            return Ok(Vec::new());
+        }
+        crate::suspended::joins_in(&self.pool, run_id).await
+    }
 }
 
 #[async_trait]
@@ -1472,7 +1533,16 @@ mod tests {
         .fetch_all(&store.pool)
         .await
         .expect("tables");
-        assert_eq!(left, ["suspended", "suspended_requests"]);
+        assert_eq!(
+            left,
+            [
+                "suspended",
+                "suspended_requests",
+                "suspended_scripts",
+                "suspended_joins",
+                "suspended_refusals"
+            ]
+        );
         store.pool.close().await;
         let reader = JournalReader::open(&path).await.expect("open");
         let query = RunQuery {
