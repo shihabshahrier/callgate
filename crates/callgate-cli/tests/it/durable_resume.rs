@@ -68,6 +68,8 @@ const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA2LXRlc3RzLTMyLWJ5dGU=";
 const T1: &str = "2031-05-06T07:08:09Z";
 /// `T1` in seconds since the Unix epoch, as `time.time()` prints it.
 const T1_EPOCH: &str = "1935817689";
+/// `T1` in milliseconds since the Unix epoch.
+const T1_MS: u64 = 1_935_817_689_000;
 /// Ten minutes after `T1`, within the approvals' `timeout` of an hour: the
 /// clock moves here before a resume, which must still print `T1`, the
 /// stored `clock_ms` (criterion 4: the same seed and `clock_ms`).
@@ -1091,6 +1093,82 @@ fn tampered(state: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// Stored run `run_id`'s wall-time deadline (`live_until_ms`): until it
+/// passes, some process may still run it (F2 of the re-check of #291).
+async fn live_until_ms(dir: &Path, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (until,): (i64,) = sqlx::query_as("SELECT live_until_ms FROM suspended WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the stored run");
+    pool.close().await;
+    u64::try_from(until).expect("a deadline")
+}
+
+/// The deadline of `run_id`, stored at `T1` within a short wait, checked
+/// to fall inside the approvals' hour so that moving past it expires no
+/// request.
+async fn deadline_within_the_hour(setup: &Setup, run_id: &str) -> u64 {
+    let deadline = live_until_ms(setup.path(), run_id).await;
+    assert!(
+        deadline > T1_MS,
+        "a run killed within the short wait has no deadline ahead: {deadline}"
+    );
+    assert!(
+        deadline < T1_MS + 50 * 60 * 1000,
+        "the deadline {deadline} is not within the approvals' hour"
+    );
+    deadline
+}
+
+/// The test clock just past `deadline`.
+fn past(deadline: u64) -> String {
+    callgate::clock::rfc3339_ms(i64::try_from(deadline + 1000).expect("ms"))
+}
+
+/// Checks that `answer` is `run_resuming` for `run_id`, retryable after no
+/// more than `left` ms, the time left to its deadline (the ruling on F2 of
+/// the re-check of #291, option 1).
+fn assert_still_running(answer: &Value, run_id: &str, left: u64, what: &str) {
+    assert_eq!(answer["isError"], json!(true), "{what}: {answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "run_resuming",
+        "{what}: {answer}"
+    );
+    let details = &answer["structuredContent"]["details"];
+    assert_eq!(details["run_id"], json!(run_id), "{what}: {answer}");
+    let retry = details["retry_after_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{what}: no retry_after_ms: {answer}"));
+    assert!(
+        retry > 0 && retry <= left,
+        "{what}: retry_after_ms {retry}, with {left} ms left to the deadline"
+    );
+}
+
+/// Checks by the journal that no call of `run_id` was sent twice: each
+/// sequence has at most one `result` record (APP-006, criterion 4).
+async fn sent_at_most_once(setup: &Setup, run_id: &str, what: &str) {
+    let results = entries_of(setup.path(), run_id, callgate_journal::EntryKind::Result).await;
+    let mut seen = std::collections::BTreeSet::new();
+    for result in &results {
+        let sequence = result["sequence"].as_u64().expect("sequence");
+        assert!(
+            seen.insert(sequence),
+            "{what}: call {sequence} has two results: {results:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
     // A 2026-07-28 client that can answer is asked through `input_required`
@@ -1098,9 +1176,16 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
     // 4). callgate is killed within the short wait (the run waits live) and
     // after it (the run is suspended). A new `serve`, on a new connection,
     // takes the client's retry: the same call, its answer and the same
-    // `requestState`. The answer decides the request and the retry resumes
-    // the stored run (ruling 5, Q3 on #280): the uninterrupted output, its
-    // run id, `ping` served from its record and `refund` sent once.
+    // `requestState`. The retry resumes the stored run (ruling 5, Q3 on
+    // #280): the uninterrupted output, its run id, `ping` served from its
+    // record and `refund` sent once.
+    //
+    // Killed within the short wait, the row keeps its wall-time deadline:
+    // no row tells a dead process from a live one, so until the deadline
+    // passes the retry answers `run_resuming`, retryable no later than the
+    // deadline, and resumes nothing (the ruling on F2 of the re-check of
+    // #291, option 1). Once the clock is past it, the same retry resumes
+    // the run.
     let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
     for short_wait in ["5m", "0s"] {
         let setup = Setup::with_channels(MCP, short_wait, false, "");
@@ -1116,6 +1201,31 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
         );
 
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        if short_wait == "5m" {
+            let deadline = deadline_within_the_hour(&setup, &run_id).await;
+            let early = serde_json::to_value(complete(
+                once(&client, retry(execute(SEEDED), &state, approve())).await,
+            ))
+            .expect("json");
+            assert_still_running(
+                &early,
+                &run_id,
+                deadline - T1_MS,
+                "the retry before the deadline",
+            );
+            assert_eq!(
+                setup.received("refund"),
+                0,
+                "the retry before the deadline sent the refund"
+            );
+            assert!(
+                entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Replayed)
+                    .await
+                    .is_empty(),
+                "the retry before the deadline replayed the run"
+            );
+            setup.set_clock(&past(deadline));
+        }
         let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
         stop(child, client).await;
         let resumed = serde_json::to_value(resumed).expect("json");
@@ -1135,6 +1245,7 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
             setup.pending().is_empty(),
             "{short_wait}: the retry's answer did not decide the request"
         );
+        sent_at_most_once(&setup, &run_id, short_wait).await;
     }
 }
 
