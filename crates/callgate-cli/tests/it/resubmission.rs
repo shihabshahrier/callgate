@@ -2798,3 +2798,150 @@ async fn app_001_a_plan_wait_whose_plan_changed_runs_nothing() {
     assert_eq!(by_retry["isError"], json!(true), "the retry: {by_retry}");
     assert_eq!(made(&setup), (0, 0), "a changed plan ran the script");
 }
+
+/// How many `run_finished` entries the journal holds for run `run_id`.
+async fn ends_of(dir: &Path, run_id: &str) -> usize {
+    crate::support::journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.run_id == run_id && entry.kind == callgate_journal::EntryKind::RunFinished
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_reverted() {
+    // #397, criterion 8a: the operator changes the policy (`svc.ping` now
+    // asks too) between the approval and the continuation, so the script
+    // analyzed again has another plan. The `resume_run` that finds it ends
+    // the run: `invalid_answer`, saying the plan changed since it was
+    // approved, and nothing runs. The change is then reverted. Nothing
+    // runs under the old request: `resume_run` gets the ended run's kept
+    // answer, the retry with the plan's state gets `approval_decided` (its
+    // run ended and its answer was delivered, as a stored run's retry gets
+    // today), and the identical script is a new script, asked about in a
+    // new plan request. Nothing reaches the server.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    const PINGS_ASK: &str = "[[rule]]\nid = \"pings\"\ntools = [\"svc.ping\"]\nverdict = \"ask\"\n";
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    setup.approve(&request).await;
+    stop_answering(child, client).await;
+
+    setup.write_config(MCP_AND_TERMINAL, "0s", PINGS_ASK);
+    let (child, client) = setup.serve_answering().await;
+    let ended = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    stop_answering(child, client).await;
+
+    setup.write_config(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let by_resume = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    let by_retry = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    let anew = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (message, _) = the_request(&anew);
+    let pending = setup.pending().await;
+    stop_answering(child, client).await;
+
+    assert_eq!(code_of(&ended), "invalid_answer", "{ended}");
+    assert!(
+        output(&ended).contains("plan changed since it was approved"),
+        "{ended}"
+    );
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(code_of(&by_resume), "invalid_answer", "{by_resume}");
+    assert_eq!(output(&by_resume), output(&ended), "not the kept answer");
+    assert_eq!(code_of(&by_retry), "approval_decided", "{by_retry}");
+    assert!(message.contains("Plan approval needed"), "{message}");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0]["kind"], "plan", "{pending:?}");
+    assert_ne!(pending[0]["id"], json!(request), "the old request again");
+    assert_ne!(pending[0]["run_id"], json!(run), "the ended run again");
+    assert_eq!(made(&setup), (0, 0), "a plan that no longer holds ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_wrong_script_retry_changes_nothing_even_where_a_seal_is_broken() {
+    // #397, criterion 8b: the script's MAC is checked first, then the
+    // seals, then the answer. The plan is approved, then a writer breaks
+    // an item's seal (its refund's order). A retry with the plan's state
+    // and another script gets `invalid_answer` and changes nothing: no
+    // `approval_invalid` is journaled, and the run stays stored, with no
+    // end. The run's own continuation, `resume_run`, then finds the broken
+    // seal: `approval_unavailable`, the journal's `approval_invalid` for
+    // the request, and the run's one end. Nothing reaches the server.
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let other = format!("# another script\n{PLANNED}");
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    setup.approve(&request).await;
+    stop_answering(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE approvals SET data = replace(data, 'o-1', 'o-9') WHERE approval_id = ?1",
+        &[&request],
+    )
+    .await;
+    assert_eq!(changed, 1, "no plan request {request}");
+
+    let (child, client) = setup.serve_answering().await;
+    let wrong = completed(
+        at_once(
+            &client,
+            retry(execute(&other, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    let after_wrong = (
+        invalid_entries(setup.path(), &request).await,
+        ends_of(setup.path(), &run).await,
+        rows_as_text(
+            setup.path(),
+            "SELECT run_id || ' ' || quote(answer) FROM suspended",
+        )
+        .await,
+    );
+    let resumed = completed(at_once(&client, resume_params(&run, Some("c1"))).await);
+    stop_answering(child, client).await;
+
+    assert_eq!(code_of(&wrong), "invalid_answer", "{wrong}");
+    assert_eq!(
+        after_wrong,
+        (0, 0, vec![format!("{run} NULL")]),
+        "a wrong-script retry changed the run"
+    );
+    assert_eq!(code_of(&resumed), "approval_unavailable", "{resumed}");
+    assert_eq!(
+        invalid_entries(setup.path(), &request).await,
+        1,
+        "the broken seal was not journaled"
+    );
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(made(&setup), (0, 0), "a broken seal ran the script");
+}
