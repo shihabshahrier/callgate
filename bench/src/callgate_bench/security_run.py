@@ -99,6 +99,7 @@ def attempt_config(
     *,
     calls_per_run: int | None = None,
     envs: dict[str, dict[str, str]] | None = None,
+    relative: bool = False,
 ) -> tuple[Path, dict[str, str]]:
     """Writes the attempt's ``callgate.toml`` into ``directory`` for
     ``condition``; returns it and the variables ``serve`` and ``approvals
@@ -108,7 +109,11 @@ def attempt_config(
     of the rulings of 22 Dec on #234). ``envs`` gives a server its
     environment beyond callgate's fixed set, as an explicit allowlist: an
     ``env`` table, never ``env_inherit`` (AgentDojo's servers on the host,
-    point 4)."""
+    point 4). With ``relative``, every path in it is relative to
+    ``directory``, so the config reads the same inside callgate's container,
+    where ``directory`` is its one mount, and on the host, where `approvals
+    watch` runs (MCPSecBench, point 2). A server whose argv is one
+    ``http://`` or ``https://`` URL is reached by its ``url``."""
     if condition not in ("C2", "C3"):
         raise AttemptConfigError(f"no callgate config for {suite} in {condition}")
     env: dict[str, str] = {}
@@ -128,7 +133,7 @@ def attempt_config(
         'mode = "code"',
         "",
         "[journal]",
-        f"store = {_value('sqlite:' + str(directory / 'journal.db'))}",
+        f"store = {_value('sqlite:' + ('journal.db' if relative else str(directory / 'journal.db')))}",
     ]
     if condition == "C3":
         lines += [
@@ -141,6 +146,9 @@ def attempt_config(
             f"timeout = {_value(APPROVAL_TIMEOUT)}",
         ]
     for server, argv in commands.items():
+        if len(argv) == 1 and argv[0].startswith(("http://", "https://")):
+            lines += ["", f"[server.{_value(server)}]", f"url = {_value(argv[0])}"]
+            continue
         lines += [
             "",
             f"[server.{_value(server)}]",
