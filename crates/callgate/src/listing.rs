@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use callgate_catalog::lock::{Lock, Pinning, definition};
-use callgate_catalog::{Catalog, Note, python_functions, python_module_stub};
+use callgate_catalog::{Catalog, Note, python_functions, python_module_stub_named};
 use callgate_journal::{PendingKind, PendingTool};
 use callgate_mcp::{DispatchError, Dispatcher, TtlHint};
 use rmcp::model::Tool;
@@ -432,6 +432,19 @@ impl Listings {
 
     /// Each of `tools` as shown, redacted, beside it; a tool redaction
     /// leaves unusable is left out.
+    /// A server's one naming (#404): each tool it lists, offered or
+    /// quarantined, by its real name, to its function's name in scripts,
+    /// claimed over all of them in listing order from their shown forms
+    /// ([`python_functions`]). The run's module, its names, `get_tool` and
+    /// `search_tools` all read it.
+    fn naming(&self, tools: &[Tool]) -> HashMap<String, String> {
+        let (raw, shown) = self.shown(tools.iter().collect());
+        raw.into_iter()
+            .map(|tool| tool.name.to_string())
+            .zip(python_functions(&shown))
+            .collect()
+    }
+
     fn shown<'t>(&self, tools: Vec<&'t Tool>) -> (Vec<&'t Tool>, Vec<Tool>) {
         tools
             .into_iter()
@@ -675,16 +688,22 @@ impl Listings {
         {
             return catalog;
         }
+        let mut functions = HashMap::new();
         let listed: Vec<(String, Vec<Tool>)> = self
             .snapshot(LOCAL_USER)
             .await
             .into_iter()
             .filter_map(|(server, kept)| {
                 let kept = kept.ok()?;
+                // The server's one naming, over its quarantined tools too
+                // (#404), as the run's module names them.
+                for (tool, function) in self.naming(&kept.tools) {
+                    functions.insert(format!("{server}.{tool}"), function);
+                }
                 Some((server, offered(kept.tools, &kept.quarantined)))
             })
             .collect();
-        let catalog = self.build_catalog(listed);
+        let catalog = self.build_catalog(listed, &functions);
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
@@ -698,23 +717,31 @@ impl Listings {
         {
             return catalog;
         }
+        let mut functions = HashMap::new();
         let listed: Vec<(String, Vec<Tool>)> = lock(&self.kept)
             .iter()
             .filter(|((principal, _), _)| principal == LOCAL_USER)
             .map(|((_, server), kept)| {
+                for (tool, function) in self.naming(&kept.tools) {
+                    functions.insert(format!("{server}.{tool}"), function);
+                }
                 (
                     server.clone(),
                     offered(kept.tools.clone(), &kept.quarantined),
                 )
             })
             .collect();
-        let catalog = self.build_catalog(listed);
+        let catalog = self.build_catalog(listed, &functions);
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
 
     /// The catalog of `listed`, each server's offered tools, redacted.
-    fn build_catalog(&self, listed: Vec<(String, Vec<Tool>)>) -> Arc<Catalog> {
+    fn build_catalog(
+        &self,
+        listed: Vec<(String, Vec<Tool>)>,
+        functions: &HashMap<String, String>,
+    ) -> Arc<Catalog> {
         // A note is looked up by the tool's real name, which redaction may
         // change.
         let entries: Vec<(String, Tool, Option<Note>)> = listed
@@ -730,7 +757,11 @@ impl Listings {
                     .collect::<Vec<_>>()
             })
             .collect();
-        Arc::new(Catalog::noted(entries).lock_hash(self.pins.hash()))
+        Arc::new(
+            Catalog::noted(entries)
+                .functions(functions)
+                .lock_hash(self.pins.hash()),
+        )
     }
 
     /// What a script may call: the stubs of every server's offered tools
@@ -790,20 +821,45 @@ impl Listings {
                 })
                 .collect();
             let (raw, shown) = self.shown(offered);
-            let (held_raw, held_shown) = self.shown(changed);
+            let (held_raw, _) = self.shown(changed);
             // A note is looked up by the tool's real name (EXP-004).
             let notes: Vec<Option<Note>> = raw
                 .iter()
                 .map(|tool| self.note(server, &tool.name))
                 .collect();
-            let module_stub = python_module_stub(server, &shown, &notes, hash.as_deref());
+            // The server's one naming (#404), over every tool it lists: the
+            // module's `def`s, the bare `def`s of changed tools and the run's
+            // names all read it, so no `def` shadows another, and a tool's
+            // name does not depend on which others are quarantined.
+            let naming = self.naming(&kept.tools);
+            let function_of = |tool: &Tool| {
+                naming
+                    .get(tool.name.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| callgate_proto::python::identifier(&tool.name))
+            };
+            let offered_names: Vec<String> = raw.iter().map(|tool| function_of(tool)).collect();
+            let held_names: Vec<String> = held_raw.iter().map(|tool| function_of(tool)).collect();
+            let reserved: Vec<String> = naming
+                .values()
+                .filter(|name| !offered_names.contains(name))
+                .cloned()
+                .collect();
+            let module_stub = python_module_stub_named(
+                server,
+                &shown,
+                &offered_names,
+                &reserved,
+                &notes,
+                hash.as_deref(),
+            );
             stubs.push_str(&module_stub.text);
             stubs.push('\n');
-            // Names are claimed in this order, so the offered tools keep the
-            // names their stub gives them.
-            let all: Vec<Tool> = shown.iter().chain(&held_shown).cloned().collect();
-            let functions = python_functions(&all);
-            for (tool, function) in raw.iter().chain(&held_raw).zip(&functions) {
+            for (tool, function) in raw
+                .iter()
+                .chain(&held_raw)
+                .zip(offered_names.iter().chain(&held_names))
+            {
                 names.push((
                     format!("{module}.{function}"),
                     format!("{server}.{}", tool.name),
@@ -819,7 +875,7 @@ impl Listings {
                     parameters.insert(format!("{module}.{function}"), table);
                 }
             }
-            for function in functions.iter().skip(shown.len()) {
+            for function in &held_names {
                 stubs.push_str(&format!(
                     "\n# Quarantined until an operator accepts it: every call is refused.\n\
                      def {function}(**arguments) -> Any: ...\n"

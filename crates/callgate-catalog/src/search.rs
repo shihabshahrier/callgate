@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{Note, ObservedType, python_signature, python_tool_stub_with};
+use crate::stubs::{Note, ObservedType, python_signature_named, python_tool_stub_named};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -82,6 +82,9 @@ struct Entry {
     tool: Tool,
     /// What its stub says besides its description; not indexed.
     note: Option<Note>,
+    /// Its function's name in its server's one naming, when the catalog
+    /// was given it ([`Catalog::functions`]; #404); else it is named alone.
+    function: Option<String>,
     /// `server.tool`.
     full: String,
     /// The document's length, in tokens.
@@ -146,6 +149,7 @@ impl Catalog {
                 server,
                 tool,
                 note,
+                function: None,
                 full,
                 length: document.len() as f64,
             });
@@ -252,19 +256,26 @@ impl Catalog {
                     let note = entry.note_with(observed(&entry.full));
                     format!(
                         "{}\n",
-                        python_signature(&entry.server, &entry.tool, note.as_ref())
+                        python_signature_named(
+                            &entry.server,
+                            &entry.tool,
+                            entry.function.as_deref(),
+                            note.as_ref(),
+                        )
                     )
                 })
                 .collect(),
             Detail::Full => found
                 .map(|entry| {
                     let note = entry.note_with(observed(&entry.full));
-                    python_tool_stub_with(
+                    python_tool_stub_named(
                         &entry.server,
                         &entry.tool,
+                        entry.function.as_deref(),
                         note.as_ref(),
                         self.lock.as_deref(),
                     )
+                    .text
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
@@ -276,6 +287,23 @@ impl Catalog {
     pub fn get_tool(&self, full: &str) -> Option<String> {
         self.entry(full)
             .map(|entry| entry.stub(self.lock.as_deref()))
+    }
+
+    /// The catalog, each tool's function named as `functions` names it,
+    /// by `server.tool`: its server's one naming over every tool it lists,
+    /// as the run's module names it (#404). A tool it does not name is named
+    /// alone.
+    pub fn functions(mut self, functions: &HashMap<String, String>) -> Catalog {
+        for entry in &mut self.entries {
+            entry.function = functions.get(&entry.full).cloned();
+        }
+        self
+    }
+
+    /// The function name of the tool `server.tool`, when the catalog was
+    /// given its server's naming ([`Catalog::functions`]).
+    pub fn function(&self, full: &str) -> Option<&str> {
+        self.entry(full).and_then(|entry| entry.function.as_deref())
     }
 
     /// The catalog, its stubs' headers carrying `lock`, the hash of the
@@ -298,7 +326,14 @@ impl Entry {
     /// The tool's stub, with its note (EXP-004), its header carrying `lock`
     /// (CON-004).
     fn stub(&self, lock: Option<&str>) -> String {
-        python_tool_stub_with(&self.server, &self.tool, self.note.as_ref(), lock)
+        python_tool_stub_named(
+            &self.server,
+            &self.tool,
+            self.function.as_deref(),
+            self.note.as_ref(),
+            lock,
+        )
+        .text
     }
 
     /// Its note, with `observed` as its observed return type (TYP-004).

@@ -134,7 +134,7 @@ pub fn python_stub_with(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> String {
-    module_stub(server, tools, notes, lock).0.text
+    module_stub(server, tools, None, notes, lock).0.text
 }
 
 /// A tool's parameters as its stub names them (#399): for each, its name in
@@ -166,11 +166,55 @@ pub fn python_module_stub(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> ModuleStub {
-    let (stub, parameters) = module_stub(server, tools, notes, lock);
+    let (stub, parameters) = module_stub(server, tools, None, notes, lock);
     ModuleStub {
         text: stub.text,
         parameters,
     }
+}
+
+/// [`python_module_stub`], its `tools` named `names` (one each, in order),
+/// and `reserved` taken by nothing it writes (#404): the server's one
+/// naming, [`python_functions`] over every tool it lists, offered or
+/// quarantined, so a tool's name never depends on which others are
+/// quarantined, and a quarantined tool's bare `def`, which the caller
+/// writes under its reserved name, never shadows an offered tool.
+pub fn python_module_stub_named(
+    server: &str,
+    tools: &[Tool],
+    names: &[String],
+    reserved: &[String],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> ModuleStub {
+    debug_assert_eq!(tools.len(), names.len());
+    let (stub, parameters) = module_stub(server, tools, Some((names, reserved)), notes, lock);
+    ModuleStub {
+        text: stub.text,
+        parameters,
+    }
+}
+
+/// [`python_tool_stub_checked`], the tool's function named `name` when
+/// given: its name in its server's one naming (#404), as `get_tool` and
+/// `search_tools` show it.
+pub fn python_tool_stub_named(
+    server: &str,
+    tool: &Tool,
+    name: Option<&str>,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> ToolStub {
+    let names: Vec<String> = name.map(str::to_owned).into_iter().collect();
+    let named = name.map(|_| (names.as_slice(), &[][..]));
+    module_stub(
+        server,
+        std::slice::from_ref(tool),
+        named,
+        &[note.cloned()],
+        lock,
+    )
+    .0
 }
 
 /// One tool's stub, and whether its schemas were over [`MAX_STUB_VISITS`],
@@ -192,14 +236,27 @@ pub fn python_tool_stub_checked(
     note: Option<&Note>,
     lock: Option<&str>,
 ) -> ToolStub {
-    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock).0
+    module_stub(
+        server,
+        std::slice::from_ref(tool),
+        None,
+        &[note.cloned()],
+        lock,
+    )
+    .0
 }
 
 /// The module stub of [`python_stub_with`]; `over_budget` when any of its
 /// tools was over the budget. With it, each tool's [`Parameters`].
+///
+/// `named`, when given, is the server's one naming (#404): each tool's
+/// function name, then the names of the server's other listed tools, which
+/// the module does not write but nothing in it may take. Without it, the
+/// tools are named among themselves.
 fn module_stub(
     server: &str,
     tools: &[Tool],
+    named: Option<(&[String], &[String])>,
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> (ToolStub, Vec<(String, Parameters)>) {
@@ -207,10 +264,18 @@ fn module_stub(
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
     }
-    let names = claim_all(
-        tools.iter().map(|tool| tool.name.as_ref()),
-        &mut module.taken,
-    );
+    let names = match named {
+        Some((names, reserved)) => {
+            for name in names.iter().chain(reserved) {
+                module.taken.insert(name.clone());
+            }
+            names.to_vec()
+        }
+        None => claim_all(
+            tools.iter().map(|tool| tool.name.as_ref()),
+            &mut module.taken,
+        ),
+    };
     let functions: Vec<Function> = tools
         .iter()
         .zip(&names)
@@ -263,12 +328,30 @@ fn module_stub(
 /// One tool as one line of Python (DIS-002's `signature` detail): its
 /// stub's signature, `...`, and a comment with `server.tool`, the first
 /// sentence of its description and its note's tag.
+#[cfg(test)]
 pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -> String {
+    python_signature_named(server, tool, None, note)
+}
+
+/// [`python_signature`], the function named `name` when given: its name in
+/// its server's one naming (#404).
+pub(crate) fn python_signature_named(
+    server: &str,
+    tool: &Tool,
+    name: Option<&str>,
+    note: Option<&Note>,
+) -> String {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
     }
-    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
+    let name = match name {
+        Some(name) => {
+            module.taken.insert(name.to_owned());
+            name.to_owned()
+        }
+        None => claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0),
+    };
     let function = module.function(server, tool, &name, note);
     let mut line = format!(
         "{}: ...  # {}.{}",

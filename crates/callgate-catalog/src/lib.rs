@@ -31,7 +31,8 @@ pub use plan::Plan;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
     MAX_DEPTH, MAX_STUB_VISITS, ModuleStub, Note, ObservedType, Parameters, ToolStub,
-    python_functions, python_module_stub, python_noted_stub, python_noted_tool_stub, python_stub,
-    python_stub_pinned, python_stub_with, python_tool_stub, python_tool_stub_checked,
-    python_tool_stub_pinned, python_tool_stub_with, stub_visits,
+    python_functions, python_module_stub, python_module_stub_named, python_noted_stub,
+    python_noted_tool_stub, python_stub, python_stub_pinned, python_stub_with, python_tool_stub,
+    python_tool_stub_checked, python_tool_stub_named, python_tool_stub_pinned,
+    python_tool_stub_with, stub_visits,
 };

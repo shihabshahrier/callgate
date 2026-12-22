@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
-    python_tool_stub_checked,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_named,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -164,11 +163,20 @@ impl CodeMode {
                     .observed(&found, &format!("{server}.{tool}"))
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
+                // Its name in its server's one naming, as the run's module
+                // and `search_tools` name it (#404).
+                let function = self
+                    .calls
+                    .catalog()
+                    .await
+                    .function(&format!("{server}.{tool}"))
+                    .map(str::to_owned);
                 match self.calls.secrets().tools(vec![found]).pop() {
                     Some(shown) => {
-                        let stub = python_tool_stub_checked(
+                        let stub = python_tool_stub_named(
                             server,
                             &shown,
+                            function.as_deref(),
                             note.as_ref(),
                             self.calls.lock_hash().as_deref(),
                         );
