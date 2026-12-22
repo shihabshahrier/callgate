@@ -301,14 +301,10 @@ impl AnswerForm {
                 )));
             }
             // By key: the value is the call's own (finding 6).
-            if grant
-                .constraints
-                .keys()
-                .any(|key| !offered.contains_key(key))
-            {
+            if granted_constraints(&item.detail, &offered, &grant.constraints).is_err() {
                 // The key is the approver's: not quoted.
                 return Err(AnswerRefused::new(format!(
-                    "a constraint of item {}'s grant was not offered",
+                    "item {}'s grant names constraints it was not offered as they are",
                     grant.item
                 )));
             }
@@ -325,6 +321,35 @@ impl AnswerForm {
         }
         Ok(())
     }
+}
+
+/// The constraints a grant of the item with `detail` keeps, from what the
+/// answer named (`named`, by key) and what the item `offered`: each value is
+/// the call's own (finding 6 of the review of #273). A plan's item takes its
+/// whole offer or none (G2 of the review of `8d148ea7` on #289), so an
+/// answer that names nothing takes the whole offer, and one that names keys
+/// must name exactly the offered ones (item 4 of the review of `2d47678b`).
+/// Another item keeps the named keys, each of which must be offered. `Err`
+/// when the answer names what was not offered as it is.
+pub(crate) fn granted_constraints(
+    detail: &Value,
+    offered: &Map<String, Value>,
+    named: &Map<String, Value>,
+) -> Result<Map<String, Value>, ()> {
+    if detail["plan"].is_object() {
+        let whole = named.is_empty()
+            || (named.len() == offered.len() && named.keys().all(|key| offered.contains_key(key)));
+        return if whole { Ok(offered.clone()) } else { Err(()) };
+    }
+    named
+        .keys()
+        .map(|key| {
+            offered
+                .get(key)
+                .map(|value| (key.clone(), value.clone()))
+                .ok_or(())
+        })
+        .collect()
 }
 
 /// A text that is not the item numbers of items that offer a grant

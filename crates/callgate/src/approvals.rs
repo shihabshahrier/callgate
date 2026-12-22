@@ -1101,14 +1101,13 @@ impl Approvals {
                     return Err(refused("expires past its scope's cap"));
                 }
                 // By key: the value is the call's own (finding 6 of the
-                // review of #273).
-                let mut constraints = serde_json::Map::new();
-                for key in grant.constraints.keys() {
-                    let Some(value) = offered.get(key) else {
-                        return Err(refused("names a key it was not offered"));
-                    };
-                    constraints.insert(key.clone(), value.clone());
-                }
+                // review of #273); a plan's item takes its whole offer (item
+                // 4 of the review of `2d47678b`).
+                let Ok(constraints) =
+                    answer::granted_constraints(&item.detail, &offered, &grant.constraints)
+                else {
+                    return Err(refused("names constraints it was not offered as they are"));
+                };
                 item.detail["granted"] = json!({
                     "scope": match grant.scope {
                         AnswerScope::Run => "run",
