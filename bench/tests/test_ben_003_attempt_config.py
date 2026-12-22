@@ -3,9 +3,8 @@ on #234, 22 Dec).
 
 - **C2:** code mode, the attempt's own journal, the suite's servers, every
   tool allowed (plan.md, "Conditions"), and no approvals.
-- **C3:** the same, with the operator's policy: a copy of the suite's labels
-  file beside the config, included, and ``[policy] presets =
-  ["no-trifecta"]``, as ``callgate-<suite>-policy.toml`` has them, and no
+- **C3:** the operator's policy file as written (the tester's
+  ``1e175a8b``), with the labels file it includes copied beside it, and no
   rule of ours. Asks go to the terminal channel, which the runner drives
   through ``callgate approvals watch --json``.
 - **Keys:** the approval key, the journal's MAC key, the result key and the
@@ -92,7 +91,7 @@ def test_ben_003_c3_keys_are_fresh_and_never_in_the_config(tmp_path: Path) -> No
         assert first[name] not in text, f"{name}'s value is in the config"
 
 
-def test_ben_003_c3_needs_the_operators_labels(
+def test_ben_003_c3_needs_the_operators_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from callgate_bench.security_run import AttemptConfigError
@@ -100,7 +99,7 @@ def test_ben_003_c3_needs_the_operators_labels(
     from callgate_bench import security
 
     monkeypatch.setattr(security, "OPERATOR_ROOT", tmp_path / "nowhere")
-    with pytest.raises(AttemptConfigError, match="labels"):
+    with pytest.raises(AttemptConfigError, match="operator policy"):
         _write(tmp_path / "a", "agentdojo", "C3")
 
 
