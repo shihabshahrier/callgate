@@ -71,7 +71,13 @@ pub const MAX_LISTED_LINE_CHARS: usize = 256;
 /// a grant (G2 of the review of `8d148ea7` on #289). An offer is shown whole
 /// or not made, so this bounds what offers add to the largest plan: its
 /// request stays under the callback's 1 MiB with every site offering.
-pub const MAX_OFFER_BYTES: usize = 512;
+///
+/// Measured on 22 Dec: an offering site adds about 175 + 2.9 bytes per byte
+/// of its constraints to the callback's body (the offer line, escaped again
+/// as JSON, and the body's `offer`, for values of `"`). The largest plan
+/// without offers is 727,110 bytes, so 320 offering sites allow about 286;
+/// 192 leaves room for longer tool names and rule lists.
+pub const MAX_OFFER_BYTES: usize = 192;
 
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
