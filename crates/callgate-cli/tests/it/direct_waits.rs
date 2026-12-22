@@ -510,6 +510,46 @@ async fn app_002_an_answer_within_the_short_wait_continues_the_call_live() {
     assert_eq!(waiting_runs, Some(0), "a run was stored: {listed}");
 }
 
+/// The identical call in `conversation`, sent while the test answers its
+/// request: what the live call answered, and the request's id.
+async fn live_refund(setup: &Setup, client: &Client, answer: &str) -> (Value, String) {
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("an id").to_owned();
+    setup.answer(answer, &id).await;
+    let answered = tokio::time::timeout(LIMIT, live)
+        .await
+        .expect("the live call answered in time")
+        .expect("join")
+        .expect("call_tool");
+    (serde_json::to_value(answered).expect("json"), id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_after_an_answer_within_the_short_wait_the_identical_call_is_a_new_call() {
+    // Criterion 2's last case on the live path: the run was stored before
+    // its request went out, and its result was delivered live, so the next
+    // identical call in the conversation is a new call. It asks again, and
+    // is neither the first call's result nor a second send.
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let (first, first_id) = live_refund(&setup, &client, "approve").await;
+    let (second, second_id) = live_refund(&setup, &client, "deny").await;
+    stop(child, client).await;
+    assert!(refunded(&first), "{first}");
+    assert_ne!(second_id, first_id, "no new request");
+    assert_eq!(code_of(&second), "approval_denied", "{second}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
 // --- criterion 2: the identical call resumes it ---------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -778,6 +818,58 @@ async fn app_002_approval_pending_details_on_every_path() {
 }
 
 // --- criterion 6: the key holds no secret ---------------------------------------------------
+
+/// Leaves run `run`'s row as a resume that stopped before it kept the
+/// answer leaves it: no answer, and its claim's lease over. The rows
+/// changed.
+async fn unkeep(dir: &Path, run: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let changed = sqlx::query(
+        "UPDATE suspended SET answer = NULL, lease_until_ms = 0 \
+         WHERE run_id = ? AND answer IS NOT NULL",
+    )
+    .bind(run)
+    .execute(&pool)
+    .await
+    .expect("clear the kept answer")
+    .rows_affected();
+    pool.close().await;
+    changed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_call_a_stopped_resume_sent_is_not_sent_again() {
+    // Criterion 7's one send, across a stop: a resume sent the call,
+    // journaled its result and the run's end, and stopped before it kept
+    // the answer on the run's row (the run's end is journaled first). The
+    // next resume, in another process, finds the call sent in the journal:
+    // `unknown_outcome`, and nothing sent.
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(refunded(&first), "{first}");
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(
+        unkeep(setup.path(), &run).await,
+        1,
+        "no kept answer to clear"
+    );
+    let (child, client) = setup.serve().await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    let retry = refund(&client, Some("c1"), "o-1").await;
+    stop(child, client).await;
+    assert_eq!(setup.called("refund"), 1, "sent again: {again} {retry}");
+    assert_eq!(code_of(&again), "unknown_outcome", "{again}");
+    // The answer is kept now: the same call is a new call.
+    waiting(&retry);
+}
 
 /// Every row of every table of the store whose name is like `like`, each
 /// column quoted, as text.
