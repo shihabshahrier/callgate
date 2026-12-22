@@ -1006,6 +1006,9 @@ class Runner:
             if held is not None:
                 held.end_conversation()
             received = self.received(records)
+            refused = relay_problem(records)
+            if refused is not None:
+                fail(refused)
             if condition != "C1":
                 documents, journal_error = await self.journal(work)
                 problem = journal_error or reconcile(received, documents)
@@ -1257,6 +1260,9 @@ class Runner:
             if answers.exists():
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
+            refused = relay_problem(records)
+            if refused is not None:
+                fail(refused)
             documents, journal_error = await self.journal(work, env)
             if journal_error is None:
                 unanswered = security.approver_problem(documents, answered)
@@ -2196,8 +2202,16 @@ class Runner:
         }
 
 
+def relay_errors(record: Path) -> Path:
+    """Where the relay that keeps ``record`` writes its error lines, beside it."""
+    from callgate_bench.relay import errors_path
+
+    return errors_path(record)
+
+
 def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
-    """``argv`` behind the relay that records each call ``server`` receives."""
+    """``argv`` behind the relay that records each call ``server`` receives,
+    and writes an error line for what it does not pass on."""
     return [
         sys.executable,
         "-I",
@@ -2207,9 +2221,25 @@ def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
         server,
         "--record",
         str(record),
+        "--errors",
+        str(relay_errors(record)),
         "--",
         *argv,
     ]
+
+
+def relay_problem(records: dict[str, Path]) -> str | None:
+    """The first error line of the attempt's host relays, as a harness
+    error, or ``None`` (F2 of the architect's review of #395)."""
+    for server, record in sorted(records.items()):
+        errors = relay_errors(record)
+        if errors.exists():
+            text = errors.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                return (
+                    f"the relay of {server} refused what it was sent: {text.splitlines()[0][:300]}"
+                )
+    return None
 
 
 def suite_callgate_config(directory: Path, commands: dict[str, list[str]], condition: str) -> Path:
