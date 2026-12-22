@@ -46,10 +46,16 @@ RELAY = (
 
 
 def _relay() -> ModuleType:
+    """The relay, loaded afresh. Its ``_die`` (a receipt that cannot be
+    written, F5) ends the process; a relay's threads outlive the test that
+    started them, and pytest removes that test's directory, so here ``_die``
+    only notes its message in ``died``."""
     spec = importlib.util.spec_from_file_location("netrelay", RELAY)
     assert spec is not None and spec.loader is not None, RELAY
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.died = []
+    module._die = module.died.append
     return module
 
 
@@ -477,20 +483,14 @@ def test_ben_003_a_server_that_answers_no_http_is_an_error(tmp_path: Path) -> No
 
 
 def test_ben_003_a_call_the_relay_cannot_record_is_not_forwarded_and_stops_the_relay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     # F5: a receipt that cannot be written (a full disk, here a records
     # directory that cannot be written to) is not swallowed. The call is not
     # passed to the server, and the relay stops (`_die`), which the runner
     # sees as a relay that is not running (F3) and makes a harness error.
     relay = _relay()
-    died: list[str] = []
-
-    def die(message: str) -> None:
-        # The real `_die` ends the process; this one only notes it.
-        died.append(message)
-
-    monkeypatch.setattr(relay, "_die", die)
+    died = relay.died
     records = tmp_path / "records"
     records.mkdir()
     upstream, got = _line_server()

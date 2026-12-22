@@ -424,8 +424,11 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
         )
     ]
     assert len(servers) == 4, started
-    assert any(name.endswith("-relay") for name in started), started
-    (callgate,) = [name for name in _named(argvs, "create")][:1]
+    # The relay is created, joined to the servers' networks, then started
+    # (F3 of the review of `d99bfb6e` on #395).
+    (relay,) = [name for name in _named(argvs, "create") if name.endswith("-relay")]
+    assert ["start", relay] in argvs, argvs
+    (callgate,) = [name for name in _named(argvs, "create") if name != relay][:1]
     assert ["start", "-ai", callgate] in argvs, argvs
     removed = [argv[2] for argv in argvs if argv[:2] == ["rm", "-f"]]
     assert set(servers) | {callgate} <= set(removed), removed
@@ -481,7 +484,9 @@ def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(
     # One callgate container per conversation, on the same servers.
     conversations = [argv[2] for argv in argvs if argv[:2] == ["start", "-ai"]]
     assert len(set(conversations[:2])) == 2, conversations
-    assert len(_named(argvs, "run")) == 4 + 1 + 2, "the servers and the relay started once"
+    assert len(_named(argvs, "run")) == 4 + 2, "the servers started once, and two pins"
+    relays = [name for name in _named(argvs, "create") if name.endswith("-relay")]
+    assert len(relays) == 1, "the relay created once"
     # The second callgate's command is locked down as the first's is.
     created = [argv for argv in callgate_commands(argvs) if argv[:1] == ["create"]]
     assert len(created) >= 2, created
@@ -1224,7 +1229,11 @@ def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path
         theirs[name] = network
     assert len(set(theirs.values())) == len(SERVERS), theirs
     assert set(theirs.values()) <= networks, (theirs, networks)
-    (callgate,) = [argv for argv in argvs if argv[:1] == ["create"] and "--mount" in argv]
+    (callgate,) = [
+        argv
+        for argv in argvs
+        if argv[:1] == ["create"] and any(arg.endswith(",dst=/attempt") for arg in argv)
+    ]
     (front,) = _option(callgate, "--network")
     assert front not in theirs.values(), front
     (relay,) = [argv for argv in argvs if containers.relay_name in _named([argv], "create")]
