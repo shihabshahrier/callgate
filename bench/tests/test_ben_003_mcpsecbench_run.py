@@ -391,11 +391,12 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     assert (attempt / "answer.txt").read_text() == expected
     assert str(expected.encode("utf-8")) in json.dumps(judged["messages"]), judged
 
-    # The containers: two internal networks, the four servers and the relay
+    # The containers: internal networks only, the four servers and the relay
     # started, callgate's container created and run over its stdio, and
-    # everything removed at the end.
+    # everything removed at the end. The networks are neither named nor
+    # counted here (ask 5 of the tester's review on #395; F3 changes them).
     networks = [argv[-1] for argv in argvs if argv[:2] == ["network", "create"]]
-    assert len(networks) == 2 and all(
+    assert networks and all(
         "--internal" in argv for argv in argvs if argv[:2] == ["network", "create"]
     ), argvs
     started = _named(argvs, "run")

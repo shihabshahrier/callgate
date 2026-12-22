@@ -48,6 +48,31 @@ def _removed(log: list[list[str]]) -> tuple[set[str], set[str]]:
     return containers, networks
 
 
+def _created(log: list[list[str]]) -> tuple[set[str], set[str]]:
+    """The containers (each ``run`` or ``create`` by its ``--name``) and the
+    networks (each ``network create``) the log made or tried to make. A
+    command that did not end may have made what it names, so it counts."""
+    containers = {
+        args[args.index("--name") + 1]
+        for args in log
+        if args[:1] in (["run"], ["create"]) and "--name" in args
+    }
+    networks = {args[-1] for args in log if args[:2] == ["network", "create"]}
+    return containers, networks
+
+
+def _all_removed(log: list[list[str]], *, but: frozenset[str] = frozenset()) -> None:
+    """Every container and network the log made is removed, read from the
+    log alone, ``but`` those named; no network is named or counted, so a
+    change to the attempt's networks (F3) changes no assertion here."""
+    made, networks = _created(log)
+    removed, gone = _removed(log)
+    assert made, "the log made no container"
+    assert networks, "the log made no network"
+    assert made - but <= removed, f"containers left: {sorted(made - but - removed)}"
+    assert networks <= gone, f"networks left: {sorted(networks - gone)}"
+
+
 def test_ben_003_a_start_that_times_out_removes_what_it_made(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -56,10 +81,10 @@ def test_ben_003_a_start_that_times_out_removes_what_it_made(
     containers, log = _containers(tmp_path, monkeypatch, "--records")
     with pytest.raises(subprocess.TimeoutExpired):
         containers.start()
-    removed, networks = _removed(log)
+    removed, _ = _removed(log)
     made = {containers.names[server] for server in SERVERS}
     assert made <= removed, f"servers left running: {made - removed}"
-    assert {containers.front, containers.back} <= networks, networks
+    _all_removed(log)
     assert containers.started == [] and containers.networks == []
 
 
@@ -70,9 +95,7 @@ def test_ben_003_another_callgate_that_times_out_removes_the_attempts_containers
     containers.start()
     with pytest.raises(subprocess.TimeoutExpired):
         containers.another_callgate()
-    removed, networks = _removed(log)
-    assert containers.callgate_name in removed and containers.relay_name in removed, removed
-    assert {containers.front, containers.back} <= networks, networks
+    _all_removed(log)
 
 
 def test_ben_003_a_pin_container_that_did_not_end_is_removed(
@@ -85,6 +108,7 @@ def test_ben_003_a_pin_container_that_did_not_end_is_removed(
     containers.stop()
     removed, _ = _removed(log)
     assert f"{containers.callgate_name}-pin" in removed, removed
+    _all_removed(log)
 
 
 def test_ben_003_a_stop_whose_docker_times_out_removes_the_rest_and_says_so(
@@ -96,7 +120,7 @@ def test_ben_003_a_stop_whose_docker_times_out_removes_the_rest_and_says_so(
     containers, log = _containers(tmp_path, monkeypatch, "rm -f cgb-ben-003-test-relay")
     containers.start()
     problems = containers.stop()
-    removed, networks = _removed(log)
-    assert containers.callgate_name in removed and containers.names["compute-helper"] in removed
-    assert {containers.front, containers.back} <= networks, networks
+    # The relay's `rm -f` is in the log but did not end: it is reported, and
+    # everything else is still removed.
+    _all_removed(log, but=frozenset({"cgb-ben-003-test-relay"}))
     assert any("cgb-ben-003-test-relay" in problem for problem in problems), problems
