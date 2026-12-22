@@ -608,15 +608,49 @@ pub struct JournalReader {
     pool: SqlitePool,
 }
 
-/// The condition that leaves one-call runs (#390) out of a count over
-/// `suspended AS s`: a run whose `run_started` names mode `direct` or
+/// The count of runs suspended for approval, not claimed, that a resume
+/// could still continue at `?1`, as [`JournalReader::suspended_runs`] reads
+/// it, from a store with only the `suspended` table (`single`) or with
+/// `suspended_requests` too (`several`), with the conditions `and` after.
+macro_rules! suspended_count {
+    (single $(, $and:expr)?) => {
+        concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
+             WHERE s.taken = 0
+               AND (a.approval_id IS NULL
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+            $(, $and)?
+        )
+    };
+    (several $(, $and:expr)?) => {
+        concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             WHERE s.taken = 0 AND EXISTS (
+                 SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                UNION ALL SELECT approval_id FROM suspended_requests
+                                          WHERE run_id = s.run_id) AS r
+                 LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
+                 WHERE a.approval_id IS NULL
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+            $(, $and)?
+        )
+    };
+}
+
+/// The condition that leaves one-call runs (#390) out of a
+/// [`suspended_count!`]: a run whose `run_started` names mode `direct` or
 /// `passthrough`. Read from the journal's own record of the run's start, as
 /// `runs list` reads a run's mode, so the store needs no column of its own.
-const ONE_CALL_RUNS_LEFT_OUT: &str = "
-                 AND NOT EXISTS (
-                     SELECT 1 FROM journal_entries AS j
-                     WHERE j.run_id = s.run_id AND j.kind = 'run_started'
-                       AND json_extract(j.data, '$.mode') IN ('direct', 'passthrough'))";
+macro_rules! one_call_runs_left_out {
+    () => {
+        "
+             AND NOT EXISTS (
+                 SELECT 1 FROM journal_entries AS j
+                 WHERE j.run_id = s.run_id AND j.kind = 'run_started'
+                   AND json_extract(j.data, '$.mode') IN ('direct', 'passthrough'))"
+    };
+}
 
 /// The wall-time limit of a run whose start recorded none: the default
 /// `wall_ms`.
@@ -1205,32 +1239,16 @@ impl JournalReader {
     async fn count_suspended(&self, now_ms: u64, scripts_only: bool) -> Result<u64, StoreError> {
         // A run that waits for several requests (K4 of the review of #285)
         // is one while any of them has not expired.
-        let runs = match self.stored_runs().await? {
-            StoredRuns::None => return Ok(0),
-            StoredRuns::Single => {
-                "SELECT COUNT(*) FROM suspended AS s
-                 LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
-                 WHERE s.taken = 0
-                   AND (a.approval_id IS NULL
-                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
-            }
-            StoredRuns::Several => {
-                "SELECT COUNT(*) FROM suspended AS s
-                 WHERE s.taken = 0 AND EXISTS (
-                     SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
-                                    UNION ALL SELECT approval_id FROM suspended_requests
-                                              WHERE run_id = s.run_id) AS r
-                     LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
-                     WHERE a.approval_id IS NULL
-                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+        let text = match (self.stored_runs().await?, scripts_only) {
+            (StoredRuns::None, _) => return Ok(0),
+            (StoredRuns::Single, false) => suspended_count!(single),
+            (StoredRuns::Single, true) => suspended_count!(single, one_call_runs_left_out!()),
+            (StoredRuns::Several, false) => suspended_count!(several),
+            (StoredRuns::Several, true) => {
+                suspended_count!(several, one_call_runs_left_out!())
             }
         };
-        let text = if scripts_only {
-            format!("{runs}{ONE_CALL_RUNS_LEFT_OUT}")
-        } else {
-            runs.to_owned()
-        };
-        let count: i64 = sqlx::query_scalar(&text)
+        let count: i64 = sqlx::query_scalar(text)
             .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
             .fetch_one(&self.pool)
             .await

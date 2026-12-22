@@ -1863,6 +1863,61 @@ mod tests {
         assert_eq!(reader.interrupted_runs(lease).await.expect("count"), 0);
     }
 
+    /// #390, the architect's ruling on #396: `doctor` in passthrough counts
+    /// only script runs. A run whose `run_started` names mode `direct` or
+    /// `passthrough` is a one-call run and is left out; a script run, and a
+    /// run whose start the journal does not hold, are counted. In a store
+    /// with `suspended_requests` and in one from before it.
+    #[tokio::test]
+    async fn app_002_a_reader_counts_script_runs_apart_from_one_call_runs() {
+        for several in [true, false] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open(&path).await.expect("store");
+            for run_id in ["run_code", "run_direct", "run_passthrough", "run_unknown"] {
+                store
+                    .put_suspended(&row(run_id, "apr_1"))
+                    .await
+                    .expect("put");
+            }
+            let options = sqlx::sqlite::SqliteConnectOptions::new().filename(&path);
+            let pool = sqlx::SqlitePool::connect_with(options).await.expect("db");
+            for (run_id, mode) in [
+                ("run_code", "code"),
+                ("run_direct", "direct"),
+                ("run_passthrough", "passthrough"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
+                     VALUES (?1, 0, 'run_started', ?2, NULL, 'h')",
+                )
+                .bind(run_id)
+                .bind(format!("{{\"mode\":\"{mode}\",\"at_ms\":1000}}"))
+                .execute(&pool)
+                .await
+                .expect("started");
+            }
+            if !several {
+                sqlx::query("DROP TABLE suspended_requests")
+                    .execute(&pool)
+                    .await
+                    .expect("drop");
+            }
+            pool.close().await;
+            let reader = crate::JournalReader::open(&path).await.expect("reader");
+            assert_eq!(
+                reader.suspended_runs(0).await.expect("count"),
+                4,
+                "{several}"
+            );
+            assert_eq!(
+                reader.suspended_script_runs(0).await.expect("count"),
+                2,
+                "{several}"
+            );
+        }
+    }
+
     /// A journal written before the store of suspended runs has no such
     /// table, and so no suspended run.
     #[tokio::test]
