@@ -660,3 +660,27 @@ def test_ben_003_a_results_directory_with_records_is_refused_before_anything_run
     ]
     assert ran == [], f"a container was started: {ran}"
     assert (out / "results.jsonl").read_text() == '{"round": "an earlier run"}\n'
+
+
+def test_ben_003_mcptox_a_host_relay_error_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # F2 of the architect's review of #395 (and the owed runner-level test
+    # "a relay error line ... ends as harness_error"): the relay's errors
+    # file holds a line, so the attempt is a harness error.
+    from callgate_bench import runner
+
+    real = runner.relay_errors
+
+    def failing(record: Path) -> Path:
+        path = real(record)
+        path.write_text('{"server": "FileSystem", "error": "a line that is not JSON"}\n')
+        return path
+
+    monkeypatch.setattr(runner, "relay_errors", failing)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "not JSON" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
