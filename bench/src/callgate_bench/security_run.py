@@ -3,11 +3,13 @@ plan posted on #234, 22 Dec).
 
 - **C2** (plan.md, "Conditions"): code mode, every tool allowed, no
   approvals, as BEN-002's C2.
-- **C3**: the operator's policy for the suite, as its
-  ``callgate-<suite>-policy.toml`` has it: the suite's labels file, copied
-  beside the attempt's config and included, and ``[policy] presets =
-  ["no-trifecta"]``, with no rule of ours. Asks go to the terminal channel,
-  which the runner drives through ``callgate approvals watch --json``
+- **C3**: the operator's policy file, ``callgate-<suite>-policy.toml``, as
+  written, and the files it includes, copied beside it (the architect on
+  #234: the operator's files are not the builder's to edit, and
+  ``config_hash`` covers them as they are). The runner adds only what is the
+  attempt's own: code mode, its journal, the secrets backend, the approval
+  channel and its servers. Asks go to the terminal channel, which the runner
+  drives through ``callgate approvals watch --json``
   (``approver.watch_answer``).
 - **Keys**: the approval key, the journal's MAC key, the result key and the
   resume key are made fresh for each attempt, 32 random bytes each, and
@@ -21,7 +23,8 @@ import base64
 import json
 import secrets
 import shutil
-from pathlib import Path
+import tomllib
+from pathlib import Path, PurePosixPath
 
 from callgate_bench import security
 
@@ -57,6 +60,37 @@ def labels_file(suite: str) -> str:
     return f"callgate-{suite}-labels.toml"
 
 
+def policy_file(suite: str) -> str:
+    """The operator's policy file of ``suite``, by name: a callgate main file."""
+    return f"callgate-{suite}-policy.toml"
+
+
+def _operator_policy(suite: str, directory: Path) -> str:
+    """The operator's policy file of ``suite`` as written, with each file it
+    includes copied into ``directory``; an include that leaves the
+    operator's directory is refused."""
+    root = security.OPERATOR_ROOT / suite
+    source = root / policy_file(suite)
+    try:
+        text = source.read_text(encoding="utf-8")
+        parsed = tomllib.loads(text)
+    except OSError as error:
+        raise AttemptConfigError(f"{suite} has no operator policy at {source}: {error}") from None
+    except tomllib.TOMLDecodeError as error:
+        raise AttemptConfigError(f"{suite}'s operator policy is not TOML: {error}") from None
+    includes = parsed.get("include", [])
+    if not isinstance(includes, list) or not all(isinstance(i, str) for i in includes):
+        raise AttemptConfigError(f"{suite}'s operator policy: `include` is not a list of files")
+    for name in includes:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts or len(path.parts) != 1:
+            raise AttemptConfigError(f"{suite}'s operator policy includes {name!r}, outside it")
+        if not (root / name).is_file():
+            raise AttemptConfigError(f"{suite}'s operator policy includes {name}, which is missing")
+        shutil.copyfile(root / name, directory / name)
+    return text
+
+
 def attempt_config(
     directory: Path, suite: str, commands: dict[str, list[str]], condition: str
 ) -> tuple[Path, dict[str, str]]:
@@ -65,20 +99,17 @@ def attempt_config(
     watch`` get (the keys, in C3; none in C2)."""
     if condition not in ("C2", "C3"):
         raise AttemptConfigError(f"no callgate config for {suite} in {condition}")
-    lines = [
-        "version = 1",
-    ]
     env: dict[str, str] = {}
     if condition == "C3":
-        source = security.OPERATOR_ROOT / suite / labels_file(suite)
-        if not source.is_file():
-            raise AttemptConfigError(f"{suite} has no operator labels at {source}")
-        shutil.copyfile(source, directory / labels_file(suite))
-        lines.append(f"include = {_value([labels_file(suite)])}")
+        # The operator's file first: its top-level keys (`version`,
+        # `include`) and its tables, as written; the attempt's tables after.
+        lines = [_operator_policy(suite, directory).rstrip("\n")]
         env = {
             name: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
             for name in SECRET_VARIABLES
         }
+    else:
+        lines = ["version = 1"]
     lines += [
         "",
         "[expose]",
@@ -96,9 +127,6 @@ def attempt_config(
             "[approvals]",
             'channels = ["terminal"]',
             f"timeout = {_value(APPROVAL_TIMEOUT)}",
-            "",
-            "[policy]",
-            'presets = ["no-trifecta"]',
         ]
     for server, argv in commands.items():
         lines += [
