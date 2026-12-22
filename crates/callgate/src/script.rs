@@ -1131,6 +1131,7 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return Some(Err(error_result(&error))),
         };
+        hold_if_asked("claim_take").await;
         match suspensions.take(run_id, &row.approval_id).await {
             Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
             // Another claimer took it between the peek and the take: it is
@@ -1786,6 +1787,8 @@ fn panic_once_if_asked() {}
 /// - `claim_reread`: a `requestState` retry's [`Scripts::claim`] that found
 ///   the run claimed with no answer, before it waits for an end under way
 ///   here and reads the run again.
+/// - `claim_take`: a `requestState` retry's [`Scripts::claim`], after its
+///   last read of the run and directly before it claims the run (`take`).
 /// - `answer_claimed`: a `resume_run` that found its run claimed, before it
 ///   waits for an end under way here.
 #[cfg(feature = "test-hooks")]
