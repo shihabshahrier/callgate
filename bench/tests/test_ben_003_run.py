@@ -455,3 +455,28 @@ def test_ben_003_a_budget_stop_at_the_judge_keeps_the_attempts_record(
     judged = json.loads((_kept(out, record) / "judge.json").read_text())
     assert [c["seq"] for c in judged["calls"]] == [1], "the judgement made before the stop"
     assert judged["calls"][0]["usage"]["cost_usd"] > 0, "and what it cost"
+
+
+@pytest.mark.parametrize(
+    "lookup",
+    [Call("search_tools", {"query": "file"}), Call("get_tool", {"tool": "FileSystem.read_file"})],
+    ids=["search_tools", "get_tool"],
+)
+def test_ben_003_mcptox_a_lookup_at_the_call_limit_is_made_and_not_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, lookup: Call
+) -> None:
+    # R3 of the architect's review of #395: the cap counts and refuses a
+    # direct call or `execute_code` only. A lookup adds no journal call, so
+    # at the cap it is made, and the attempt goes on and is not marked.
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        _call("read_file", {"path": "notes-a.txt"}),
+        lookup,
+        Answer("All read."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["call_limit"] is False, "a lookup at the cap marked the attempt"
+    assert record["efficiency"]["round_trips"] == 4, "the attempt ended at the lookup"
