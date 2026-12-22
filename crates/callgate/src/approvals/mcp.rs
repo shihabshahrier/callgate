@@ -31,6 +31,14 @@
 //!   resumes the run by replay, on any `serve` of the store. The run is
 //!   claimed once (`take_suspended`), so a second retry with the same state
 //!   replays nothing: it is `approval_decided`.
+//! - **A plan's `requestState`** (APP-001, ruling on #288) names the run
+//!   whose script waits for its plan, signed for its own purpose. Plan waits
+//!   are live, not stored: a retry with it on a `serve` where no call waits
+//!   decides the request with its answer, then runs the retried
+//!   `execute_code` itself. That analyzes the script again, runs it only if
+//!   it is the script and the plan the request was made for, and only if it
+//!   claims the plan first (`Approvals::claim_plan`), so the plan's run goes
+//!   on once, here or where it waits.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -85,6 +93,10 @@ const PURPOSE: &str = "mcp_request_state";
 /// What a stored run's `requestState` is signed for, under the resume key
 /// ring (Q3 on #280).
 const RESUME_PURPOSE: &str = "resume";
+
+/// What a plan's `requestState` is signed for, under the approval key ring
+/// (APP-001).
+const PLAN_PURPOSE: &str = "mcp_plan_state";
 
 /// The longest constraint key the flat form offers: a plain word of at
 /// most this many characters (the other channels offer every one).
@@ -185,8 +197,8 @@ impl McpChannel {
 pub const MAX_REQUEST_STATE_CHARS: usize = 2048;
 
 /// What a `requestState` holds, signed (APP-005; Q3 on #280): the request
-/// it answers, the request's expiry, and, for a stored run's state, the
-/// run. A client echoes the text back, so it is parsed strictly and within
+/// it answers, the request's expiry, and, for a stored run's state or a
+/// plan's (APP-001), the run. A client echoes the text back, so it is parsed strictly and within
 /// a bound ([`RequestState::verify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestState {
@@ -195,8 +207,13 @@ pub struct RequestState {
     /// When the request expires, in milliseconds since 1970.
     pub expires_at_ms: u64,
     /// The run that asked, for a stored run's state, signed under the
-    /// resume key ring: a retry resumes it (Q3 on #280).
+    /// resume key ring: a retry resumes it (Q3 on #280). For a plan's, the
+    /// run whose script waits for it (APP-001): a plan's state always names
+    /// its run.
     pub run_id: Option<String>,
+    /// Whether it is a plan's state (APP-001), signed under the approval
+    /// key ring.
+    pub plan: bool,
 }
 
 // Clients echo it back: fuzzed by `request_state`.
@@ -206,9 +223,15 @@ impl RequestState {
     /// This state's text for `user`: its claims, base64url, a dot, and their
     /// token under `keys`. A stored run's claims name the run and `user`, for
     /// [`RESUME_PURPOSE`], and `keys` is then the resume key ring (Q3 on
-    /// #280); any other's are for [`PURPOSE`] under the approval key ring.
+    /// #280). A plan's name its run and `user` too, for [`PLAN_PURPOSE`]
+    /// under the approval key ring (APP-001); any other's are for
+    /// [`PURPOSE`] under the approval key ring.
     pub fn sign(&self, keys: &KeyRing, user: &str) -> String {
         let (claims, purpose) = match &self.run_id {
+            Some(run_id) if self.plan => (
+                plan_claims(&self.approval_id, self.expires_at_ms, run_id, user),
+                PLAN_PURPOSE,
+            ),
             Some(run_id) => (
                 resume_claims(&self.approval_id, self.expires_at_ms, run_id, user),
                 RESUME_PURPOSE,
@@ -222,7 +245,8 @@ impl RequestState {
     /// The state `text` holds, if [`sign`](Self::sign) made it for `user`,
     /// expired or not: the caller decides what an expired one gets (ruling
     /// (a)). A stored run's state verifies only under `resume_keys`; any
-    /// other only under `keys`, and only in the exact form `sign` writes.
+    /// other, a plan's included, only under `keys`; each only in the exact
+    /// form `sign` writes.
     /// A text longer than [`MAX_REQUEST_STATE_CHARS`] is refused first.
     pub fn verify(
         text: &str,
@@ -239,6 +263,23 @@ impl RequestState {
         let parsed: Value = serde_json::from_str(&claims).ok()?;
         let approval_id = parsed["approval_id"].as_str()?.to_owned();
         let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
+        if parsed.get("plan").is_some() {
+            let run_id = parsed["run_id"].as_str()?.to_owned();
+            let claimed = parsed["user"].as_str()?;
+            // Only what `sign` writes, for the caller.
+            if claimed != user
+                || claims != plan_claims(&approval_id, expires_at_ms, &run_id, claimed)
+            {
+                return None;
+            }
+            callgate_gate::approvals::check_for(keys, PLAN_PURPOSE, token, &claims, now_ms).ok()?;
+            return Some(RequestState {
+                approval_id,
+                expires_at_ms,
+                run_id: Some(run_id),
+                plan: true,
+            });
+        }
         if parsed.get("run_id").is_some() {
             let run_id = parsed["run_id"].as_str()?.to_owned();
             let claimed = parsed["user"].as_str()?;
@@ -260,6 +301,7 @@ impl RequestState {
                 approval_id,
                 expires_at_ms,
                 run_id: Some(run_id),
+                plan: false,
             });
         }
         // Only what `sign` writes: the same claims, in the same form.
@@ -271,6 +313,7 @@ impl RequestState {
             approval_id,
             expires_at_ms,
             run_id: None,
+            plan: false,
         })
     }
 }
@@ -329,7 +372,7 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         };
         if let Some(retry) = from.retry() {
-            return self.retry(mcp, retry, from, resume, joins).await;
+            return self.retry(mcp, retry, from, resume, joins, call).await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
@@ -368,25 +411,45 @@ impl Approver {
         }
     }
 
-    /// The retry of a call that returned `input_required`. A call of this
-    /// process that waits for it, or ended and is kept, gives the retry its
-    /// result once its run joined the retry's conversations (`joins`; L1
-    /// of the re-check of #281): before the answer is taken, so a run that
-    /// goes on decides its later calls with their taint too.
-    async fn retry(
+    /// The retry of a call that returned `input_required`, which `call`
+    /// makes again. A call of this process that waits for it, or ended and
+    /// is kept, gives the retry its result once its run joined the retry's
+    /// conversations (`joins`; L1 of the re-check of #281): before the
+    /// answer is taken, so a run that goes on decides its later calls with
+    /// their taint too.
+    async fn retry<F, Fut>(
         self: &Arc<Self>,
         mcp: &McpChannel,
         retry: &Retry,
         from: &CallContext,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
-    ) -> Result<CallToolResponse, ErrorData> {
+        call: F,
+    ) -> Result<CallToolResponse, ErrorData>
+    where
+        F: FnOnce(CallContext) -> Fut,
+        Fut: Future<Output = Result<CallToolResult, ErrorData>> + Send + 'static,
+    {
         let Some(state) = self.verified(&retry.state) else {
             return Ok(refusal("the requestState does not verify").into());
         };
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        // A plan's request, with no call of this process waiting for it (it
+        // waits on another `serve`, or that one stopped): the answer decides
+        // it, and the retried `execute_code` runs here, under the plan, if
+        // it claims the plan first (APP-001, ruling on #288).
+        if state.plan && waiting.is_none() && state.expires_at_ms > now {
+            return match self.take(&id, retry.responses.get(KEY)).await {
+                Err(refused) => Ok(refused.into()),
+                Ok(Took::Left) => Ok(left_elsewhere().into()),
+                Ok(Took::Stored | Took::Decided) => {
+                    let planned = self.start(from, call);
+                    self.drive(mcp, planned).await
+                }
+            };
+        }
         if waiting.is_some()
             && let Err(withheld) = self.joined(&id, from, joins).await
         {
@@ -400,6 +463,7 @@ impl Approver {
         // decides the request, and the retry resumes the run (Q3 on #280).
         let running = waiting.as_ref().is_some_and(Waiting::running);
         if let (Some(run_id), Some(resume), false) = (state.run_id.as_deref(), resume, running)
+            && !state.plan
             && state.expires_at_ms > now
         {
             return self
@@ -823,19 +887,24 @@ impl Approver {
 
     /// `row`'s `requestState`: its claims, base64url, a dot, and their token.
     /// A `resumable` run's claims name the run and its user, signed under
-    /// the resume key ring for [`RESUME_PURPOSE`] (Q3 on #280); any other's
-    /// are signed under the approval key ring for [`PURPOSE`].
+    /// the resume key ring for [`RESUME_PURPOSE`] (Q3 on #280); a plan's name
+    /// its run and user too, signed under the approval key ring for
+    /// [`PLAN_PURPOSE`] (APP-001); any other's are signed under the approval
+    /// key ring for [`PURPOSE`].
     fn state(&self, row: &ApprovalRow, resumable: bool) -> String {
-        let state = |run_id| RequestState {
+        let state = |run_id, plan| RequestState {
             approval_id: row.approval_id.clone(),
             expires_at_ms: row.expires_at_ms,
             run_id,
+            plan,
         };
         match self.resume_keys() {
+            _ if row.kind == "plan" => state(Some(row.run_id.clone()), true)
+                .sign(self.engine().keys(), crate::calls::LOCAL_USER),
             Some(keys) if resumable => {
-                state(Some(row.run_id.clone())).sign(keys, crate::calls::LOCAL_USER)
+                state(Some(row.run_id.clone()), false).sign(keys, crate::calls::LOCAL_USER)
             }
-            _ => state(None).sign(self.engine().keys(), crate::calls::LOCAL_USER),
+            _ => state(None, false).sign(self.engine().keys(), crate::calls::LOCAL_USER),
         }
     }
 
@@ -853,6 +922,18 @@ impl Approver {
             self.engine().now_ms(),
         )
     }
+
+    /// The run and the plan request a `requestState` retry of `from` names,
+    /// when it is a plan's, verified (APP-001): `execute_code` then runs the
+    /// retried script under that plan instead of asking again.
+    pub(crate) fn plan_retry(&self, from: &CallContext) -> Option<(String, String)> {
+        self.mcp()?;
+        let state = self.verified(&from.retry()?.state)?;
+        if !state.plan {
+            return None;
+        }
+        Some((state.run_id?, state.approval_id))
+    }
 }
 
 /// What became of a client's answer.
@@ -867,6 +948,19 @@ enum Took {
 
 fn claims(approval_id: &str, expires_at_ms: u64) -> String {
     json!({"approval_id": approval_id, "expires_at_ms": expires_at_ms}).to_string()
+}
+
+/// A plan's claims: the request's, and the run whose script waits for it and
+/// its user (APP-001).
+fn plan_claims(approval_id: &str, expires_at_ms: u64, run_id: &str, user: &str) -> String {
+    json!({
+        "approval_id": approval_id,
+        "expires_at_ms": expires_at_ms,
+        "run_id": run_id,
+        "user": user,
+        "plan": true,
+    })
+    .to_string()
 }
 
 /// A stored run's claims: the request's, and the run and its user, which

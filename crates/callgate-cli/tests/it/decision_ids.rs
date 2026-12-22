@@ -284,12 +284,18 @@ async fn gat_001_a_run_resumed_in_another_serve_repeats_no_decision_id() {
         Some("channels = [\"terminal\"]\nshort_wait = \"0s\""),
     );
     let (child, client) = setup.serve().await;
-    let waiting = call(
-        &client,
-        "execute_code",
-        json!({"code": "svc.ping()\nsvc.refund()\nsvc.fetch()\nprint('done')\n"}),
-    )
-    .await;
+    // The script's plan request comes first (APP-001, ruling on #288): it
+    // is approved while the script waits on it. The refund is in a loop of
+    // one, so the plan does not bind it, and it asks when it runs, as it
+    // did before plans.
+    let (waiting, _) = tokio::join!(
+        call(
+            &client,
+            "execute_code",
+            json!({"code": "svc.ping()\nfor _ in range(1):\n    svc.refund()\nsvc.fetch()\nprint('done')\n"}),
+        ),
+        crate::support::approve_plan(|args| setup.callgate(args)),
+    );
     stop(child, client).await;
     assert_eq!(waiting["isError"], json!(true), "{waiting}");
     let listed = setup.callgate(&["approvals", "list", "--json"]);
