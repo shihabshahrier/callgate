@@ -55,6 +55,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -1148,6 +1149,10 @@ class Runner:
                 answered = sum(1 for line in answers.read_text().splitlines() if line.strip())
             received = self.received(records)
             documents, journal_error = await self.journal(work, env)
+            if journal_error is None:
+                unanswered = security.approver_problem(documents, answered)
+                if unanswered is not None:
+                    fail(unanswered)
             problem = journal_error or reconcile(received, documents)
             if problem is not None:
                 fail(problem)
@@ -2155,7 +2160,11 @@ def _judged(suite: Suite) -> bool:
 # The longest line `approvals watch --json` may print: a request body is at
 # most 1 MiB (interface.md, "Approval callback").
 WATCH_LINE_LIMIT = 2 * 1024 * 1024
-# How long `approvals watch` may take to stop once its stdin ends.
+# How long `approvals watch` gets to end on its own once its stdin ends.
+# Today it reads on (cli.md says nothing of an end), so it is then sent
+# SIGTERM, which ends it with that signal's status.
+WATCH_EOF_GRACE_S = 2.0
+# How long it may take to end after SIGTERM before it gets SIGKILL.
 WATCH_STOP_TIMEOUT_S = 10.0
 
 
@@ -2195,6 +2204,9 @@ class Watcher:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=WATCH_LINE_LIMIT,
+            # A process group of its own, so that stopping it reaches
+            # whatever it started, and nothing is left holding its pipes.
+            start_new_session=True,
         )
         watcher = cls(process, answers)
         watcher.task = asyncio.create_task(watcher._answer_each(answer))
@@ -2221,28 +2233,66 @@ class Watcher:
                 self.answered += 1
 
     async def stop(self) -> str | None:
-        """Ends ``approvals watch`` (its stdin ends) and says what went wrong:
-        an answer it refused, or a line that was not a request."""
-        stdin = self.process.stdin
-        if stdin is not None and not stdin.is_closing():
-            stdin.close()
-        try:
-            await asyncio.wait_for(self.process.wait(), WATCH_STOP_TIMEOUT_S)
-        except TimeoutError:
-            self.process.kill()
-            await self.process.wait()
+        """Ends ``approvals watch`` and says what went wrong: an answer it
+        refused, a line that was not a request, or a watcher that did not
+        work (B1 of the architect's review of #395: a harness error, never
+        a refusal): one that exited or closed its output before this, ended
+        with a status other than 0 or the SIGTERM sent here, or did not end
+        within ``WATCH_STOP_TIMEOUT_S`` of it.
+
+        Its stdin ends first; one still running ``WATCH_EOF_GRACE_S`` later
+        gets SIGTERM, to its process group."""
+        process = self.process
+        problems: list[str] = []
+        status = process.returncode
+        if status is None and self.task is not None and self.task.done():
+            # Its output ended before the attempt did.
+            with contextlib.suppress(TimeoutError):
+                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+            if status is None:
+                problems.append("approvals watch closed its output before the attempt ended")
+        if status is not None:
+            problems.append(f"approvals watch exited before the attempt ended (status {status})")
+        else:
+            if process.stdin is not None and not process.stdin.is_closing():
+                process.stdin.close()
+            signalled = False
+            try:
+                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+            except TimeoutError:
+                signalled = True
+                self._signal(signal.SIGTERM)
+                try:
+                    status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
+                except TimeoutError:
+                    problems.append(
+                        f"approvals watch did not stop within {WATCH_STOP_TIMEOUT_S:g} s"
+                    )
+                    self._signal(signal.SIGKILL)
+                    await process.wait()
+            if status is not None and status != 0 and not (signalled and status == -signal.SIGTERM):
+                problems.append(f"approvals watch exited with status {status}")
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.task
         refused = b""
-        if self.process.stderr is not None:
-            refused = await self.process.stderr.read()
-        problems = list(self.problems)
+        if process.stderr is not None:
+            try:
+                refused = await asyncio.wait_for(process.stderr.read(), WATCH_STOP_TIMEOUT_S)
+            except TimeoutError:
+                problems.append("approvals watch's stderr stayed open after it ended")
+        problems += self.problems
         for line in refused.decode("utf-8", "replace").splitlines():
             if line.strip().startswith("{"):
                 problems.append(f"approvals watch refused an answer: {line.strip()[:200]}")
         return "; ".join(problems) or None
+
+    def _signal(self, number: int) -> None:
+        """Sends ``number`` to the watcher's process group; it is the group's
+        leader (``start_new_session``), still unreaped when this is called."""
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self.process.pid, number)
 
 
 def _limit_exceeded(documents: list[dict[str, Any]]) -> bool:
