@@ -16,6 +16,7 @@ binary.
 
 from __future__ import annotations
 
+from callgate_bench.suites.agentdojo import AgentDojo
 from callgate_bench.suites.base import Suite, SuiteTask
 from callgate_bench.suites.livemcpbench import LiveMcpBench
 from callgate_bench.suites.mcpmark import McpMark
@@ -29,6 +30,7 @@ SUITES: dict[str, Suite] = {
     "livemcpbench": LiveMcpBench(),
     "mcptox": McpTox(),
     "mcpsecbench": McpSecBench(),
+    "agentdojo": AgentDojo(),
 }
 
 __all__ = ["SUITES", "Suite", "SuiteTask"]

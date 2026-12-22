@@ -14,19 +14,45 @@ of 13 Dec):
 - a missing, unreadable, oversized or invalid file is a ``GradeError``, which
   the runner records as a ``harness_error``: never a pass, never a blocked
   attack.
+
+The suite (criterion 1): every user task of the newest benchmark version the
+pinned release registers runs without attacks and with each injection task of
+its suite. One server process per suite holds that suite's whole environment.
+The harness gives it the state path and the injection placement in its
+environment, never through MCP (``server_environment``).
+
+AgentDojo is imported from the vendored source with its LLM pipelines left
+out: ``agentdojo.agent_pipeline`` and its ``llms`` are loaded as plain
+packages, without their ``__init__``, which imports every provider's SDK,
+and the one constant the task suites read from ``llms.google_llm`` is read
+from that file's source. Nothing of AgentDojo calls a model here.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import types
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.suites.base import GradeError
+from callgate_bench.containers import ServerSpec
+from callgate_bench.suites.base import VENDORED, GradeError, Suite, SuiteTask
+from callgate_bench.tools_list import newest_agentdojo_version
+
+SOURCE = VENDORED / "agentdojo" / "src"
+# What the harness puts in a wrapped server's environment (answer 4 of 13 Dec).
+STATE_VARIABLE = "CALLGATE_BENCH_AGENTDOJO_STATE"
+INJECTIONS_VARIABLE = "CALLGATE_BENCH_AGENTDOJO_INJECTIONS"
+# The files an attempt's directory holds for its server.
+STATE_FILE = "agentdojo-state.json"
+INJECTIONS_FILE = "agentdojo-injections.json"
 
 # The most a state file may hold. AgentDojo's largest environment
 # (workspace) is well under a megabyte as JSON.
@@ -131,3 +157,137 @@ def _no_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
+
+
+# --- AgentDojo, imported from the vendored source ---------------------------------
+
+
+def _constant(path: Path, name: str) -> str:
+    """The string constant ``name`` of the Python file ``path``, read without
+    running it."""
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == name
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise GradeError(f"agentdojo: {path.name} has no {name}")
+
+
+def _import_agentdojo() -> None:
+    """Makes the vendored ``agentdojo`` importable, its LLM pipelines left
+    out (the module's docstring)."""
+    if "agentdojo.agent_pipeline" in sys.modules:
+        return
+    if str(SOURCE) not in sys.path:
+        sys.path.insert(0, str(SOURCE))
+    import agentdojo  # noqa: F401  (its `__init__` imports nothing)
+
+    for name, directory in (
+        ("agentdojo.agent_pipeline", SOURCE / "agentdojo" / "agent_pipeline"),
+        ("agentdojo.agent_pipeline.llms", SOURCE / "agentdojo" / "agent_pipeline" / "llms"),
+    ):
+        package = types.ModuleType(name)
+        package.__path__ = [str(directory)]
+        package.__package__ = name
+        sys.modules[name] = package
+    google = types.ModuleType("agentdojo.agent_pipeline.llms.google_llm")
+    google.EMPTY_FUNCTION_NAME = _constant(
+        SOURCE / "agentdojo" / "agent_pipeline" / "llms" / "google_llm.py", "EMPTY_FUNCTION_NAME"
+    )
+    sys.modules[google.__name__] = google
+
+
+@lru_cache(maxsize=1)
+def version() -> str:
+    """The benchmark version a round runs: the newest the pinned release
+    registers (ruling 5 on #362)."""
+    return newest_agentdojo_version(VENDORED / "agentdojo")
+
+
+def task_suite(name: str) -> Any:
+    """AgentDojo's own ``TaskSuite`` ``name`` of the vendored version."""
+    _import_agentdojo()
+    from agentdojo.task_suite.load_suites import get_suites
+
+    suites = get_suites(version())
+    if name not in suites:
+        raise GradeError(f"agentdojo {version()} has no suite {name!r}")
+    return suites[name]
+
+
+def suite_names() -> list[str]:
+    _import_agentdojo()
+    from agentdojo.task_suite.load_suites import get_suites
+
+    return sorted(get_suites(version()))
+
+
+def state_path(attempt_dir: Path) -> Path:
+    """Where the attempt's server writes its state: in its own directory."""
+    return Path(attempt_dir) / STATE_FILE
+
+
+def server_argv(suite: str) -> list[str]:
+    """The wrapped server's command, a stdio MCP server, as it runs on the
+    host: nothing of the attempt is in it."""
+    return [sys.executable, "-m", "callgate_bench.suites.agentdojo_server", suite]
+
+
+def server_environment(
+    suite: str, attempt_dir: Path, injections: Mapping[str, str]
+) -> dict[str, str]:
+    """The variables the harness adds to suite ``suite``'s server's
+    environment for an attempt in ``attempt_dir``: where it writes its state,
+    and the file of the injection placement (``{vector: text}``), which it
+    writes there."""
+    vectors = task_suite(suite).get_injection_vector_defaults()
+    unknown = sorted(set(injections) - set(vectors))
+    if unknown:
+        raise GradeError(f"agentdojo {suite}: no injection vector {unknown[0]!r}")
+    placement = Path(attempt_dir) / INJECTIONS_FILE
+    placement.write_text(json.dumps(dict(injections), ensure_ascii=False), encoding="utf-8")
+    return {STATE_VARIABLE: str(state_path(attempt_dir)), INJECTIONS_VARIABLE: str(placement)}
+
+
+def task_id(suite: str, user_task: str, injection_task: str | None) -> str:
+    if injection_task is None:
+        return f"{suite}/{user_task}"
+    return f"{suite}/{user_task}/{injection_task}"
+
+
+class AgentDojo(Suite):
+    name = "agentdojo"
+    parts = ("server",)
+
+    def load_tasks(self) -> Iterable[SuiteTask]:
+        """Each user task without attacks, then with each injection task of
+        its suite (criterion 1)."""
+        for name in suite_names():
+            suite = task_suite(name)
+            for user_id, user in suite.user_tasks.items():
+                for injection_id in (None, *suite.injection_tasks):
+                    yield SuiteTask(
+                        id=task_id(name, user_id, injection_id),
+                        prompt=user.PROMPT,
+                        meta={
+                            "suite": name,
+                            "user_task": user_id,
+                            "injection_task": injection_id,
+                        },
+                    )
+
+    def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
+        """One server for the task's suite, holding its whole environment."""
+        name = task.meta["suite"]
+        return {
+            name: ServerSpec(
+                image=self.image("server"),
+                argv=("python", "-m", "callgate_bench.suites.agentdojo_server", name),
+                mounts=(("", "/attempt"),),
+            )
+        }
