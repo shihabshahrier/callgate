@@ -210,6 +210,41 @@ async fn script_in(client: &Client, conversation: &str, code: &str) -> Value {
     call_in(client, conversation, "execute_code", json!({"code": code})).await
 }
 
+/// [`script_in`] past its plan (APP-001, ruling on #288): the plan request
+/// the script raises before it runs is approved, so the script goes on and
+/// asks at runtime; its answer.
+async fn planned_in(setup: &Setup, client: &Client, conversation: &str, code: &str) -> Value {
+    let Value::Object(arguments) = json!({"code": code}) else {
+        unreachable!("an object")
+    };
+    let mut params = CallToolRequestParams::new("execute_code").with_arguments(arguments);
+    let mut meta = serde_json::Map::new();
+    meta.insert(META_KEY.to_owned(), json!(conversation));
+    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    let peer = client.peer().clone();
+    let run =
+        tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(params)).await });
+    let mut answered = std::collections::BTreeSet::new();
+    while !run.is_finished() {
+        let listed = approvals(setup, &["list", "--json"]).await;
+        if let Ok(Value::Array(pending)) = serde_json::from_slice::<Value>(&listed.stdout) {
+            for one in pending.iter().filter(|one| one["kind"] == "plan") {
+                let id = one["id"].as_str().unwrap_or_default().to_owned();
+                if answered.insert(id.clone()) {
+                    assert!(approvals(setup, &["approve", &id]).await.status.success());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let answer = run
+        .await
+        .expect("task")
+        .expect("execute_code: an answer in time")
+        .expect("execute_code");
+    serde_json::to_value(answer).expect("json")
+}
+
 /// Taints conversation A: a direct read of untrusted content.
 async fn taint_a(client: &Client, mode: &str) {
     let answer = match mode {
@@ -631,7 +666,15 @@ async fn gat_005_a_resumed_runs_kept_output_carries_the_floor_from_its_sealed_st
     let (child, client) = setup.serve_with(&env).await;
     taint_a(&client, "code").await;
     set_clock(&clock, 30);
-    let waiting = script_in(&client, A, &format!("svc.probe()\n{LONG}")).await;
+    // The probe in a loop of one, so the plan does not bind it and it asks
+    // when it runs (APP-001, ruling on #288).
+    let waiting = planned_in(
+        &setup,
+        &client,
+        A,
+        &format!("for _ in range(1):\n    svc.probe()\n{LONG}"),
+    )
+    .await;
     assert_eq!(
         waiting["structuredContent"]["code"], "approval_pending",
         "{waiting}"

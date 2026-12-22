@@ -568,6 +568,11 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         "script",
         "script_hash",
         "output_size",
+        // Phase 2 (cli.md, "runs show"): the run's state now, and, with no
+        // approval channel here, the note that its plan preview was skipped
+        // (APP-001, ruling on #213).
+        "state",
+        "plan",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it

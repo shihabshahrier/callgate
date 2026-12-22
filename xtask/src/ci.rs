@@ -205,9 +205,10 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
     advisories.apart = true;
     steps.push(advisories);
     if bench {
+        // The bench job's `timeout-minutes` in ci.yml (#364).
         steps.push(command(
             "bench: build callgate for the real-run tests",
-            minutes(30),
+            minutes(60),
             "cargo",
             &[
                 "build",
@@ -224,7 +225,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: harness tests",
-            minutes(30),
+            minutes(60),
             "uv",
             &["run", "--locked", "pytest", "-q"],
             Some("bench"),
@@ -233,7 +234,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ));
         steps.push(command(
             "bench: lint the harness",
-            minutes(30),
+            minutes(60),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
@@ -245,7 +246,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             "bench: protected-path differential",
             &["protected-diff", "--cases", "100000", "--seed", "309"],
         );
-        differential.timeout = minutes(30);
+        differential.timeout = minutes(60);
         steps.push(differential);
     }
     // The harness conformance suite (BEN-005, #236).
@@ -835,18 +836,27 @@ jobs:
         let steps = steps("<base>", "<head>", "xtask", true, true);
         let commands = ci_yml_commands();
         assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
+        // A command two jobs run (`uv run --locked pytest -q`, in bench and
+        // in conformance) is paired in order: the nth in ci.yml with the nth
+        // step that runs it, so each is held to its own job's timeout.
+        let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str()) {
                 continue;
             }
             let local = local_equivalent(&ci.command);
-            let Some(step) = steps.iter().find(|s| s.display == local) else {
+            let found = steps
+                .iter()
+                .enumerate()
+                .find(|(i, s)| s.display == local && !paired.contains(i));
+            let Some((index, step)) = found else {
                 panic!(
                     "ci.yml job `{}` runs `{}`, which `cargo xtask ci` does not run. Add a step \
                      for it, or add it to RUNNER_SETUP if it only sets up a GitHub runner.",
                     ci.job, ci.command
                 );
             };
+            paired.insert(index);
             assert_eq!(
                 step.timeout, ci.timeout,
                 "`{}` times out after its job `{}`'s timeout-minutes",

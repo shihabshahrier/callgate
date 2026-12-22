@@ -145,6 +145,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "plan_extract"
+path = "fuzz_targets/plan_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "protected_paths"
 path = "fuzz_targets/protected_paths.rs"
 test = false

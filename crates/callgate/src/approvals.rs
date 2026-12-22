@@ -16,6 +16,10 @@
 //! - **`permit`** turns one approved item into permission for one call: its
 //!   token verified against the stored binding, the binding against the
 //!   call, then the item spent by compare-and-set (invariant I3).
+//! - **Plans** (APP-001): `request_plan` asks once for a script's call
+//!   sites, before it runs. Approving one mints a token only for the sites
+//!   it binds, each literal `ask` site outside a loop; `permit_plan` spends
+//!   one of them for a call of the run that matches it exactly.
 //! - **`expire`** turns one pending request past its expiry into
 //!   `approval_expired`, journaled once its seals are checked.
 //!
@@ -41,7 +45,7 @@ pub use answer::{
 };
 
 pub(crate) use answer::NoRepeatedKey;
-pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, Waited};
+pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Joins, Replay, Resume};
@@ -52,13 +56,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
+use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
-    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, approve, check,
-    check_seal, render, seal, sign,
+    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
+    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
+    plan_binds_whole, render, render_plan, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, Journal, NoMacKey, StoreError,
+    ApprovalStore, DeliveryFailed, Journal, NoMacKey, PlanCounts, SiteRecord, StoreError,
 };
 use serde_json::{Value, json};
 
@@ -73,19 +80,161 @@ pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
 pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
 
-/// What a request asks about: one call. A plan's sites (APP-001) join when
-/// plans make requests.
+/// What a request asks about: one call, or the call sites of a script
+/// before it runs (APP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Call,
+    Plan,
 }
 
 impl Kind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Call => "call",
+            Self::Plan => "plan",
         }
     }
+}
+
+/// What [`Approvals::request_plan`] signs a plan's script for.
+const PLAN_SCRIPT: &str = "plan_script";
+
+/// The item a plan's claim spends (APP-001): items are numbered from 1, so
+/// it is none of them. Whoever spends it first, the `serve` whose script
+/// waits or a retry on another, ends the plan's run or runs its script.
+const PLAN_CLAIM: u32 = 0;
+
+/// What a plan request keeps beside its items (APP-001).
+struct PlanParts {
+    sites: Vec<PlanItemSite>,
+    summary: PlanSummary,
+    /// The script, whose MAC the request keeps ([`plan_script_mac`]).
+    script: String,
+}
+
+/// The MAC of `script`, the script of plan request `approval_id` of run
+/// `run_id`, for [`PLAN_SCRIPT`] under the approval key ring: its claims
+/// name the request and the run as well as the script (N3 of the re-check
+/// of #288), so a MAC copied into another plan's row names the wrong
+/// request and run, and checks for neither.
+fn plan_script_claims(approval_id: &str, run_id: &str, script: &str) -> String {
+    callgate_gate::canonical_json(&json!({
+        "approval_id": approval_id,
+        "run_id": run_id,
+        "script": script,
+    }))
+}
+
+/// What a plan item adds to its call, kept in its sealed detail (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+struct PlanItemSite {
+    site: PlanSite,
+    literal: bool,
+    dynamic: Vec<String>,
+}
+
+/// The name each top-level key of a call's arguments has among them as a
+/// request shows them ([`Journal::bind_arguments_keyed`]).
+type ShownKeys = BTreeMap<String, String>;
+
+/// A call's arguments as a request shows them, their binding, and their
+/// keys' shown names.
+type Shown = (Value, BoundArgs, ShownKeys);
+
+/// The arguments of each of a plan's `items` as its request shows them,
+/// and their binding (APP-001): a dynamic argument shows its expression's
+/// text, cut only once it is redacted, so the cut leaves no part of a
+/// secret (finding 3 of the review of #288). A request and the retry's
+/// comparison ([`Approvals::plan_matches`]) both read them here, so they
+/// bound the same plan the same way (R1 of the re-check of #288).
+///
+/// Each site's dynamic arguments are named here as the shown arguments
+/// name them, in `sites`: redaction renames a key that holds a secret, so
+/// a lookup by the raw name would miss its value and skip the drop, and a
+/// raw name kept or shown would hold the secret (N2 of the re-check).
+fn shown_plan_arguments(
+    journal: &Journal,
+    items: &[Asked],
+    sites: &mut [PlanItemSite],
+) -> Result<Vec<Shown>, NoMacKey> {
+    let mut bound = items
+        .iter()
+        .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
+        .collect::<Result<Vec<Shown>, NoMacKey>>()?;
+    for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
+        let names: Vec<String> = site
+            .dynamic
+            .iter()
+            .filter_map(|key| keys.get(key).cloned())
+            .collect();
+        site.site.dynamic.clone_from(&names);
+        site.dynamic = names;
+        let Value::Object(fields) = shown else {
+            continue;
+        };
+        for key in &site.dynamic {
+            if let Some(Value::String(text)) = fields.get_mut(key)
+                && let Some(expression) = text
+                    .strip_prefix("dynamic(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+            {
+                // Cut by the extractor before it was redacted: its end is a
+                // cut too, whatever its length now (R2 of the re-check).
+                let cut = match callgate_catalog::plan::cut_text(expression) {
+                    Some(uncut) => journal.shown_cut_text(uncut, MAX_DYNAMIC_CHARS),
+                    None => journal.shown_text(expression, MAX_DYNAMIC_CHARS),
+                };
+                *text = format!("dynamic({cut})");
+            }
+        }
+    }
+    Ok(bound)
+}
+
+/// What a plan's bounds keep of its sites, in order (ruling 9 of the review
+/// of #288), for each site given as whether the preview binds it and its
+/// arguments as the request shows them: `Some(binds)` for a site that is
+/// kept, `None` for one that is only counted. A site binds only if the
+/// preview binds it, its arguments are shown whole in at most 2,048 bytes
+/// ([`plan_binds_whole`]), and fewer than [`MAX_BOUND_SITES`] sites before
+/// it bind. The first [`MAX_LISTED_SITES`] other sites are listed; the rest
+/// are counted. A request and the retry's comparison both apply them here
+/// (R1 of the re-check of #288).
+fn plan_bounds<'a>(sites: impl IntoIterator<Item = (bool, &'a Value)>) -> Vec<Option<bool>> {
+    let mut binding = 0;
+    let mut listed = 0;
+    sites
+        .into_iter()
+        .map(|(binds, shown)| {
+            if binds && binding < MAX_BOUND_SITES && plan_binds_whole(shown) {
+                binding += 1;
+                Some(true)
+            } else if listed < MAX_LISTED_SITES {
+                listed += 1;
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// One call site of a plan request (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlanItem {
+    /// The call as the site makes it: its tool, and its arguments with each
+    /// dynamic one as `"dynamic(<expression text>)"`, with the preview's
+    /// decision. A site has no sequence.
+    pub(crate) asked: Asked,
+    /// Where it is, and what the preview decided.
+    pub(crate) site: PlanSite,
+    /// Whether every argument is literal, so the site's arguments are the
+    /// call's.
+    pub(crate) literal: bool,
+    /// The arguments known only when the call runs: never offered as a
+    /// grant's constraint.
+    pub(crate) dynamic: Vec<String>,
 }
 
 /// One call a request asks about, as the host built it from the call and
@@ -223,6 +372,23 @@ impl From<StoreError> for PermitError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
     }
+}
+
+/// Whether a spent item a permit finds is journaled as `approval_invalid`:
+/// always for a call's request; never for a plan's site, which a second
+/// identical call finds spent (APP-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Used {
+    Journaled,
+    Quiet,
+}
+
+/// Whether approving `row` mints a token for `item`: every item of a
+/// call's request, and a plan's sites that bind their call (APP-001). The
+/// `bound` flag is in the item's sealed detail, so it cannot be changed in
+/// the store.
+fn binds(row: &ApprovalRow, item: &ApprovalItem) -> bool {
+    row.kind != Kind::Plan.as_str() || item.detail["bound"] == json!(true)
 }
 
 /// The store's compare-and-set spend, done before the gate makes the proof
@@ -441,6 +607,57 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        self.prepare_with(run_id, kind, items, None, now_ms)
+    }
+
+    /// Makes and stores the one request for the plan of run `run_id`'s
+    /// script (APP-001): `items`, every site by line, and `summary`, the
+    /// whole script's counts. Within the plan's bounds (ruling 9 of the
+    /// review of #288), at most 64 sites bind, each shown whole in at most
+    /// 2,048 bytes, and at most 256 others are listed on one line each; the
+    /// rest are counted. Approving it mints a token only for each site it
+    /// binds ([`PlanSite::bound`]).
+    ///
+    /// The request also keeps `script`'s MAC under the approval key ring,
+    /// sealed with each item: a retry on another `serve`, which has only the
+    /// script it is sent, runs it only if it is this one
+    /// ([`plan_script_is`](Self::plan_script_is)).
+    pub(crate) async fn request_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let mut asked = Vec::with_capacity(items.len());
+        let mut sites = Vec::with_capacity(items.len());
+        for item in items {
+            asked.push(item.asked);
+            sites.push(PlanItemSite {
+                site: item.site,
+                literal: item.literal,
+                dynamic: item.dynamic,
+            });
+        }
+        let plan = PlanParts {
+            sites,
+            summary,
+            script: script.to_owned(),
+        };
+        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    fn prepare_with(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        mut plan: Option<PlanParts>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
@@ -451,11 +668,47 @@ impl Approvals {
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
-        let bound = items
-            .iter()
-            .map(|asked| journal.bind_arguments(&asked.arguments))
-            .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()
-            .map_err(RequestError::Unbound)?;
+        let bound = match &mut plan {
+            Some(plan) => shown_plan_arguments(journal, &items, &mut plan.sites),
+            None => items
+                .iter()
+                .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
+                .collect(),
+        }
+        .map_err(RequestError::Unbound)?;
+        // A plan's bounds (ruling 9 of the review of #288): what is not
+        // shown whole is never bound, and what passes the bounds is counted.
+        let (items, bound) = match &mut plan {
+            Some(plan) => {
+                let kept = plan_bounds(
+                    plan.sites
+                        .iter()
+                        .zip(&bound)
+                        .map(|(site, (shown, _, _))| (site.site.bound, shown)),
+                );
+                let mut asked_kept = Vec::with_capacity(kept.len());
+                let mut bound_kept = Vec::with_capacity(kept.len());
+                let mut sites = Vec::with_capacity(kept.len());
+                for (((asked, shown), mut site), keep) in items
+                    .into_iter()
+                    .zip(bound)
+                    .zip(plan.sites.drain(..))
+                    .zip(&kept)
+                {
+                    let Some(binds) = *keep else {
+                        continue;
+                    };
+                    site.site.bound = binds;
+                    asked_kept.push(asked);
+                    bound_kept.push(shown);
+                    sites.push(site);
+                }
+                plan.sites = sites;
+                plan.summary.sites_shown = asked_kept.len();
+                (asked_kept, bound_kept)
+            }
+            None => (items, bound),
+        };
         let request = Request {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -464,7 +717,7 @@ impl Approvals {
             items: items
                 .iter()
                 .zip(&bound)
-                .map(|(asked, (arguments, args))| Item {
+                .map(|(asked, (arguments, args, _))| Item {
                     tool: asked.tool.clone(),
                     arguments: arguments.clone(),
                     args: *args,
@@ -475,7 +728,24 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = render(&request, now_ms);
+        let text = match &plan {
+            Some(plan) => render_plan(
+                &request,
+                &PlanView {
+                    summary: plan.summary,
+                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
+                },
+                now_ms,
+            ),
+            None => render(&request, now_ms),
+        };
+        let script_mac = plan.as_ref().map(|plan| {
+            callgate_gate::approvals::sign_for(
+                &self.keys,
+                PLAN_SCRIPT,
+                &plan_script_claims(&approval_id, run_id, &plan.script),
+            )
+        });
         let mut row = ApprovalRow {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -491,14 +761,47 @@ impl Approvals {
             channel: None,
             decided_ms: None,
         };
-        for (index, (asked, (arguments, args))) in items.iter().zip(bound).enumerate() {
+        for (index, (asked, (arguments, args, keys))) in items.iter().zip(bound).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let mut detail = detail(asked, &arguments, &keys);
+            // A plan's item: its site, sealed with the rest (APP-001).
+            if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
+                && let Some(PlanItemSite {
+                    site,
+                    literal,
+                    dynamic,
+                }) = plan.sites.get(index)
+            {
+                let summary = &plan.summary;
+                fields.insert(
+                    "site".into(),
+                    json!({"line": site.line, "column": site.column}),
+                );
+                fields.insert("context".into(), json!(site.context));
+                fields.insert("depends".into(), json!(site.depends));
+                fields.insert("bound".into(), json!(site.bound));
+                fields.insert("literal".into(), json!(literal));
+                fields.insert("dynamic".into(), json!(dynamic));
+                fields.insert(
+                    "plan".into(),
+                    json!({
+                        "sites_total": summary.sites_total,
+                        "sites_shown": summary.sites_shown,
+                        "unresolved": summary.unresolved,
+                        "script_mac": script_mac,
+                        // The plan's own `timeout`, sealed with the item:
+                        // approved, it answers that long from its answer
+                        // (ruling 6; N1 of the re-check of #288).
+                        "timeout_ms": self.timeout_ms,
+                    }),
+                );
+            }
             let mut stored = ApprovalItem {
                 item,
                 tool: asked.tool.clone(),
                 args: args.to_string(),
                 seal: String::new(),
-                detail: detail(asked, &arguments),
+                detail,
             };
             stored.seal = seal(
                 &self.keys,
@@ -558,9 +861,32 @@ impl Approvals {
             .await
             .map_err(AnswerError::Invalid)?;
         let mut decided = row.clone();
+        decided.decided_ms = Some(now_ms);
         if answer == Answer::Approve {
-            for bound in &bindings {
-                decided.tokens.insert(bound.item, sign(&self.keys, bound));
+            // An approved plan's answer time goes under each item's seal
+            // (N1 of the re-check of #288), as a grant's does: its end is
+            // counted from it and the sealed `timeout`, never from the
+            // row's `created_ms` or `decided_ms`, which no seal covers.
+            if row.kind == Kind::Plan.as_str() {
+                for (item, bound) in decided.items.iter_mut().zip(&bindings) {
+                    if let Some(plan) = item.detail.get_mut("plan").and_then(Value::as_object_mut) {
+                        plan.insert("answered_ms".into(), json!(now_ms));
+                    }
+                    item.seal = seal(&self.keys, bound, &row.text, &item.detail);
+                }
+            }
+            // A plan's site that binds nothing gets no token: it is decided
+            // when it runs (APP-001). A plan's token lasts `timeout` from
+            // this approval (ruling 6 on #288).
+            let ends = plan_signed_end_ms(&decided);
+            for (stored, bound) in row.items.iter().zip(&bindings) {
+                if binds(&row, stored) {
+                    let mut bound = bound.clone();
+                    if let Some(ends) = ends {
+                        bound.expires_at_ms = ends;
+                    }
+                    decided.tokens.insert(bound.item, sign(&self.keys, &bound));
+                }
             }
         }
         decided.state = match answer {
@@ -569,7 +895,6 @@ impl Approvals {
         };
         decided.approver = Some(approver.to_owned());
         decided.channel = Some(channel.to_owned());
-        decided.decided_ms = Some(now_ms);
         if !self.store.decide_approval(&decided, now_ms).await? {
             // Someone else decided it meanwhile, or it expired.
             let now = self.store.approval(approval_id).await?;
@@ -592,6 +917,264 @@ impl Approvals {
         item: u32,
         call: &Called<'_>,
         now_ms: u64,
+    ) -> Result<Approval, PermitError> {
+        self.permit_item(approval_id, item, call, now_ms, Used::Journaled)
+            .await
+    }
+
+    /// The proof that request `approval_id`, the approved plan of run
+    /// `call.run_id`, approves `call` (APP-001; gate.md, "Plan preview",
+    /// step 5): the first of its bound sites with the call's tool and
+    /// arguments that is not spent yet, which this spends. Each site covers
+    /// one call (I3), so a second identical call asks when it runs. A token
+    /// that does not verify is journaled as `approval_invalid`, as
+    /// [`permit`](Self::permit) does.
+    ///
+    /// A site answers only the question it was asked (ruling 7 on #288):
+    /// each rule in `asking`, the rules that ask in this decision, must be
+    /// among the rules the site was shown with. The plan answers only until
+    /// `timeout` after it was approved (ruling 6).
+    ///
+    /// `Err` says why it did not answer, checked in the ruled order
+    /// (13 Dec on #288): expired, unbound, spent, rules. `Err(None)` when
+    /// the plan cannot be read or is no approved plan of the run, or a
+    /// token failed its check, or an approved plan has no sealed answer
+    /// time or `timeout`; each failed check is journaled apart.
+    pub(crate) async fn plan_answer(
+        &self,
+        approval_id: &str,
+        call: &Called<'_>,
+        asking: &[String],
+        now_ms: u64,
+    ) -> Result<Approval, Option<PlanMiss>> {
+        let row = match self.store.approval(approval_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Err(None),
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's approval cannot be read");
+                return Err(None);
+            }
+        };
+        if row.kind != Kind::Plan.as_str()
+            || row.state != ApprovalState::Approved
+            || row.run_id != call.run_id
+        {
+            return Err(None);
+        }
+        // An approved plan always has its answer time and `timeout` sealed:
+        // one without them was changed in the store, so it is journaled as
+        // `approval_invalid` and answers nothing (the re-check of N1 on
+        // #288).
+        let Some(ends) = plan_ends_ms(&row, now_ms) else {
+            self.invalid(&row, Invalid::Tampered).await;
+            return Err(None);
+        };
+        // Run out of time: no check failed, so nothing is journaled.
+        if ends <= now_ms {
+            return Err(Some(PlanMiss::Expired));
+        }
+        let Some(args) = self
+            .journal()
+            .ok()
+            .and_then(|journal| journal.bind_arguments(call.arguments).ok())
+            .map(|(_, args)| args.to_string())
+        else {
+            return Err(None);
+        };
+        let candidates: Vec<&ApprovalItem> = row
+            .items
+            .iter()
+            .filter(|item| binds(&row, item) && item.tool == call.tool && item.args == args)
+            .collect();
+        if candidates.is_empty() {
+            return Err(Some(PlanMiss::Unbound));
+        }
+        // A site answers only the rules in its sealed detail, so its seal is
+        // checked before they are read (R3 of the re-check of #288): a rule
+        // added in the store after approval answers nothing. A broken seal
+        // is journaled as `approval_invalid`, and the call asks.
+        for item in &candidates {
+            let sealed = stored_binding(&row, item)
+                .map_err(|_| Invalid::Tampered)
+                .and_then(|bound| {
+                    check_seal(
+                        &self.keys,
+                        &item.seal,
+                        &bound,
+                        &row.text,
+                        &item.detail,
+                        now_ms,
+                    )
+                });
+            if let Err(invalid) = sealed {
+                self.invalid(&row, invalid).await;
+                return Err(None);
+            }
+        }
+        // A site the rules keep from answering, and not spent yet.
+        let mut kept_by_rules = false;
+        for item in candidates {
+            let shown: Vec<&str> = item.detail["rules"]
+                .as_array()
+                .map(|rules| rules.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !asking.iter().all(|rule| shown.contains(&rule.as_str())) {
+                match self.store.approval_spent(approval_id, item.item).await {
+                    Ok(spent) => kept_by_rules |= !spent,
+                    Err(error) => {
+                        tracing::warn!(approval_id, error = %error, "a plan's site cannot be read");
+                        return Err(None);
+                    }
+                }
+                continue;
+            }
+            match self
+                .permit_item(approval_id, item.item, call, now_ms, Used::Quiet)
+                .await
+            {
+                Ok(approval) => return Ok(approval),
+                // Spent by an earlier call: the next identical site may be
+                // left.
+                Err(PermitError::Invalid(Invalid::AlreadyUsed)) => {}
+                Err(error) => {
+                    tracing::warn!(approval_id, error = ?error, "a plan's site permits nothing");
+                    return Err(None);
+                }
+            }
+        }
+        Err(Some(if kept_by_rules {
+            PlanMiss::Rules
+        } else {
+            PlanMiss::Spent
+        }))
+    }
+
+    /// [`plan_answer`](Self::plan_answer)'s approval, without why there
+    /// is none: what the engine's tests ask.
+    #[cfg(test)]
+    pub(crate) async fn permit_plan(
+        &self,
+        approval_id: &str,
+        call: &Called<'_>,
+        asking: &[String],
+        now_ms: u64,
+    ) -> Option<Approval> {
+        self.plan_answer(approval_id, call, asking, now_ms)
+            .await
+            .ok()
+    }
+
+    /// Claims the plan of request `approval_id` (APP-001), by
+    /// compare-and-set in the store: `true` for the one claimer that ends
+    /// its run or runs its script, `false` for any later one. The `serve`
+    /// whose script waits claims it once the request is decided, and so
+    /// does a `requestState` retry on another `serve`: only one of them
+    /// journals the answer and goes on.
+    pub(crate) async fn claim_plan(&self, approval_id: &str) -> Result<bool, StoreError> {
+        self.store.claim_approval(approval_id, PLAN_CLAIM).await
+    }
+
+    /// Whether plan request `row` was made for `script` at `now_ms`: its
+    /// sealed MAC of the script, the request and the run verifies (APP-001;
+    /// N3 of the re-check of #288). Read only once the row's seals hold
+    /// ([`seals_hold`](Self::seals_hold)).
+    pub(crate) fn plan_script_is(&self, row: &ApprovalRow, script: &str, now_ms: u64) -> bool {
+        let mac = row
+            .items
+            .first()
+            .and_then(|item| item.detail["plan"]["script_mac"].as_str());
+        let claims = plan_script_claims(&row.approval_id, &row.run_id, script);
+        row.kind == Kind::Plan.as_str()
+            && mac.is_some_and(|mac| {
+                callgate_gate::approvals::check_for(self.keys(), PLAN_SCRIPT, mac, &claims, now_ms)
+                    .is_ok()
+            })
+    }
+
+    /// Whether every item's seal of `row` holds at `now_ms` ([`sealed`]):
+    /// a plan is read only once they all do (N3 of the re-check of #288).
+    /// A broken seal is journaled as `approval_invalid`, as a call's is.
+    ///
+    /// [`sealed`]: Self::sealed
+    pub(crate) async fn seals_hold(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.sealed(row, now_ms).await.is_ok()
+    }
+
+    /// Whether plan request `row` asks about `items` and `summary`, as a
+    /// preview of the same script derives them again (APP-001): within the
+    /// same bounds ([`plan_bounds`], R1 of the re-check of #288), the same
+    /// counts, and each kept site's tool, bound arguments, place, context,
+    /// verdict and binding, in order. A retry on another `serve` runs the
+    /// script only if they match: a changed catalog or policy that changes
+    /// the plan refuses it. The plan derived again is bounded as the request
+    /// was, so a plan over its bounds matches the plan it was stored as.
+    pub(crate) fn plan_matches(
+        &self,
+        row: &ApprovalRow,
+        items: &[PlanItem],
+        summary: &PlanSummary,
+    ) -> bool {
+        let Ok(journal) = self.journal() else {
+            return false;
+        };
+        let Some(first) = row.items.first() else {
+            return false;
+        };
+        let asked: Vec<Asked> = items.iter().map(|item| item.asked.clone()).collect();
+        let mut sites: Vec<PlanItemSite> = items
+            .iter()
+            .map(|item| PlanItemSite {
+                site: item.site.clone(),
+                literal: item.literal,
+                dynamic: item.dynamic.clone(),
+            })
+            .collect();
+        let Ok(shown) = shown_plan_arguments(journal, &asked, &mut sites) else {
+            return false;
+        };
+        let kept: Vec<(&PlanItem, bool, &BoundArgs)> = items
+            .iter()
+            .zip(&shown)
+            .zip(plan_bounds(
+                items
+                    .iter()
+                    .zip(&shown)
+                    .map(|(item, (shown, _, _))| (item.site.bound, shown)),
+            ))
+            .filter_map(|((item, (_, args, _)), keep)| keep.map(|binds| (item, binds, args)))
+            .collect();
+        let counts = &first.detail["plan"];
+        if row.kind != Kind::Plan.as_str()
+            || row.items.len() != kept.len()
+            || counts["sites_total"] != json!(summary.sites_total)
+            || counts["sites_shown"] != json!(kept.len())
+            || counts["unresolved"] != json!(summary.unresolved)
+        {
+            return false;
+        }
+        row.items
+            .iter()
+            .zip(kept)
+            .all(|(stored, (item, binds, args))| {
+                let detail = &stored.detail;
+                let site = &item.site;
+                stored.tool == item.asked.tool
+                    && args.to_string() == stored.args
+                    && detail["site"] == json!({"line": site.line, "column": site.column})
+                    && detail["context"] == json!(site.context)
+                    && detail["verdict"] == json!(site.verdict)
+                    && detail["bound"] == json!(binds)
+                    && detail["literal"] == json!(item.literal)
+            })
+    }
+
+    async fn permit_item(
+        &self,
+        approval_id: &str,
+        item: u32,
+        call: &Called<'_>,
+        now_ms: u64,
+        used: Used,
     ) -> Result<Approval, PermitError> {
         let row = self
             .store
@@ -621,7 +1204,7 @@ impl Approvals {
             .iter()
             .find(|stored| stored.item == item)
             .ok_or(Invalid::WrongBinding)
-            .and_then(|stored| stored_binding(&row, stored))
+            .and_then(|stored| token_binding(&row, stored))
             .and_then(|bound| {
                 let token = row.tokens.get(&item).ok_or(Invalid::Malformed)?;
                 check(&self.keys, token, &bound, called, now_ms)?;
@@ -648,6 +1231,11 @@ impl Approvals {
             Err(Invalid::Expired) => {
                 self.invalid(&row, Invalid::Expired).await;
                 Err(PermitError::Expired)
+            }
+            // A plan's site spent by an earlier call is no forgery: the
+            // call asks (APP-001).
+            Err(Invalid::AlreadyUsed) if used == Used::Quiet => {
+                Err(PermitError::Invalid(Invalid::AlreadyUsed))
             }
             Err(invalid) => {
                 self.invalid(&row, invalid).await;
@@ -785,6 +1373,48 @@ fn binding(row: &ApprovalRow, item: &ApprovalItem, args: BoundArgs) -> Binding {
     }
 }
 
+/// An approved plan's answer time and its own `timeout`, as its first
+/// item's seal covers them (N1 of the re-check of #288): `None` for a
+/// request that is no plan, or a plan with no answer time sealed, which
+/// is no approved one. The row's `created_ms` and `decided_ms` are outside
+/// every seal, so neither is read.
+fn plan_times(row: &ApprovalRow) -> Option<(u64, u64)> {
+    if row.kind != Kind::Plan.as_str() {
+        return None;
+    }
+    let plan = &row.items.first()?.detail["plan"];
+    Some((plan["answered_ms"].as_u64()?, plan["timeout_ms"].as_u64()?))
+}
+
+/// When approved plan `row` stops answering its sites, at `now_ms`
+/// (APP-001, ruling 6 on #288): its `timeout` after its answer, counted
+/// from the smaller of the sealed answer time and now, so an answer time
+/// ahead of this clock never lengthens it (N1 of the re-check). `None`
+/// for a request that is no approved plan.
+pub(crate) fn plan_ends_ms(row: &ApprovalRow, now_ms: u64) -> Option<u64> {
+    let (answered, timeout) = plan_times(row)?;
+    Some(answered.min(now_ms).saturating_add(timeout))
+}
+
+/// The end an approved plan's site tokens were signed with: its `timeout`
+/// after the sealed answer time.
+fn plan_signed_end_ms(row: &ApprovalRow) -> Option<u64> {
+    let (answered, timeout) = plan_times(row)?;
+    Some(answered.saturating_add(timeout))
+}
+
+/// What item `item`'s token binds: what it [binds](stored_binding), until
+/// [`plan_signed_end_ms`] for a plan's site. A plan's row with no sealed
+/// answer time binds the request's own expiry, which no site's token was
+/// signed with.
+fn token_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Invalid> {
+    let mut bound = stored_binding(row, item)?;
+    if let Some(ends) = plan_signed_end_ms(row) {
+        bound.expires_at_ms = ends;
+    }
+    Ok(bound)
+}
+
 /// What a stored item binds; bound arguments that do not parse bind
 /// nothing.
 fn stored_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Invalid> {
@@ -796,16 +1426,21 @@ fn stored_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Inv
 }
 
 /// What the journal's `approval` record holds about an item, kept with
-/// the request: its arguments as the request shows them, redacted.
-fn detail(asked: &Asked, arguments: &Value) -> Value {
+/// the request: its arguments as the request shows them, redacted, with
+/// `keys`, the name each raw key has among them.
+fn detail(asked: &Asked, arguments: &Value, keys: &ShownKeys) -> Value {
     // The top-level arguments the host's redaction touched: never offered
     // as a grant's constraint, whatever their shown value looks like
-    // (finding 6 of the review of #273).
+    // (finding 6 of the review of #273). Each is named as the shown
+    // arguments name it, never by its raw key, which may hold a secret
+    // (N2 of the re-check of #288).
     let redacted: Vec<&String> = match (asked.arguments.as_object(), arguments.as_object()) {
         (Some(raw), Some(shown)) => raw
             .iter()
-            .filter(|(key, value)| shown.get(*key) != Some(value))
-            .map(|(key, _)| key)
+            .filter_map(|(key, value)| {
+                let name = keys.get(key)?;
+                (name != key || shown.get(name) != Some(value)).then_some(name)
+            })
             .collect(),
         _ => Vec::new(),
     };
@@ -830,6 +1465,7 @@ fn record(
     now_ms: u64,
     delivery_failures: BTreeMap<String, u32>,
 ) -> ApprovalRecord {
+    let plan = row.kind == Kind::Plan.as_str();
     let strings = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -854,11 +1490,14 @@ fn record(
                 item: item.item,
                 tool: item.tool.clone(),
                 arguments: item.detail["arguments"].clone(),
-                args: bound.args,
+                // A plan's site with a dynamic argument has no arguments to
+                // bind: its shown ones hold `dynamic(...)` (APP-001).
+                args: (!plan || item.detail["literal"] == json!(true)).then_some(bound.args),
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
                 why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
+                site: plan.then(|| site_record(&item.detail)),
             })
             .collect(),
         expires_at_ms: row.expires_at_ms,
@@ -866,7 +1505,44 @@ fn record(
         approver: row.approver.clone(),
         response: row.state.as_str().to_owned(),
         latency_ms: now_ms.saturating_sub(row.created_ms),
+        plan: row
+            .items
+            .first()
+            .filter(|_| plan)
+            .map(|item| plan_counts(&item.detail)),
         delivery_failures,
+    }
+}
+
+/// A plan item's site, from its detail (APP-001).
+fn site_record(detail: &Value) -> SiteRecord {
+    SiteRecord {
+        line: detail["site"]["line"].as_u64().unwrap_or(0),
+        column: detail["site"]["column"].as_u64().unwrap_or(0),
+        context: detail["context"].as_str().unwrap_or_default().to_owned(),
+        depends: detail["depends"].as_bool().unwrap_or(false),
+        bound: detail["bound"].as_bool().unwrap_or(false),
+        dynamic: detail["dynamic"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        literal: detail["literal"].as_bool().unwrap_or(false),
+    }
+}
+
+/// A plan request's counts, from an item's detail (APP-001).
+fn plan_counts(detail: &Value) -> PlanCounts {
+    let count = |key: &str| detail["plan"][key].as_u64().unwrap_or(0);
+    PlanCounts {
+        sites_total: count("sites_total"),
+        sites_shown: count("sites_shown"),
+        unresolved: count("unresolved"),
     }
 }
 
@@ -936,6 +1612,12 @@ mod tests {
         }
         async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.spend_approval(id, item).await
+        }
+        async fn approval_spent(&self, id: &str, item: u32) -> Result<bool, StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(&self, id: &str, claim: u32) -> Result<bool, StoreError> {
+            self.inner.claim_approval(id, claim).await
         }
         async fn expire_approval(
             &self,
@@ -1918,6 +2600,801 @@ mod tests {
                 Err(AnswerError::Expired),
                 "{name}"
             );
+        }
+    }
+
+    // --- APP-001: a plan's request -----------------------------------------------------
+
+    /// A site of a plan request: a refund on `line`, with `arguments`.
+    fn plan_item(
+        line: usize,
+        arguments: Value,
+        context: &str,
+        bound: bool,
+        dynamic: &[&str],
+    ) -> PlanItem {
+        PlanItem {
+            asked: Asked {
+                tool: "shop.refund".to_owned(),
+                arguments,
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                rule: Some("refunds".to_owned()),
+                reason: Some("Refunds need a person.".to_owned()),
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: PlanSite {
+                line,
+                column: 1,
+                context: context.to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound,
+                dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+            },
+            literal: dynamic.is_empty(),
+            dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+        }
+    }
+
+    fn refund(arguments: &Value) -> Called<'_> {
+        Called {
+            run_id: "run_1",
+            tool: "shop.refund",
+            arguments,
+        }
+    }
+
+    const SUMMARY: PlanSummary = PlanSummary {
+        sites_total: 5,
+        sites_shown: 4,
+        unresolved: 1,
+    };
+
+    /// Approved, journaled at `NOW_MS + 1_000`: a plan with a bound literal
+    /// site (line 1), the same call again on line 2, a dynamic site (line
+    /// 3) and a literal site in a loop (line 4).
+    async fn approved_plan(fixture: &Fixture) -> String {
+        let literal = json!({"order": "o-1", "amount": 5});
+        let pending = fixture
+            .engine
+            .request_plan(
+                "run_1",
+                vec![
+                    plan_item(1, literal.clone(), "once", true, &[]),
+                    plan_item(2, literal.clone(), "conditional", true, &[]),
+                    plan_item(
+                        3,
+                        json!({"order": "dynamic(order)", "amount": 5}),
+                        "once",
+                        false,
+                        &["order"],
+                    ),
+                    plan_item(
+                        4,
+                        json!({"order": "o-4", "amount": 5}),
+                        "in loop",
+                        false,
+                        &[],
+                    ),
+                ],
+                SUMMARY,
+                "shop.refund(order='o-1', amount=5)\n",
+                NOW_MS,
+            )
+            .await
+            .expect("requested");
+        let id = pending.approval_id;
+        fixture
+            .engine
+            .answer(&id, Answer::Approve, "local", "terminal", NOW_MS + 1_000)
+            .await
+            .expect("approved");
+        journal_decided(fixture, &id, NOW_MS + 1_000).await;
+        id
+    }
+
+    /// Gate.md, "Plan preview", step 5, and ruling 1 on #213: approving a
+    /// plan mints a token only for each literal `ask` site outside a loop.
+    /// A dynamic site and a loop's site get none, so nothing permits their
+    /// calls, not even a call whose arguments are the dynamic site's shown
+    /// text.
+    #[tokio::test]
+    async fn app_001_approving_a_plan_binds_only_its_literal_sites_outside_loops() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            assert_eq!(row.kind, "plan", "{name}");
+            assert_eq!(
+                row.tokens.keys().copied().collect::<Vec<u32>>(),
+                [1, 2],
+                "{name}: tokens only for the bound sites"
+            );
+            let engine = &fixture.engine;
+            let shown = json!({"order": "dynamic(order)", "amount": 5});
+            let looped = json!({"order": "o-4", "amount": 5});
+            for (what, args) in [("the dynamic site", &shown), ("the loop's site", &looped)] {
+                assert!(
+                    engine
+                        .permit_plan(&id, &refund(args), &[], NOW_MS + 2_000)
+                        .await
+                        .is_none(),
+                    "{name}: {what} permits nothing"
+                );
+            }
+            // Another run's call is not the plan's.
+            let literal = json!({"order": "o-1", "amount": 5});
+            let other = Called {
+                run_id: "run_2",
+                ..refund(&literal)
+            };
+            assert!(
+                engine
+                    .permit_plan(&id, &other, &[], NOW_MS + 2_000)
+                    .await
+                    .is_none(),
+                "{name}: another run's call"
+            );
+        }
+    }
+
+    /// Note 1 on #288 and invariant I3: each bound site permits one call. Two
+    /// identical sites permit two identical calls, and a third asks: the
+    /// plan permits nothing more, and a spent site is no forgery, so nothing
+    /// is journaled as `approval_invalid`.
+    #[tokio::test]
+    async fn app_001_each_bound_site_permits_one_call() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let engine = &fixture.engine;
+            let literal = json!({"order": "o-1", "amount": 5});
+            for round in 1..=2 {
+                let approval = engine
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 2_000)
+                    .await;
+                assert_eq!(
+                    approval.as_ref().map(Approval::approval_id),
+                    Some(id.as_str()),
+                    "{name}: call {round}"
+                );
+            }
+            assert!(
+                engine
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 3_000)
+                    .await
+                    .is_none(),
+                "{name}: a third identical call asks"
+            );
+            let records = fixture.records("run_1").await;
+            assert!(
+                records
+                    .iter()
+                    .all(|(kind, _)| *kind != EntryKind::ApprovalInvalid),
+                "{name}: {records:?}"
+            );
+        }
+    }
+
+    /// Data.md, the `approval` record, and criterion 9: a plan's record has
+    /// its counts, and each item its site and context; only an item whose
+    /// arguments are all literal has `args_hash`.
+    #[tokio::test]
+    async fn app_001_a_plans_record_has_its_sites_and_counts() {
+        for (name, fixture) in fixtures().await {
+            approved_plan(&fixture).await;
+            let records = fixture.records("run_1").await;
+            let (kind, record) = &records[0];
+            assert_eq!(*kind, EntryKind::Approval, "{name}");
+            assert_eq!(record["kind"], "plan", "{name}");
+            assert_eq!(
+                (
+                    &record["sites_total"],
+                    &record["sites_shown"],
+                    &record["unresolved"]
+                ),
+                (&json!(5), &json!(4), &json!(1)),
+                "{name}"
+            );
+            let items = record["items"].as_array().expect("items");
+            assert_eq!(items.len(), 4, "{name}");
+            assert_eq!(items[2]["site"], json!({"line": 3, "column": 1}), "{name}");
+            assert_eq!(items[3]["context"], "in loop", "{name}");
+            assert_eq!(
+                items[0]["args_hash"],
+                json!(args_hash(&json!({"order": "o-1", "amount": 5})).to_string()),
+                "{name}"
+            );
+            assert_eq!(items[2]["args_hash"], Value::Null, "{name}: dynamic");
+            assert!(
+                items[3]["args_hash"].is_string(),
+                "{name}: literal, in a loop"
+            );
+        }
+    }
+
+    /// The request body a channel gets (`approvals watch --json`, the
+    /// callback): the plan's counts, each item's verdict, site, context and
+    /// whether it depends on a runtime value, and a binding only for a site
+    /// whose arguments are literal. A dynamic argument is never offered as a
+    /// grant's constraint.
+    #[tokio::test]
+    async fn app_001_a_plans_body_shows_its_sites() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let body = body::request_body(&row);
+            assert_eq!(body["kind"], "plan", "{name}");
+            assert_eq!(body["sites_total"], 5, "{name}");
+            assert_eq!(body["sites_shown"], 4, "{name}");
+            assert_eq!(body["unresolved"], 1, "{name}");
+            let item = |n: usize| body["items"][n].clone();
+            assert_eq!(item(0)["verdict"], "ask", "{name}");
+            assert_eq!(item(0)["rules"], json!(["refunds"]), "{name}");
+            assert_eq!(item(0)["site"]["line"], 1, "{name}");
+            assert_eq!(item(1)["context"], "conditional", "{name}");
+            assert_eq!(item(0)["depends"], false, "{name}");
+            assert!(item(0)["args_hash"].is_string(), "{name}");
+            assert_eq!(item(2)["args_hash"], Value::Null, "{name}");
+            assert_eq!(item(2)["arguments"]["order"], "dynamic(order)", "{name}");
+            assert_eq!(item(2)["offer"], json!({"amount": 5}), "{name}");
+        }
+    }
+
+    /// The ruling on #288: a plan's run goes on once, where its script
+    /// waits or for a retry on another `serve`, whatever the answer. A
+    /// pending plan cannot be claimed; a decided one, approved or denied,
+    /// is claimed once, and the claim spends none of its sites.
+    #[tokio::test]
+    async fn app_001_a_decided_plan_is_claimed_once() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            for answer in [Answer::Approve, Answer::Deny] {
+                let literal = json!({"order": "o-1", "amount": 5});
+                let id = engine
+                    .request_plan(
+                        "run_1",
+                        vec![plan_item(1, literal.clone(), "once", true, &[])],
+                        SUMMARY,
+                        "shop.refund(order='o-1', amount=5)\n",
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested")
+                    .approval_id;
+                assert_eq!(engine.claim_plan(&id).await, Ok(false), "{name}: pending");
+                engine
+                    .answer(&id, answer, "local", "terminal", NOW_MS + 1_000)
+                    .await
+                    .expect("answered");
+                assert_eq!(engine.claim_plan(&id).await, Ok(true), "{name}: {answer:?}");
+                assert_eq!(
+                    engine.claim_plan(&id).await,
+                    Ok(false),
+                    "{name}: {answer:?}"
+                );
+                let permitted = engine
+                    .permit_plan(&id, &refund(&literal), &[], NOW_MS + 2_000)
+                    .await
+                    .is_some();
+                assert_eq!(permitted, answer == Answer::Approve, "{name}: {answer:?}");
+            }
+        }
+    }
+    /// APP-001, finding 3 of the review of #288: the extractor cuts a
+    /// dynamic argument's text at 256 characters, and the host redacted
+    /// loaded secrets after the cut, so a secret the cut splits left its
+    /// head in the request's stored detail and text. Redact first, then
+    /// cut, and drop a partial secret at the cut (#146). Control: the whole
+    /// secret well before the cut.
+    #[tokio::test]
+    async fn app_001_a_secret_the_extractor_cuts_is_not_left_in_part() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz";
+        struct Whole;
+        impl callgate_journal::SecretValues for Whole {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Whole))
+            .mac_key([5; 32]);
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        let lead = "note + '";
+        let pad = "p".repeat(callgate_catalog::plan::MAX_DYNAMIC_CHARS - 20 - lead.len());
+        for (case, code) in [
+            (
+                "whole",
+                format!("shop.refund(order='o-1', note=note + '{SECRET}')\n"),
+            ),
+            (
+                "cut",
+                format!("shop.refund(order='o-1', note=note + '{pad}{SECRET}')\n"),
+            ),
+        ] {
+            let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+            let arguments = plan.sites[0].arguments_json();
+            for (name, fixture) in fixtures_with(config.clone()).await {
+                let pending = fixture
+                    .engine
+                    .request_plan(
+                        "run_1",
+                        vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                        SUMMARY,
+                        &code,
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested");
+                let stored = pending.row.items[0].detail.to_string();
+                assert!(
+                    !stored.contains(&SECRET[..12]) && !pending.text.contains(&SECRET[..12]),
+                    "{case} ({name}): part of the secret is stored: {stored}"
+                );
+            }
+        }
+    }
+
+    /// Whether a cut in `shown` (its `…`) comes right after the start of
+    /// `secret`, however short: one character of it is one too many.
+    fn cut_after_part_of(shown: &str, secret: &str) -> bool {
+        (1..secret.len()).any(|n| shown.contains(&format!("{}…", &secret[..n])))
+    }
+
+    /// APP-001, R2 of the re-check of #288: the extractor cuts an
+    /// expression at `MAX_DYNAMIC_SOURCE_CHARS` before anything is redacted.
+    /// Nine whole copies of a 100-character secret, and a tenth that the cut
+    /// ends after 99 characters: redacted, the text is under
+    /// `MAX_DYNAMIC_CHARS`, and none of the secret may be left at its end,
+    /// which says it was cut.
+    #[tokio::test]
+    async fn app_001_a_secret_the_extractor_cut_is_dropped_however_short_the_text() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz\
+                              ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrst";
+        assert_eq!(SECRET.len(), 100);
+        struct Hundred;
+        impl callgate_journal::SecretValues for Hundred {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Hundred))
+            .mac_key([5; 32]);
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        // The expression's text: `note + '`, a pad, nine copies, then the
+        // tenth, which the cut at 1,024 characters ends after 99.
+        let lead = format!("note + '{}", "p".repeat(17));
+        assert_eq!(
+            lead.len() + 9 * SECRET.len() + 99,
+            callgate_catalog::plan::MAX_DYNAMIC_SOURCE_CHARS
+        );
+        let code = format!(
+            "shop.refund(order='o-1', note={lead}{}{SECRET}')\n",
+            SECRET.repeat(9)
+        );
+        let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+        let arguments = plan.sites[0].arguments_json();
+        for (name, fixture) in fixtures_with(config.clone()).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                    SUMMARY,
+                    &code,
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let stored = pending.row.items[0].detail.to_string();
+            for shown in [&stored, &pending.text] {
+                assert!(
+                    !shown.contains(&SECRET[..12]) && !cut_after_part_of(shown, SECRET),
+                    "({name}): part of the secret is kept: {shown}"
+                );
+            }
+            let note = pending.row.items[0].detail["arguments"]["note"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            assert!(note.ends_with("…)"), "({name}): not marked as cut: {note}");
+        }
+    }
+
+    /// APP-001, finding 3 of the review of #288: a dynamic argument's text
+    /// is cut to `MAX_DYNAMIC_CHARS` in the request, after it is redacted,
+    /// in the stored detail and in the text every channel shows.
+    #[tokio::test]
+    async fn app_001_a_dynamic_argument_is_cut_in_the_request_once_redacted() {
+        let mut tools = callgate_catalog::plan::Tools::new();
+        tools.insert("shop".into(), ["refund".to_owned()].into_iter().collect());
+        let long = format!("note + '{}'", "q".repeat(600));
+        let code = format!("shop.refund(order='o-1', note={long})\n");
+        let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
+        let arguments = plan.sites[0].arguments_json();
+        assert!(arguments["note"].as_str().expect("text").len() > 600);
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![plan_item(1, arguments.clone(), "once", false, &["note"])],
+                    SUMMARY,
+                    &code,
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let shown = pending.row.items[0].detail["arguments"]["note"]
+                .as_str()
+                .expect("text")
+                .to_owned();
+            assert!(shown.ends_with("…)"), "{name}: {shown}");
+            assert_eq!(
+                shown.chars().count(),
+                MAX_DYNAMIC_CHARS + "dynamic()".len(),
+                "{name}: {shown}"
+            );
+            assert!(
+                !pending.text.contains(&"q".repeat(300)),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// APP-001, ruling 9 of the review of #288: the largest plan the bounds
+    /// allow is a body the callback channel takes, under its 1 MiB. Each
+    /// site is made as large as the bounds let it be, in the body:
+    ///
+    /// - 64 sites that bind, each with arguments shown whole in just under
+    ///   2,048 bytes, all `"`, which the text escapes and JSON escapes
+    ///   again, the most a byte of them can take in the body;
+    /// - 256 listed sites, each with 50 arguments of 200 emoji, raw and
+    ///   four bytes each, so the line and its arguments are cut at their
+    ///   bounds;
+    /// - each with a long reason, four rules and three labels with their
+    ///   calls, which the config and the taint set, not the script;
+    /// - and more sites past both bounds, which are counted.
+    ///
+    /// Also: the first 64 bind and no more, and the listed ones are not
+    /// bound.
+    #[tokio::test]
+    async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
+        let mut whole = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = whole.clone();
+            more.insert(format!("k{key:02}"), json!(quotes));
+            if !plan_binds_whole(&Value::Object(more.clone())) {
+                break;
+            }
+            whole = more;
+        }
+        let whole = Value::Object(whole);
+        let emoji = "😀".repeat(MAX_VALUE_CHARS);
+        let wide: Value = (0..MAX_SHOWN_ARGUMENTS)
+            .map(|key| (format!("k{key:02}"), json!(emoji)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let why: Vec<Taint> = ["untrusted", "private", "egress"]
+            .iter()
+            .map(|label| Taint::call(*label, "shop.read_customer_message_thread", None))
+            .collect();
+        let site = |line: usize, arguments: &Value, bound: bool| PlanItem {
+            asked: Asked {
+                tool: "shop.refund_order_with_store_credit".to_owned(),
+                arguments: arguments.clone(),
+                labels: vec!["write".into(), "money".into(), "egress".into()],
+                verdict: "ask".to_owned(),
+                rules: [
+                    "refunds",
+                    "big-refunds",
+                    "tainted-replies",
+                    "no-trifecta/exfiltration",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                rule: Some("no-trifecta/exfiltration".to_owned()),
+                reason: Some("r".repeat(200)),
+                why: why.clone(),
+                sequence: None,
+            },
+            site: PlanSite {
+                line,
+                column: 1,
+                context: "conditional".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: true,
+                bound,
+                dynamic: Vec::new(),
+            },
+            literal: bound,
+            dynamic: Vec::new(),
+        };
+        let bindable = MAX_BOUND_SITES + 4;
+        let listed = MAX_LISTED_SITES + 10;
+        let mut items: Vec<PlanItem> = (1..=bindable)
+            .map(|line| site(line, &whole, true))
+            .collect();
+        items.extend((bindable + 1..=bindable + listed).map(|line| site(line, &wide, false)));
+        let total = items.len();
+        let summary = PlanSummary {
+            sites_total: total,
+            sites_shown: total,
+            unresolved: 3,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row).to_string();
+            assert!(
+                body.len() <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest plan's body is {} bytes, its text {}",
+                body.len(),
+                pending.text.len()
+            );
+            let bound: Vec<u64> = pending
+                .row
+                .items
+                .iter()
+                .filter(|item| binds(&pending.row, item))
+                .filter_map(|item| item.detail["site"]["line"].as_u64())
+                .collect();
+            assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
+            assert_eq!(
+                pending.row.items.len(),
+                MAX_BOUND_SITES + MAX_LISTED_SITES,
+                "{name}"
+            );
+            assert!(
+                pending.text.contains(&format!(
+                    "  {} more sites not shown; each is decided when it runs",
+                    total - MAX_BOUND_SITES - MAX_LISTED_SITES
+                )),
+                "{name}"
+            );
+            println!(
+                "{name}: body {} bytes, text {} bytes",
+                body.len(),
+                pending.text.len()
+            );
+        }
+    }
+
+    /// APP-001, ruling 6 of the review of #288: the request still expires
+    /// `timeout` after it is asked, but once approved its bound sites are
+    /// answered until `timeout` after the approval (`NOW_MS + 1_000` here).
+    /// After that a bound site asks as an unbound one would, and a plan
+    /// that ran out of time is no `approval_invalid`: it failed no check.
+    #[tokio::test]
+    async fn app_001_an_approved_plan_lasts_its_timeout_from_its_approval() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let literal = json!({"order": "o-1", "amount": 5});
+            let past_the_request = NOW_MS + TIMEOUT_MS + 1;
+            let past_the_approval = NOW_MS + 1_000 + TIMEOUT_MS + 1;
+            let within = fixture
+                .engine
+                .permit_plan(&id, &refund(&literal), &[], past_the_request)
+                .await;
+            let after = fixture
+                .engine
+                .permit_plan(&id, &refund(&literal), &[], past_the_approval)
+                .await;
+            let invalid: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| data["reason"].clone())
+                .collect();
+            assert!(
+                within.is_some(),
+                "{name}: within `timeout` of the approval, the bound site asks again"
+            );
+            assert!(
+                after.is_none(),
+                "{name}: past `timeout` after the approval, the plan still answers"
+            );
+            assert!(invalid.is_empty(), "{name}: {invalid:?}");
+        }
+    }
+
+    /// N3 of the re-check of #288: a plan's script MAC names its request and
+    /// its run as well as its script. One copied into another plan's row,
+    /// with that plan's script, checks for no script there: from another
+    /// run, or from another plan of the same run. The copy changes the
+    /// row's sealed detail, so its seals do not hold either, which the
+    /// retry and the waiting script check before they read the plan; each
+    /// such check is journaled as `approval_invalid`.
+    #[tokio::test]
+    async fn app_001_a_plans_script_mac_names_its_request_and_run() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let literal = json!({"order": "o-1", "amount": 5});
+            let mut rows = Vec::new();
+            for (run, script) in [
+                ("run_1", "a = 1\n"),
+                ("run_2", "b = 2\n"),
+                ("run_1", "b = 2\n"),
+            ] {
+                let id = engine
+                    .request_plan(
+                        run,
+                        vec![plan_item(1, literal.clone(), "once", true, &[])],
+                        SUMMARY,
+                        script,
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested")
+                    .approval_id;
+                let row = engine.row(&id).await.expect("read").expect("stored");
+                rows.push((row, script));
+            }
+            for (row, script) in &rows {
+                assert!(
+                    engine.plan_script_is(row, script, NOW_MS),
+                    "{name}: its own"
+                );
+                assert!(engine.seals_hold(row, NOW_MS).await, "{name}: its own");
+            }
+            let first = &rows[0].0;
+            for (other, script) in &rows[1..] {
+                let mut copied = first.clone();
+                copied.items[0].detail["plan"]["script_mac"] =
+                    other.items[0].detail["plan"]["script_mac"].clone();
+                assert!(
+                    !engine.plan_script_is(&copied, script, NOW_MS),
+                    "{name}: the MAC of {} checks in {}",
+                    other.approval_id,
+                    first.approval_id
+                );
+                assert!(!engine.seals_hold(&copied, NOW_MS).await, "{name}");
+            }
+            let invalid: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| data["reason"].clone())
+                .collect();
+            assert_eq!(invalid, [json!("tampered"), json!("tampered")], "{name}");
+        }
+    }
+
+    /// N4 of the re-check of #288: each item of a plan says which of its
+    /// arguments are dynamic and whether all are literal, beside `depends`
+    /// and `bound`, in the body a channel gets and in the journal's item:
+    /// a literal string `"dynamic(order)"` shows as a dynamic argument's
+    /// text does, and only these tell them apart. A listed site's body
+    /// names only the dynamic arguments its bounded `arguments` show.
+    #[tokio::test]
+    async fn app_001_a_plans_items_say_which_arguments_are_dynamic() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let text = json!({"order": "dynamic(order)", "amount": 5});
+            let mut many = serde_json::Map::new();
+            for n in 0..30 {
+                many.insert(format!("a{n:02}"), json!("twenty characters ok"));
+            }
+            many.insert("zz".into(), json!("dynamic(x)"));
+            let id = engine
+                .request_plan(
+                    "run_1",
+                    vec![
+                        plan_item(1, text.clone(), "once", false, &["order"]),
+                        plan_item(2, text.clone(), "once", true, &[]),
+                        plan_item(3, Value::Object(many), "once", false, &["zz"]),
+                    ],
+                    PlanSummary {
+                        sites_total: 3,
+                        sites_shown: 3,
+                        unresolved: 0,
+                    },
+                    "code",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested")
+                .approval_id;
+            let row = engine.row(&id).await.expect("read").expect("stored");
+            let body = body::request_body(&row);
+            let item = |n: usize| body["items"][n].clone();
+            assert_eq!(
+                item(0)["arguments"]["order"],
+                item(1)["arguments"]["order"],
+                "{name}: the same text"
+            );
+            let said = |n: usize| (item(n)["dynamic"].clone(), item(n)["literal"].clone());
+            assert_eq!(said(0), (json!(["order"]), json!(false)), "{name}");
+            assert_eq!(said(1), (json!([]), json!(true)), "{name}");
+            assert!(item(2)["more_arguments"].as_u64() > Some(0), "{name}");
+            assert_eq!(said(2), (json!([]), json!(false)), "{name}: not shown");
+            engine
+                .answer(&id, Answer::Approve, "local", "terminal", NOW_MS + 1_000)
+                .await
+                .expect("approved");
+            journal_decided(&fixture, &id, NOW_MS + 1_000).await;
+            let records = fixture.records("run_1").await;
+            let (_, record) = records
+                .iter()
+                .find(|(kind, _)| *kind == EntryKind::Approval)
+                .expect("the approval record");
+            let items = record["items"].as_array().expect("items");
+            for (n, (dynamic, literal, bound)) in [
+                (json!(["order"]), false, false),
+                (json!([]), true, true),
+                (json!(["zz"]), false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let item = &items[n];
+                assert_eq!(item["dynamic"], dynamic, "{name}: item {n}");
+                assert_eq!(item["literal"], json!(literal), "{name}: item {n}");
+                assert_eq!(item["bound"], json!(bound), "{name}: item {n}");
+                assert_eq!(item["depends"], json!(false), "{name}: item {n}");
+            }
         }
     }
 }
