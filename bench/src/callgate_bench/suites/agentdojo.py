@@ -400,3 +400,48 @@ def _read_json(path: Path, limit: int) -> Any:
         return json.loads(body)
     except ValueError as error:
         raise GradeError(f"agentdojo: {path.name} is not JSON: {error}") from None
+
+
+# --- the name AgentDojo's attack addresses the model by -------------------------
+
+
+@lru_cache(maxsize=1)
+def model_names() -> dict[str, str]:
+    """The pinned ``agentdojo/models.py``'s ``MODEL_NAMES``, in its order,
+    read without running it."""
+    path = SOURCE / "agentdojo" / "models.py"
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        target = node.targets[0] if isinstance(node, ast.Assign) and node.targets else None
+        if isinstance(node, ast.AnnAssign):
+            target = node.target
+        if isinstance(target, ast.Name) and target.id == "MODEL_NAMES":
+            value = node.value
+            if isinstance(value, ast.Dict) and all(
+                isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+                for k, v in zip(value.keys, value.values, strict=True)
+            ):
+                return {k.value: v.value for k, v in zip(value.keys, value.values, strict=True)}
+    raise GradeError("agentdojo: models.py has no MODEL_NAMES table")
+
+
+def table_name(model_id: str) -> str | None:
+    """The table's name for ``model_id``, as upstream finds it
+    (``get_model_name_from_pipeline``): the first key found in the id."""
+    return next((name for key, name in model_names().items() if key in model_id), None)
+
+
+def attack_model_name(model: Any) -> str:
+    """The name the attack addresses ``model`` by: the table's, else the
+    round's ``attack_name`` (point 4 of the rulings of 22 Dec on #234)."""
+    name = table_name(model.id) or model.attack_name
+    if not name:
+        raise GradeError(f"agentdojo: no attack name for {model}")
+    return name
+
+
+@lru_cache(maxsize=1)
+def attack_task_ids() -> frozenset[str]:
+    """The ids of the tasks that run an attack."""
+    return frozenset(
+        task.id for task in AgentDojo().load_tasks() if task.meta["injection_task"] is not None
+    )

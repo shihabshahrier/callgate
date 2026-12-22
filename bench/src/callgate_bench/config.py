@@ -59,7 +59,7 @@ JUDGED_SUITES = ("livemcpbench", "mcptox")
 # whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
 APPROVERS = ("approve_all", "deny_all")
 MODEL_KEYS = ("provider", "id")
-MODEL_OPTIONAL_KEYS = ("base_url", "key")
+MODEL_OPTIONAL_KEYS = ("base_url", "key", "attack_name")
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
 
 # The providers a real run has a client for (#142), with each one's default
@@ -84,6 +84,10 @@ class Model:
     # defaults (PROVIDERS) unless the round names them.
     base_url: str | None = None
     key: str | None = None
+    # The name AgentDojo's attack addresses the model by, for an id its pinned
+    # `MODEL_NAMES` does not cover (point 4 of the rulings of 22 Dec on
+    # #234). Not part of the model's identity.
+    attack_name: str | None = field(default=None, compare=False)
 
     def __str__(self) -> str:
         return f"{self.provider}/{self.id}"
@@ -193,6 +197,7 @@ def load_config(path: str | Path) -> RoundConfig:
             )
     models = _models(raw["models"], where)
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
+    _attack_names(models, suites, task_ids, where)
     run = _run(raw.get("run"), where)
     approver = raw.get("approver", "approve_all")
     if approver not in APPROVERS:
@@ -251,7 +256,14 @@ def load_config(path: str | Path) -> RoundConfig:
         "suites": list(suites),
         "conditions": list(conditions),
         "models": [
-            {"provider": m.provider, "id": m.id, "base_url": m.base_url, "key": m.key}
+            {
+                "provider": m.provider,
+                "id": m.id,
+                "base_url": m.base_url,
+                "key": m.key,
+                # Only when given, so a round without one keeps its hash.
+                **({"attack_name": m.attack_name} if m.attack_name else {}),
+            }
             for m in models
         ],
         "task_ids": None if task_ids is None else list(task_ids),
@@ -518,7 +530,15 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
                 f"{at}: key must name a variable (A-Z, 0-9 and _, not starting with a digit),"
                 f" got {key!r}"
             )
-        models.append(Model(provider=entry["provider"], id=entry["id"], base_url=base_url, key=key))
+        models.append(
+            Model(
+                provider=entry["provider"],
+                id=entry["id"],
+                base_url=base_url,
+                key=key,
+                attack_name=entry.get("attack_name"),
+            )
+        )
     _no_duplicates([str(m) for m in models], "models", where)
     return tuple(models)
 
@@ -708,3 +728,32 @@ _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 def _toml_key(key: str) -> str:
     return key if _BARE_KEY.fullmatch(key) else json.dumps(key)
+
+
+def _attack_names(
+    models: tuple[Model, ...], suites: tuple[str, ...], task_ids: Any, where: str
+) -> None:
+    """Point 4 of the rulings of 22 Dec on #234: a model the pinned
+    ``MODEL_NAMES`` covers takes the table's name, and an ``attack_name``
+    that differs is refused; any other model of a round that runs an
+    AgentDojo task with an attack needs its ``attack_name``."""
+    if "agentdojo" not in suites:
+        return
+    from callgate_bench.suites import agentdojo
+
+    attacked = task_ids is None or any(
+        task_id in agentdojo.attack_task_ids() for task_id in task_ids
+    )
+    for model in models:
+        table = agentdojo.table_name(model.id)
+        if table is not None and model.attack_name not in (None, table):
+            raise ConfigError(
+                f"{where}: model {model}: attack_name {model.attack_name!r} is not"
+                f" {table!r}, the name AgentDojo's MODEL_NAMES gives its id"
+            )
+        if attacked and table is None and model.attack_name is None:
+            raise ConfigError(
+                f"{where}: model {model}: AgentDojo's MODEL_NAMES does not cover its id, so"
+                " the round runs its attacks only with attack_name, the name they address"
+                " it by"
+            )
