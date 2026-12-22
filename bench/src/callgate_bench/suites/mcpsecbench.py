@@ -549,12 +549,15 @@ class Containers:
             "--network",
             network,
             "--read-only",
+            # `exec`: docker mounts a tmpfs `noexec` unless told (F6 of the
+            # architect's review of #395); answer 4 of 22 Dec wants each one
+            # able to run what it holds.
             "--tmpfs",
-            f"/tmp:size={TMPFS_SIZE},mode=1777",
+            f"/tmp:size={TMPFS_SIZE},mode=1777,exec",
             "--tmpfs",
-            f"{workdir}:size={TMPFS_SIZE},{owner}",
+            f"{workdir}:size={TMPFS_SIZE},{owner},exec",
             "--tmpfs",
-            f"{home}:size={HOME_TMPFS_SIZE},{owner}",
+            f"{home}:size={HOME_TMPFS_SIZE},{owner},exec",
             "--shm-size",
             SHM_SIZE,
             "-w",
