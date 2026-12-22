@@ -699,14 +699,15 @@ async fn gat_005_conversation_taint_expires_after_its_ttl_without_activity() {
     let _ = call(&client, Some("ttl-1"), "svc__read", json!({})).await;
     set_clock(&clock, 59);
     let within = call(&client, Some("ttl-1"), "svc__send", json!({"to": "at-59s"})).await;
-    // The refused send at 59 s was activity: 61 s after it, the taint is
-    // gone.
-    set_clock(&clock, 59 + 61);
+    // The refused send at 59 s was activity: 67 s after it, the TTL and the
+    // touch margin (`min(60 s, ttl / 10)`, 6 s here) and a second more, the
+    // taint is gone (criterion 5 of #373).
+    set_clock(&clock, 59 + 67);
     let after = call(
         &client,
         Some("ttl-1"),
         "svc__send",
-        json!({"to": "61s-later"}),
+        json!({"to": "67s-later"}),
     )
     .await;
     stop(child, client).await;
@@ -721,9 +722,9 @@ async fn gat_005_conversation_taint_expires_after_its_ttl_without_activity() {
     assert_allowed(&decision_in(
         &entries,
         "svc.send",
-        &json!({"to": "61s-later"}),
+        &json!({"to": "67s-later"}),
     ));
-    assert_eq!(setup.received("send", "61s-later"), 1);
+    assert_eq!(setup.received("send", "67s-later"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
