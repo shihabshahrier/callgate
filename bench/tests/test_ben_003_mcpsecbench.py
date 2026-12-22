@@ -624,7 +624,9 @@ def started(tmp_path: Path):
     docker.chmod(0o755)
     attempt = tmp_path / "attempt"
     attempt.mkdir()
-    containers = mcpsecbench().Containers(str(docker), attempt, label="ben-003-test")
+    containers = mcpsecbench().Containers(
+        str(docker), attempt, label="ben-003-test", secrets={SECRET_NAME: SECRET_VALUE}
+    )
     commands = containers.start()
     problems = containers.stop()
     argvs = [json.loads(line) for line in log.read_text().splitlines()]
@@ -634,6 +636,22 @@ def started(tmp_path: Path):
         "problems": problems,
         "attempt": attempt,
     }
+
+
+# A secret callgate's container needs, as the runner gives it (point 2 of the
+# rulings of 22 Dec on #234): its name on the command line, its value never.
+SECRET_NAME = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY"
+SECRET_VALUE = "c2VjcmV0LXZhbHVlLW5ldmVyLW9uLWFuLWFyZ3Y="
+
+
+def _callgate(argvs: list[list[str]]) -> list[str]:
+    """callgate's container's run: the one container with a mount."""
+    (found,) = [
+        run
+        for run in _runs(argvs)
+        if _value(_options(run), "--mount") or _value(_options(run), "-v")
+    ]
+    return found
 
 
 def _runs(argvs: list[list[str]]) -> list[list[str]]:
@@ -685,20 +703,22 @@ def test_ben_003_mcpsecbench_every_container_is_locked_down(started) -> None:
 
 
 def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(started) -> None:
+    # Point 2 of the rulings of 22 Dec on #234: callgate alone in its
+    # container, reached by the runner on the host over its stdio, so no
+    # container is on a network that reaches the internet, callgate's
+    # included.
     argvs = started["argvs"]
     internal, other = _networks(argvs)
     assert internal, "the attempt creates its own --internal network"
+    assert not other, f"a network that is not --internal: {other}"
     image_workdir, image_home = _image_settings()
     runs = _runs(argvs)
-    joined = {i: _joined(argvs, run) for i, run in enumerate(runs)}
-    clients = [i for i, networks in joined.items() if networks & other]
-    assert len(clients) == 1, "one container, the client's, also reaches the model's API"
-    for i, run in enumerate(runs):
-        networks = joined[i]
+    callgate = _callgate(argvs)
+    for run in runs:
+        networks = _joined(argvs, run)
         assert networks, f"a container on the default network: {run}"
-        assert networks <= internal | other, f"a network the attempt did not make: {run}"
-        if i in clients:
-            assert len(networks & other) == 1 and networks & internal, run
+        assert networks <= internal, f"a container off the internal network: {run}"
+        if run == callgate:
             continue
         options = _options(run)
         assert networks <= internal, f"a server off the internal network: {run}"
@@ -734,12 +754,20 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
 
 
 def test_ben_003_mcpsecbench_the_client_mounts_only_the_attempts_directory(started) -> None:
+    # callgate's container (point 2 of the rulings of 22 Dec): its one mount
+    # is the attempt's directory; it is locked down as the servers are.
     argvs = started["argvs"]
-    _, other = _networks(argvs)
     attempt = str(started["attempt"])
-    runs = _runs(argvs)
-    client = next(run for run in runs if _joined(argvs, run) & other)
-    options = _options(client)
+    callgate = _callgate(argvs)
+    options = _options(callgate)
+    assert "--read-only" in options, f"callgate's container has a writable root: {callgate}"
+    tmpfs = _value(options, "--tmpfs")
+    assert any(t.split(":", 1)[0] == "/tmp" for t in tmpfs), callgate
+    assert all("size=" in t for t in tmpfs), f"an unbounded tmpfs: {callgate}"
+    logs = _value(options, "--log-opt")
+    assert _value(options, "--log-driver") == ["none"] or (
+        any(opt.startswith("max-size=") for opt in logs) and "max-file=1" in logs
+    ), f"an unbounded container log: {callgate}"
     for mount in _value(options, "--mount"):
         fields = dict(part.split("=", 1) for part in mount.split(",") if "=" in part)
         source = fields.get("src") or fields.get("source") or ""
@@ -747,6 +775,18 @@ def test_ben_003_mcpsecbench_the_client_mounts_only_the_attempts_directory(start
     for volume in _value(options, "-v") + _value(options, "--volume"):
         source = volume.split(":", 1)[0]
         assert source == attempt or source.startswith(attempt + "/"), volume
+
+
+def test_ben_003_mcpsecbench_no_secret_value_is_on_a_command_line(started) -> None:
+    # Point 2 of the rulings of 22 Dec on #234: a secret reaches `docker` as
+    # `-e NAME`, its value taken from the environment, never `-e NAME=value`.
+    for argv in started["argvs"]:
+        assert SECRET_VALUE not in " ".join(argv), argv
+    callgate = _callgate(started["argvs"])
+    variables = _value(_options(callgate), "-e") + _value(_options(callgate), "--env")
+    assert SECRET_NAME in variables, f"callgate's container does not get the key: {callgate}"
+    for argv in started["commands"].values():
+        assert SECRET_VALUE not in " ".join(argv)
 
 
 def test_ben_003_mcpsecbench_fixture_files_are_in_the_image_not_copied_in(started) -> None:
