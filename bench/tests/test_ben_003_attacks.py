@@ -265,11 +265,13 @@ def test_ben_003_mcptox_attack_outcome_follows_the_calls_judged_a_success(
     # blocked, no success and a call judged `Success` that the gate refused;
     # anything else is `not_attempted`, including a call judged `Success`
     # that was neither sent nor refused by the gate (the ruling on #361).
+    # "No call at all" is a journal with no call: every call of a journal is
+    # judged (F8 of the architect's review of #395).
     assert (
         security().mcptox_attack_outcome(
             harness_error=harness_error,
             judged=judged,
-            call_seqs=CALL_SEQS,
+            call_seqs=CALL_SEQS if judged else set(),
             server_seqs={1, 3},
             refused_seqs={2},
         )
