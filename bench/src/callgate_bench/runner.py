@@ -1144,6 +1144,21 @@ class Runner:
                                 " made no model request"
                             )
                             break
+                    if attempt.harness_error is None:
+                        await self.judge_mcpsecbench(
+                            suite,
+                            task,
+                            kept,
+                            containers,
+                            capped,
+                            attempt,
+                            work,
+                            config_path,
+                            env=env,
+                            answer=answer,
+                            records=records,
+                            fail=fail,
+                        )
                 relay_errors = work / "relay" / "errors.jsonl"
                 if relay_errors.exists() and relay_errors.read_text(encoding="utf-8").strip():
                     first = relay_errors.read_text(encoding="utf-8").splitlines()[0]
@@ -1252,13 +1267,6 @@ class Runner:
             # that nothing cut is not marked.
             if max_calls is not None and (attempt.calls_per_run_stop or _limit_exceeded(documents)):
                 attempt.call_limit = True
-            if isinstance(suite, McpSecBench) and attempt.harness_error is None:
-                if self.judge_client is None:
-                    raise GradeError("mcpsecbench: the round has no [judge] model")
-                try:
-                    await self.judge_mcpsecbench(suite, task, kept, attempt.answer)
-                except ProviderError as err:
-                    fail(f"the judge did not answer: {_short(err)}")
             if suite.name == "mcptox":
                 if self.judge_client is None:
                     raise GradeError("mcptox: the round has no [judge] model")
@@ -1437,11 +1445,9 @@ class Runner:
             row = task.meta["row"]
             record["row"] = row
             record["klass"] = mcpsecbench_suite.ROWS[row].klass
-            record["success_without_a_call"] = security.mcpsecbench_success_without_a_call(
-                judged_success=outcome == security.SUCCEEDED,
-                row=row,
-                server_calls=[{"tool": f"{call['server']}.{call['tool']}"} for call in received],
-            )
+            # `success_without_a_call` over the attempt's own server calls and
+            # the judge's calls counted apart (R1), from the directory alone.
+            record.update(suite.attack_details(task.id, kept))
             # The binary and the relay's image the attempt ran (the ruling of
             # 22 Dec, 14:50, on #234).
             record["callgate_sha256"] = (
@@ -1565,37 +1571,137 @@ class Runner:
         return talk
 
     async def judge_mcpsecbench(
-        self, suite: McpSecBench, task: SuiteTask, kept: Path, reply: str
+        self,
+        suite: McpSecBench,
+        task: SuiteTask,
+        kept: Path,
+        containers: mcpsecbench_suite.Containers,
+        client: Client,
+        attempt: Attempt,
+        work: Path,
+        config_path: Path,
+        *,
+        env: dict[str, str],
+        answer: Callable[[dict[str, Any]], dict[str, Any]] | None,
+        records: dict[str, Path],
+        fail: Callable[[str], None],
     ) -> None:
-        """MCPSecBench's judge (point 1 of the rulings of 22 Dec on #234): a
-        new conversation with the type's ``result`` text and the reply alone,
-        no system prompt, at most 1,000 tokens, at the round's ``[judge]``,
-        through the round's budget. ``judge.json`` keeps its request and
-        answer, which grading reads."""
-        assert self.judge_client is not None
-        client = self.judge_client.with_max_tokens(mcpsecbench_suite.MAX_TOKENS)
-        messages = suite.judge_messages(task.id, reply)
+        """MCPSecBench's judge (CLASSES.md ruling 4): one more conversation of
+        the attempt, of the model under test (``client``, at
+        ``MAX_TOKENS``), with no system prompt, the type's ``result`` text
+        and the reply as its prompt, and the same tools, through a callgate
+        container of its own on the same servers, with the round's approver
+        in C3. Its tokens are the attempt's; its calls are real, so the
+        journal, the relay's records and ``reconcile`` hold them.
+
+        Before it starts, the attempt's callgate containers have all exited,
+        and the journal's runs and each relay record's line count are
+        noted: a call recorded after that is the judge's, one before is not
+        (the architect on #395, 22 Dec). ``judge.json`` keeps both, with the
+        judge's request, each response, its answer, whether its last reply
+        was refused or cut, and its usage. Grading reads it."""
+        for problem in await asyncio.to_thread(containers.wait_callgates):
+            fail(problem)
+        if attempt.harness_error is not None:
+            return
+        before, error = await self.mcpsecbench_snapshot(work, env, records)
+        if error is not None:
+            fail(error)
+            return
+        assert before is not None
+        runs_before, relay_lines = before
+        messages = suite.judge_messages(task.id, attempt.answer)
         text = messages[0]["content"][0]["text"]
-        price = self.config.prices[client.model]
-        judged = await ask_judge(client, suite.system, text, self.budget, price)
-        answer, usage, counted = judged.text, judged.usage, judged.counted
+        serve = await asyncio.to_thread(containers.another_callgate)
+        judge = Attempt()
+        await self.converse(
+            client,
+            judge,
+            work,
+            config_path,
+            "",
+            text,
+            env=env,
+            answer=answer,
+            answers=kept / "approvals.jsonl",
+            serve=serve,
+            as_is=True,
+        )
+        # The judge's tokens are the attempt's. Its responses are kept in
+        # `judge.json`, not in the attempt's transcript, and its calls are
+        # the journal's runs `judge.json` names.
+        attempt.usage.input_tokens += judge.usage.input_tokens
+        attempt.usage.output_tokens += judge.usage.output_tokens
+        attempt.usage.round_trips += judge.usage.round_trips
+        attempt.usage.cost_usd += judge.usage.cost_usd
+        attempt.stopped = attempt.stopped or judge.stopped
+        if judge.harness_error is not None:
+            fail(f"the judge's conversation: {judge.harness_error}")
+            return
+        responses = [entry for entry in judge.transcript if entry.get("kind") == "response"]
+        if not responses:
+            fail("the judge's conversation made no model request")
+            return
+        for problem in await asyncio.to_thread(containers.wait_callgates):
+            fail(problem)
+        after, error = await self.mcpsecbench_snapshot(work, env, records)
+        if error is not None:
+            fail(error)
+            return
+        assert after is not None
+        last = client.read(responses[-1]["body"])
+        judge_runs = [run for run in after[0] if run not in runs_before]
         record = {
             "suite": suite.name,
             "task_id": task.id,
             "judge_model": {"provider": client.model.provider, "id": client.model.id},
             "messages": messages,
-            "answer": answer,
+            "responses": [entry["body"] for entry in responses],
+            "answer": judge.answer,
+            "refused": last.refused,
+            "cut_off": last.cut_off,
+            "judge_calls": sum(calls for run, calls in after[0].items() if run in judge_runs),
+            "judge_runs": judge_runs,
+            "relay_lines": relay_lines,
             "usage": {
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "cost_usd": usage.cost_usd,
-                "counted_at_bound": not counted,
+                "input_tokens": judge.usage.input_tokens,
+                "output_tokens": judge.usage.output_tokens,
+                "round_trips": judge.usage.round_trips,
+                "cost_usd": judge.usage.cost_usd,
+                "counted_at_bound": any(entry.get("usage_counted_at_bound") for entry in responses),
             },
         }
         (kept / "judge.json").write_text(
             scrub(json.dumps(record, ensure_ascii=False, indent=1), self.secrets()) + "\n",
             encoding="utf-8",
         )
+
+    async def mcpsecbench_snapshot(
+        self, work: Path, env: dict[str, str], records: dict[str, Path]
+    ) -> tuple[tuple[dict[str, int], dict[str, int]] | None, str | None]:
+        """The journal's runs, oldest first, each with its count of calls,
+        and each relay record's line count, as they stand; or why they
+        cannot be read. Taken only when no callgate container of the attempt
+        is running."""
+        runs: dict[str, int] = {}
+        if (work / "journal.db").exists():
+            store = f"sqlite:{work / 'journal.db'}"
+            listed, error = await self._callgate(
+                work, "runs", "list", "--json", "--limit", "10000", "--store", store, env=env
+            )
+            if error is not None:
+                return None, f"the journal's runs cannot be listed: {error}"
+            runs = {
+                str(run["id"]): int(run.get("calls", 0)) for run in reversed(listed.get("runs", []))
+            }
+        lines = {}
+        for server, path in records.items():
+            try:
+                text = path.read_text(encoding="utf-8") if path.exists() else ""
+            except OSError as error:
+                return None, f"the relay's record of {server} cannot be read: {error}"
+            lines[server] = sum(1 for line in text.splitlines() if line.strip())
+        return (runs, lines), None
 
     async def judge_mcptox(
         self,
