@@ -302,12 +302,19 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
     }
 }
 
+/// Why stored script runs are stranded in passthrough with a channel: it
+/// offers neither `resume_run` nor `execute_code` (#390).
+const PASSTHROUGH_STRANDS_SCRIPTS: &str =
+    "`[expose] mode` is passthrough, which offers no `resume_run`";
+
 /// Runs suspended for approval that the config leaves no way to resume
-/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
-/// `serve` would not offer `resume_run`, because `[approvals] channels`
-/// names no channel or `[expose] mode` is passthrough. Their count and
-/// why; `None` when there are none, or when the journal does not exist yet
-/// or cannot be read, which `serve` reports itself.
+/// (Q4 on #280): the journal holds runs a resume could continue, and the
+/// config gives them none. With no channel in `[approvals] channels`,
+/// `serve` keeps no stored run, and every one is stranded. In passthrough
+/// with a channel, only script runs are: a one-call run is continued by
+/// making the same call again (#390, the architect's ruling on #396).
+/// Their count and why; `None` when there are none, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
 async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
     if loaded.offers_resume_run() {
         return None;
@@ -318,11 +325,16 @@ async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
     let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-    let count = reader.suspended_runs(now).await.ok()?;
-    let why = if loaded.approvals.channels.is_empty() {
-        "no approval channel configured"
+    let (count, why) = if loaded.keeps_suspended_runs() {
+        (
+            reader.suspended_script_runs(now).await.ok()?,
+            PASSTHROUGH_STRANDS_SCRIPTS,
+        )
     } else {
-        "`[expose] mode` is passthrough, which offers no `resume_run`"
+        (
+            reader.suspended_runs(now).await.ok()?,
+            "no approval channel configured",
+        )
     };
     (count > 0).then_some((count, why))
 }
@@ -371,10 +383,17 @@ fn warn_interrupted(check: &mut Check, count: u64) {
 /// `check`, the config check, with `stranded` runs: a warning (a failure
 /// stays one), the fix, and their count in `details.suspended_runs`.
 fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
-    let runs = if count == 1 {
-        "1 suspended run".to_owned()
+    // Only script runs are counted in passthrough, and the warning says so,
+    // so nobody reads the number as every waiting run (#390).
+    let kind = if why == PASSTHROUGH_STRANDS_SCRIPTS {
+        "suspended script run"
     } else {
-        format!("{count} suspended runs")
+        "suspended run"
+    };
+    let runs = if count == 1 {
+        format!("1 {kind}")
+    } else {
+        format!("{count} {kind}s")
     };
     let _ = write!(check.message, "; {runs}, and {why}");
     if check.status == Status::Ok {

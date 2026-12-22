@@ -608,6 +608,16 @@ pub struct JournalReader {
     pool: SqlitePool,
 }
 
+/// The condition that leaves one-call runs (#390) out of a count over
+/// `suspended AS s`: a run whose `run_started` names mode `direct` or
+/// `passthrough`. Read from the journal's own record of the run's start, as
+/// `runs list` reads a run's mode, so the store needs no column of its own.
+const ONE_CALL_RUNS_LEFT_OUT: &str = "
+                 AND NOT EXISTS (
+                     SELECT 1 FROM journal_entries AS j
+                     WHERE j.run_id = s.run_id AND j.kind = 'run_started'
+                       AND json_extract(j.data, '$.mode') IN ('direct', 'passthrough'))";
+
 /// The wall-time limit of a run whose start recorded none: the default
 /// `wall_ms`.
 pub const DEFAULT_WALL_MS: u64 = 30_000;
@@ -1177,9 +1187,25 @@ impl JournalReader {
     /// when `serve` next sees it (A3 and A8 of the review of #280), so it is
     /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        self.count_suspended(now_ms, false).await
+    }
+
+    /// [`suspended_runs`](Self::suspended_runs), counting only script runs
+    /// (#390, the architect's ruling on #396): a one-call run, whose
+    /// `run_started` names mode `direct` or `passthrough`, is continued by
+    /// making the same call again, which passthrough allows, so it is not
+    /// stranded there. A run whose start the journal does not hold is
+    /// counted, so the count errs towards a warning.
+    pub async fn suspended_script_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        self.count_suspended(now_ms, true).await
+    }
+
+    /// The count of [`suspended_runs`](Self::suspended_runs), of every run
+    /// or, when `scripts_only`, of script runs.
+    async fn count_suspended(&self, now_ms: u64, scripts_only: bool) -> Result<u64, StoreError> {
         // A run that waits for several requests (K4 of the review of #285)
         // is one while any of them has not expired.
-        let text = match self.stored_runs().await? {
+        let runs = match self.stored_runs().await? {
             StoredRuns::None => return Ok(0),
             StoredRuns::Single => {
                 "SELECT COUNT(*) FROM suspended AS s
@@ -1199,7 +1225,12 @@ impl JournalReader {
                         OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
             }
         };
-        let count: i64 = sqlx::query_scalar(text)
+        let text = if scripts_only {
+            format!("{runs}{ONE_CALL_RUNS_LEFT_OUT}")
+        } else {
+            runs.to_owned()
+        };
+        let count: i64 = sqlx::query_scalar(&text)
             .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
             .fetch_one(&self.pool)
             .await

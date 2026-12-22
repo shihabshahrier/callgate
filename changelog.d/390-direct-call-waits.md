@@ -14,6 +14,9 @@
   does, whether or not the policy can ask now. So a passthrough config with a channel now needs
   `callgate.approval-key`, `callgate.resume-key` and `callgate.result-key`: the keychain
   creates them, and `callgate init` and `doctor` name them for the `env` and `file` backends.
+- `doctor`'s warning of stored runs nothing can continue counts, in passthrough with a channel,
+  only script runs, and says "suspended script runs": a stored one-call run continues when
+  the same call is made again.
 
 ### Security
 
