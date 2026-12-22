@@ -254,8 +254,8 @@ enum Exchange {
 
 impl SchemaWorker {
     /// Sends `request` and waits for its answer within `cpu` of the child's
-    /// CPU time and `wall` of wall time. Any failure kills the child; the
-    /// caller drops it.
+    /// CPU time and `wall` of wall time, one deadline for the send and the
+    /// answer together. Any failure kills the child; the caller drops it.
     async fn exchange(
         &mut self,
         request: &SchemaRequest,
@@ -280,9 +280,12 @@ impl SchemaWorker {
                 "the schema worker's CPU limit could not be set".into(),
             ));
         }
-        // The send has the request's wall time too (F6): a child that does
-        // not read is killed past it.
-        match tokio::time::timeout(wall, self.channel.send_frame(&frame)).await {
+        // One wall time for the whole request (F6; item 2 of the architect's
+        // re-check on #372, N4): the send and the answer share one
+        // deadline, so a child that does not read, or reads slowly and then
+        // answers slowly, is killed at `wall`, never at up to twice it.
+        let deadline = tokio::time::Instant::now() + wall;
+        match tokio::time::timeout_at(deadline, self.channel.send_frame(&frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 return match self.ended(cpu).await {
@@ -295,7 +298,7 @@ impl SchemaWorker {
                 return Exchange::Failed(SchemaFailure::WallTime(wall));
             }
         }
-        match tokio::time::timeout(wall, self.channel.recv()).await {
+        match tokio::time::timeout_at(deadline, self.channel.recv()).await {
             Err(_) => {
                 self.process.kill().await;
                 Exchange::Failed(SchemaFailure::WallTime(wall))
