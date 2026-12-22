@@ -3597,13 +3597,22 @@ mod tests {
 
     /// [`calls_over`] on `clock`.
     fn calls_over_on(store: Arc<dyn Conversations>, clock: Arc<dyn Clock>) -> Calls {
+        calls_over_with(store, clock, Vec::new())
+    }
+
+    /// [`calls_over_on`] with `rules` for its policy.
+    fn calls_over_with(
+        store: Arc<dyn Conversations>,
+        clock: Arc<dyn Clock>,
+        rules: Vec<callgate_policy::Rule>,
+    ) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
             Arc::new(MemoryStore::new()),
             JournalConfig::default(),
         ));
-        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let policy = callgate_policy::Policy::new(rules).expect("policy");
         let gate = Gate::new(policy, journal.clone());
         let dispatcher = Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher"));
         let secrets = LoadedSecrets::default();
@@ -5206,12 +5215,24 @@ mod tests {
     /// The rule of that ruling, pinned so that nobody reads it as a bug: a
     /// denial another request records after this request's start read is
     /// not counted by this request, and is counted by the next one. The
-    /// limit is 2; the conversation has one denial when the request starts,
-    /// and a second is recorded before its call is decided.
+    /// limit is 2 and the policy allows `svc.ping`. The conversation has
+    /// one denial when the request starts; another request's denial
+    /// (`svc.b`) is recorded before its call is decided. Decided on its
+    /// start read (one denial), the call passes the gate, where a fresh
+    /// read (two) would refuse it, and being allowed it adds no denial of
+    /// its own: the next request's `too_many_denials` rests on `svc.b`'s
+    /// denial alone (the tester's review of `dd44947f` on #291).
     #[tokio::test]
     async fn app_008_a_denial_recorded_after_a_requests_start_counts_from_the_next_request() {
+        use callgate_policy::{Rule, Verdict};
+
         let store = Arc::new(Counted::default());
-        let calls = calls_over(store.clone()).denials_per_conversation(2);
+        let calls = calls_over_with(
+            store.clone(),
+            Arc::new(crate::clock::SystemClock),
+            vec![Rule::new("allow-ping", Verdict::Allow).tools(["svc.ping"])],
+        )
+        .denials_per_conversation(2);
         let conversation = Conversation::named("chat-d3").expect("an id");
         let key = calls.conversation_key(&conversation);
         let ttl = calls.conversation_ttl_ms;
@@ -5229,18 +5250,39 @@ mod tests {
             .add_conversation_denial(&key, "svc.b", calls.conversation_now(), ttl)
             .await
             .expect("another request's denial, after this one's start");
-        // Decided on one denial: the policy (none: a default deny) decides.
-        match calls
+        // Decided on one denial, the call is allowed and goes on to its
+        // dispatch: these `Calls` have no server, so it fails there
+        // (`internal_error`), which no conversation counts.
+        let first = calls
             .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
-            .await
-        {
-            CallEnd::Denied(error) => assert_eq!(
-                error.code(),
-                ErrorCode::Denied,
-                "this request counted a denial recorded after its start: {error}"
-            ),
-            other => panic!("the call was not denied: {other:?}"),
+            .await;
+        match &first {
+            CallEnd::Denied(error) => {
+                panic!("this request counted a denial recorded after its start: {error}")
+            }
+            CallEnd::Failed(error) => assert_eq!(error.code(), ErrorCode::InternalError),
+            other => panic!("the allowed call did not go on to its dispatch: {other:?}"),
         }
+        calls.journal().flush().await.expect("flushed");
+        let verdicts: Vec<Value> = calls
+            .journal()
+            .entries(&run_id)
+            .await
+            .expect("the run's records")
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Decision)
+            .map(|entry| entry.data["verdict"].clone())
+            .collect();
+        assert_eq!(verdicts, vec![json!("allow")], "the gate's decision");
+        let held = store
+            .inner
+            .conversation_denials(&key, calls.conversation_now(), ttl)
+            .await
+            .expect("read");
+        assert_eq!(
+            held.count, 2,
+            "the count after this request: `svc.a`'s and `svc.b`'s denials, none from the allowed call"
+        );
 
         let run_id = calls.start("direct", &named, None).await;
         match calls
@@ -5252,7 +5294,7 @@ mod tests {
                 ErrorCode::TooManyDenials,
                 "the next request did not count it: {error}"
             ),
-            other => panic!("the next call was not denied: {other:?}"),
+            other => panic!("the next request was not refused: {other:?}"),
         }
     }
 
