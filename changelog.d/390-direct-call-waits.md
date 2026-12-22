@@ -8,9 +8,12 @@
   approved the call is sent once and its result answers, and once denied or expired the
   refusal answers the first such call. `resume_run` and a `requestState` retry resume it too.
   It is decided again with its request when it resumes, so its policy, budget and taint are
-  what they would have been live. Passthrough now keeps stored runs while approvals are in
-  use (a channel, and a policy that can ask), and its `approval_pending` names the same call,
+  what they would have been live. In passthrough, its `approval_pending` names the same call,
   since passthrough offers no `resume_run`.
+- Passthrough keeps stored runs once `[approvals] channels` names a channel, as code mode
+  does, whether or not the policy can ask now. So a passthrough config with a channel now needs
+  `callgate.approval-key`, `callgate.resume-key` and `callgate.result-key`: the keychain
+  creates them, and `callgate init` and `doctor` name them for the `env` and `file` backends.
 
 ### Security
 

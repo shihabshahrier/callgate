@@ -889,20 +889,16 @@ impl Loaded {
     }
 
     /// Whether `serve` keeps the store of runs suspended for approval
-    /// (APP-006). In code mode and `hybrid`, once `[approvals] channels`
-    /// names a channel, whether or not the policy can ask now: a run stored
-    /// while the policy asked is then resumed after a change that stops it
-    /// asking, and gets the new verdict (Q4 on #280, which amends ruling 2
-    /// on #215 for this case). In passthrough, whose calls are stored as
-    /// one-call runs that the same call resumes (#390), while approvals are
-    /// in use, so a config whose policy never asks needs no approval key
-    /// there, as before #390. Static, as
-    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    /// (APP-006): once `[approvals] channels` names a channel, whether or
+    /// not the policy can ask now. A run stored while the policy asked is
+    /// then resumed after a change that stops it asking, and gets the new
+    /// verdict (Q4 on #280, which amends ruling 2 on #215 for this case).
+    /// In every mode: a direct or passthrough call that waits past the
+    /// short wait is stored as a one-call run, and the same call resumes it
+    /// (#390, where the architect ruled one rule for every mode). Static,
+    /// as [`approvals_in_use`](Self::approvals_in_use) is.
     pub fn keeps_suspended_runs(&self) -> bool {
-        match self.expose {
-            ExposeMode::Passthrough => self.approvals_in_use(),
-            _ => !self.approvals.channels.is_empty(),
-        }
+        !self.approvals.channels.is_empty()
     }
 
     /// Whether `serve` offers `resume_run` (APP-006): where it keeps
