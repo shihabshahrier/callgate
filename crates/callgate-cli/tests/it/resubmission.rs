@@ -2621,7 +2621,10 @@ async fn app_001_a_plan_wait_whose_approved_item_was_edited_runs_nothing() {
     // #397, criterion 8: a decided plan is read only when every item's
     // seal holds. A writer to the store changes the approved plan's item
     // (its refund's order) after the approval: the stored wait's
-    // continuation gets `approval_invalid`, and nothing runs.
+    // continuation gets `approval_unavailable`, the journal names the
+    // broken seal (`approval_invalid`, for that request), and nothing
+    // runs (the architect, 23 December: `approval_invalid` is the journal
+    // entry's kind, not an answer code).
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
@@ -2637,8 +2640,26 @@ async fn app_001_a_plan_wait_whose_approved_item_was_edited_runs_nothing() {
     let (child, client) = setup.serve().await;
     let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
     stop(child, client).await;
-    assert_eq!(code_of(&resumed), "approval_invalid", "{resumed}");
+    assert_eq!(code_of(&resumed), "approval_unavailable", "{resumed}");
+    assert_eq!(
+        invalid_entries(setup.path(), &requests[0]).await,
+        1,
+        "the broken seal was not journaled"
+    );
     assert_eq!(made(&setup), (0, 0), "a broken seal ran the script");
+}
+
+/// How many `approval_invalid` entries the journal holds for request
+/// `approval_id`.
+async fn invalid_entries(dir: &Path, approval_id: &str) -> usize {
+    crate::support::journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.kind == callgate_journal::EntryKind::ApprovalInvalid
+                && entry.data["approval_id"] == json!(approval_id)
+        })
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2647,7 +2668,8 @@ async fn app_001_a_plan_wait_given_another_plans_items_runs_nothing() {
     // their own request and run (N3 of the re-check of #288). A writer
     // copies c2's approved plan items into c1's approved request: each
     // seal holds for c2's request, not c1's, so c1's continuation gets
-    // `approval_invalid` and nothing runs; c2's own still runs.
+    // `approval_unavailable`, the journal names the broken seal for c1's
+    // request, and nothing runs; c2's own still runs.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let (run_1, requests_1) = pending_run(&send(&client, Some("c1"), PLANNED).await);
@@ -2669,7 +2691,12 @@ async fn app_001_a_plan_wait_given_another_plans_items_runs_nothing() {
     let before = made(&setup);
     let theirs = call(&client, Some("c2"), "resume_run", json!({"run_id": run_2})).await;
     stop(child, client).await;
-    assert_eq!(code_of(&refused), "approval_invalid", "{refused}");
+    assert_eq!(code_of(&refused), "approval_unavailable", "{refused}");
+    assert_eq!(
+        invalid_entries(setup.path(), &requests_1[0]).await,
+        1,
+        "the broken seal was not journaled"
+    );
     assert_eq!(before, (0, 0), "another plan's items ran the script");
     ran(&theirs, &run_2);
 }
