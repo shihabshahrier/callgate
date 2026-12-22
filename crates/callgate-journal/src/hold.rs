@@ -9,10 +9,11 @@
 //! not in the build: `cargo xtask package` fails a release binary that
 //! holds any `CALLGATE_TEST_` string.
 
-/// The checkpoint task's stages (#378; the tester's plan, 7968537907, and
-/// its two more for criterion 10a, 7968829162, as the architect accepted
-/// them, 7968555238 and 7968878575). All seven are in the task that
-/// checkpoints the WAL of the store `serve` opens.
+/// The checkpoint task's stages (#378; the tester's plan, 7968537907, its
+/// two more for criterion 10a, 7968829162, and `counted` for criterion 18,
+/// as the architect accepted them, 7968555238, 7968878575 and 7969335522).
+/// All eight are in the task that checkpoints the WAL of the store `serve`
+/// opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointStage {
     /// Right before the task runs `PRAGMA wal_checkpoint(PASSIVE)` on its
@@ -25,9 +26,13 @@ pub enum CheckpointStage {
     /// at every hit ([`hold_each_time`]).
     Checkpointed,
     /// Right before the task takes the write turn to close a cycle at R.
-    /// With [`RestartWrite`](Self::RestartWrite), it marks every place the
-    /// task takes the turn.
+    /// With [`RestartWrite`](Self::RestartWrite) and
+    /// [`Counted`](Self::Counted), it marks every place the task takes the
+    /// turn.
     Close,
+    /// Right before the task takes the write turn to count a Case 1
+    /// warning it raised outside the turn, in `wal_restart`'s row.
+    Counted,
     /// After a checkpoint that copied the whole WAL (`log ==
     /// checkpointed`), before the task takes the write turn for its
     /// restart write.
@@ -52,6 +57,7 @@ impl CheckpointStage {
             Self::Checkpoint => "checkpoint",
             Self::Checkpointed => "checkpointed",
             Self::Close => "close",
+            Self::Counted => "counted",
             Self::RestartWrite => "restart_write",
             Self::RestartCommit => "restart_commit",
             Self::Trigger => "trigger",
