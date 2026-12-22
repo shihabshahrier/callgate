@@ -515,6 +515,18 @@ impl SqliteStore {
         Self::open_busy(path, durability, BUSY_TIMEOUT).await
     }
 
+    /// Opens (or creates) the database at `path` as `callgate serve` does
+    /// (#378): no write of its own runs a checkpoint (`wal_autocheckpoint =
+    /// 0` on every connection, a reopened one included), `journal_size_limit`
+    /// is set, and a checkpoint task of the store's own checkpoints the WAL
+    /// off the call path. [`Store::close`] stops the task.
+    pub async fn open_serving(
+        _path: impl AsRef<Path>,
+        _durability: Durability,
+    ) -> Result<SqliteStore, StoreError> {
+        todo!("#378: the builder opens the store for serve, with its checkpoint task")
+    }
+
     /// [`open_with`](Self::open_with), a write waiting at most `busy` for
     /// the write lock, and at most `busy` for this process's turn.
     pub(crate) async fn open_busy(
@@ -2063,5 +2075,226 @@ mod tests {
                 .expect("the turn is free"),
             "no such request: nothing to claim"
         );
+    }
+
+    // --- #378: the checkpoint off the call path --------------------------
+
+    /// The WAL's bound B (data.md, #378): past it, a checkpoint runs under
+    /// the write turn (Case 2), or a reader that holds the WAL is warned
+    /// about (Case 1).
+    const WAL_BOUND: u64 = 64 << 20;
+
+    /// The most a test waits for the checkpoint task to restart the WAL: a
+    /// hang bound only, far past the 1 s quiet trigger on a loaded machine.
+    const RESTARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `PRAGMA wal_autocheckpoint` on `connection`.
+    async fn autocheckpoint(connection: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(connection)
+            .await
+            .expect("the pragma")
+    }
+
+    /// The `-wal` file's checkpoint sequence (bytes 12 to 15 of its header),
+    /// which each restart of the WAL moves on; `None` without a header.
+    fn wal_checkpoint_sequence(wal: &Path) -> Option<u32> {
+        let bytes = std::fs::read(wal).ok()?;
+        let field = bytes.get(12..16)?;
+        Some(u32::from_be_bytes(field.try_into().ok()?))
+    }
+
+    /// The bytes of pages the WAL holds now: its frames after the 32-byte
+    /// header whose salts are the header's. A restart changes the salts,
+    /// so the frames of an earlier cycle left in the file do not count.
+    fn wal_in_use(wal: &Path) -> u64 {
+        let Ok(bytes) = std::fs::read(wal) else {
+            return 0;
+        };
+        let Some(header) = bytes.get(..32) else {
+            return 0;
+        };
+        let page = u64::from(u32::from_be_bytes(
+            header[8..12].try_into().expect("four bytes"),
+        ));
+        let salts = &header[16..24];
+        let frame = usize::try_from(24 + page).expect("a frame's size");
+        let mut frames = 0;
+        let mut at = 32;
+        while bytes.get(at + 8..at + 16) == Some(salts) && at + frame <= bytes.len() {
+            frames += 1;
+            at += frame;
+        }
+        frames * page
+    }
+
+    /// A connection of the test's own on `path`, outside the store.
+    async fn connection(path: &Path) -> sqlx::SqliteConnection {
+        let options = SqliteConnectOptions::new().filename(path);
+        <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .expect("a connection of the test's")
+    }
+
+    /// One recorded result of `bytes` bytes, as the journal writer stores a
+    /// sealed one.
+    async fn append_bytes(store: &SqliteStore, sequence: u64, bytes: usize) {
+        store
+            .append_with_results(
+                &[],
+                &[crate::SealedResult {
+                    run_id: "run-378".to_owned(),
+                    sequence,
+                    sealed: vec![0x5a; bytes],
+                }],
+            )
+            .await
+            .expect("append");
+    }
+
+    /// #378, criterion 7: no write `serve` makes runs a checkpoint of its
+    /// own. Every connection of the store `serve` opens reports
+    /// `wal_autocheckpoint = 0`: all four of the pool's at once, and one the
+    /// pool opens again after one is gone, so the setting is in the
+    /// connections' options, not run once on each. Another command's store
+    /// (`callgate approvals` opens it with `open`) keeps SQLite's default,
+    /// so a WAL left with no `serve` running is still checkpointed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_serves_store_connections_never_checkpoint_in_a_commit() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                held.push(store.pool().acquire().await.expect("a connection"));
+            }
+            for (n, connection) in held.iter_mut().enumerate() {
+                assert_eq!(
+                    autocheckpoint(connection).await,
+                    0,
+                    "{}: connection {n} of serve's store",
+                    durability.as_str()
+                );
+            }
+            // One goes; the pool opens another in its place.
+            drop(held.pop().expect("four").detach());
+            let mut reopened = store.pool().acquire().await.expect("a reopened connection");
+            assert_eq!(
+                autocheckpoint(&mut reopened).await,
+                0,
+                "{}: a connection serve's store opened again",
+                durability.as_str()
+            );
+            drop((held, reopened));
+            crate::Store::close(&store).await;
+
+            let other = SqliteStore::open_with(&path, durability)
+                .await
+                .expect("open as another command does");
+            let mut connection = other.pool().acquire().await.expect("a connection");
+            assert_eq!(
+                autocheckpoint(&mut connection).await,
+                1000,
+                "{}: another command's store keeps SQLite's default",
+                durability.as_str()
+            );
+            drop(connection);
+            crate::Store::close(&other).await;
+        }
+    }
+
+    /// #378, criterion 12: a WAL that reached B is back under the bound on
+    /// its file once it restarts. `serve`'s connections set
+    /// `journal_size_limit` (data.md states the value), and the restart
+    /// truncates the `-wal` file to it. A reader's snapshot keeps the WAL
+    /// from restarting until it is past B; then the reader lets go, one more
+    /// write comes, and the WAL restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_wal_file_is_back_under_its_limit_after_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let wal = dir.path().join("journal.db-wal");
+        let store = SqliteStore::open_serving(&path, Durability::Process)
+            .await
+            .expect("open as serve does");
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(store.pool())
+            .await
+            .expect("the pragma");
+        let limit = u64::try_from(limit)
+            .unwrap_or_else(|_| panic!("serve's store sets no journal_size_limit: {limit}"));
+
+        append_bytes(&store, 1, 1 << 10).await;
+        let mut reader = connection(&path).await;
+        sqlx::query("BEGIN")
+            .execute(&mut reader)
+            .await
+            .expect("begin");
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM results")
+            .fetch_one(&mut reader)
+            .await
+            .expect("a snapshot");
+        let mut sequence = 2;
+        while wal_in_use(&wal) <= WAL_BOUND {
+            append_bytes(&store, sequence, 1 << 20).await;
+            sequence += 1;
+            assert!(sequence < 1_000, "the WAL never passed B");
+        }
+        let before = wal_checkpoint_sequence(&wal).expect("a WAL header");
+        sqlx::query("COMMIT")
+            .execute(&mut reader)
+            .await
+            .expect("the reader lets go");
+        sqlx::Connection::close(reader).await.expect("close");
+        append_bytes(&store, sequence, 1 << 10).await;
+
+        let deadline = std::time::Instant::now() + RESTARTED_WITHIN;
+        while wal_checkpoint_sequence(&wal) == Some(before) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the WAL did not restart within {RESTARTED_WITHIN:?} of the reader letting go"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let size = std::fs::metadata(&wal).expect("the -wal file").len();
+        assert!(
+            size <= limit,
+            "the -wal file is {size} bytes after the restart, past journal_size_limit {limit}"
+        );
+        crate::Store::close(&store).await;
+    }
+
+    /// #378, criterion 17: the restart write's one-row table
+    /// (`wal_restart`) comes with the store's migration. A store made
+    /// before it (today's tables, that one dropped) has it once opened,
+    /// with at most its one row, and opening again adds nothing.
+    #[tokio::test]
+    async fn jrn_001_a_store_from_before_gets_the_wal_restart_table() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("open");
+            sqlx::query("DROP TABLE IF EXISTS wal_restart")
+                .execute(store.pool())
+                .await
+                .expect("a store from before #378");
+            crate::Store::close(&store).await;
+        }
+        for opening in ["opened", "opened again"] {
+            let store = SqliteStore::open(&path).await.expect("open");
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_restart")
+                .fetch_one(store.pool())
+                .await
+                .unwrap_or_else(|e| panic!("{opening}: the wal_restart table: {e}"));
+            assert!(rows <= 1, "{opening}: wal_restart holds {rows} rows");
+            crate::Store::close(&store).await;
+        }
+        let serving = SqliteStore::open_serving(&path, Durability::Process)
+            .await
+            .expect("serve opens it");
+        crate::Store::close(&serving).await;
     }
 }

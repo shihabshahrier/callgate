@@ -361,4 +361,56 @@ mod tests {
         let second = PendingTools::open(&path).await.expect("opens");
         assert_eq!(second.all().await.expect("reads"), [changed("a", "t")]);
     }
+
+    /// `PRAGMA wal_autocheckpoint` on a connection of `pool`'s.
+    async fn autocheckpoint(connection: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(connection)
+            .await
+            .expect("the pragma")
+    }
+
+    /// #378, criterion 7: the pending tools `serve` opens on its store
+    /// (taking the store's turns) run no checkpoint in a commit either: its
+    /// connection reports `wal_autocheckpoint = 0`, and so does one its
+    /// pool opens again. `callgate tools` opens them alone, and keeps
+    /// SQLite's default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_pending_tools_serve_holds_never_checkpoint_in_a_commit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = crate::SqliteStore::open_serving(&path, crate::Durability::Process)
+            .await
+            .expect("open as serve does");
+        let pending = PendingTools::open(&path)
+            .await
+            .expect("opens")
+            .taking_turns(&store);
+        let Inner::Sqlite(pool) = &pending.inner else {
+            panic!("pending tools in a store")
+        };
+        let mut first = pool.acquire().await.expect("a connection");
+        assert_eq!(autocheckpoint(&mut first).await, 0, "serve's pending tools");
+        drop(first.detach());
+        let mut again = pool.acquire().await.expect("a reopened connection");
+        assert_eq!(
+            autocheckpoint(&mut again).await,
+            0,
+            "a connection serve's pending tools opened again"
+        );
+        drop(again);
+
+        let alone = PendingTools::open(&path).await.expect("opens");
+        let Inner::Sqlite(pool) = &alone.inner else {
+            panic!("pending tools in a store")
+        };
+        let mut connection = pool.acquire().await.expect("a connection");
+        assert_eq!(
+            autocheckpoint(&mut connection).await,
+            1000,
+            "`callgate tools` keeps SQLite's default"
+        );
+        drop(connection);
+        crate::Store::close(&store).await;
+    }
 }
