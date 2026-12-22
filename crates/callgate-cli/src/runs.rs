@@ -632,6 +632,15 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
+    if let Some(plan) = &detail.plan {
+        // APP-001: `plan: skipped (no_channel)`.
+        let _ = writeln!(
+            out,
+            "\nplan: {} ({})",
+            escape::line(plan["state"].as_str().unwrap_or("-")),
+            escape::line(plan["cause"].as_str().unwrap_or("-"))
+        );
+    }
     if !detail.states.is_empty() {
         // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
         let states: Vec<String> = detail

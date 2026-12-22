@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
-use callgate_policy::{CallFacts, Caller, DenyCode, Evaluation, Policy, Verdict};
+use callgate_policy::{
+    CallFacts, Caller, DenyCode, Evaluation, Policy, Preview, Unknowns, Verdict,
+};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -200,6 +202,46 @@ pub struct Call {
     /// A person's refusal of this same call, before its run was suspended:
     /// final whatever the policy says now (APP-006).
     refused: Option<Refused>,
+    /// The run's approved plan, which did not answer this call, and why
+    /// (APP-001): an ask's decision says so.
+    plan: Option<PlanUnanswered>,
+}
+
+/// Why a run's approved plan did not answer a call's ask (APP-001; the
+/// ruling of 13 Dec on #288). The host checks them in this order, so a call
+/// has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanMiss {
+    /// The plan's `timeout` from its approval has passed.
+    Expired,
+    /// No bound site of the plan has the call's tool and arguments.
+    Unbound,
+    /// Each bound site that has them answered a call already.
+    Spent,
+    /// A rule that asks now is not among such a site's approved rules
+    /// (finding 7 of the review of #288).
+    Rules,
+}
+
+impl PlanMiss {
+    /// As the decision record says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlanMiss::Expired => "expired",
+            PlanMiss::Unbound => "unbound",
+            PlanMiss::Spent => "spent",
+            PlanMiss::Rules => "rules",
+        }
+    }
+}
+
+/// A run's approved plan that did not answer a call (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanUnanswered {
+    /// The plan's request.
+    pub approval_id: String,
+    /// Why it did not answer.
+    pub miss: PlanMiss,
 }
 
 /// A person's final answer against a call, made before the call's run was
@@ -249,7 +291,16 @@ impl Call {
             labels: None,
             listed_at: None,
             refused: None,
+            plan: None,
         }
+    }
+
+    /// The call, which the run's approved plan `plan` did not answer: if
+    /// the gate asks, its decision says so (APP-001). It plays no other
+    /// part in the decision.
+    pub fn plan_unanswered(mut self, plan: PlanUnanswered) -> Self {
+        self.plan = Some(plan);
+        self
     }
 
     /// The call, sent only while its server's listing epoch is `epoch`, the
@@ -472,6 +523,20 @@ pub struct Decision {
     /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
     /// journal writes the answer at the call the ask was about.
     pub answers: Option<DecisionId>,
+    /// For an ask, the run's approved plan that did not answer it, and
+    /// why (APP-001).
+    pub plan: Option<PlanUnanswered>,
+}
+
+/// A plan site's preview ([`Gate::preview_call`]; APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Previewed {
+    /// Its known arguments name a protected path (#297): the runtime
+    /// refuses the call before its policy runs, so this is a certain deny,
+    /// `protected_path`.
+    Protected,
+    /// The policy's preview of it.
+    Policy(Preview),
 }
 
 /// Proof that the gate allowed one exact call (its tool and its arguments),
@@ -533,6 +598,11 @@ pub enum Answered {
     /// this call and was spent ([`approvals::approve`]), which only the gate
     /// makes (finding 11 of the architect's review of #273).
     Approved(approvals::Approval),
+    /// A person approved it in the plan of its script, before the script
+    /// ran (APP-001): the proof that the plan item's token verified for this
+    /// call and was spent. Allows as [`Approved`](Self::Approved) does, with
+    /// `allowed_by: "plan"`.
+    Planned(approvals::Approval),
     /// A person denied it.
     Denied {
         /// The approval request.
@@ -713,8 +783,9 @@ impl Gate {
 
     /// The call `ticket` holds, decided again with `answered` (data.md,
     /// "Phase 2 records", an answered ask): a second decision record, after
-    /// the ask's. An approval is an allow with `allowed_by: "approval"` and
-    /// the approval's id, and the only way an ask gets a permit; a denial,
+    /// the ask's. An approval is an allow with `allowed_by: "approval"` (or
+    /// `"plan"`, for a plan's approval) and the approval's id, and the only
+    /// way an ask gets a permit; a denial,
     /// an expiry and a request that could not be made are denies with
     /// `approval_denied`, `approval_expired` and `approval_unavailable`. As
     /// for [`check`](Self::check), the record is written before this
@@ -734,7 +805,17 @@ impl Gate {
                     Some(approval.approval_id().to_owned()),
                 )
             }
-            Answered::Approved(approval) => (
+            Answered::Planned(approval)
+                if approval.proves(&asked.tool, &asked.args_hash, &asked.run_id) =>
+            {
+                (
+                    Verdict::Allow,
+                    None,
+                    Some("plan".to_owned()),
+                    Some(approval.approval_id().to_owned()),
+                )
+            }
+            Answered::Approved(approval) | Answered::Planned(approval) => (
                 Verdict::Deny,
                 Some("approval_unavailable".to_owned()),
                 None,
@@ -767,6 +848,8 @@ impl Gate {
             allowed_by,
             approval_id,
             answers,
+            // Only the ask says why its plan did not answer.
+            plan: None,
             ..asked
         };
         // An approved call is an allowed call, and an allowed call takes from
@@ -795,6 +878,88 @@ impl Gate {
             }),
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }
+    }
+
+    /// What the policy sees of `call` in `run`: the call's labels (the
+    /// pessimistic default when it has none), and the facts conditions read.
+    /// [`check`](Self::check) and [`preview`](Self::preview) decide with the
+    /// same facts.
+    fn facts(call: &Call, run: &RunState) -> (Vec<LabelUse>, CallFacts) {
+        let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
+        let (sources, sinks) = labels::split(&used);
+        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
+            .caller(call.caller)
+            .sources(sources)
+            .sinks(sinks)
+            .run_calls(run.calls)
+            .run_taint(run.taint.iter().cloned())
+            .conversation_taint(run.conversation_taint.iter().flatten().cloned());
+        (used, facts)
+    }
+
+    /// A plan preview's decision on `call` (APP-001; note 2 on #288): the
+    /// policy's verdict on the same facts [`check`](Self::check) decides
+    /// with, in the policy's own evaluation, deciding only the rules whose
+    /// conditions read nothing in `unknowns`. Nothing is recorded, no budget
+    /// is counted and no permit is made: a preview allows no call. A deny
+    /// with [`Preview::depends`](callgate_policy::Preview::depends) false is
+    /// certain.
+    pub fn preview(&self, call: &Call, run: &RunState, unknowns: &Unknowns) -> Preview {
+        let (_, facts) = Self::facts(call, run);
+        self.policy.preview(&facts, unknowns)
+    }
+
+    /// A plan site's preview (APP-001): the question [`check`](Self::check)
+    /// asks at runtime, in its order. First the protected paths, through
+    /// the same function: a site whose known arguments name one is refused
+    /// whatever its other arguments are, a certain deny (the ruling of 9
+    /// Dec on #288). Arguments in `unknowns` are not judged for this: the
+    /// runtime check stands for them. Then the policy
+    /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
+    pub async fn preview_call(
+        &self,
+        call: &Call,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Previewed {
+        let known = match &call.args {
+            _ if unknowns.every_argument() => Value::Null,
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| !unknowns.arguments.contains(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            ),
+            _ if !unknowns.arguments.is_empty() => Value::Null,
+            other => other.clone(),
+        };
+        if self.names_protected(&known).await {
+            return Previewed::Protected;
+        }
+        Previewed::Policy(self.preview(call, run, unknowns))
+    }
+
+    /// If [`check`](Self::check) would ask about `call` in `run` before
+    /// its budgets, the rules that ask: those of its matching rules whose
+    /// verdict is `ask` (APP-001). A call that names a protected path, a
+    /// run whose conversation taint is unknown, or a call refused before
+    /// is not asked about: `None`. Nothing is recorded or allowed.
+    ///
+    /// The host asks this before the check, so an approved plan answers
+    /// the call or the ask's one record says why it did not (the ruling of
+    /// 13 Dec on #288). A plan's site answers the ask only if each of these
+    /// rules is among the rules the site was shown with (ruling 7).
+    pub async fn asking(&self, call: &Call, run: &RunState) -> Option<Vec<String>> {
+        if call.refused.is_some()
+            || run.conversation_taint.is_none()
+            || self.names_protected(&call.args).await
+        {
+            return None;
+        }
+        let (_, facts) = Self::facts(call, run);
+        let evaluation = self.policy.evaluate(&facts);
+        (evaluation.verdict == Verdict::Ask && evaluation.code.is_none())
+            .then(|| self.policy.asking(&evaluation.matched))
     }
 
     /// The gate, refusing with `protected_path`, before its policy, every
@@ -850,15 +1015,7 @@ impl Gate {
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
-        let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
-        let (sources, sinks) = labels::split(&used);
-        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
-            .caller(call.caller)
-            .sources(sources)
-            .sinks(sinks)
-            .run_calls(run.calls)
-            .run_taint(run.taint.iter().cloned())
-            .conversation_taint(run.conversation_taint.iter().flatten().cloned());
+        let (used, facts) = Self::facts(call, run);
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
         let refused = self.names_protected(&call.args).await;
@@ -925,6 +1082,7 @@ impl Gate {
             allowed_by: None,
             approval_id: None,
             answers: None,
+            plan: None,
         };
         // A person's refusal before the run was suspended stands: the
         // policy now can make the call stricter, never looser (A3 of the
@@ -943,9 +1101,15 @@ impl Gate {
             self.budgets(&mut decision).await;
         }
 
+        // A call that still asks, which the run's approved plan did not
+        // answer: its decision says why (APP-001).
+        if decision.verdict == Verdict::Ask && decision.code.is_none() {
+            decision.plan = call.plan.clone();
+        }
         if self.log.record(&decision).await.is_err() {
             // I1: no record, no permit.
             decision.code = Some("decision_log_unavailable".to_owned());
+            decision.plan = None;
             return Outcome::Denied(decision);
         }
         match decision.verdict {

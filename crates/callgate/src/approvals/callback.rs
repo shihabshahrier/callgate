@@ -62,7 +62,7 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a request body, and so a delivery, may be (interface.md).
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// The header both directions are signed in.
 const SIGNATURE: &str = "callgate-signature";

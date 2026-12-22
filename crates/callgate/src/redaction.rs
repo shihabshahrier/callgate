@@ -335,6 +335,18 @@ impl SecretValues for LoadedSecrets {
         self.redactor()
             .map_or(0, |redactor| redactor.partial_suffix(text))
     }
+
+    fn redact_keyed(&self, value: &Value) -> (Value, Vec<String>) {
+        let keys: Vec<&str> = match value {
+            Value::Object(map) => map.keys().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        // One redactor for both, so the names are the redaction's.
+        match self.redactor() {
+            Some(redactor) => (redactor.redact_json(value), redactor.shown_keys(&keys)),
+            None => (value.clone(), keys.into_iter().map(str::to_owned).collect()),
+        }
+    }
 }
 
 // --- the protocol's parts of an answer ------------------------------------------------
