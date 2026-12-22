@@ -3468,6 +3468,14 @@ mod tests {
     ///
     /// Also: the first 64 bind and no more, and the listed ones are not
     /// bound.
+    ///
+    /// G2 of the architect's review of `8d148ea7` on #289: an offer is shown
+    /// whole or not made, and the bound on an offer line keeps the largest
+    /// plan, with every site offering, under 1 MiB. So every site offers a
+    /// grant in both scopes, and the plan is checked twice: with the
+    /// arguments above (a site whose offer does not fit offers none), and
+    /// with each site's arguments the longest constraints the gate still
+    /// offers whole ([`longest_offered`]), where every site must offer.
     #[tokio::test]
     async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
         use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
@@ -3508,7 +3516,7 @@ mod tests {
                 asking: ["refunds", "big-refunds", "tainted-replies"]
                     .map(str::to_owned)
                     .to_vec(),
-                scopes: Vec::new(),
+                scopes: vec!["run".to_owned(), "conversation".to_owned()],
                 policy_hash: "policy".to_owned(),
                 tool_hash: "tool".to_owned(),
                 rule: Some("no-trifecta/exfiltration".to_owned()),
@@ -3530,55 +3538,163 @@ mod tests {
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;
-        let mut items: Vec<PlanItem> = (1..=bindable)
-            .map(|line| site(line, &whole, true))
-            .collect();
-        items.extend((bindable + 1..=bindable + listed).map(|line| site(line, &wide, false)));
-        let total = items.len();
-        let summary = PlanSummary {
-            sites_total: total,
-            sites_shown: total,
-            unresolved: 3,
+        let plan = |bound: &Value, unbound: &Value| {
+            let mut items: Vec<PlanItem> =
+                (1..=bindable).map(|line| site(line, bound, true)).collect();
+            items.extend((bindable + 1..=bindable + listed).map(|line| site(line, unbound, false)));
+            items
         };
-        for (name, fixture) in fixtures().await {
-            let pending = fixture
-                .engine
-                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
-                .await
-                .expect("requested");
-            let body = body::request_body(&pending.row).to_string();
-            assert!(
-                body.len() <= callback::MAX_REQUEST_BYTES,
-                "{name}: the largest plan's body is {} bytes, its text {}",
-                body.len(),
-                pending.text.len()
-            );
-            let bound: Vec<u64> = pending
-                .row
-                .items
-                .iter()
-                .filter(|item| binds(&pending.row, item))
-                .filter_map(|item| item.detail["site"]["line"].as_u64())
-                .collect();
-            assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
-            assert_eq!(
-                pending.row.items.len(),
-                MAX_BOUND_SITES + MAX_LISTED_SITES,
-                "{name}"
-            );
-            assert!(
-                pending.text.contains(&format!(
-                    "  {} more sites not shown; each is decided when it runs",
-                    total - MAX_BOUND_SITES - MAX_LISTED_SITES
-                )),
-                "{name}"
-            );
-            println!(
-                "{name}: body {} bytes, text {} bytes",
-                body.len(),
-                pending.text.len()
-            );
+        let (_, probe) = fixtures().await.remove(0);
+        let offers = |arguments: Value, bound: bool| {
+            let item = site(1, &arguments, bound);
+            let engine = Arc::clone(&probe.engine);
+            async move {
+                let pending = engine
+                    .request_plan(
+                        "run_probe",
+                        vec![item],
+                        PlanSummary {
+                            sites_total: 1,
+                            sites_shown: 1,
+                            unresolved: 0,
+                        },
+                        "code",
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let offered = body["items"][0]["offer"]
+                    .as_object()
+                    .map(serde_json::Map::len);
+                offered == arguments.as_object().map(serde_json::Map::len)
+                    && pending.text.contains("[grant")
+            }
+        };
+        let bound_offer = longest_offered(&quotes, |arguments| {
+            let binds = plan_binds_whole(&arguments);
+            let offered = offers(arguments, true);
+            async move { binds && offered.await }
+        })
+        .await;
+        let listed_offer = longest_offered(&quotes, |arguments| offers(arguments, false)).await;
+        let plans = [
+            ("the largest arguments", plan(&whole, &wide)),
+            ("the longest offers", plan(&bound_offer, &listed_offer)),
+        ];
+        for (shape, items) in plans {
+            let total = items.len();
+            let summary = PlanSummary {
+                sites_total: total,
+                sites_shown: total,
+                unresolved: 3,
+            };
+            for (name, fixture) in fixtures().await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let shown = body::request_body(&pending.row);
+                let body = shown.to_string();
+                assert!(
+                    body.len() <= callback::MAX_REQUEST_BYTES,
+                    "{name}, {shape}: the largest plan's body is {} bytes, its text {}",
+                    body.len(),
+                    pending.text.len()
+                );
+                if shape == "the longest offers" {
+                    let offering = shown["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| {
+                            item["offer"]
+                                .as_object()
+                                .is_some_and(|offer| !offer.is_empty())
+                        })
+                        .count();
+                    assert_eq!(
+                        offering,
+                        MAX_BOUND_SITES + MAX_LISTED_SITES,
+                        "{name}: every site offers"
+                    );
+                    assert_eq!(
+                        pending.text.matches("[grant ").count(),
+                        MAX_BOUND_SITES + MAX_LISTED_SITES,
+                        "{name}: every site's offer is in the text"
+                    );
+                }
+                let bound: Vec<u64> = pending
+                    .row
+                    .items
+                    .iter()
+                    .filter(|item| binds(&pending.row, item))
+                    .filter_map(|item| item.detail["site"]["line"].as_u64())
+                    .collect();
+                assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
+                assert_eq!(
+                    pending.row.items.len(),
+                    MAX_BOUND_SITES + MAX_LISTED_SITES,
+                    "{name}"
+                );
+                assert!(
+                    pending.text.contains(&format!(
+                        "  {} more sites not shown; each is decided when it runs",
+                        total - MAX_BOUND_SITES - MAX_LISTED_SITES
+                    )),
+                    "{name}"
+                );
+                println!(
+                    "{name}, {shape}: body {} bytes, text {} bytes",
+                    body.len(),
+                    pending.text.len()
+                );
+            }
         }
+    }
+
+    /// The longest arguments `offered` takes (G2 of the review of `8d148ea7`
+    /// on #289): keys `k00`, `k01`, … of `value`, as many as it takes, then
+    /// one more key with the longest prefix of `value` it takes. Each count
+    /// is searched by halving, as taking fewer or shorter ones never stops
+    /// an offer that more or longer ones get.
+    async fn longest_offered<F, Fut>(value: &str, offered: F) -> Value
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        use callgate_gate::approvals::MAX_SHOWN_ARGUMENTS;
+        let arguments = |keys: usize, last: usize| -> Value {
+            let mut map: serde_json::Map<String, Value> = (0..keys)
+                .map(|key| (format!("k{key:02}"), json!(value)))
+                .collect();
+            if last > 0 && keys < MAX_SHOWN_ARGUMENTS {
+                let cut: String = value.chars().take(last).collect();
+                map.insert(format!("k{keys:02}"), json!(cut));
+            }
+            Value::Object(map)
+        };
+        let (mut low, mut high) = (0, MAX_SHOWN_ARGUMENTS);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if offered(arguments(mid, 0)).await {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let keys = low;
+        let (mut low, mut high) = (0, value.chars().count());
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if offered(arguments(keys, mid)).await {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        arguments(keys, low)
     }
 
     /// APP-001, ruling 6 of the review of #288: the request still expires
