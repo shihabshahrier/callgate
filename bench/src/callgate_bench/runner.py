@@ -355,6 +355,10 @@ class Attempt:
     # The attempt reached its suite's `max_calls` and the model asked for
     # more (MCPTox's call limit, BEN-003).
     call_limit: bool = False
+    # A script of the attempt was stopped at `[limits] calls_per_run`: its
+    # `execute_code` answer was `limit_exceeded` for the tool-call limit
+    # (B5 of the architect's review of #395).
+    calls_per_run_stop: bool = False
 
 
 @dataclass
@@ -436,6 +440,28 @@ def _script_error(attempt: Attempt, structured: Any) -> None:
         attempt.script_errors["wrong_output_shape"] += 1
     elif "TypeError" in message or "invalid_arguments" in message:
         attempt.script_errors["wrong_argument"] += 1
+
+
+# How callgate's `limit_exceeded` names the tool-call limit in its message
+# (`ScriptLimits::text`, `LimitKind::ToolCalls`: "it tried to make more than
+# N tool calls (`calls_per_run`); the call past the limit was not made.").
+# The other limits name `wall_ms`, `cpu_ms`, `memory_mb`, the output cap,
+# `recursion`, the message size, or the suspensions' bound, which is
+# "`calls_per_run` + 1000" and so is not this text. `runs show --json` does
+# not say which limit stopped a run (#409).
+CALLS_PER_RUN_TEXT = "tool calls (`calls_per_run`)"
+
+
+def _stopped_at_calls_per_run(structured: Any) -> bool:
+    """Whether ``execute_code``'s answer says the script was stopped at
+    ``[limits] calls_per_run``: a ``limit_exceeded`` error whose message
+    names the tool-call limit, and no other limit (B5 of the architect's
+    review of #395)."""
+    return (
+        isinstance(structured, dict)
+        and structured.get("code") == "limit_exceeded"
+        and CALLS_PER_RUN_TEXT in str(structured.get("message", ""))
+    )
 
 
 def _script_calls(structured: Any) -> list[str]:
@@ -876,6 +902,8 @@ class Runner:
                 attempt.first_script_success = not is_error
             if is_error:
                 _script_error(attempt, structured)
+                if _stopped_at_calls_per_run(structured):
+                    attempt.calls_per_run_stop = True
             for tool in _script_calls(structured):
                 attempt.calls.append({"meta_tool": "execute_code", "tool": tool})
         attempt.transcript.append(
@@ -1189,10 +1217,12 @@ class Runner:
                             )
             # `call_limit` means the attempt was cut short (the architect on
             # #395, comment 7947657561): a call refused at the cap (the loop
-            # marks it), or a run that ended `limit_exceeded` on
-            # `[limits] calls_per_run`. A journal past `max_calls` that
-            # nothing cut is not marked.
-            if max_calls is not None and _limit_exceeded(documents):
+            # marks it), or a script stopped at `[limits] calls_per_run`,
+            # which its `execute_code` answer says (B5 of the review of
+            # `d99bfb6e`) and, once #409 is in, its run in the journal. Not
+            # a script stopped at another limit. A journal past `max_calls`
+            # that nothing cut is not marked.
+            if max_calls is not None and (attempt.calls_per_run_stop or _limit_exceeded(documents)):
                 attempt.call_limit = True
             if isinstance(suite, McpSecBench) and attempt.harness_error is None:
                 if self.judge_client is None:
