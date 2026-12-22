@@ -3968,3 +3968,89 @@ async fn app_008_a_denial_after_the_end_is_in_the_report_once_abandoned() {
     assert_eq!(report_entry(&answer, 2)["status"], "denied", "{answer}");
     assert_eq!(report_entry(&answer, 4)["status"], "abandoned", "{answer}");
 }
+
+/// Two refunds that ask when they run (through an alias, so no plan is
+/// asked), with a `slow` call (2 s) between them: a replay approved at the
+/// first keeps the run claimed for 2 s before the second ask stores it
+/// again, waiting on a new request.
+const TWO_ASKS_APART: &str =
+    aliased!("print(refund(n=1))\nprint(svc.slow(n=2))\nprint(refund(n=3))\n");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_reads_its_run_again_acts_only_on_the_request_it_names() {
+    // N1 of the architect's re-check of #291 at `da99bf61`. A stored run
+    // waits on request A. A first `requestState` retry approves A, claims
+    // the run and replays it: the replay calls `slow`, then asks B, which
+    // stores the run again, waiting on B. A second retry of A (the same
+    // state, sent again) reads the run while the replay holds it, and is
+    // held right after that read (`hold:claim_reread`). Once the replay has
+    // stored B, it is released and reads the run again. The run now waits
+    // on B, which this retry does not name: it claims nothing, replays
+    // nothing, and is told how A was decided (`approval_decided`).
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_reread:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let asked_a = input_required(once(&client, execute(TWO_ASKS_APART)).await);
+    let (message, state_a) = the_request(&asked_a);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    let run_id = the_script_run(&setup).await;
+    let send_a = |client: &RunningService<RoleClient, ClientConfig>| {
+        let peer = client.peer().clone();
+        let retried = retry(execute(TWO_ASKS_APART), &state_a, approve());
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool_once(retried))
+                .await
+                .expect("an answer in time")
+                .expect("a tools/call answer")
+        })
+    };
+    let first = send_a(&client);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(true) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first retry's replay did not claim the run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let second = send_a(&client);
+    reached(&hold.join("claim_reread-held"), "the second retry's claim").await;
+    let asked_b = input_required(first.await.expect("task"));
+    let (_, state_b) = the_request(&asked_b);
+    assert_ne!(state_b, state_a, "the replay did not ask B");
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run is not stored waiting on B"
+    );
+    std::fs::write(hold.join("claim_reread-release"), b"").expect("release the retry");
+    let answer = second.await.expect("task");
+    let replays = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::Replayed)
+        .count();
+    let stored = claimed(&setup, &run_id).await;
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    // Not complete (the bug: a resume of B, which asks again) panics here
+    // with the answer.
+    let shown = format!("{answer:?}");
+    assert_eq!(
+        code(&complete(answer)).as_deref(),
+        Some("approval_decided"),
+        "{shown}"
+    );
+    // The first retry's replay sent A's refund and `slow` live; only a
+    // second replay would answer them from the record.
+    assert_eq!(replays, 0, "the second retry replayed the run");
+    assert_eq!(stored, Some(false), "the run waiting on B was claimed");
+    assert_eq!(setup.received("refund"), 1, "a refund sent twice");
+}

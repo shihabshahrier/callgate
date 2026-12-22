@@ -1059,6 +1059,7 @@ impl Scripts {
         // the refusal this retry carries, and the retry waits for that end
         // (F3 of the review of the race fixes on #291).
         let row = if row.taken && row.answer.is_none() {
+            hold_if_asked("claim_reread").await;
             match self.after_ending_here(calls, suspensions, row).await {
                 Ok(row) => row,
                 Err(answer) => return answer.map(Err),
@@ -1772,6 +1773,9 @@ fn panic_once_if_asked() {}
 ///   a test can stop `serve`, or resume the run, while its end is under way.
 /// - `claim`: a `requestState` retry's [`Scripts::claim`], before it reads
 ///   the stored run.
+/// - `claim_reread`: a `requestState` retry's [`Scripts::claim`] that found
+///   the run claimed with no answer, before it waits for an end under way
+///   here and reads the run again.
 /// - `answer_claimed`: a `resume_run` that found its run claimed, before it
 ///   waits for an end under way here.
 #[cfg(feature = "test-hooks")]
