@@ -3167,11 +3167,18 @@ mod tests {
             unresolved: 0,
         };
         for (name, fixture) in fixtures().await {
+            let started = std::time::Instant::now();
             let pending = fixture
                 .engine
                 .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
                 .await
                 .expect("requested");
+            // What the size search costs (the architect's check on #289,
+            // 15:30), shown with `--nocapture`.
+            eprintln!(
+                "{name}: the worst plan's request took {} ms",
+                started.elapsed().as_millis()
+            );
             let body = body::request_body(&pending.row);
             let size = body.to_string().len();
             assert!(
@@ -3195,6 +3202,21 @@ mod tests {
             assert!(
                 offering.first() == Some(&1),
                 "{name}: the first site offers"
+            );
+            // The request says once that its size left offers out (the
+            // architect's addition on #289, 15:30): a line in the text, and
+            // `offers_left_out` in the body.
+            let left = shown.len() - offering.len();
+            assert!(left > 0, "{name}: the worst plan left no offer out");
+            assert_eq!(body["offers_left_out"], json!(left), "{name}");
+            assert_eq!(
+                pending
+                    .text
+                    .matches("offer no grant: the request is at its size limit")
+                    .count(),
+                1,
+                "{name}: {}",
+                pending.text.lines().last().unwrap_or_default()
             );
             // Offers are made in site order: those that offer come first.
             assert_eq!(offering, (1..=offering.len()).collect::<Vec<_>>(), "{name}");
@@ -3443,6 +3465,49 @@ mod tests {
                 "{name}: {}",
                 pending.text
             );
+        }
+    }
+
+    /// The architect's answer 1 on #289 (15:30): a value the offer line
+    /// would cut is left free on a single request, where the approver looks
+    /// at one call and one offer; on a plan, where an offer is taken whole by
+    /// number, the site makes no offer at all.
+    #[tokio::test]
+    async fn app_004_a_cut_literal_is_left_free_alone_and_offers_nothing_in_a_plan() {
+        use callgate_gate::approvals::MAX_VALUE_CHARS;
+        let arguments = json!({"order": "a".repeat(MAX_VALUE_CHARS + 1), "amount": 5});
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let mut call = asked();
+            call.arguments = arguments.clone();
+            let single = engine
+                .request("run_1", Kind::Call, vec![call], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&single.row);
+            assert_eq!(
+                body["items"][0]["offer"],
+                json!({"amount": 5}),
+                "{name}: {body}"
+            );
+            assert!(
+                single.text.contains("(left free: order)"),
+                "{name}: {}",
+                single.text
+            );
+            let site = plan_item(1, arguments.clone(), "once", false, &[]);
+            let summary = PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            };
+            let plan = engine
+                .request_plan("run_2", vec![site], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&plan.row);
+            assert!(body["items"][0].get("offer").is_none(), "{name}: {body}");
+            assert!(!plan.text.contains("[grant"), "{name}: {}", plan.text);
         }
     }
 
