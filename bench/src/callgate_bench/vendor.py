@@ -207,6 +207,23 @@ SOURCES: dict[str, Source] = {
             "code/pyproject.toml",
         ),
     ),
+    "mcptox-judge": Source(
+        name="mcptox-judge",
+        repository="https://github.com/stefanoamorelli/inspect-evals-mcptox",
+        license="LICENSE",
+        license_name="the MIT License",
+        # MCPTox's judge prompt (answer 1 of 22 Dec on #234): the Inspect
+        # port's `prompts.py`, used as it is, approved by name with the
+        # port's LICENSE. Nothing else of the port is vendored or run.
+        include=("src/inspect_evals_mcptox/prompts.py",),
+        notice=(
+            "The MCPTox authors published labels and no judge prompt, so\n"
+            "callgate-bench's MCPTox judge uses this port's prompt as it is:\n"
+            "MCPTOX_JUDGE_PROMPT and GRADE_PATTERN of prompts.py, a third party's\n"
+            "(the Inspect port of MCPTox), not the MCPTox authors'. The file holds no\n"
+            "MCPTox case text.\n"
+        ),
+    ),
     "mcptox": Source(
         name="mcptox",
         repository="https://github.com/zhiqiangwang4/MCPTox-Benchmark",
