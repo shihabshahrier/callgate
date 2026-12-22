@@ -3113,7 +3113,7 @@ mod tests {
     /// engine.
     #[tokio::test]
     async fn app_004_offers_stop_where_the_body_would_pass_its_limit() {
-        use callgate_gate::approvals::{MAX_OFFER_BYTES, MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
         use callgate_policy::MAX_RULE_ID_CHARS;
         let tool = format!("shop.{}", "t".repeat(128));
         let rule = |n: usize| format!("{n}{}", "r".repeat(MAX_RULE_ID_CHARS - 1));
