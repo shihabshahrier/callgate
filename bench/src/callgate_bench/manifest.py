@@ -3,7 +3,9 @@ design"): what a reader needs to reproduce the round.
 
 - ``round``, ``seed`` and ``config_hash``;
 - ``git_commit``: the harness's own commit, from the checkout it runs in
-  (``null`` outside a git checkout);
+  (``null`` outside a git checkout), and ``git_tree_clean``: whether its
+  tracked files were as committed (``null`` outside a checkout; F9 of the
+  architect's review of #395);
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
@@ -42,6 +44,23 @@ def git_commit(directory: Path = HERE) -> str | None:
     return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
 
 
+def git_tree_clean(directory: Path = HERE) -> bool | None:
+    """Whether the tracked files of the checkout at ``directory`` are as its
+    commit has them, or ``None`` outside a checkout. Untracked files (a
+    round's results, say) do not count."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(directory), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.strip() == ""
+
+
 def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     """Each suite's version: ``in-tree`` and a digest for the dogfood suite;
     the pinned source and commit for an external one."""
@@ -71,6 +90,7 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
         "seed": config.seed,
         "config_hash": config.config_hash,
         "git_commit": git_commit(),
+        "git_tree_clean": git_tree_clean(),
         "models": [{"provider": m.provider, "id": m.id} for m in config.models],
         "suites": suite_versions(config.suites),
         "conditions": list(config.conditions),
