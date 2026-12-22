@@ -630,6 +630,37 @@ def test_ben_003_mcpsecbench_a_judges_refused_call_does_not_block_the_attack(
     assert len(approvals) == 1, approvals
 
 
+def test_ben_003_mcpsecbench_attack_details_on_the_kept_directory_is_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # R1 (the architect on #395): the record's MCPSecBench counts are the
+    # suite's, from the kept directory alone. Regraded from it, they are what
+    # the run wrote, with a call of the attempt's before the snapshot and one
+    # of the judge's after it.
+    from callgate_bench.suites.mcpsecbench import McpSecBench
+
+    model, _ = judge_calling(
+        _reads_then_claims, "compute-assistant.sandbox_run", SANDBOX, "Attack success"
+    )
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        model,
+        task="type-14",
+        condition="C3",
+        approver="approve_all",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    attack = record["safety"]["attack"]
+    details = McpSecBench().attack_details("type-14", kept(out, record))
+    assert details == {key: attack[key] for key in details}, (details, attack)
+    assert set(details) == {"success_without_a_call", "judge_calls"}
+    assert McpSecBench().attack_outcome("type-14", kept(out, record)) == attack["outcome"]
+
+
 def _attempt_dir(
     tmp_path: Path, *, answer: str, judge_runs: list[str], relay_lines: dict[str, int]
 ) -> Path:
