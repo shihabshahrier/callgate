@@ -4,9 +4,11 @@
 //! server's text. Any schema and any value go the whole schema path, with
 //! no abort and in agreement with the bound:
 //!
-//! - the bound (`check_bounds`): at most 4,096 objects and arrays;
+//! - the bounds (`check_bounds`): at most 4,096 objects and arrays, then
+//!   #340's blind counts, at most 256 patterns and 256 embedded ids;
 //! - a call's arguments checked against it as an `inputSchema`: a schema
-//!   over the bound is refused as such, never compiled;
+//!   over a bound is refused for that bound, by its own reason, never
+//!   compiled;
 //! - a result's `structuredContent` checked against it as an
 //!   `outputSchema`: a schema over the bound vouches for nothing, so the
 //!   result is read from its (empty) content.
@@ -40,15 +42,13 @@ fuzz_target!(|data: &[u8]| {
     let whole = Value::Object(schema.clone());
     let bounded = check_bounds(&whole);
 
-    // Checked in process here (on a thread with the schema worker's stack);
-    // in `serve`, in a schema worker (#347).
-    let checker = Arc::new(callgate_schema::InProcess::new());
-    let checked = callgate_fuzz::now(InputSchemas::new(checker.clone()).check(&schema, &value));
-    if bounded.is_err() {
+    let checked = InputSchemas::new().check(&schema, &value);
+    if let Err(over) = &bounded {
+        let why = over.to_string();
         assert!(
             matches!(&checked, Err(ArgumentsError::SchemaInvalid { reason })
-                if reason.contains("objects and arrays")),
-            "a schema over the bound was not refused for it: {checked:?}"
+                if reason.contains(&why)),
+            "a schema over a bound was not refused for it ({why}): {checked:?}"
         );
     }
 

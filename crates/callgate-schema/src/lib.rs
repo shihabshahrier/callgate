@@ -29,8 +29,12 @@ pub mod worker;
 #[global_allocator]
 static COUNTED: held::Counted = held::Counted;
 
-/// Largest compiled `pattern` regex a schema may use.
-pub const MAX_PATTERN_BYTES: usize = 1024 * 1024;
+/// Largest compiled `pattern` regex a schema may use (input or output),
+/// and the most its lazy DFA may cache: 256 KiB (#340, the architect's
+/// ruling of 05:06, point 3). Every realistic pattern measured compiles at
+/// half that; 256 of the largest that fit compile in about 0.3 s and
+/// 125 MiB.
+pub const MAX_PATTERN_BYTES: usize = 256 * 1024;
 
 /// Most compiled schemas one worker keeps before it starts again.
 pub const MAX_CACHED: usize = 4096;
@@ -140,7 +144,9 @@ impl Schemas {
         }
         let schema = parse(schema).map_err(|error| format!("the schema is not JSON: {error}"))?;
         let mut options = jsonschema::options().with_pattern_options(
-            jsonschema::PatternOptions::regex().size_limit(MAX_PATTERN_BYTES),
+            jsonschema::PatternOptions::regex()
+                .size_limit(MAX_PATTERN_BYTES)
+                .dfa_size_limit(MAX_PATTERN_BYTES),
         );
         if !formats {
             options = options.should_validate_formats(false);

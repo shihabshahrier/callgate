@@ -19,8 +19,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use callgate_catalog::{
-    ArgumentsError, MAX_SCHEMA_CONTAINERS, MAX_VALIDATION_COST, Normalized, OverBound,
-    check_bounds, python_tool_stub,
+    ArgumentsError, MAX_SCHEMA_CONTAINERS, MAX_SCHEMA_IDS, MAX_VALIDATION_COST, Normalized,
+    OverBound, check_bounds, python_tool_stub,
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
@@ -459,34 +459,52 @@ fn form(name: &str, n: usize) -> Value {
 #[case::dynamic_ref_anchors("$dynamicRef anchors")]
 #[case::draft_2019_09_root_id("2019-09 root $id")]
 fn gat_002_every_way_to_reference_compiles_at_the_container_bound(#[case] name: &str) {
-    // Finding 2 and R2: as many links of the form as fit in R1's bound,
+    // Finding 2 and R2: as many links of the form as fit in the bounds,
     // compiled and checked from a 2 MiB thread, return (an overflow aborts
-    // this test); one link more is refused for the bound.
-    //
-    // Pending the ruling on embedded `$id`s (builder 2's finding 2 on #338):
-    // the library compiles them in time and memory quadratic in their
-    // number, about 8 GB at the bound, so a form with a URI id on every
-    // link is held to 256 links until the bound for them is ruled; its own
-    // test replaces this.
-    let embedded = matches!(name, "$id URIs in properties" | "draft-04 embedded ids");
+    // this test); one link more is refused for the bound it passes. A form
+    // with an `$id` or `id` string on every link is held by #340's count of
+    // embedded ids (256) before R1's: the library compiles those in time
+    // and memory quadratic in their number.
     let fitted = fit(&|n| form(name, n));
-    let n = if embedded { fitted.min(256) } else { fitted };
+    let n = within_every_bound(&|n| form(name, n), fitted);
     let at = form(name, n);
     assert_eq!(check_bounds(&at), Ok(()), "{name}: {n} links");
     let checked = check(&at, &json!(1));
     assert!(
-        !refused_for_the_bound(&checked),
-        "{name}: {n} links within the bound were refused for it: {checked:?}"
+        !refused_for_a_bound(&checked),
+        "{name}: {n} links within the bounds were refused for one: {checked:?}"
     );
-    if embedded {
-        return;
-    }
     let over = check(&form(name, n + 1), &json!(1));
     assert!(
-        refused_for_the_bound(&over),
+        refused_for_a_bound(&over),
         "{name}: {} links: {over:?}",
         n + 1
     );
+}
+
+/// The largest `n`, at most `fitted` (R1's fit), for which `build(n)` is
+/// within every bound: R1's and #340's counts, each of which only grows
+/// with `n`.
+fn within_every_bound(build: &dyn Fn(usize) -> Value, fitted: usize) -> usize {
+    let (mut low, mut high) = (0, fitted);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if check_bounds(&build(mid)).is_ok() {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+/// Whether `result` refuses the schema for R1's bound or one of #340's
+/// counts.
+fn refused_for_a_bound(result: &Result<(), ArgumentsError>) -> bool {
+    refused_for_the_bound(result)
+        || matches!(result, Err(ArgumentsError::SchemaInvalid { reason })
+            if reason.contains(&MAX_SCHEMA_IDS.to_string())
+                && (reason.contains("embedded ids") || reason.contains("patterns")))
 }
 
 #[rstest::rstest]

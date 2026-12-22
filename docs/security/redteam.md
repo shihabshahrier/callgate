@@ -76,8 +76,12 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
+| `approval_token` | B4, I3 (APP-003): an approval token as a channel returns it, `v1.<key id>.<base64url tag>`, checked before it authorizes a call |
+| `key_ring` | I3 (APP-003): `callgate.approval-key` and `callgate.resume-key` as a file or the environment holds them, which `serve` reads before it signs or checks anything |
+| `request_state` | B4, I3 (APP-005): the `requestState` an MCP client echoes back, which names the request and, for a stored run, the run it resumes |
 | `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
+| `plan_extract` | A3 (the model writes scripts), "Resource exhaustion": any script the plan preview parses before it runs, against its bounds on nesting, chains and sites (APP-001) |
 | `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 | `policy_fixtures` | A fixture file for `callgate policy test`, which whoever sent the suite wrote (GAT-008) |
 | `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |

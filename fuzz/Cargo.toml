@@ -148,6 +148,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "plan_extract"
+path = "fuzz_targets/plan_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "protected_paths"
 path = "fuzz_targets/protected_paths.rs"
 test = false
@@ -192,6 +199,27 @@ bench = false
 [[bin]]
 name = "schema_answer"
 path = "fuzz_targets/schema_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "approval_token"
+path = "fuzz_targets/approval_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_ring"
+path = "fuzz_targets/key_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_state"
+path = "fuzz_targets/request_state.rs"
 test = false
 doc = false
 bench = false

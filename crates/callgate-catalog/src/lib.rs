@@ -16,11 +16,14 @@ mod checks;
 pub mod lock;
 mod normalize;
 pub mod observed;
+pub mod plan;
 mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
-pub use bounds::{MAX_SCHEMA_CONTAINERS, OverBound, check_bounds};
+pub use bounds::{
+    MAX_SCHEMA_CONTAINERS, MAX_SCHEMA_IDS, MAX_SCHEMA_PATTERNS, OverBound, check_bounds,
+};
 pub use checks::{
     CheckFuture, CheckPath, Failure, MAX_VALIDATION_COST, Problem, SchemaCheck, SchemaOutcome,
     schema_hash,
@@ -30,6 +33,7 @@ pub use normalize::{
     parse_structure,
 };
 pub use observed::Observed;
+pub use plan::Plan;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
     MAX_DEPTH, MAX_STUB_VISITS, Note, ObservedType, ToolStub, python_functions, python_noted_stub,

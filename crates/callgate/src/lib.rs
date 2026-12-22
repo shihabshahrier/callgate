@@ -49,7 +49,8 @@ pub use redaction::redact_panic_message;
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
-    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, MAX_ANSWER_BYTES, terminal,
+    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
+    MAX_ANSWER_BYTES, MAX_REQUEST_STATE_CHARS, RequestState, terminal,
 };
 pub use code::MetaToolCall;
 
@@ -63,6 +64,7 @@ mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
+mod plan;
 mod recorded;
 mod redaction;
 mod script;
