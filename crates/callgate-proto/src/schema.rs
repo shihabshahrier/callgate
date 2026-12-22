@@ -27,8 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{ProtocolError, UntrustedParser};
 
-/// The schema worker protocol's version; both sides must agree.
-pub const SCHEMA_PROTOCOL_VERSION: u32 = 1;
+/// The schema worker protocol's version; both sides must agree. Version 2:
+/// a compile's answer says whether the worker is spent (item 1 of the
+/// architect's re-check on #372).
+pub const SCHEMA_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest answer frame from a schema worker, in bytes: room for a
 /// message and a pointer each cut by the child, and no more. A longer
@@ -122,6 +124,11 @@ pub enum SchemaAnswer {
     Compiled {
         /// The request's `id`.
         id: u64,
+        /// The worker is spent: still past its cache's bound once it had
+        /// emptied its cache (A2 of the architect's note on #372). The host
+        /// retires it, sends it nothing more, and checks the schema in a
+        /// fresh worker.
+        spent: bool,
     },
     /// `compile` failed: the schema's own fault.
     Refused {
@@ -129,6 +136,8 @@ pub enum SchemaAnswer {
         id: u64,
         /// The library's reason.
         reason: String,
+        /// The worker is spent, as for `compiled`: the host retires it.
+        spent: bool,
     },
     /// `check`: the value is valid.
     Valid {
@@ -256,7 +265,7 @@ impl SchemaAnswer {
     pub fn id(&self) -> Option<u64> {
         match self {
             Self::Ready { .. } => None,
-            Self::Compiled { id }
+            Self::Compiled { id, .. }
             | Self::Refused { id, .. }
             | Self::Valid { id }
             | Self::Invalid { id, .. }
@@ -418,10 +427,20 @@ mod tests {
                 protocol: SCHEMA_PROTOCOL_VERSION,
                 version: "0.0.1".into(),
             },
-            SchemaAnswer::Compiled { id: 1 },
+            SchemaAnswer::Compiled {
+                id: 1,
+                spent: false,
+            },
+            SchemaAnswer::Compiled { id: 1, spent: true },
             SchemaAnswer::Refused {
                 id: 1,
                 reason: "not a schema".into(),
+                spent: false,
+            },
+            SchemaAnswer::Refused {
+                id: 1,
+                reason: "not a schema".into(),
+                spent: true,
             },
             SchemaAnswer::Valid { id: 2 },
             SchemaAnswer::Invalid {
@@ -477,7 +496,10 @@ mod tests {
             r#"{"type":"invalid","id":1}"#,
             r#"{"type":"invalid","id":1,"problem":{"pointer":"a","message":"m"}}"#,
             r#"{"type":"unknown","id":1,"hash":"ABC"}"#,
-            r#"{"type":"compiled","id":-1}"#,
+            r#"{"type":"compiled","id":-1,"spent":false}"#,
+            r#"{"type":"compiled","id":1}"#,
+            r#"{"type":"compiled","id":1,"spent":1}"#,
+            r#"{"type":"refused","id":1,"reason":"r"}"#,
             r#"{"type":"call","id":1}"#,
             r#"{"type":"valid","id":1} "#,
         ] {
@@ -490,12 +512,13 @@ mod tests {
             );
         }
         let long = "x".repeat(MAX_SCHEMA_TEXT_CHARS + 1);
-        let refused = format!(r#"{{"type":"refused","id":1,"reason":"{long}"}}"#);
+        let refused = format!(r#"{{"type":"refused","id":1,"reason":"{long}","spent":false}}"#);
         assert!(decode_schema_answer(&frame(&refused)).is_err());
         assert!(
             SchemaAnswer::Refused {
                 id: 1,
-                reason: long.clone()
+                reason: long.clone(),
+                spent: false,
             }
             .encode()
             .is_err()

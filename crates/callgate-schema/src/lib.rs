@@ -65,8 +65,9 @@ pub struct Schemas {
     /// Most bytes held past `baseline` before it starts again.
     cache_bytes: usize,
     /// Whether it is still past `cache_bytes` after it started again:
-    /// something the cache does not own holds it, so the worker ends once
-    /// it has answered (A2 of the architect's note on #372).
+    /// something the cache does not own holds it, so each compile's answer
+    /// says it is spent, and the host retires the worker (A2 of the
+    /// architect's note on #372; item 1 of the re-check).
     spent: bool,
 }
 
@@ -103,13 +104,20 @@ impl Schemas {
                 hash,
                 schema,
                 formats,
-            } => match self.compile(&hash, &schema, formats) {
-                Ok(()) => SchemaAnswer::Compiled { id },
-                Err(reason) => SchemaAnswer::Refused {
-                    id,
-                    reason: cut_schema_text(&reason),
-                },
-            },
+            } => {
+                let compiled = self.compile(&hash, &schema, formats);
+                // Spent by this compile, or an earlier one: the host retires
+                // it (item 1 of the architect's re-check on #372).
+                let spent = self.spent;
+                match compiled {
+                    Ok(()) => SchemaAnswer::Compiled { id, spent },
+                    Err(reason) => SchemaAnswer::Refused {
+                        id,
+                        reason: cut_schema_text(&reason),
+                        spent,
+                    },
+                }
+            }
             SchemaRequest::Check {
                 id,
                 hash,
@@ -137,7 +145,8 @@ impl Schemas {
             self.kept.clear();
             // Still past the bound with nothing kept: a leak, or a cache that
             // outlives its validator, would make every later compile clear
-            // the cache. The worker ends once it has answered (A2).
+            // the cache. The answer says the worker is spent, and the host
+            // retires it (A2).
             if held::held().saturating_sub(self.baseline) > self.cache_bytes {
                 self.spent = true;
             }
@@ -196,8 +205,9 @@ impl Schemas {
         }
     }
 
-    /// Whether the worker should end once it has answered (A2): it was
-    /// still past its cache's bound after starting the cache again.
+    /// Whether the worker is spent (A2): it was still past its cache's
+    /// bound after starting the cache again. Each compile's answer says so,
+    /// and the host retires it.
     pub fn spent(&self) -> bool {
         self.spent
     }
@@ -502,8 +512,7 @@ mod cache_tests {
 
     /// A2 of the architect's note on #372: a worker still past its cache's
     /// bound once it has started the cache again holds memory the cache
-    /// does not own, so it is spent, and ends once it has answered. Under
-    /// the bound it is not.
+    /// does not own, so it is spent. Under the bound it is not.
     #[test]
     fn gat_002_a_worker_still_past_its_bound_after_a_clear_is_spent() {
         let mut schemas = Schemas::with_cache_bytes(4 << 20);
@@ -517,6 +526,48 @@ mod cache_tests {
             .compile(&hash(2), &large(2), false)
             .expect("compiles");
         assert!(schemas.spent(), "past the bound with nothing kept");
+        drop(leak);
+    }
+
+    /// Item 1 of the architect's re-check on #372: the compile that leaves
+    /// a worker spent says so in its answer, `compiled` or `refused`, and
+    /// so does every compile after it; a compile under the bound does not.
+    #[test]
+    fn gat_002_a_spent_workers_compile_answers_say_so() {
+        use callgate_proto::schema::SchemaRequest;
+        let compile = |id: u64, schema: &str| SchemaRequest::Compile {
+            id,
+            hash: hash(usize::try_from(id).expect("small")),
+            schema: schema.to_owned(),
+            formats: false,
+        };
+        let mut under = Schemas::with_cache_bytes(MAX_CACHED_BYTES);
+        assert_eq!(
+            under.answer(compile(1, r#"{"type":"string"}"#)),
+            SchemaAnswer::Compiled {
+                id: 1,
+                spent: false
+            }
+        );
+        let mut past = Schemas::with_cache_bytes(4 << 20);
+        // Held outside the cache, past the bound.
+        let leak = vec![1u8; 8 << 20];
+        assert_eq!(
+            past.answer(compile(2, r#"{"type":"string"}"#)),
+            SchemaAnswer::Compiled { id: 2, spent: true }
+        );
+        let refused = past.answer(compile(3, r#"{"type":"not-a-type"}"#));
+        assert!(
+            matches!(
+                refused,
+                SchemaAnswer::Refused {
+                    id: 3,
+                    spent: true,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
         drop(leak);
     }
 }

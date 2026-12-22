@@ -18,7 +18,10 @@
 //!    [`crate::held::EXIT_MEMORY`].
 //! 3. **`ready`**, then one answer per request, in order, until stdin
 //!    closes. A request it cannot read ends it: the host fails that
-//!    request closed and starts another worker.
+//!    request closed and starts another worker. It never ends on its own
+//!    between two requests: a compile that leaves it spent says so in its
+//!    answer, and the host retires it (item 1 of the architect's re-check
+//!    on #372).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -139,11 +142,6 @@ pub fn serve(input: &mut impl Read, output: &mut impl Write) -> Result<(), Fatal
         };
         let answer = schemas.answer(request);
         send(output, &answer)?;
-        // Past its cache's bound with nothing kept (A2 of the architect's
-        // note on #372): it ends, and the pool replaces it at checkout.
-        if schemas.spent() {
-            return Ok(());
-        }
     }
 }
 
@@ -273,7 +271,13 @@ mod tests {
                 hash: HASH.into()
             }
         );
-        assert_eq!(answers[2], SchemaAnswer::Compiled { id: 2 });
+        assert_eq!(
+            answers[2],
+            SchemaAnswer::Compiled {
+                id: 2,
+                spent: false
+            }
+        );
         assert!(
             matches!(
                 &answers[3],

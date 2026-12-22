@@ -85,7 +85,13 @@ fn gat_002_the_worker_compiles_and_checks_with_an_empty_environment() {
     assert_eq!(code, Some(0));
     assert_eq!(answers.len(), 4, "{answers:?}");
     assert!(matches!(answers[0], SchemaAnswer::Ready { .. }));
-    assert_eq!(answers[1], SchemaAnswer::Compiled { id: 1 });
+    assert_eq!(
+        answers[1],
+        SchemaAnswer::Compiled {
+            id: 1,
+            spent: false
+        }
+    );
     assert!(
         matches!(&answers[2], SchemaAnswer::Invalid { id: 2, problem: Some(p) } if p.pointer.is_empty())
     );
@@ -110,7 +116,13 @@ fn gat_002_the_worker_runs_on_a_deep_stack() {
         },
     ]);
     assert_eq!(code, Some(0), "{answers:?}");
-    assert_eq!(answers.get(1), Some(&SchemaAnswer::Compiled { id: 1 }));
+    assert_eq!(
+        answers.get(1),
+        Some(&SchemaAnswer::Compiled {
+            id: 1,
+            spent: false
+        })
+    );
     assert!(
         matches!(answers.get(2), Some(SchemaAnswer::Invalid { id: 2, .. })),
         "{answers:?}"

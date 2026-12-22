@@ -27,6 +27,13 @@
 //! sent once more to a fresh child (F3 of the review of #372): the first
 //! child's state (the schemas it keeps, a starved box) may be the cause,
 //! and the host remembers a schema refused only for its own fault.
+//!
+//! **A spent child is retired** (A2; item 1 of the architect's re-check on
+//! #372): a compile's answer says when the child is past its cache's bound
+//! with nothing kept. The host sends it nothing more and never checks it
+//! in; after `compiled` it compiles the schema again in a fresh child and
+//! checks there, so the call is answered as if the child had not been
+//! spent. A child never ends on its own between two requests of one call.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -222,11 +229,11 @@ impl fmt::Debug for SchemaWorker {
 
 /// How a compile went.
 enum Compiled {
-    /// The worker keeps the schema.
-    Yes,
+    /// The worker keeps the schema; `spent` when it said it is spent.
+    Yes { spent: bool },
     /// The schema does not compile, for its own fault: the library's
-    /// reason.
-    Refused(String),
+    /// reason; `spent` when the worker said it is spent.
+    Refused { reason: String, spent: bool },
     /// The worker did not answer; it has been killed.
     Failed(SchemaFailure),
 }
@@ -453,6 +460,8 @@ impl SchemaPool {
             value: value.to_owned(),
             path,
         };
+        // Whether `worker` is spent, and is retired once the call is answered.
+        let mut retire = false;
         let mut first = worker
             .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
             .await;
@@ -480,47 +489,16 @@ impl SchemaPool {
                 return SchemaOutcome::CheckFailed(failure.failure());
             }
             Exchange::Answered(SchemaAnswer::Unknown { hash: asked, .. }) if asked == hash => {
-                match self.compile(&mut worker, hash, schema, formats).await {
-                    Compiled::Yes => {}
-                    Compiled::Refused(reason) => {
-                        self.checkin(worker);
-                        return SchemaOutcome::Refused(reason);
-                    }
-                    Compiled::Failed(failure) if failure.is_limit() => {
-                        // It may be this worker's state, not the schema
-                        // (F3 of the review of #372): the schemas it keeps,
-                        // or a starved box. Once more in a fresh worker; a
-                        // second limit is the schema's, and the host keeps
-                        // it refused (but for wall time on Linux, A1).
-                        worker = match self.sandbox.spawn_schema().await {
-                            Ok(fresh) => fresh,
-                            Err(error) => {
-                                return SchemaOutcome::CompileFailed(failed(&format!(
-                                    "no schema worker could start: {error}"
-                                )));
-                            }
-                        };
-                        match self.compile(&mut worker, hash, schema, formats).await {
-                            Compiled::Yes => {}
-                            Compiled::Refused(reason) => {
-                                self.checkin(worker);
-                                return SchemaOutcome::Refused(reason);
-                            }
-                            Compiled::Failed(failure) => {
-                                return SchemaOutcome::CompileFailed(failure.failure());
-                            }
-                        }
-                    }
-                    Compiled::Failed(failure) => {
-                        return SchemaOutcome::CompileFailed(failure.failure());
-                    }
-                }
+                (worker, retire) = match self.compiled_in(worker, hash, schema, formats).await {
+                    Ok(compiled) => compiled,
+                    Err(outcome) => return outcome,
+                };
                 match worker
                     .exchange(&check(self.id()), CHECK_CPU, CHECK_WALL)
                     .await
                 {
                     Exchange::Unsent(reason) => {
-                        self.checkin(worker);
+                        self.release(worker, retire).await;
                         return SchemaOutcome::CheckFailed(failed(&reason));
                     }
                     Exchange::Failed(failure) | Exchange::Gone(failure) => {
@@ -541,8 +519,64 @@ impl SchemaPool {
                 ));
             }
         };
-        self.checkin(worker);
+        self.release(worker, retire).await;
         outcome
+    }
+
+    /// Compiles `schema` for a check in `worker`, and once more in a fresh
+    /// worker when that compile passed a limit (F3 of the review of #372)
+    /// or left `worker` spent (item 1 of the architect's re-check): a spent
+    /// worker is sent nothing more. Gives the worker that keeps the schema
+    /// and whether it is spent (a fresh worker spent by this one compile
+    /// takes the check, and is retired after it); or the call's outcome,
+    /// every worker checked in, retired or killed as it must be.
+    async fn compiled_in(
+        &self,
+        mut worker: SchemaWorker,
+        hash: &str,
+        schema: &str,
+        formats: bool,
+    ) -> Result<(SchemaWorker, bool), SchemaOutcome> {
+        let mut fresh = false;
+        loop {
+            match self.compile(&mut worker, hash, schema, formats).await {
+                Compiled::Yes { spent } if fresh || !spent => return Ok((worker, spent)),
+                // Spent: retired, and the schema compiled in a fresh one.
+                Compiled::Yes { .. } => worker.process.kill().await,
+                Compiled::Refused { reason, spent } => {
+                    self.release(worker, spent).await;
+                    return Err(SchemaOutcome::Refused(reason));
+                }
+                // It may be this worker's state, not the schema (F3): the
+                // schemas it keeps, or a starved box. Once more in a fresh
+                // worker; a second limit is the schema's, and the host keeps
+                // it refused (but for wall time on Linux, A1).
+                Compiled::Failed(failure) if failure.is_limit() && !fresh => {}
+                Compiled::Failed(failure) => {
+                    return Err(SchemaOutcome::CompileFailed(failure.failure()));
+                }
+            }
+            worker = match self.sandbox.spawn_schema().await {
+                Ok(started) => started,
+                Err(error) => {
+                    return Err(SchemaOutcome::CompileFailed(failed(&format!(
+                        "no schema worker could start: {error}"
+                    ))));
+                }
+            };
+            fresh = true;
+        }
+    }
+
+    /// Checks `worker` in for the next request, or, when it is spent,
+    /// retires it: it is killed and never used again (item 1 of the
+    /// architect's re-check on #372).
+    async fn release(&self, mut worker: SchemaWorker, spent: bool) {
+        if spent {
+            worker.process.kill().await;
+        } else {
+            self.checkin(worker);
+        }
     }
 
     /// The permits of `server`'s checks: `max(1, workers - 1)` (F7).
@@ -576,9 +610,14 @@ impl SchemaPool {
             Exchange::Failed(failure) | Exchange::Gone(failure) => Compiled::Failed(failure),
             // The schema is past what a request carries: its own fault, as
             // the same text never fits (F4).
-            Exchange::Unsent(reason) => Compiled::Refused(reason),
-            Exchange::Answered(SchemaAnswer::Refused { reason, .. }) => Compiled::Refused(reason),
-            Exchange::Answered(SchemaAnswer::Compiled { .. }) => Compiled::Yes,
+            Exchange::Unsent(reason) => Compiled::Refused {
+                reason,
+                spent: false,
+            },
+            Exchange::Answered(SchemaAnswer::Refused { reason, spent, .. }) => {
+                Compiled::Refused { reason, spent }
+            }
+            Exchange::Answered(SchemaAnswer::Compiled { spent, .. }) => Compiled::Yes { spent },
             Exchange::Answered(_) => {
                 worker.process.kill().await;
                 Compiled::Failed(SchemaFailure::Failed(
@@ -610,8 +649,8 @@ impl SchemaPool {
             let Some(mut worker) = idle else {
                 return self.sandbox.spawn_schema().await;
             };
-            // One that ended while idle (a kill from outside, or a worker
-            // that ended itself past its cache bound, A2) is replaced (F5);
+            // One that ended while idle (a kill from outside) is replaced
+            // (F5);
             // one near its lifetime CPU limit is retired before a check
             // could meet that limit.
             if !worker.process.is_alive() {
