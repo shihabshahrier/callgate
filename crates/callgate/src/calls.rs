@@ -58,6 +58,13 @@ const SEQUENCE: u64 = 1;
 /// name (ruling 4 on #215). Runs and approval bindings name it.
 pub(crate) const LOCAL_USER: &str = "local";
 
+/// Most milliseconds between two lines about results dropped for one tool's
+/// refused output schema (item 4 of the architect's re-check on #372).
+const REFUSED_RESULT_INTERVAL_MS: u64 = 60_000;
+
+/// Most tools whose dropped results are counted at once.
+const MAX_COUNTED_TOOLS: usize = 4096;
+
 /// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
@@ -74,6 +81,11 @@ pub(crate) struct Calls {
     /// The tools' output schemas, that a result's `structuredContent` is
     /// vetted against (TYP-003), in a schema worker (#347).
     outputs: OutputSchemas,
+    /// Results dropped because their tool's output schema is refused, by
+    /// tool: when the last line about them was logged, in milliseconds on
+    /// `serve`'s clock, and how many since (item 4 of the architect's
+    /// re-check on #372).
+    refused_results: Mutex<HashMap<String, (u64, u64)>>,
     /// The spans of runs and calls, when telemetry is on (JRN-006).
     telemetry: Telemetry,
     /// The configured servers `[servers]` excludes, with why (CON-006):
@@ -204,6 +216,7 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(schemas.clone()),
             outputs: OutputSchemas::new(schemas),
+            refused_results: Mutex::default(),
             telemetry: Telemetry::off(),
             excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
@@ -1793,6 +1806,12 @@ impl Calls {
             Vouch::Yes => {}
             // As any invalid structured result: dropped, its text stands.
             Vouch::No => result.structured_content = None,
+            // Dropped too, every result of the tool: counted, and said at
+            // most once a minute (item 4 of the architect's re-check).
+            Vouch::Refused(reason) => {
+                result.structured_content = None;
+                self.count_refused_result(tool, &reason);
+            }
             // Dropped too, and the reason logged: a limit the schema worker
             // passed, or how it failed (F9 of the review of #372).
             Vouch::Unchecked(reason) => {
@@ -1801,6 +1820,47 @@ impl Calls {
             }
         }
         result
+    }
+
+    /// Counts a result of `tool` dropped because its output schema is
+    /// refused for `reason`, and logs at `warn` the first, then at most one
+    /// line a minute per tool with the count since the last: never a line
+    /// per result, which a server could use to flood the log (item 4 of the
+    /// architect's re-check on #372; #386 does the same for its path).
+    fn count_refused_result(&self, tool: &str, reason: &str) {
+        let now = self.now_ms();
+        let mut counts = lock(&self.refused_results);
+        // Bounded: past it the counts start again, and each tool's next
+        // result is said at once.
+        if counts.len() >= MAX_COUNTED_TOOLS && !counts.contains_key(tool) {
+            counts.clear();
+        }
+        let said = match counts.get_mut(tool) {
+            None => {
+                counts.insert(tool.to_owned(), (now, 0));
+                Some(1)
+            }
+            Some((last, since)) => {
+                *since += 1;
+                (now.saturating_sub(*last) >= REFUSED_RESULT_INTERVAL_MS).then(|| {
+                    let said = *since;
+                    *last = now;
+                    *since = 0;
+                    said
+                })
+            }
+        };
+        drop(counts);
+        if let Some(results) = said {
+            tracing::warn!(
+                tool,
+                reason = %reason,
+                results,
+                "results' structuredContent dropped: the tool's output schema is refused, so \
+                 their text stands (said at most once a minute per tool, with the results since \
+                 the last line)"
+            );
+        }
     }
 
     /// The second part of [`complete_shaped`](Self::complete_shaped): a call

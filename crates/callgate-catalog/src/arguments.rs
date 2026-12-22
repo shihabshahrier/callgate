@@ -257,6 +257,13 @@ fn check_failed(failure: &Failure) -> String {
     }
 }
 
+/// `reason`, a schema worker's words or the library's, escaped as
+/// untrusted text is and cut, as the arguments path's are (F11; item 5 of
+/// the architect's re-check on #372): the result path logs it.
+pub(crate) fn untrusted_reason(reason: &str) -> String {
+    bounded(reason, MAX_MESSAGE_CHARS, None)
+}
+
 /// `text` redacted with `redact`, escaped as untrusted text is (F11 of the
 /// review of #372: the library's message carries the server's schema, so
 /// bidirectional controls, invisible characters and the like are escaped,

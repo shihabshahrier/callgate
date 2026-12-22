@@ -143,16 +143,18 @@ impl OutputSchemas {
     }
 
     /// Whether `schema` vouches for `instance`, a result of a tool of
-    /// `server`, and when the check itself could not be made, why (F9 of
-    /// the review of #372): the reason names the limit the schema worker
-    /// passed, or how it failed, in callgate's words.
+    /// `server`; when the schema is refused, or the check itself could not
+    /// be made, why (F9 of the review of #372): a bound the schema is past,
+    /// the library's reason, the limit the schema worker passed, or how it
+    /// failed. What the worker or the library wrote is escaped as untrusted
+    /// text (item 5 of the architect's re-check on #372).
     pub async fn vouch_for(&self, server: &str, schema: &Value, instance: &Value) -> Vouch {
-        if check_bounds(schema).is_err() {
-            return Vouch::No;
+        if let Err(over) = check_bounds(schema) {
+            return Vouch::Refused(over.to_string());
         }
         let hash = schema_hash(schema);
-        if self.refused.get(&hash).is_some() {
-            return Vouch::No;
+        if let Some(reason) = self.refused.get(&hash) {
+            return Vouch::Refused(reason);
         }
         let containers = count_containers(schema, MAX_SCHEMA_CONTAINERS);
         if within_cost(instance, containers).is_err() {
@@ -169,21 +171,23 @@ impl OutputSchemas {
                 CheckPath::Result,
             )
             .await;
+        let untrusted = crate::arguments::untrusted_reason;
         match outcome {
             SchemaOutcome::Valid => Vouch::Yes,
             SchemaOutcome::Refused(reason) => {
-                self.refused.insert(hash, reason);
-                Vouch::No
+                let reason = untrusted(&reason);
+                self.refused.insert(hash, reason.clone());
+                Vouch::Refused(reason)
             }
             SchemaOutcome::CompileFailed(failure) => {
-                let reason = crate::arguments::compile_failed(&failure);
+                let reason = untrusted(&crate::arguments::compile_failed(&failure));
                 if failure.limit {
                     self.refused.insert(hash, reason.clone());
                 }
                 Vouch::Unchecked(reason)
             }
             SchemaOutcome::Invalid(_) => Vouch::No,
-            SchemaOutcome::CheckFailed(failure) => Vouch::Unchecked(if failure.limit {
+            SchemaOutcome::CheckFailed(failure) => Vouch::Unchecked(untrusted(&if failure.limit {
                 format!(
                     "checking it against its output schema passed the limit of {}",
                     failure.what
@@ -193,7 +197,7 @@ impl OutputSchemas {
                     "checking it against its output schema failed: {}",
                     failure.what
                 )
-            }),
+            })),
         }
     }
 }
@@ -204,9 +208,15 @@ impl OutputSchemas {
 pub enum Vouch {
     /// It is valid against the schema.
     Yes,
-    /// It is not, or the schema is past its bounds or refused: its
+    /// It is not, or it is too deep to check against the schema: its
     /// `structuredContent` is not used, as for any invalid one.
     No,
+    /// The schema is refused: past a bound callgate checks before compiling
+    /// it (#340's counts among them), it does not compile, or a compile of
+    /// it passed a limit and is remembered. Not used either; the reason is
+    /// the host's to count and say at most once a minute per tool (item 4
+    /// of the architect's re-check on #372).
+    Refused(String),
     /// The check could not be made (a limit passed, a worker that ended):
     /// not used either, and the reason is the host's to log.
     Unchecked(String),
