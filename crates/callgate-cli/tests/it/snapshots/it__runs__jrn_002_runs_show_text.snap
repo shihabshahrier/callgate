@@ -27,4 +27,6 @@ output, the answer was 441 bytes:
   account: [REDACTED:svc-token]
   script done
 
+plan: skipped (no_channel)
+
 status: ok

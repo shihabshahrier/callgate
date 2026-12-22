@@ -207,6 +207,19 @@ impl Redactor {
         self.redact_until(text, text.len()).0
     }
 
+    /// The name each of `keys`, an object's keys in its order, has once
+    /// the object is redacted ([`redact_json`](Self::redact_json)): the
+    /// redaction's own key mapping, so what is looked up or kept by key
+    /// names a key as the redacted object has it, never as it was (N2 of
+    /// the re-check of #288).
+    pub fn shown_keys(&self, keys: &[&str]) -> Vec<String> {
+        let pairs: Vec<(String, String)> = keys
+            .iter()
+            .map(|key| ((*key).to_owned(), self.redact(key)))
+            .collect();
+        distinct_key_names(&pairs)
+    }
+
     /// `value` with every string, every object key and every number that
     /// holds a secret redacted: the one function every path that shows or
     /// keeps JSON goes through (passthrough, `call_tool`, scripts, the
@@ -381,26 +394,40 @@ fn forms(value: &str) -> Vec<String> {
 /// free `#2`, `#3`, …, so no entry is ever lost (decision on #97). The
 /// result does not depend on the order of `entries`.
 pub fn distinct_keys(entries: Vec<(String, String, Value)>) -> Map<String, Value> {
-    let mut taken: HashSet<String> = entries
+    let pairs: Vec<(String, String)> = entries
         .iter()
-        .filter(|(original, shown, _)| original == shown)
-        .map(|(_, shown, _)| shown.clone())
+        .map(|(original, shown, _)| (original.clone(), shown.clone()))
         .collect();
-    let mut out = Map::new();
-    for (original, shown, value) in entries {
-        if original == shown {
-            out.insert(shown, value);
-            continue;
-        }
-        let mut key = shown.clone();
-        let mut n = 1;
-        while !taken.insert(key.clone()) {
-            n += 1;
-            key = format!("{shown}#{n}");
-        }
-        out.insert(key, value);
-    }
-    out
+    distinct_key_names(&pairs)
+        .into_iter()
+        .zip(entries)
+        .map(|(key, (_, _, value))| (key, value))
+        .collect()
+}
+
+/// The key each of `pairs`, an original key and that key as it is shown,
+/// is kept under by [`distinct_keys`], in order.
+fn distinct_key_names(pairs: &[(String, String)]) -> Vec<String> {
+    let mut taken: HashSet<String> = pairs
+        .iter()
+        .filter(|(original, shown)| original == shown)
+        .map(|(_, shown)| shown.clone())
+        .collect();
+    pairs
+        .iter()
+        .map(|(original, shown)| {
+            if original == shown {
+                return shown.clone();
+            }
+            let mut key = shown.clone();
+            let mut n = 1;
+            while !taken.insert(key.clone()) {
+                n += 1;
+                key = format!("{shown}#{n}");
+            }
+            key
+        })
+        .collect()
 }
 
 /// The base64 characters of `bytes` placed `shift` bytes into a group of
