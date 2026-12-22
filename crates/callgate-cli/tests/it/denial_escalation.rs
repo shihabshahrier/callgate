@@ -3327,3 +3327,68 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
         "the row is still stored"
     );
 }
+
+// --- the architect's review of the race fixes (comment 7946683514 on #291) ---
+
+/// For the race fixes' tests in the plan preview's form (APP-001; the
+/// ruling on the merge of #288 into #291): `metered` with `note = "deny"`
+/// is denied. A script passes the note from a loop, so the preview cannot
+/// decide the call: it is no certain deny, the script runs, and the call
+/// is denied when it runs.
+const LATE_DENY: &str = r#"
+[[rule]]
+id      = "late-deny"
+tools   = ["svc.metered"]
+when    = 'args.note == "deny"'
+verdict = "deny"
+reason  = "Denied when the call runs."
+"#;
+
+/// The batch of `app_008_a_batch_ended_at_a_denial_ends_there_while_a_
+/// call_is_out` under [`LATE_DENY`]: [ping, deny, slow, deny], and a fifth
+/// call, `ping`, when `fifth`. `handler` is the body of its `except`, and
+/// `after` follows it. #4's denial ends the run while #3 (`slow`, 2 s) is
+/// out, and the script acts on #2's denial meanwhile.
+fn ended_while_out(fifth: bool, handler: &str, after: &str) -> String {
+    let fifth = if fifth { ", svc.ping(n=5)" } else { "" };
+    format!(
+        "import asyncio\n\
+         for d in ['deny']:\n\
+         \x20   try:\n\
+         \x20       await asyncio.gather(svc.ping(n=1), svc.metered(n=2, note=d), \
+         svc.slow(n=3), svc.metered(n=4, note=d){fifth})\n\
+         \x20   except Exception:\n\
+         \x20       {handler}\n\
+         {after}"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_read_with_a_long_handle_while_the_runs_end_is_certain_still_ends_it_there() {
+    // F1 of the architect's review of the race fixes on #291: [ping, deny,
+    // slow, deny], `denials_per_run = 2`, the denials decided when the
+    // calls run (`LATE_DENY`). Call 4's denial makes the run's end certain.
+    // The script catches #2's denial while #3 (`slow`) is out and reads an
+    // output with a 200-byte handle, which the host refuses from a worker
+    // as a protocol violation. A script must not be able to escape the
+    // run's end that way: it still answers `too_many_denials`, and #3 is
+    // sent once and recorded.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        &ended_while_out(false, "callgate.read_output('x' * 200)", ""),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#3 is back and recorded: {ends:#?}"
+    );
+}

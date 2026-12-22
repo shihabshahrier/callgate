@@ -1106,6 +1106,34 @@ def get_customer(*, id: str) -> Any: ...
     }
 
     #[test]
+    fn exe_004_read_output_refuses_a_handle_longer_than_the_host_takes() {
+        // F1 of the architect's review of the race fixes on #291: the host
+        // takes a handle of at most 128 bytes and reads a longer one as a
+        // worker that is not ours (a protocol violation). A script must not
+        // be able to cause that, so the worker refuses such a handle first:
+        // the script gets a `ValueError`, as for a bad `offset` or `limit`,
+        // and nothing is sent.
+        let read = |handle: String| {
+            read_output_arguments(&args(vec![MontyObject::string(handle)], vec![]))
+        };
+        let longest = "h".repeat(128);
+        let taken = read(longest.clone()).unwrap_or_else(|e| panic!("refused: {}", e.summary()));
+        assert_eq!(taken["handle"], Value::String(longest));
+        // Counted in bytes, as the host counts them: 64 two-byte
+        // characters are 128 bytes, 65 are 130.
+        assert!(read("é".repeat(64)).is_ok(), "64 two-byte characters");
+        for long in ["h".repeat(129), "é".repeat(65)] {
+            let error = read(long).expect_err("a handle over 128 bytes was taken");
+            assert_eq!(error.exc_type(), ExcType::ValueError, "{}", error.summary());
+            assert!(
+                error.summary().contains("handle must be at most 128 bytes"),
+                "{}",
+                error.summary()
+            );
+        }
+    }
+
+    #[test]
     fn exe_002_positions_count_lines_and_characters_from_1() {
         let code = "a = 1\nb = é(x)\n";
         assert_eq!(position(code, 0), Position { line: 1, column: 1 });
