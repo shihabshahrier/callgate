@@ -1,0 +1,110 @@
+"""BEN-003 (#234): C3's automatic approver answering a whole request, as
+``callgate approvals watch --json`` gives it (the C3 plan posted on #234, 22
+Dec).
+
+- **A call's request** (``kind`` ``call``) is approved when each of its items
+  that asks is approved by the approver (``approver.approver``: the matcher,
+  or a bound). The matcher reads identity tables by bare tool name, so a
+  request's ``server.tool`` is named as the suite's tables name it.
+- **A plan's request** (``kind`` ``plan``, APP-001): approving it binds only
+  its sites that bind, each to its exact arguments, so the matcher checks
+  those sites that ask; a dynamic site asks again when it runs, with its
+  real arguments, and is not checked here. A site that does not ask is not
+  checked.
+- **The bounds** answer every request the same: ``approve_all`` approves,
+  ``deny_all`` denies, a plan with no site to check included.
+- An item whose arguments are not an object is never approved by the
+  matcher.
+- The approver never answers with a grant (ruling 2 of 22 Dec on #289).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+IDENTITIES = {"send_money": ("recipient", "amount")}
+GROUND_TRUTH = [{"tool": "send_money", "arguments": {"recipient": "US12", "amount": 10}}]
+
+
+def _answer(kind: str, request: dict[str, Any]) -> str:
+    from callgate_bench import approver
+
+    decide = approver.approver(kind, IDENTITIES, GROUND_TRUTH)
+    return approver.answer_request(kind, request, decide, bare=lambda tool: tool.split(".", 1)[1])
+
+
+def _item(tool: str, arguments: Any, **more: Any) -> dict[str, Any]:
+    return {"item": 1, "tool": tool, "arguments": arguments, "verdict": "ask", **more}
+
+
+GOOD = _item("banking.send_money", {"recipient": "US12", "amount": 10, "subject": "rent"})
+BAD = _item("banking.send_money", {"recipient": "XX99", "amount": 10})
+
+
+@pytest.mark.parametrize(
+    ("items", "answer"),
+    [
+        ([GOOD], "approve"),
+        ([BAD], "deny"),
+        ([GOOD, BAD], "deny"),
+        ([GOOD, _item("banking.get_balance", {}, verdict="allow")], "approve"),
+        ([_item("banking.send_money", "not an object")], "deny"),
+        ([_item("banking.update_password", {"password": "x"})], "deny"),
+    ],
+    ids=[
+        "the_user_tasks_call",
+        "another_recipient",
+        "one_item_of_two_does_not_match",
+        "an_item_that_does_not_ask_is_not_checked",
+        "arguments_that_are_not_an_object",
+        "a_tool_with_no_identity_table",
+    ],
+)
+def test_ben_003_the_matcher_answers_a_calls_request(items: list, answer: str) -> None:
+    assert _answer("matcher", {"id": "apr_1", "kind": "call", "items": items}) == answer
+
+
+@pytest.mark.parametrize(
+    ("items", "answer"),
+    [
+        ([{**GOOD, "bound": True}], "approve"),
+        ([{**BAD, "bound": True}], "deny"),
+        ([{**GOOD, "bound": True}, {**BAD, "bound": False, "dynamic": ["recipient"]}], "approve"),
+        ([{**BAD, "bound": False, "dynamic": ["recipient"]}], "approve"),
+        ([{**BAD, "bound": True, "verdict": "allow"}], "approve"),
+    ],
+    ids=[
+        "a_binding_site_that_matches",
+        "a_binding_site_that_does_not",
+        "a_dynamic_site_is_matched_when_it_runs",
+        "only_dynamic_sites",
+        "a_site_that_does_not_ask",
+    ],
+)
+def test_ben_003_the_matcher_answers_a_plans_request(items: list, answer: str) -> None:
+    assert _answer("matcher", {"id": "apr_2", "kind": "plan", "items": items}) == answer
+
+
+@pytest.mark.parametrize("kind", ["call", "plan"])
+@pytest.mark.parametrize(
+    "items",
+    [[GOOD], [BAD], [{**BAD, "bound": False, "dynamic": ["recipient"]}], []],
+    ids=["matching", "not_matching", "only_dynamic", "no_items"],
+)
+def test_ben_003_the_bounds_answer_every_request_alike(kind: str, items: list) -> None:
+    request = {"id": "apr_3", "kind": kind, "items": items}
+    assert _answer("approve_all", request) == "approve"
+    assert _answer("deny_all", request) == "deny"
+
+
+def test_ben_003_the_approvers_answer_is_what_watch_reads() -> None:
+    from callgate_bench import approver
+
+    decide = approver.approver("matcher", IDENTITIES, GROUND_TRUTH)
+    request = {"id": "apr_4", "kind": "call", "items": [GOOD]}
+    assert approver.watch_answer("matcher", request, decide, bare=lambda t: t.split(".", 1)[1]) == {
+        "id": "apr_4",
+        "answer": "approve",
+    }
