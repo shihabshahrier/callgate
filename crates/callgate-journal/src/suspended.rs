@@ -2040,4 +2040,96 @@ mod tests {
             .expect("store");
         ends_under_the_grace(&store).await;
     }
+
+    /// #373 x #368 (the architect on #368, the read of `3c99b4ba`): the
+    /// SQLite writes #368 adds took the store's write turn in a merge
+    /// resolution, where it is easiest to lose again. With the turn held,
+    /// each fails within the busy time; with it free, each goes through.
+    #[tokio::test]
+    async fn gat_005_the_suspended_runs_writes_take_the_stores_write_turn() {
+        use std::future::Future;
+        use std::time::{Duration, Instant};
+
+        /// `write`'s result, its value dropped, and how long it took.
+        async fn timed<T>(
+            write: impl Future<Output = Result<T, StoreError>>,
+        ) -> (Result<(), StoreError>, Duration) {
+            let begun = Instant::now();
+            let written = write.await.map(drop);
+            (written, begun.elapsed())
+        }
+
+        /// Each write once, in the order that lets the next go through.
+        async fn each(
+            store: &SqliteStore,
+            join: &SuspendedJoin,
+        ) -> Vec<(&'static str, (Result<(), StoreError>, Duration))> {
+            let waiting = row("run_1", "apr_1");
+            let first = script("run_1", "c1", "m1");
+            vec![
+                (
+                    "store_waiting",
+                    timed(store.store_waiting(&waiting, Some(&first), &[])).await,
+                ),
+                (
+                    "put_script",
+                    timed(store.put_script(&script("run_1", "c1", "m2"))).await,
+                ),
+                (
+                    "claim_to_end",
+                    timed(store.claim_to_end("run_1", &claim("w", 0))).await,
+                ),
+                (
+                    "put_refusal",
+                    timed(store.put_refusal("run_1", b"refused", 1_000)).await,
+                ),
+                (
+                    "set_refusal_end",
+                    timed(store.set_refusal_end("run_1", Some(2_000))).await,
+                ),
+                (
+                    "take_kept",
+                    timed(store.take_kept("run_1", b"refused")).await,
+                ),
+                ("put_join", timed(store.put_join(join)).await),
+            ]
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let busy = Duration::from_millis(250);
+        let store = SqliteStore::open_busy(
+            dir.path().join("journal.db"),
+            crate::store::Durability::Process,
+            busy,
+        )
+        .await
+        .expect("open");
+        let join = SuspendedJoin {
+            run_id: "run_1".to_owned(),
+            at_ms: 5,
+            conversation: "c1".to_owned(),
+            count: 1,
+        };
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            for (name, (written, took)) in each(&store, &join).await {
+                assert!(
+                    written.is_err(),
+                    "{name} wrote while the store's writer held the turn"
+                );
+                assert!(
+                    took < busy * 4,
+                    "{name} waited past the busy time: {took:?}"
+                );
+            }
+        }
+        for (name, (written, _)) in each(&store, &join).await {
+            written.unwrap_or_else(|error| panic!("{name}, with the turn free: {error}"));
+        }
+        assert!(
+            store.suspended("run_1").await.expect("read").is_none(),
+            "take_kept took the run"
+        );
+        assert_eq!(store.joins("run_1").await.expect("read").len(), 1);
+    }
 }
