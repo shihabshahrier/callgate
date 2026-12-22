@@ -509,7 +509,8 @@ class Runner:
         # once when first needed (F10 of the architect's review of #395).
         self.callgate_sha256: str | None = None
         # And of `callgate-worker` beside it, the worker the round's scripts
-        # run in (the architect's answer on F10); None when there is none.
+        # run in (the architect's answer on F10); `bench run` refuses a round
+        # without one, so None only for a runner made some other way.
         self.worker_sha256: str | None = None
         self.image_ids: dict[str, dict[str, str]] = {}
         # The `CALLGATE_SECRET_*` values of the security attempt last run:

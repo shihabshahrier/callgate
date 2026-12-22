@@ -227,6 +227,16 @@ def _run(config, results: Path) -> int:
     if not callgate.is_file() or not os.access(callgate, os.X_OK):
         print(f"bench: error: CALLGATE_BIN={value} is not an executable file", file=sys.stderr)
         return CONFIG_ERROR
+    # The worker the round's scripts run in, hashed into its manifest and
+    # records beside the binary (the architect's ruling on F10, #395).
+    worker = callgate.resolve().parent / "callgate-worker"
+    if not worker.is_file():
+        print(
+            f"bench: error: no callgate-worker beside CALLGATE_BIN={value} (looked for"
+            f" {worker}): build both, `cargo build -p callgate-cli`",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
     try:
         keys = Keys(os.environ)
         judged = [config.judge] if config.judge is not None else []
