@@ -3324,6 +3324,44 @@ mod tests {
         }
     }
 
+    /// Item 5 of the architect's review of `2d47678b` on #289: `rules` in an
+    /// item's body keeps #288's meaning, every rule that matched, on every
+    /// kind of request; the rules a grant answers are `answering`, as the
+    /// text says, on every kind too.
+    #[tokio::test]
+    async fn app_004_the_body_says_rules_and_answering_apart() {
+        let matched = vec!["reads".to_owned(), "refunds".to_owned()];
+        let answering = vec!["refunds".to_owned()];
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let mut call = asked();
+            call.rules = matched.clone();
+            call.asking = answering.clone();
+            let pending = engine
+                .request("run_1", Kind::Call, vec![call], NOW_MS)
+                .await
+                .expect("requested");
+            let mut site = plan_item(1, json!({"order": "o-1"}), "once", true, &[]);
+            site.asked.rules = matched.clone();
+            site.asked.asking = answering.clone();
+            let summary = PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            };
+            let planned = engine
+                .request_plan("run_2", vec![site], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            for row in [&pending.row, &planned.row] {
+                let body = body::request_body(row);
+                let item = &body["items"][0];
+                assert_eq!(item["rules"], json!(matched), "{name}: {body}");
+                assert_eq!(item["answering"], json!(answering), "{name}: {body}");
+            }
+        }
+    }
+
     const SUMMARY: PlanSummary = PlanSummary {
         sites_total: 5,
         sites_shown: 4,
