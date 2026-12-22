@@ -42,7 +42,10 @@ fuzz_target!(|data: &[u8]| {
     let whole = Value::Object(schema.clone());
     let bounded = check_bounds(&whole);
 
-    let checked = InputSchemas::new().check(&schema, &value);
+    // Checked in process here (on a thread with the schema worker's stack);
+    // in `serve`, in a schema worker (#347).
+    let checker = Arc::new(callgate_schema::InProcess::new());
+    let checked = callgate_fuzz::now(InputSchemas::new(checker.clone()).check(&schema, &value));
     if let Err(over) = &bounded {
         let why = over.to_string();
         assert!(
