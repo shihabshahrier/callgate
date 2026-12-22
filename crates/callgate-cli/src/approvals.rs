@@ -12,7 +12,9 @@
 //!   request as one line, the callback's request body, and reads answers in
 //!   interface.md's form from stdin, one per line, parsed exactly as the
 //!   callback's are; a refused line is written to stderr as `{"code",
-//!   "message"}`, and `watch` reads on.
+//!   "message"}`, and `watch` reads on. When stdin ends, `watch --json`
+//!   answers every line it read and exits 0, printing no request after
+//!   the end; Ctrl-C and SIGTERM end it with 130 and 143 (#412).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -44,11 +46,12 @@ for it, takes it; the first answer from any channel decides. Answering needs the
 approval key, the secret callgate.approval-key, which serve signs with.
 
 Exit status:
-  0  done
-  1  no such approval (unknown_approval), it is decided already
-     (approval_decided), the answer is refused (invalid_answer), the config is
-     not valid, or the store or the key cannot be read
-  2  usage error";
+  0    done; for watch, its input ended
+  1    no such approval (unknown_approval), it is decided already
+       (approval_decided), the answer is refused (invalid_answer), the config
+       is not valid, or the store, the key or watch's input cannot be read
+  2    usage error
+  130  watch --json: stopped by Ctrl-C (143: by SIGTERM)";
 
 /// `callgate approvals`'s command line.
 pub(crate) fn command() -> Command {
@@ -92,7 +95,7 @@ pub(crate) fn command() -> Command {
             Command::new("watch")
                 .about(
                     "Show each new request and answer it; with --json, requests as lines on \
-                     stdout and answers as lines on stdin",
+                     stdout and answers as lines on stdin, until stdin ends",
                 )
                 .after_help(APPROVALS_HELP),
         )
@@ -126,7 +129,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             );
         }
     };
-    let result = runtime.block_on(async {
+    let result: Result<Option<crate::Stop>, Refusal> = runtime.block_on(async {
         let mut loaded = load(args, output)?;
         // `list` only reads the journal: an old default one is read where it
         // is (ruling Q6 on #280, on #309). `approve` and `deny` write it, so
@@ -141,7 +144,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
         let terminal = Terminal::open(&loaded).await?;
         match name {
-            "list" => list(&terminal, output).await,
+            "list" => list(&terminal, output).await.map(|()| None),
             "approve" | "deny" => {
                 let id = sub.get_one::<String>("id").expect("clap requires the id");
                 terminal.decide(id, name == "approve").await?;
@@ -153,14 +156,22 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 } else if !output.quiet {
                     outln!("{}", escape::line(id));
                 }
-                Ok(())
+                Ok(None)
             }
             _ if output.json => watch_json(&terminal).await,
-            _ => watch(&terminal).await,
+            _ => watch(&terminal).await.map(|()| None),
         }
     });
+    // A signal can end `watch --json` while its read of stdin waits on a
+    // thread of the runtime's: the exit does not wait for that read.
+    runtime.shutdown_background();
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(stop)) => {
+            let message = format!("stopped by {}", stop.name());
+            fail(&what, &refusal(code::INTERRUPTED, message), output);
+            ExitCode::from(stop.status())
+        }
         Err(failure) => fail(&what, &failure, output),
     }
 }
@@ -261,23 +272,56 @@ async fn new_requests(
         .collect())
 }
 
-/// `watch --json`: requests out, answers in, until stopped.
-async fn watch_json(terminal: &Terminal) -> Result<(), Refusal> {
+/// `watch --json`: requests out, answers in, until stdin ends (`None`) or
+/// Ctrl-C or SIGTERM stops it (#412). Either is taken only between answers,
+/// so an answer being applied is finished first, whole.
+async fn watch_json(terminal: &Terminal) -> Result<Option<crate::Stop>, Refusal> {
+    // Biased, the stop branch first: it is polled, so the signal handlers
+    // are installed, before any request is printed, and a program that has
+    // read one can signal `watch` and get its status.
+    let stop = crate::stop_signal();
+    tokio::pin!(stop);
     let mut seen = HashSet::new();
     let (sender, mut answers) = mpsc::channel(16);
-    tokio::spawn(read_lines(tokio::io::stdin(), sender));
+    let reader = tokio::spawn(read_lines(tokio::io::stdin(), sender));
     let mut ticker = tokio::time::interval(WATCH_EVERY);
     loop {
         tokio::select! {
-            _ = ticker.tick() => {
-                for shown in new_requests(terminal, &mut seen).await? {
-                    outln!("{}", escape::json(&shown.body.to_string()));
-                }
-            }
-            Some(line) = answers.recv() => {
+            biased;
+            stop = &mut stop => return Ok(Some(stop)),
+            line = answers.recv() => {
+                let Some(line) = line else {
+                    // Every line read is answered, in order, and the input
+                    // is done: ended (exit 0) or failed.
+                    return match reader.await {
+                        Ok(Ok(())) => Ok(None),
+                        Ok(Err(error)) => Err(refusal(
+                            code::IO_ERROR,
+                            format!("cannot read the answers on stdin: {error}"),
+                        )),
+                        Err(error) => Err(refusal(
+                            code::IO_ERROR,
+                            format!("the reader of stdin failed: {error}"),
+                        )),
+                    };
+                };
                 if let Err(refused) = answer_line(terminal, line).await {
                     let document = json!({"code": refused.code, "message": refused.message});
                     errln!("{}", escape::json(&document.to_string()));
+                }
+            }
+            _ = ticker.tick() => {
+                let shown = new_requests(terminal, &mut seen).await?;
+                // Once the reader is done, nothing can answer a request, so
+                // none is printed (criterion 3 of #412): the loop answers
+                // the lines left and ends. The check and the printing are
+                // one step of this one-thread runtime, so the reader cannot
+                // end between them.
+                if answers.is_closed() {
+                    continue;
+                }
+                for shown in shown {
+                    outln!("{}", escape::json(&shown.body.to_string()));
                 }
             }
         }
@@ -288,9 +332,14 @@ async fn watch_json(terminal: &Terminal) -> Result<(), Refusal> {
 /// read to its end and dropped.
 type Line = Option<Vec<u8>>;
 
-/// Sends each line of `input` to `lines`, until it ends. A line is read at
-/// most [`MAX_LINE_BYTES`] at a time, so a line without end holds no more.
-async fn read_lines(input: impl AsyncRead + Unpin, lines: mpsc::Sender<Line>) {
+/// Sends each line of `input` to `lines`, until it ends, and the last one
+/// with no newline too. A line is read at most [`MAX_LINE_BYTES`] at a time,
+/// so a line without end holds no more. A read that fails ends it with the
+/// error, and the line it cut short is dropped, never answered.
+async fn read_lines(
+    input: impl AsyncRead + Unpin,
+    lines: mpsc::Sender<Line>,
+) -> std::io::Result<()> {
     let mut input = BufReader::new(input);
     loop {
         let mut line = Vec::new();
@@ -302,12 +351,13 @@ async fn read_lines(input: impl AsyncRead + Unpin, lines: mpsc::Sender<Line>) {
                 .read_until(b'\n', &mut chunk)
                 .await
             {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
                     if !line.is_empty() || over {
                         let _ = lines.send((!over).then_some(line)).await;
                     }
-                    return;
+                    return Ok(());
                 }
+                Err(error) => return Err(error),
                 Ok(_) => {}
             }
             let ended = chunk.ends_with(b"\n");
@@ -323,7 +373,7 @@ async fn read_lines(input: impl AsyncRead + Unpin, lines: mpsc::Sender<Line>) {
             }
         }
         if lines.send((!over).then_some(line)).await.is_err() {
-            return;
+            return Ok(());
         }
     }
 }
