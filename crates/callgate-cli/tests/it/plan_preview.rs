@@ -1998,9 +1998,41 @@ async fn app_001_a_plan_ends_its_timeout_after_its_answer_whatever_its_created_m
     assert_eq!(asked["kind"], "call", "{asked}");
     assert_eq!(asked["items"][0]["tool"], "shop.refund", "{asked}");
     assert_eq!(setup.received(), ["refund"], "line 2's refund only");
-    let refunds = asks_of(&setup, "shop.refund").await;
-    assert_eq!(refunds.len(), 1, "{refunds:?}");
-    assert_plan_state(&refunds[0], &plan_id, "expired");
+    // Both refunds ask (the re-check of #288 at `33354ac0`). Line 2's
+    // (sequence 2) is answered by the plan: its `ask` has no `plan` field,
+    // and the plan's approval allows it. Line 4's (sequence 4) is an ask
+    // the plan did not answer, since it ended.
+    let decisions = decisions_of(&setup, "shop.refund").await;
+    let of = |sequence: u64| -> Vec<&Value> {
+        decisions
+            .iter()
+            .filter(|d| d["sequence"] == sequence)
+            .collect()
+    };
+    let line_2 = of(2);
+    assert!(
+        line_2
+            .iter()
+            .any(|d| d["verdict"] == "ask" && d.get("plan").is_none()),
+        "line 2: {line_2:?}"
+    );
+    assert!(
+        line_2.iter().any(|d| d["verdict"] == "allow"
+            && d["allowed_by"] == "plan"
+            && d["approval_id"] == json!(plan_id)),
+        "line 2: {line_2:?}"
+    );
+    let line_4: Vec<&Value> = of(4)
+        .into_iter()
+        .filter(|d| d["verdict"] == "ask")
+        .collect();
+    assert_eq!(line_4.len(), 1, "line 4: {line_4:?}");
+    assert_plan_state(line_4[0], &plan_id, "expired");
+    assert!(
+        of(4).iter().all(|d| d["verdict"] != "allow"),
+        "line 4: {:?}",
+        of(4)
+    );
 }
 
 /// A loaded secret that is a Python name, so a script can pass it as an
