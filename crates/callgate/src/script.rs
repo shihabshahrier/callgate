@@ -1347,6 +1347,14 @@ impl Scripts {
                 .await
                 .unwrap_or_else(|| error_result(&unknown_run()));
         }
+        // The denial that ended the run, when its outcome was still held as
+        // the run ended (its wall time came first): decided, never sent,
+        // and the run's answer, so it stays `denied` (F6 of the review of
+        // the race fixes on #291).
+        let ending = matches!(&outcome, Ok(RunOutcome::Ended { .. }))
+            .then(|| host.denials.end_at())
+            .flatten()
+            .map(|(seq, error)| (seq, host.redacted(&error)));
         // DAT-002: the host ended the run when its results passed
         // `run_results_mb`.
         let results_passed = host.results.passed();
@@ -1382,6 +1390,14 @@ impl Scripts {
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (seq, tool) in in_flight {
+            if let Some((_, error)) = ending.as_ref().filter(|(at, _)| *at == seq) {
+                // Its outcome, recorded as it would have been once
+                // delivered; its report entry is `denied` already.
+                calls
+                    .record_outcome(&run_id, seq, &ToolOutcome::End(error.clone()))
+                    .await;
+                continue;
+            }
             // A call decided and never sent (an ask still waiting) is
             // `not_sent`, and callgate knows its outcome: there is none. One
             // handed to the dispatcher may have reached its server (R5 of the
@@ -2453,6 +2469,11 @@ impl Denials {
         }
     }
 
+    /// The call whose denial ended the run, and the end.
+    fn end_at(&self) -> Option<(u64, ModelError)> {
+        self.counted().end.clone()
+    }
+
     /// The run's end, once a denial ended it.
     fn end(&self) -> Option<ModelError> {
         self.counted().end.as_ref().map(|(_, error)| error.clone())
@@ -2493,18 +2514,6 @@ impl Host<'_> {
                 size: None,
                 unknown: false,
             });
-    }
-
-    /// A denial at `seq` after the one that ended the run: its decision is
-    /// journaled and counted, and the script never gets it. Its result is
-    /// `abandoned` for `not_sent`, so a replay knows the run never answered
-    /// it (F4 of the design review of #291; R5 of its re-check).
-    async fn denial_cut_off(&self, seq: u64) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&seq);
-        self.calls.abandoned(self.run_id, seq, NOT_SENT).await;
     }
 
     /// Whether `outcome`, served or live, is a denial toward the run's
@@ -2865,8 +2874,14 @@ impl ToolHost for Host<'_> {
             let after = self.denials.ended_before(call.seq);
             if after || (asks && self.denials.ended()) {
                 if started.begun.refused().is_some() && !answer {
+                    // A denial after the end: its decision is journaled and
+                    // counted, and the script never gets it. Its result is
+                    // `abandoned` for `not_sent`, so a replay knows the run
+                    // never answered it (F4 of the design review of #291; R5
+                    // of its re-check), and the report lists it so, once
+                    // (F6 of the review of the race fixes on #291).
                     let _ = self.calls.resolve(started.begun, None).await;
-                    self.denial_cut_off(call.seq).await;
+                    self.cut_off(call.seq, &call.tool).await;
                 } else {
                     self.journal_unacted(&started.begun).await;
                     drop(started);
