@@ -1502,6 +1502,137 @@ async fn app_006_a_run_stopped_with_a_call_in_flight_is_released_after_that_call
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_resumes_at_once_after_an_http_serve_stops_in_order() {
+    // #383, criterion 1, over HTTP (T1 of the architect's review of #388):
+    // `serve --http` gets SIGTERM while a run started over HTTP waits live
+    // within a long short wait. It exits by itself, with 0, within 30 s.
+    // A new `serve` starts, the request is approved, and `resume_run`
+    // resumes the run at once (no `run_resuming`), with the uninterrupted
+    // output and no call sent twice.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::new("5m", false, "");
+    let (mut child, url) = serve_http(&setup).await;
+    let client = callgate_testkit::connect_http(&url, Revision::V2025_11_25)
+        .await
+        .expect("connect over HTTP");
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    let (approval, run_id) = setup.one_pending().await;
+    let pid = child.id().expect("pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    let waited = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+    started.abort();
+    drop(client);
+    let status = waited
+        .expect("serve --http did not exit in 30 s after SIGTERM")
+        .expect("wait");
+    assert!(status.success(), "serve --http exited with {status:?}");
+    assert_eq!(setup.received("refund"), 0, "sent before its approval");
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_resumed_at_once(&resumed, &run_id, &expected, "HTTP");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+    sent_at_most_once(&setup, &run_id, "HTTP").await;
+}
+
+/// A call that never answers in time and a refund at once. The script
+/// catches the call's error and prints its code, then the refund's result.
+const HUNG_AND_REFUND: &str = "import asyncio\n\
+                               async def fetch():\n\
+                               \x20   try:\n\
+                               \x20       return await svc.fetch()\n\
+                               \x20   except Exception as error:\n\
+                               \x20       return 'fetch ' + str(error).split(':')[0]\n\
+                               print(await asyncio.gather(fetch(), svc.refund(order='o-1')))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_is_released_only_after_the_dispatcher_ended_its_hung_call() {
+    // #383, criterion 3 (T2 of the architect's review of #388): `fetch`
+    // does not answer for 60 s, longer than rmcp's drain and `STOP_RUNS`
+    // together, while the refund waits live. SIGTERM: `serve` exits by
+    // itself, with 0, within 30 s. The dispatcher's shutdown ends `fetch`
+    // with `server_unavailable`, recorded (a `result` with status `failed`)
+    // before the run is released. A new `serve` resumes the run at once,
+    // replays that error to the script (one `replayed` record, nothing
+    // sent), and sends the refund. `fetch` and the refund are each sent
+    // once in all. Released before the dispatcher's shutdown, the run would
+    // still be running when `STOP_RUNS` ends, and the resume would get
+    // `run_resuming`.
+    let setup = Setup::with_scenario(&slow_fetch(60_000), "5m");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(HUNG_AND_REFUND)).await });
+    let (approval, run_id) = setup.one_pending().await;
+    wait_for("fetch sent", || setup.received("fetch") == 1).await;
+    stop_in_order(child, client, Stop::Sigterm).await;
+    started.abort();
+    let first: Vec<(callgate_journal::EntryKind, Value)> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .map(|e| (e.kind, e.data))
+        .collect();
+    // fetch's sequence, from its `call` record.
+    let fetch = first
+        .iter()
+        .find(|(kind, data)| {
+            *kind == callgate_journal::EntryKind::Call && data["tool"] == "svc.fetch"
+        })
+        .map(|(_, data)| data["sequence"].clone())
+        .unwrap_or_else(|| panic!("no call record for fetch: {first:#?}"));
+    let ended: Vec<&Value> = first
+        .iter()
+        .filter(|(kind, data)| {
+            *kind == callgate_journal::EntryKind::Result && data["sequence"] == fetch
+        })
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(
+        ended.len(),
+        1,
+        "the first process's record of fetch's end: {first:#?}"
+    );
+    assert_eq!(ended[0]["status"], "failed", "{:#}", ended[0]);
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_resumed_at_once(
+        &resumed,
+        &run_id,
+        "['fetch server_unavailable', 'refunded']\n",
+        "a hung call",
+    );
+    assert_eq!(setup.received("fetch"), 1, "fetch sent again");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+    let all: Vec<(callgate_journal::EntryKind, Value)> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .map(|e| (e.kind, e.data))
+        .collect();
+    assert!(
+        all.len() > first.len() && all[..first.len()] == first[..],
+        "the first process's records changed, or it wrote after the second's"
+    );
+    let replayed = all[first.len()..]
+        .iter()
+        .filter(|(kind, data)| {
+            *kind == callgate_journal::EntryKind::Replayed && data["sequence"] == fetch
+        })
+        .count();
+    assert_eq!(replayed, 1, "fetch's error was not replayed once");
+    sent_at_most_once(&setup, &run_id, "a hung call").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_release_that_fails_leaves_the_run_to_its_deadline_and_is_logged_once() {
     // #383, criterion 4: the write that releases the run fails
     // (`CALLGATE_TEST_STORE=fail:release`, test-hooks builds only). The
