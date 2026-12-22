@@ -786,20 +786,28 @@ impl Scripts {
         }
     }
 
-    /// For a `requestState` retry ([`claim`](Self::claim)) that lost the
-    /// claim of run `run_id` to another claimer: what a `resume_run` gets
-    /// then. Once any end of the run under way here is done, the run's end
-    /// when its row is gone; `run_resuming` while the row is still claimed
-    /// with no answer; and `None` otherwise (the retry is told how its
-    /// request was decided).
+    /// For a `requestState` retry of request `approval_id`
+    /// ([`claim`](Self::claim)) that lost the claim of run `run_id` to
+    /// another claimer: what a `resume_run` gets then. Once any end of the
+    /// run under way here is done, the run's end when its row is gone;
+    /// `run_resuming` while the row is still claimed with no answer and
+    /// still waits on `approval_id` ([`retried`]); and `None` otherwise (the
+    /// retry is told how its request was decided).
     async fn lost_claim(
         &self,
         calls: &Calls,
         suspensions: &Suspensions,
         run_id: &str,
+        approval_id: &str,
     ) -> Option<Result<Claimed, CallToolResult>> {
         let row = match suspensions.peek(run_id).await {
-            Ok(Some(row)) if row.taken && row.answer.is_none() => row,
+            Ok(Some(row))
+                if row.taken
+                    && row.answer.is_none()
+                    && retried(suspensions, &row, approval_id).is_some() =>
+            {
+                row
+            }
             Ok(Some(_)) => return None,
             Ok(None) => return self.ended_answer(calls, run_id).await.map(Err),
             Err(error) => {
@@ -808,7 +816,11 @@ impl Scripts {
             }
         };
         match self.after_ending_here(calls, suspensions, row).await {
-            Ok(row) if row.taken && row.answer.is_none() => {
+            Ok(row)
+                if row.taken
+                    && row.answer.is_none()
+                    && retried(suspensions, &row, approval_id).is_some() =>
+            {
                 Some(Err(still_resuming(&row, suspensions.now_ms())))
             }
             Ok(_) => None,
@@ -1041,29 +1053,22 @@ impl Scripts {
                 return Some(Err(error_result(&store_unavailable(run_id))));
             }
         };
-        if row.user != LOCAL_USER {
-            return None;
-        }
-        // From the sealed state (F4 of the re-check of #285). One that does
-        // not open is claimed by the retry that names its own request, and
-        // its replay ends it with `journal_error`.
-        let waits = sealed_waits(suspensions, &row);
-        let names = match &waits {
-            Some(waits) => waits.iter().any(|w| w.approval_id == approval_id),
-            None => row.approval_id == approval_id,
-        };
-        if !names {
-            return None;
-        }
+        let mut waits = retried(suspensions, &row, approval_id)?;
         // Claimed with no answer: this process's sweep may be ending it on
         // the refusal this retry carries, and the retry waits for that end
-        // (F3 of the review of the race fixes on #291).
+        // (F3 of the review of the race fixes on #291). Read again, the run
+        // may wait on another request: a replay here reached its next ask.
+        // So the user, the requests and whether this retry names one are
+        // worked out again from that row (N1 of the re-check at
+        // `da99bf61`).
         let row = if row.taken && row.answer.is_none() {
             hold_if_asked("claim_reread").await;
-            match self.after_ending_here(calls, suspensions, row).await {
+            let row = match self.after_ending_here(calls, suspensions, row).await {
                 Ok(row) => row,
                 Err(answer) => return answer.map(Err),
-            }
+            };
+            waits = retried(suspensions, &row, approval_id)?;
+            row
         } else {
             row
         };
@@ -1097,7 +1102,9 @@ impl Scripts {
                     {
                         return Some(Err(answer));
                     }
-                    return self.lost_claim(calls, suspensions, run_id).await;
+                    return self
+                        .lost_claim(calls, suspensions, run_id, approval_id)
+                        .await;
                 }
                 Ok(Standing::Answered) => {}
                 // A request that cannot be read is no go-ahead (F7 of the
@@ -1128,7 +1135,10 @@ impl Scripts {
             Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
             // Another claimer took it between the peek and the take: it is
             // being resumed there, or ended (F3).
-            Ok(None) => self.lost_claim(calls, suspensions, run_id).await,
+            Ok(None) => {
+                self.lost_claim(calls, suspensions, run_id, approval_id)
+                    .await
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
                 Some(Err(error_result(&store_unavailable(run_id))))
@@ -1893,6 +1903,31 @@ enum Standing {
     /// read, which the replay answers as unavailable): it is replayed, each
     /// call decided with its own request's answer.
     Answered,
+}
+
+/// What a `requestState` retry of request `approval_id` may act on in
+/// stored run `row`: the requests the run waits on, from its sealed state
+/// ([`sealed_waits`]; F4 of the re-check of #285), when the run is the
+/// caller's and waits on `approval_id`. `None` when it is not or does not,
+/// and the retry acts on nothing. A state that does not open is `Some(None)`
+/// when `approval_id` is the row's own request: that retry claims the run,
+/// and its replay ends it with `journal_error`. Worked out from every read
+/// of the row (N1 of the re-check of #291 at `da99bf61`), never carried
+/// over from an earlier one.
+fn retried(
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    approval_id: &str,
+) -> Option<Option<Vec<Waits>>> {
+    if row.user != LOCAL_USER {
+        return None;
+    }
+    let waits = sealed_waits(suspensions, row);
+    let names = match &waits {
+        Some(waits) => waits.iter().any(|w| w.approval_id == approval_id),
+        None => row.approval_id == approval_id,
+    };
+    names.then_some(waits)
 }
 
 /// The requests stored run `row` waits on, by sequence, as its sealed
