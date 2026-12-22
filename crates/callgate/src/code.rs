@@ -164,13 +164,9 @@ impl CodeMode {
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
                 // Its name in its server's one naming, as the run's module
-                // and `search_tools` name it (#404).
-                let function = self
-                    .calls
-                    .catalog()
-                    .await
-                    .function(&format!("{server}.{tool}"))
-                    .map(str::to_owned);
+                // and `search_tools` name it (#404), from the listing the
+                // lookup used: one listing per request (CON-005).
+                let function = self.calls.function(server, tool);
                 match self.calls.secrets().tools(vec![found]).pop() {
                     Some(shown) => {
                         let stub = python_tool_stub_named(

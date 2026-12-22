@@ -1069,6 +1069,12 @@ impl Calls {
         self.listings.pins().hash()
     }
 
+    /// The function name of `server`'s tool `tool` in its server's one
+    /// naming, from the listing kept now ([`Listings::function`]; #404).
+    pub(crate) fn function(&self, server: &str, tool: &str) -> Option<String> {
+        self.listings.function(server, tool)
+    }
+
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
     pub(crate) async fn catalog(&self) -> Arc<Catalog> {
         self.listings.catalog().await

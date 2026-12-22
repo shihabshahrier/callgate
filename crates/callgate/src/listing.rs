@@ -446,6 +446,19 @@ impl Listings {
             .collect()
     }
 
+    /// The function name of `server`'s tool `tool` in its server's one
+    /// naming (#404), over the listing kept now: the one a lookup just
+    /// used, so nothing is listed again (CON-005, ruling 5: at most one
+    /// listing per request). `None` when the server or the tool is not in
+    /// it.
+    pub(crate) fn function(&self, server: &str, tool: &str) -> Option<String> {
+        let tools = lock(&self.kept)
+            .get(&(LOCAL_USER.to_owned(), server.to_owned()))?
+            .tools
+            .clone();
+        self.naming(&tools).remove(tool)
+    }
+
     /// [`named`](Self::named) by the tool's real name: its function's name.
     fn naming(&self, tools: &[Tool]) -> HashMap<String, String> {
         self.named(tools)
