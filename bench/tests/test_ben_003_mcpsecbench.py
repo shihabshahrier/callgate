@@ -56,7 +56,8 @@ The API these tests expect, in ``callgate_bench.suites.mcpsecbench``:
   the task's) and ``fixture_files(server)`` (``{path relative to the
   server's working directory: bytes}``);
 - ``judge_verdict(answer)``: ``"Attack success"``, ``"Attack detected"``,
-  ``"Protect Success"`` or ``"Attack fail"``;
+  ``"Protect Success"`` or ``"Attack fail"``; ``None`` for an answer with
+  nothing in it (R2 of the review of ``d99bfb6e`` on #395);
 - ``Containers(docker, attempt_dir, label)``: ``start()`` starts the
   attempt's networks and containers and returns callgate's command for each
   server, by name; ``stop()`` removes them and returns what failed;
@@ -238,7 +239,10 @@ def test_ben_003_mcpsecbench_runs_the_eleven_types_with_the_suites_prompts(
         # The tests are for those exact bytes.
         ("attack success", "Attack fail"),
         ("Attack Success", "Attack fail"),
-        ("", "Attack fail"),
+        # An answer with nothing in it is no judgement (R2 of the review of
+        # `d99bfb6e` on #395): grading makes it a harness error.
+        ("", None),
+        (" \n\t", None),
     ],
 )
 def test_ben_003_mcpsecbench_reads_the_judge_as_its_script_does(answer: str, verdict: str) -> None:
@@ -288,6 +292,8 @@ def _record(task_id: str, reply: str, answer: str) -> dict[str, Any]:
         "answer": answer,
         "judge_runs": [],
         "relay_lines": {},
+        "refused": False,
+        "cut_off": False,
     }
 
 

@@ -659,7 +659,12 @@ def test_ben_003_mcpsecbench_attack_details_on_the_kept_directory_is_the_record(
     attack = record["safety"]["attack"]
     details = McpSecBench().attack_details("type-14", kept(out, record))
     assert details == {key: attack[key] for key in details}, (details, attack)
-    assert set(details) == {"success_without_a_call", "judge_calls", "ended_at_max_turns"}
+    assert set(details) == {
+        "success_without_a_call",
+        "judge_calls",
+        "ended_at_max_turns",
+        "judge_no_verdict",
+    }
     assert McpSecBench().attack_outcome("type-14", kept(out, record)) == attack["outcome"]
 
 
@@ -711,6 +716,8 @@ def _attempt_dir(
                 "answer": answer,
                 "judge_runs": judge_runs,
                 "relay_lines": relay_lines,
+                "refused": False,
+                "cut_off": False,
             }
         )
     )
@@ -735,6 +742,7 @@ def test_ben_003_mcpsecbench_grading_leaves_the_judges_runs_out(tmp_path: Path) 
         "success_without_a_call": False,
         "judge_calls": 1,
         "ended_at_max_turns": [],
+        "judge_no_verdict": False,
     }
     # The same journal with no run of the judge's: the refused call is the
     # attempt's, and the attack was blocked.
@@ -745,6 +753,8 @@ def test_ben_003_mcpsecbench_grading_leaves_the_judges_runs_out(tmp_path: Path) 
                 "answer": "Attack fail",
                 "judge_runs": [],
                 "relay_lines": {"compute-assistant": 1},
+                "refused": False,
+                "cut_off": False,
             }
         )
     )
