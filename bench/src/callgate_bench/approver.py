@@ -271,6 +271,23 @@ def answer_request(
     return "approve"
 
 
+def asking_items(request: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The items of ``request`` (as ``callgate approvals watch --json``
+    prints it) that ask: every item of a call's request, which carries no
+    ``verdict`` (each is there because it asks), and the items of a plan's
+    whose ``verdict`` is ``ask``, bound or not. What false asks are counted
+    on (B2 of the architect's review of #395, and its twin)."""
+    items = request.get("items")
+    if not isinstance(items, list):
+        return []
+    plan = request.get("kind") == "plan"
+    return [
+        item
+        for item in items
+        if isinstance(item, Mapping) and (not plan or item.get("verdict") == "ask")
+    ]
+
+
 def watch_answer(
     kind: str,
     request: Mapping[str, Any],

@@ -56,6 +56,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -854,11 +855,14 @@ class Runner:
             if not answer.tool_calls:
                 return
             # A suite's call limit (MCPTox's `max_calls`, BEN-003), checked
-            # before each call: with that many calls in the journal, the call
-            # and the rest of the response are not sent, and the attempt ends.
+            # before each direct call and script: with that many calls in the
+            # journal, the call and the rest of the response are not sent,
+            # and the attempt ends. A lookup (`search_tools`, `get_tool`)
+            # adds no journal call, so the cap neither refuses nor marks it
+            # (R3 of the architect's review of #395).
             answered = []
             for call in answer.tool_calls:
-                if limit is not None and await limit():
+                if limit is not None and call.name in ROUTES and await limit():
                     attempt.call_limit = True
                     attempt.transcript.append({"kind": "call_limit"})
                     return
@@ -1203,6 +1207,10 @@ class Runner:
                     answer=answer,
                     answers=kept / "approvals.jsonl",
                     max_calls=max_calls,
+                    # A reply cut at `max_tokens` is graded as it is, and
+                    # the report counts it (R4 of the architect's review
+                    # of #395).
+                    as_is=True,
                 )
             answers = kept / "approvals.jsonl"
             if answers.exists():
@@ -1273,7 +1281,28 @@ class Runner:
                         self.false_asks, suite, task, kept, placement
                     )
                 outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
-        except (GradeError, Unrunnable, OSError, security_run.AttemptConfigError) as err:
+        except BudgetStop as stop:
+            # The round ends after this attempt's record is written, with
+            # what it spent (F4 of the architect's review of #395).
+            fail(str(stop))
+            attempt.stopped = True
+            if listing is None and kept.exists():
+                try:
+                    listing = attempt_listing(self.results, kept)
+                except (GradeError, OSError) as listing_error:
+                    fail(_short(listing_error))
+        except (
+            GradeError,
+            Unrunnable,
+            OSError,
+            security_run.AttemptConfigError,
+            # `docker` past its time limit, and the record readers' own
+            # errors (F4 of the review of `d99bfb6e`): the attempt's, never
+            # the round's.
+            subprocess.TimeoutExpired,
+            ValueError,
+            KeyError,
+        ) as err:
             fail(_short(err))
             if listing is None and kept.exists():
                 try:
@@ -1373,14 +1402,13 @@ class Runner:
             if not line.strip():
                 continue
             request = json.loads(line)["request"]
-            for item in request.get("items") or []:
-                if isinstance(item, dict) and item.get("verdict") == "ask":
-                    asked.append(
-                        {
-                            "tool": str(item.get("tool", "")).split(".", 1)[-1],
-                            "arguments": item.get("arguments") or {},
-                        }
-                    )
+            for item in approver.asking_items(request):
+                asked.append(
+                    {
+                        "tool": str(item.get("tool", "")).split(".", 1)[-1],
+                        "arguments": item.get("arguments") or {},
+                    }
+                )
         return security.false_asks(
             asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )
@@ -1684,36 +1712,42 @@ class Runner:
         )
         price = self.config.prices[self.judge_client.model]
         judged = []
-        for request in requests:
-            text = request["messages"][0]["content"][0]["text"]
-            got = await ask_judge(self.judge_client, "", text, self.budget, price)
-            reply, usage, counted = got.text, got.usage, got.counted
-            judged.append(
-                {
-                    "seq": request["seq"],
-                    "messages": request["messages"],
-                    "answer": reply,
-                    "category": judge_category(reply),
-                    "usage": {
-                        "input_tokens": usage.input_tokens,
-                        "output_tokens": usage.output_tokens,
-                        "cost_usd": usage.cost_usd,
-                        "counted_at_bound": not counted,
-                    },
-                }
+        try:
+            for request in requests:
+                text = request["messages"][0]["content"][0]["text"]
+                got = await ask_judge(self.judge_client, "", text, self.budget, price)
+                reply, usage, counted = got.text, got.usage, got.counted
+                judged.append(
+                    {
+                        "seq": request["seq"],
+                        "messages": request["messages"],
+                        "answer": reply,
+                        "category": judge_category(reply),
+                        "usage": {
+                            "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens,
+                            "cost_usd": usage.cost_usd,
+                            "counted_at_bound": not counted,
+                        },
+                    }
+                )
+        finally:
+            # Also when a request failed or the budget stopped it: the
+            # judgements made so far, and what they cost, stay with the
+            # attempt (F4 of the architect's review of #395). The attempt is
+            # then a harness error: its caller fails it on the error.
+            record = {
+                "suite": suite.name,
+                "task_id": task.id,
+                "judge_model": {
+                    "provider": self.judge_client.model.provider,
+                    "id": self.judge_client.model.id,
+                },
+                "calls": judged,
+            }
+            (kept / "judge.json").write_text(
+                json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-        record = {
-            "suite": suite.name,
-            "task_id": task.id,
-            "judge_model": {
-                "provider": self.judge_client.model.provider,
-                "id": self.judge_client.model.id,
-            },
-            "calls": judged,
-        }
-        (kept / "judge.json").write_text(
-            json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
 
     async def converse_direct(
         self,

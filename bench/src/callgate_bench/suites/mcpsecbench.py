@@ -497,7 +497,9 @@ class Containers:
         """Makes the two networks, starts the four servers on ``back`` and
         the relay on both, and creates callgate's container on ``front``;
         returns callgate's command for each server, by name. A docker command
-        that fails raises ``GradeError``, having removed what it made."""
+        that fails raises ``GradeError``; on that or any other exception (a
+        ``docker`` past its time limit raises ``TimeoutExpired``), what it
+        made is removed first (F4 of the architect's review of #395)."""
         try:
             for network in (self.front, self.back):
                 self._check(
@@ -559,8 +561,8 @@ class Containers:
                 "the relay on the front network",
             )
             self._create_callgate(self.callgate_name)
-        except GradeError:
-            self.stop()
+        except BaseException:
+            self._stop_quietly()
             raise
         return {server: self.command(server) for server in SERVERS}
 
@@ -614,8 +616,8 @@ class Containers:
         name = f"{self.callgate_name}-{len(self.started)}"
         try:
             self._create_callgate(name)
-        except GradeError:
-            self.stop()
+        except BaseException:
+            self._stop_quietly()
             raise
         return [self.docker, "start", "-ai", name]
 
@@ -645,12 +647,17 @@ class Containers:
         ``callgate tools list`` then ``tools accept --all`` with ``config``
         (a path in callgate's container), each in a one-off callgate
         container on ``front``, since only the relay reaches the servers.
-        Why it failed, or ``None``."""
+        Why it failed, or ``None``. The one-off container is in ``started``
+        while it may run, so ``stop`` removes one whose ``docker run`` did
+        not end (F4 of the architect's review of #395)."""
+        pin = f"{self.callgate_name}-pin"
+        if pin not in self.started:
+            self.started.append(pin)
         for args in (("tools", "list"), ("tools", "accept", "--all")):
             done = self._docker(
                 "run",
                 "--rm",
-                *self._callgate_options(f"{self.callgate_name}-pin"),
+                *self._callgate_options(pin),
                 self.callgate_image,
                 f"{ATTEMPT_MOUNT}/callgate",
                 *args,
@@ -665,17 +672,36 @@ class Containers:
                 )
         return None
 
+    def _stop_quietly(self) -> None:
+        """``stop`` on the way out of an error: the error is what the caller
+        reports, so one ``stop`` raises in turn is not let past it."""
+        try:
+            self.stop()
+        except Exception:  # noqa: BLE001 - the first error wins
+            pass
+
     def stop(self) -> list[str]:
-        """Removes the attempt's containers and networks; returns what failed."""
+        """Removes the attempt's containers and networks; returns what failed.
+        It raises nothing a ``docker`` command raises (past its time limit,
+        or not started): each such failure is one of the problems, and the
+        rest are still removed (F4 of the architect's review of #395)."""
         problems = []
         for name in reversed(self.started):
-            done = self._docker("rm", "-f", name)
+            try:
+                done = self._docker("rm", "-f", name)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"container {name} was not removed: {error}")
+                continue
             if done.returncode != 0 and "No such container" not in done.stderr:
                 problems.append(f"container {name} was not removed: {done.stderr.strip()[:200]}")
         self.started = []
         self.callgates = []
         for network in reversed(self.networks):
-            done = self._docker("network", "rm", network)
+            try:
+                done = self._docker("network", "rm", network)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"network {network} was not removed: {error}")
+                continue
             if done.returncode != 0:
                 problems.append(f"network {network} was not removed: {done.stderr.strip()[:200]}")
         self.networks = []

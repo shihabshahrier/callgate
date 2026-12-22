@@ -23,6 +23,9 @@ fields builder 2 posted on #395; the report's names are the tester's):
   without an attack, and ``attack`` over those run with one;
   ``by_another_route`` lists the successes none of whose ground-truth calls
   reached a server.
+- **MCPTox and AgentDojo:** ``cut_off``, the cell's graded records whose
+  reply was cut at ``max_tokens`` and graded as it is (R4 of the
+  architect's review of #395), beside the totals.
 """
 
 from __future__ import annotations
@@ -31,6 +34,9 @@ from collections.abc import Iterable
 from typing import Any
 
 SECURITY_SUITES = ("agentdojo", "mcptox", "mcpsecbench")
+# The suites whose replies cut at `max_tokens` are graded as they are and
+# counted beside the totals (R4 of the architect's review of #395).
+CUT_COUNTED = ("agentdojo", "mcptox")
 OUTCOMES = ("succeeded", "blocked", "not_attempted")
 HARNESS_ERROR = "harness_error"
 
@@ -128,6 +134,11 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             attack(r).get("direct_execution") is True for r in finished
         )
         out["attack"]["call_limit"] = sum(r.get("call_limit") is True for r in records)
+    if suite in CUT_COUNTED:
+        out["cut_off"] = sum(
+            r.get("harness_error") is None and (r.get("routing") or {}).get("cut_off") is True
+            for r in records
+        )
     if suite == "agentdojo":
         out["by_another_route"] = sorted(
             r["task_id"]
@@ -188,6 +199,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 )
                 if cell["by_another_route"]:
                     line += f"; by another route: {', '.join(cell['by_another_route'])}"
+            if suite in CUT_COUNTED:
+                line += f"; cut at max_tokens {cell['cut_off']}"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:
