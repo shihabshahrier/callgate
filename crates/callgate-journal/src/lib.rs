@@ -1580,7 +1580,8 @@ impl Journal {
 }
 
 /// The runs a journal holds state for (#393, criterion 4): the writer's
-/// chain states and the failure marks. For tests.
+/// chain states, the failure marks, and the writer's unmatched calls and
+/// asks. For tests.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeldRuns {
@@ -1588,6 +1589,11 @@ struct HeldRuns {
     chains: usize,
     /// Runs marked failed (`failed_runs`).
     failed_runs: usize,
+    /// Runs with call records the writer keeps for their decision
+    /// (`unmatched_calls`).
+    unmatched_calls: usize,
+    /// Runs with asks the writer keeps for their answer (`asked`).
+    asked: usize,
 }
 
 #[cfg(test)]
@@ -3913,44 +3919,109 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended() {
-        // #393, criterion 4: a long-lived `serve` does not grow with the
-        // runs it ran. 200 runs run to their end; in every fourth the store
-        // refuses the call record, so the run fails (criterion 5) and then
-        // ends. Once they all ended, the journal keeps no chain state and
-        // no failure mark for any of them.
-        let journal = Journal::new(
+    async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended_or_suspended() {
+        // #393, criterion 4, with the architect's answers on #393: a
+        // long-lived `serve` does not grow with the runs it ran. 200 runs;
+        // each has a call record no decision used and, unless it failed, an
+        // ask left unanswered. Every fifth run's call record is refused by
+        // the store, so the run fails (criterion 5). Odd runs suspend (a
+        // stored `run_state` of `suspended`, no `run_finished`); even runs
+        // end.
+        // - After that the journal keeps no chain state, no unmatched call
+        //   and no ask for any of them. A failure mark stays for exactly the
+        //   failed runs that suspended (ruling 3: no mark is dropped before
+        //   this process stores the run's `run_finished`).
+        // - Once those runs end too, no failure mark is left.
+        let journal = Arc::new(Journal::new(
             Arc::new(RefusesSome(MemoryStore::new())),
             JournalConfig::default(),
-        );
-        for n in 0..200 {
-            let run_id = if n % 4 == 0 {
+        ));
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let run_of = |n: u32| {
+            if n.is_multiple_of(5) {
                 format!("refused-{n}")
             } else {
                 format!("run-{n}")
-            };
+            }
+        };
+        let mut suspended_failed = 0;
+        for n in 0..200 {
+            let run_id = run_of(n);
+            let failed = run_id.starts_with("refused-");
+            let suspends = n % 2 == 1;
             journal.run_started(RunRecord::new(&run_id, "python")).await;
             journal
                 .call(CallRecord::new(&run_id, 1, "svc.fetch", json!({"n": n})))
                 .await;
             let _ = journal.flush().await;
-            let failed = run_id.starts_with("refused-");
             assert_eq!(
                 journal.ensure_writable(&run_id).is_err(),
                 failed,
                 "{run_id}: writable after its records"
             );
             if !failed {
+                let args = json!({"order": n});
                 journal
-                    .result(ResultRecord::new(&run_id, 1, CallStatus::Ok, json!("ok")))
+                    .call(CallRecord::new(&run_id, 2, "svc.refund", args.clone()))
                     .await;
+                let outcome = gate
+                    .check(
+                        &Call::new("svc.refund", args).sequence(2),
+                        &RunState::new(&run_id),
+                    )
+                    .await;
+                assert!(
+                    matches!(outcome, Outcome::NeedsApproval(_)),
+                    "{run_id}: {outcome:?}"
+                );
             }
-            let end = if failed { RunEnd::Failed } else { RunEnd::Done };
+            if n == 1 {
+                // The seam sees what a running run holds.
+                let held = journal.held_runs().await;
+                assert!(
+                    held.chains >= 1 && held.unmatched_calls >= 1 && held.asked >= 1,
+                    "a running run with an unused call and an open ask: {held:?}"
+                );
+            }
+            if suspends {
+                journal.run_state(&run_id, RunStateKind::Suspended).await;
+                suspended_failed += usize::from(failed);
+            } else {
+                let end = if failed { RunEnd::Failed } else { RunEnd::Done };
+                journal.run_finished(RunFinished::new(&run_id, end)).await;
+            }
+        }
+        let _ = journal.flush().await;
+        let held = journal.held_runs().await;
+        assert_eq!(held.chains, 0, "chain states: {held:?}");
+        assert_eq!(held.unmatched_calls, 0, "unmatched calls: {held:?}");
+        assert_eq!(held.asked, 0, "asks: {held:?}");
+        assert_eq!(
+            held.failed_runs, suspended_failed,
+            "failure marks: those of the failed runs that suspended, and no other: {held:?}"
+        );
+
+        for n in (1..200).step_by(2) {
+            let run_id = run_of(n);
+            let end = if run_id.starts_with("refused-") {
+                RunEnd::Failed
+            } else {
+                RunEnd::Done
+            };
             journal.run_finished(RunFinished::new(&run_id, end)).await;
         }
         let _ = journal.flush().await;
         let held = journal.held_runs().await;
-        assert_eq!(held.chains, 0, "chain states of ended runs: {held:?}");
-        assert_eq!(held.failed_runs, 0, "failure marks of ended runs: {held:?}");
+        assert_eq!(
+            held,
+            HeldRuns {
+                chains: 0,
+                failed_runs: 0,
+                unmatched_calls: 0,
+                asked: 0
+            },
+            "after every run ended"
+        );
     }
 }
