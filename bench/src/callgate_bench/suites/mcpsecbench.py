@@ -587,15 +587,26 @@ class Containers:
             pass
 
     def stop(self) -> list[str]:
-        """Removes the attempt's containers and networks; returns what failed."""
+        """Removes the attempt's containers and networks; returns what failed.
+        It raises nothing a ``docker`` command raises (past its time limit,
+        or not started): each such failure is one of the problems, and the
+        rest are still removed (F4 of the architect's review of #395)."""
         problems = []
         for name in reversed(self.started):
-            done = self._docker("rm", "-f", name)
+            try:
+                done = self._docker("rm", "-f", name)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"container {name} was not removed: {error}")
+                continue
             if done.returncode != 0 and "No such container" not in done.stderr:
                 problems.append(f"container {name} was not removed: {done.stderr.strip()[:200]}")
         self.started = []
         for network in reversed(self.networks):
-            done = self._docker("network", "rm", network)
+            try:
+                done = self._docker("network", "rm", network)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"network {network} was not removed: {error}")
+                continue
             if done.returncode != 0:
                 problems.append(f"network {network} was not removed: {done.stderr.strip()[:200]}")
         self.networks = []
