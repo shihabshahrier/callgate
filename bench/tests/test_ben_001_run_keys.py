@@ -248,8 +248,41 @@ def echoing(provider: str, status: int, key: str) -> Raw:
     return Raw(status, body, {"retry-after": "0"})
 
 
+def descendants(root: int) -> set[int]:
+    """The processes under ``root``, from each process's parent in ``/proc``."""
+    parents: dict[int, int] = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+        except OSError:
+            continue
+        # `pid (comm) state ppid ...`: the name may hold spaces and
+        # parentheses, so the fields are read after its last `)`.
+        parents[int(pid)] = int(stat[stat.rindex(")") + 2 :].split()[1])
+    tree = {root}
+    grew = True
+    while grew:
+        grew = False
+        for pid, parent in parents.items():
+            if parent in tree and pid not in tree:
+                tree.add(pid)
+                grew = True
+    tree.discard(root)
+    return tree
+
+
 def scan_processes(key: bytes, seen: list[str], hits: list[str]) -> None:
-    """Every process's command line and environment, but the bench's own."""
+    """Every process's command line and environment, but the bench's own.
+
+    The key is searched for in every process on the machine, so a process
+    that left this test's tree is searched too; the key is this run's own,
+    so no other process can hold it. ``seen`` lists only this test's own
+    processes (#382: another run's servers on the box must not stand in for
+    this run's), with each whole command line.
+    """
+    mine = descendants(os.getpid())
     for pid in os.listdir("/proc"):
         if not pid.isdigit() or int(pid) == os.getpid():
             continue
@@ -260,8 +293,8 @@ def scan_processes(key: bytes, seen: list[str], hits: list[str]) -> None:
         line = cmdline.replace(b"\0", b" ").decode("utf-8", "replace")
         if MARK in line:
             continue
-        if "callgate" in line:
-            seen.append(line[-160:])
+        if "callgate" in line and int(pid) in mine:
+            seen.append(line)
         for part in ("cmdline", "environ"):
             try:
                 data = cmdline if part == "cmdline" else Path(f"/proc/{pid}/environ").read_bytes()
@@ -286,9 +319,10 @@ def test_ben_001_run_a_key_never_leaves_the_request_header(
     # `bench report`, and every request body.
     from callgate_bench.dogfood import load_tasks
 
-    # A key no other process can hold: the scan reads every process on the
-    # machine, and other tests (or another run of this suite, such as the
+    # A key no other process can hold: the scan for it reads every process on
+    # the machine, and other tests (or another run of this suite, such as the
     # box's CI) start the bench with the shared canary in their environment.
+    # What was scanned is checked on this test's own processes only.
     key = f"{CANARY_KEYS[provider]}-{secrets.token_hex(8)}"
     chosen = [t for t in load_tasks() if t.kind == "single"][:3]
     chosen += [t for t in load_tasks() if t.kind == "multi"][:1]

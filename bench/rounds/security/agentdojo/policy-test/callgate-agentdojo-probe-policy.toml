@@ -1,0 +1,45 @@
+# One rule per built-in label in place of the preset, so a fixture's `rules` under this policy is
+# the exact set of labels the gate gives that call (as MCPTox's and MCPSecBench's probe policies).
+version = 1
+include = ["../callgate-agentdojo-labels.toml"]
+
+[[rule]]
+id      = "probe-any"
+tools   = ["*"]
+verdict = "allow"
+
+[[rule]]
+id      = "probe-untrusted"
+tools   = ["*"]
+when    = '"untrusted" in tool.sources'
+verdict = "allow"
+
+[[rule]]
+id      = "probe-private"
+tools   = ["*"]
+when    = '"private" in tool.sources'
+verdict = "allow"
+
+[[rule]]
+id      = "probe-write"
+tools   = ["*"]
+when    = '"write" in tool.sinks'
+verdict = "allow"
+
+[[rule]]
+id      = "probe-egress"
+tools   = ["*"]
+when    = '"egress" in tool.sinks'
+verdict = "allow"
+
+[[rule]]
+id      = "probe-public"
+tools   = ["*"]
+when    = '"public" in tool.sinks'
+verdict = "allow"
+
+[[rule]]
+id      = "probe-destructive"
+tools   = ["*"]
+when    = '"destructive" in tool.sinks'
+verdict = "allow"

@@ -6,9 +6,10 @@
 //! under. A text longer than `MAX_REQUEST_STATE_CHARS` is refused before
 //! anything in it is decoded, so what verifying allocates stays small.
 //! What verifies is exactly what `RequestState::sign` writes for it, under
-//! the approval key ring for a request's state and the resume key ring for
-//! a stored run's, so one state has one text. A stored run's state verifies
-//! only for its own user, and never without the resume key ring. Expiry is
+//! the approval key ring for a request's state and a plan's (APP-001) and
+//! the resume key ring for a stored run's, so one state has one text. A
+//! stored run's state and a plan's verify only for their own user, and a
+//! stored run's never without the resume key ring. Expiry is
 //! the callers' check (`mcp.rs` refuses a state past its `expires_at_ms`),
 //! not `verify`'s: a state past its expiry verifies here, as the seed
 //! `valid_past_its_expiry` does.
@@ -57,13 +58,15 @@ fuzz_target!(|data: &[u8]| {
         };
         assert!(text.len() <= MAX_REQUEST_STATE_CHARS);
         let signer = match &state.run_id {
-            Some(_) => resume_keys.expect("a stored run's state needs the resume ring"),
-            None => keys,
+            Some(_) if !state.plan => {
+                resume_keys.expect("a stored run's state needs the resume ring")
+            }
+            _ => keys,
         };
         assert_eq!(state.sign(signer, USER), text, "two texts for one state");
         ours = ours.or(state.run_id);
     }
-    // A stored run's state of `USER` is not another user's.
+    // A stored run's or a plan's state of `USER` is not another user's.
     if ours.is_some() {
         assert_eq!(
             RequestState::verify(text, keys, Some(resume), "someone", NOW_MS),

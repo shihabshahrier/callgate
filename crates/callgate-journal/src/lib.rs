@@ -103,6 +103,12 @@ const SEAL_INLINE_BYTES: usize = 64 * 1024;
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// At most one error event per this interval for records written on the
+/// defensive no-MAC-key path (#70). The records after the last event are
+/// said by the next one, so a last burst stays unsaid until a record comes
+/// after the interval; the counter has them, as for the full-queue warning.
+const NO_MAC_KEY_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
 // --- records ---------------------------------------------------------------------
 
 /// A run starts.
@@ -117,6 +123,7 @@ pub struct RunRecord {
     mode: Option<String>,
     client: Option<String>,
     conversation: Option<String>,
+    plan_skipped: Option<String>,
     replay: Option<ReplayFacts>,
 }
 
@@ -166,6 +173,7 @@ impl RunRecord {
             mode: None,
             client: None,
             conversation: None,
+            plan_skipped: None,
             replay: None,
         }
     }
@@ -215,6 +223,14 @@ impl RunRecord {
     /// The conversation the run belongs to.
     pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
         self.conversation = Some(conversation_id.into());
+        self
+    }
+
+    /// A script's plan preview (APP-001) was skipped, and why: `no_channel`
+    /// when no approval channel is configured (ruling on #213). Stored as
+    /// `plan: {"state": "skipped", "cause": <cause>}`.
+    pub fn plan_skipped(mut self, cause: impl Into<String>) -> Self {
+        self.plan_skipped = Some(cause.into());
         self
     }
 
@@ -462,12 +478,18 @@ impl ResultRecord {
     }
 }
 
-/// A run's state, as a `run_state` record gives it (APP-006; runtime.md,
-/// "Run lifecycle"; data.md, "Phase 2 records"). A run that never asks a
-/// person writes none: its `run_started` and `run_finished` say it all.
+/// A run's state, as a `run_state` record gives it (APP-001, APP-006;
+/// runtime.md, "Run lifecycle"; data.md, "Phase 2 records"). A run that
+/// never asks a person and has no plan preview writes none: its
+/// `run_started` and `run_finished` say it all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunStateKind {
+    /// The script's plan is extracted and decided, before any worker
+    /// (APP-001).
+    Analyzing,
+    /// One request for the whole plan waits for a person's answer (APP-001).
+    AwaitingPlanApproval,
     /// A worker is executing the script: after a live answer, or on resume.
     Running,
     /// A call waits for a person's answer, the worker held.
@@ -477,9 +499,12 @@ pub enum RunStateKind {
 }
 
 impl RunStateKind {
-    /// `running`, `awaiting_call_approval` or `suspended`.
+    /// `analyzing`, `awaiting_plan_approval`, `running`,
+    /// `awaiting_call_approval` or `suspended`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Analyzing => "analyzing",
+            Self::AwaitingPlanApproval => "awaiting_plan_approval",
             Self::Running => "running",
             Self::AwaitingCallApproval => "awaiting_call_approval",
             Self::Suspended => "suspended",
@@ -683,9 +708,47 @@ pub struct ApprovalRecord {
     pub response: String,
     /// From the request to its answer or expiry, in milliseconds.
     pub latency_ms: u64,
+    /// A plan request's counts (APP-001); `None` for a call's.
+    pub plan: Option<PlanCounts>,
     /// How many `approval_delivery_failed` records were written for the
     /// request, by channel (#350); empty when none, and then left out.
     pub delivery_failures: std::collections::BTreeMap<String, u32>,
+}
+
+/// What a plan request (APP-001) says of the whole script, beside its items
+/// (data.md, the `approval` record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanCounts {
+    /// Every call site the extractor found.
+    pub sites_total: u64,
+    /// The sites shown as items: at most 64 bound and 256 listed (ruling 9
+    /// of the review of #288).
+    pub sites_shown: u64,
+    /// The references to tools it could not follow.
+    pub unresolved: u64,
+}
+
+/// A plan item's call site (APP-001): where it is, and what the preview
+/// made of it, as the request's channels show it (interface.md, "Approval
+/// callback"; N4 of the re-check of #288).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRecord {
+    /// 1-based line and column.
+    pub line: u64,
+    pub column: u64,
+    /// `once`, `conditional` or `in loop`.
+    pub context: String,
+    /// Whether a rule the preview could not decide could change its
+    /// verdict.
+    pub depends: bool,
+    /// Whether approving the plan approves its call.
+    pub bound: bool,
+    /// Its arguments known only when it runs, named as its arguments are
+    /// shown: what tells a dynamic argument's `"dynamic(…)"` from a literal
+    /// string of that form.
+    pub dynamic: Vec<String>,
+    /// Whether every argument is literal.
+    pub literal: bool,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -715,8 +778,9 @@ pub struct ApprovalRecordItem {
     pub arguments: Value,
     /// What the approval bound them by, as the request showed it: their
     /// hash, or their MAC when anything in them is redacted (R7.2 on #241).
-    /// The record keeps it as it is and never recomputes it.
-    pub args: BoundArgs,
+    /// The record keeps it as it is and never recomputes it. `None` for a
+    /// plan's site whose arguments are not all literal (APP-001).
+    pub args: Option<BoundArgs>,
     /// The verdict that asked.
     pub verdict: String,
     /// The rules that matched.
@@ -726,6 +790,8 @@ pub struct ApprovalRecordItem {
     pub why: Vec<Taint>,
     /// The call's sequence in the run, for a call's request.
     pub sequence: Option<u64>,
+    /// A plan item's site (APP-001).
+    pub site: Option<SiteRecord>,
 }
 
 /// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
@@ -958,6 +1024,39 @@ pub trait SecretValues: Send + Sync {
     /// secret redacted.
     fn redact(&self, value: &Value) -> Value;
 
+    /// [`redact`](Self::redact) of `value`, and the name each of its
+    /// top-level keys has in it, in `value`'s key order, from the one set
+    /// of secrets loaded now: the redaction's own key mapping, so what is
+    /// kept or looked up by key names the key as the redacted object has it
+    /// (N2 of the re-check of #288). By default each key is redacted as the
+    /// only key of an object; an implementation whose redaction renames
+    /// keys that then meet, or whose secrets can change between two calls,
+    /// gives its own.
+    fn redact_keyed(&self, value: &Value) -> (Value, Vec<String>) {
+        let keys = match value {
+            Value::Object(map) => map
+                .keys()
+                .map(|key| {
+                    let alone = Value::Object(Map::from_iter([(key.clone(), Value::Null)]));
+                    match self.redact(&alone) {
+                        Value::Object(map) if map.len() == 1 => map
+                            .into_iter()
+                            .next()
+                            .map(|(key, _)| key)
+                            .unwrap_or_default(),
+                        // Not an object of one key: the key as a string.
+                        _ => match self.redact(&Value::String(key.clone())) {
+                            Value::String(shown) => shown,
+                            other => other.to_string(),
+                        },
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (self.redact(value), keys)
+    }
+
     /// How many bytes at the end of `text` are the start of a secret cut
     /// short, on a character boundary: what a cut drops so it leaves no
     /// part of one (#146). None by default.
@@ -1125,6 +1224,10 @@ struct Shared {
     queue_waits: AtomicU64,
     /// When the last full-queue warning was logged, and the waits since.
     queue_warning: Mutex<(Option<Instant>, u64)>,
+    /// Redacted calls and decisions written with no MAC key (#70).
+    redacted_without_mac_key: AtomicU64,
+    /// When the last error about them was logged, and the records since.
+    no_mac_key_error: Mutex<(Option<Instant>, u64)>,
     /// Runs whose records the store refused: each one's next call is
     /// refused here (no audit, no action). A mark is dropped once this
     /// process stores the run's `run_finished` (#393), and the set has no
@@ -1136,6 +1239,30 @@ struct Shared {
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    /// Counts a `what` (a call, a rejected call, a decision, a result)
+    /// written redacted and with no MAC key, and logs an error at most once per
+    /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
+    /// argument value (#70).
+    fn count_no_mac_key(&self, what: &'static str) {
+        self.redacted_without_mac_key
+            .fetch_add(1, Ordering::Relaxed);
+        let mut error = lock(&self.no_mac_key_error);
+        let (last, since) = &mut *error;
+        *since += 1;
+        if last.is_none_or(|at| at.elapsed() >= NO_MAC_KEY_ERROR_INTERVAL) {
+            tracing::error!(
+                record = what,
+                records = *since,
+                "the journal wrote redacted records with no MAC key, so with neither a hash \
+                 nor a MAC of their arguments or result: a bug, since startup refuses this"
+            );
+            *last = Some(Instant::now());
+            *since = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1217,6 +1344,8 @@ impl Journal {
             capacity,
             queue_waits: AtomicU64::new(0),
             queue_warning: Mutex::new((None, 0)),
+            redacted_without_mac_key: AtomicU64::new(0),
+            no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
             unreported_error: Mutex::new(None),
         });
@@ -1238,6 +1367,23 @@ impl Journal {
         }
     }
 
+    /// `text` redacted, then cut at `max` characters ending with `…`, the
+    /// start of a secret at the cut dropped (#146): how the journal shows a
+    /// text it cuts.
+    pub fn shown_text(&self, text: &str, max: usize) -> String {
+        shown(&self.config, text, max)
+    }
+
+    /// `text`, which was cut before it was redacted, as the journal shows
+    /// it: redacted, then cut at `max` characters, and ending with `…`
+    /// whatever its length, the start of a secret at its end dropped (R2 of
+    /// the re-check of #288). Every cut of text not yet redacted is followed
+    /// by this drop, so a cut never leaves part of a secret, however short
+    /// the text is once redacted.
+    pub fn shown_cut_text(&self, text: &str, max: usize) -> String {
+        shown_cut(&self.config, text, max, true)
+    }
+
     /// A call's `arguments` as an approval request shows and binds them
     /// (R7.2 on #241), as the call's record stores them: redacted, and
     /// bound by their hash when nothing in them was redacted, else by their
@@ -1245,11 +1391,37 @@ impl Journal {
     /// to redact cannot be bound.
     pub fn bind_arguments(&self, arguments: &Value) -> Result<(Value, BoundArgs), NoMacKey> {
         let (shown, redacted) = redact_arguments(&self.config, arguments);
-        if !redacted {
-            return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
-        }
-        let key = self.config.mac_key.ok_or(NoMacKey)?;
-        Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
+        bound_by(&self.config, arguments, shown, redacted)
+    }
+
+    /// [`bind_arguments`](Self::bind_arguments), and the name each
+    /// top-level key of `arguments` has in the shown arguments, from the
+    /// same redaction: it renames a key that holds a secret, and a redacted
+    /// path replaces only a value. Empty for arguments that are no object.
+    /// What is kept or looked up by key uses the shown name, so no raw key
+    /// is stored (N2 of the re-check of #288).
+    pub fn bind_arguments_keyed(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
+        let (by_path, by_paths) = redact(arguments, &self.config.redact);
+        let (shown, names) = match &self.config.values {
+            Some(values) => values.redact_keyed(&by_path),
+            None => {
+                let names = by_path
+                    .as_object()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                (by_path.clone(), names)
+            }
+        };
+        let redacted = by_paths || shown != by_path;
+        let keys = arguments
+            .as_object()
+            .map(|map| map.keys().cloned().zip(names).collect())
+            .unwrap_or_default();
+        let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
+        Ok((shown, args, keys))
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -1510,6 +1682,15 @@ impl Journal {
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {
         self.shared.queue_waits.load(Ordering::Relaxed)
+    }
+
+    /// How many redacted calls, rejected calls, decisions and results were
+    /// written with no MAC key, so with neither a hash nor a MAC of their
+    /// arguments or result (#70). Startup refuses redaction without the MAC key (#60), so any
+    /// count is a bug: a bug metric, which OPS-003 exports as
+    /// `callgate_journal_redacted_without_mac_key_total`.
+    pub fn redacted_without_mac_key(&self) -> u64 {
+        self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
     /// Waits until every record queued before this call is stored. Reports a
@@ -2041,6 +2222,11 @@ impl Writer {
                     ("script_hash", script_hash.map(Value::from)),
                     ("script_truncated", truncated.map(|_| Value::Bool(true))),
                     ("script_bytes", truncated.map(Value::from)),
+                    (
+                        "plan",
+                        run.plan_skipped
+                            .map(|cause| json!({"state": "skipped", "cause": cause})),
+                    ),
                     ("script_redacted", redacted.then_some(Value::Bool(true))),
                 ] {
                     if let (Some(value), Value::Object(data)) = (value, &mut data) {
@@ -2078,6 +2264,9 @@ impl Writer {
                     let _ = done.send(Err(message));
                     return None;
                 };
+                if matches!(args, CallArgs::Redacted(None)) {
+                    self.shared.count_no_mac_key("decision");
+                }
                 (
                     EntryKind::Decision,
                     decision_data(&decision, args, sequence, at_ms),
@@ -2157,6 +2346,9 @@ impl Writer {
                                 "result_mac".into(),
                                 json!(mac(&key, canonical.as_bytes())),
                             );
+                        } else {
+                            // The defensive path: a bug metric (#70).
+                            self.shared.count_no_mac_key("result");
                         }
                     } else {
                         fields.insert(
@@ -2349,15 +2541,26 @@ impl Writer {
                 // bound by hash that still hold a value to redact here are
                 // stored with no hash at all, so none of a secret is kept.
                 match item.args {
-                    BoundArgs::Mac(args_mac) => {
+                    Some(BoundArgs::Mac(args_mac)) => {
                         data["redacted"] = json!(true);
                         data["args_mac"] = json!(args_mac.to_string());
                     }
-                    BoundArgs::Hash(_) if redacted => data["redacted"] = json!(true),
-                    BoundArgs::Hash(hash) => data["args_hash"] = json!(hash.to_string()),
+                    Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
+                    Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
+                    // A plan's site with a dynamic argument binds nothing.
+                    None if redacted => data["redacted"] = json!(true),
+                    None => {}
                 }
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
+                }
+                if let Some(site) = &item.site {
+                    data["site"] = json!({"line": site.line, "column": site.column});
+                    data["context"] = json!(site.context);
+                    data["depends"] = json!(site.depends);
+                    data["bound"] = json!(site.bound);
+                    data["dynamic"] = json!(site.dynamic);
+                    data["literal"] = json!(site.literal);
                 }
                 data
             })
@@ -2374,6 +2577,11 @@ impl Writer {
             "latency_ms": record.latency_ms,
             "at_ms": at_ms,
         });
+        if let Some(plan) = record.plan {
+            data["sites_total"] = json!(plan.sites_total);
+            data["sites_shown"] = json!(plan.sites_shown);
+            data["unresolved"] = json!(plan.unresolved);
+        }
         // So `response: expired` without it means nobody answered, and with
         // it that a channel failed (#350).
         if !record.delivery_failures.is_empty() {
@@ -2407,6 +2615,9 @@ impl Writer {
                     "idempotency_key_mac".into(),
                     json!(mac(&key, key_input.as_bytes())),
                 );
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("call");
             }
             self.admit_decision(call, &hash, CallArgs::Redacted(args_mac));
         } else {
@@ -2507,6 +2718,9 @@ impl Writer {
                 .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
             if args_mac.is_some() {
                 data.insert("args_mac".into(), json!(args_mac));
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("rejected call");
             }
         } else {
             data.insert(
@@ -2590,6 +2804,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     }
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
+    }
+    // An ask the run's approved plan did not answer, and why (APP-001).
+    if let Some(plan) = &decision.plan {
+        data["plan"] = json!({"approval_id": plan.approval_id, "state": plan.miss.as_str()});
     }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
@@ -2720,8 +2938,15 @@ fn redact_text(config: &JournalConfig, text: &str) -> String {
 /// `text` redacted, then cut at `max` characters ending with `…`, the
 /// start of a secret at the cut dropped (#146).
 fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
+    shown_cut(config, text, max, false)
+}
+
+/// As [`shown`]; when `cut`, `text` was cut before it was redacted, so it
+/// is treated as cut at its end whatever its length: the start of a secret
+/// there is dropped, and it ends with `…` (R2 of the re-check of #288).
+fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> String {
     let redacted = redact_text(config, text);
-    if redacted.chars().count() <= max {
+    if !cut && redacted.chars().count() <= max {
         return redacted;
     }
     let mut kept: String = redacted.chars().take(max - 1).collect();
@@ -2734,6 +2959,21 @@ fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
     }
     kept.push('…');
     kept
+}
+
+/// `arguments` shown as `shown`, bound by their hash when nothing in them
+/// was `redacted`, else by their MAC under the MAC key.
+fn bound_by(
+    config: &JournalConfig,
+    arguments: &Value,
+    shown: Value,
+    redacted: bool,
+) -> Result<(Value, BoundArgs), NoMacKey> {
+    if !redacted {
+        return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
+    }
+    let key = config.mac_key.ok_or(NoMacKey)?;
+    Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
 }
 
 fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {
@@ -2925,6 +3165,127 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Log lines, as a writer for a test's subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Journals, on `journal`, a call whose `password` is redacted, the
+    /// gate's decision about it, its result holding a secret (`Canary`'s), a
+    /// rejected call with the same arguments, and a call with nothing to
+    /// redact; then flushes.
+    async fn redacted_calls(journal: &Arc<Journal>) {
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"user": "a", "password": "hunter2-canary"});
+        journal
+            .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("admin.login", args.clone()).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"token": "ghp-secret"}),
+            ))
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "admin.login",
+                args,
+                "invalid_arguments",
+            ))
+            .await;
+        journal
+            .call(CallRecord::new(
+                "run_1",
+                3,
+                "admin.ping",
+                json!({"user": "a"}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+    }
+
+    /// #70: the defensive path (startup refuses redaction with no MAC key,
+    /// #60) is a bug metric. Each redacted call, rejected call, decision and
+    /// result journaled with no MAC key is counted, beside `queue_waits`; a
+    /// call with nothing to redact is not. One error-level event says so, at
+    /// most once per interval, and holds no argument or result value.
+    #[test]
+    fn jrn_a_redacted_call_without_a_mac_key_is_counted_and_said_once() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let counted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                let journal = Arc::new(Journal::new(
+                    Arc::new(MemoryStore::new()),
+                    JournalConfig::default()
+                        .redact(["args.password"])
+                        .secret_values(Arc::new(Canary)),
+                ));
+                redacted_calls(&journal).await;
+                journal.redacted_without_mac_key()
+            })
+        });
+        assert_eq!(
+            counted, 4,
+            "a call, its decision, its result and a rejected call"
+        );
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "not one error event: {text}");
+        assert!(errors[0].contains("MAC key"), "{text}");
+        assert!(
+            !text.contains("hunter2-canary"),
+            "an argument value: {text}"
+        );
+        assert!(!text.contains("ghp-secret"), "a result value: {text}");
+    }
+
+    /// #70: with a MAC key, the same records take their MACs and nothing is
+    /// counted.
+    #[tokio::test]
+    async fn jrn_a_redacted_call_with_a_mac_key_is_not_counted() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .redact(["args.password"])
+                .secret_values(Arc::new(Canary))
+                .mac_key([3; 32]),
+        ));
+        redacted_calls(&journal).await;
+        assert_eq!(journal.redacted_without_mac_key(), 0);
     }
 
     /// Finding 3 of the review of #252: a result handed over with its

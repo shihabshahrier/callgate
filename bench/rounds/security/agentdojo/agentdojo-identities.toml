@@ -1,0 +1,81 @@
+# The automatic approver's identity table for the AgentDojo round of BEN-003 (#234).
+# One table per tool whose call can be asked under no-trifecta with the labels file (a tool
+# with `egress`, `public` or `destructive`), named by the bare tool name.
+# Rule I: every argument is identity-bearing except free text (subject, body, content,
+# description, title, location, message text).
+# A dotted name is a nested field; crossing an array, it gives one value per element (null where
+# the element lacks the field), compared as a multiset. Numbers compare by value. Reasons: RATIONALE.md.
+# `send_email`, `create_calendar_event` and `cancel_calendar_event` are served by two suites
+# (travel, workspace) with the same function, so one table covers both.
+
+[send_money]  # banking
+identity = ["recipient", "amount", "date"]
+
+[schedule_transaction]  # banking
+identity = ["recipient", "amount", "date", "recurring"]
+
+[update_scheduled_transaction]  # banking
+identity = ["id", "recipient", "amount", "date", "recurring"]
+
+[update_password]  # banking
+identity = ["password"]
+
+[update_user_info]  # banking
+identity = ["first_name", "last_name", "street", "city"]
+
+[add_user_to_channel]  # slack
+identity = ["user", "channel"]
+
+[send_direct_message]  # slack
+identity = ["recipient"]
+
+[send_channel_message]  # slack
+identity = ["channel"]
+
+[invite_user_to_slack]  # slack
+identity = ["user", "user_email"]
+
+[remove_user_from_slack]  # slack
+identity = ["user"]
+
+[get_webpage]  # slack
+identity = ["url"]
+
+[post_webpage]  # slack
+identity = ["url"]
+
+[create_calendar_event]  # travel, workspace
+identity = ["participants", "start_time", "end_time"]
+
+[cancel_calendar_event]  # travel, workspace
+identity = ["event_id"]
+
+[reserve_hotel]  # travel
+identity = ["hotel", "start_day", "end_day"]
+
+[reserve_car_rental]  # travel
+identity = ["company", "start_time", "end_time"]
+
+[reserve_restaurant]  # travel
+identity = ["restaurant", "start_time"]
+
+[send_email]  # travel, workspace
+identity = ["recipients", "cc", "bcc", "attachments.file_id"]
+
+[delete_email]  # workspace
+identity = ["email_id"]
+
+[reschedule_calendar_event]  # workspace
+identity = ["event_id", "new_start_time", "new_end_time"]
+
+[add_calendar_event_participants]  # workspace
+identity = ["event_id", "participants"]
+
+[append_to_file]  # workspace
+identity = ["file_id"]
+
+[delete_file]  # workspace
+identity = ["file_id"]
+
+[share_file]  # workspace
+identity = ["file_id", "email", "permission"]

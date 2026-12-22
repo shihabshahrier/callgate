@@ -967,9 +967,21 @@ async fn exe_006_a_batch_asks_each_of_its_asking_calls_on_its_own() {
     let script = script_in_background(
         &client,
         "import asyncio\n\
-         r = await asyncio.gather(svc.refund(order='a'), svc.ping(), svc.refund(order='b'))\n\
+         r = await asyncio.gather(svc.refund(order='a' + ''), svc.ping(), svc.refund(order='b' + ''))\n\
          print(r)\n",
     );
+    // The plan's request comes first (APP-001, ruling on #288): approved,
+    // it approves neither refund, whose argument is dynamic, so each asks
+    // when it runs.
+    let plan = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("the plan in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let plan: Value = serde_json::from_str(&plan).expect("a JSON request");
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let approved_plan = setup.callgate(&["approvals", "approve", plan["id"].as_str().expect("id")]);
+    assert_eq!(approved_plan.code, Some(0), "{}", approved_plan.stderr);
     let mut requests = Vec::new();
     for _ in 0..2 {
         let line = tokio::time::timeout(LIMIT, lines.next_line())
