@@ -110,12 +110,16 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         // Its keywords under the tool's property names, as the executor
         // maps the call's when it runs (#399): what the policy, the request
         // and the plan's binding read. A position or `**` is no keyword, and
-        // a keyword the stub does not have stays as written.
+        // a keyword the stub does not have stays as written. The table is
+        // the one this analysis read; the run reads the listing again, so
+        // if it changed between the two, a site and its call may be mapped
+        // with different tables: the call then does not match the site's
+        // binding, and is decided when it runs (item 6 of the review of
+        // `ca192107` on #401; the same holds of `names`).
         if let Some(table) = parameters.get(&site.tool) {
             for (key, _) in &mut site.arguments {
-                if let Some((_, property)) = table.iter().find(|(stub, _)| stub == key) {
-                    key.clone_from(property);
-                }
+                let property = callgate_proto::python::property_of(table, key).to_owned();
+                *key = property;
             }
         }
         if !found.contains_key(&name) {
