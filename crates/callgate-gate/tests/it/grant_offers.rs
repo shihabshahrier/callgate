@@ -9,9 +9,11 @@
 //! equalities, `order=="o-1"` and `amount==5`, for this run; the real grant
 //! is the whole string for `order` and any `amount`.
 
+use std::collections::HashSet;
+
 use callgate_gate::approvals::{
-    BoundArgs, Item, Offer, PlanSite, PlanSummary, PlanView, Request, render_plan_with_offers,
-    render_with_offers,
+    BoundArgs, Item, MAX_VALUE_CHARS, Offer, PlanSite, PlanSummary, PlanView, Request,
+    offer_constraints, render_plan_with_offers, render_with_offers,
 };
 use callgate_gate::args_hash;
 use serde_json::{Map, Value, json};
@@ -175,4 +177,46 @@ fn app_004_a_listed_sites_offer_names_the_labels_its_grant_carries() {
     listed.items[0].labels.clear();
     let text = render_plan_with_offers(&listed, &plan, &[Some(offer)], NOW_MS);
     assert!(!offer_line(&text).contains("labels"), "{text}");
+}
+
+/// Item 7 of the architect's review of `2d47678b` on #289: a site's
+/// positional argument (`#1`) and its `**` mapping are not offered, since
+/// the gate sees named arguments, and such a grant could never cover a
+/// call. (A property named so is left out too, until #403 gives a site's
+/// arguments a kind.)
+#[test]
+fn app_004_a_positional_or_mapping_key_is_never_offered() {
+    let offered = offer_constraints(
+        &json!({"#1": "o-1", "**": "x", "amount": 5}),
+        &HashSet::new(),
+    )
+    .expect("an offer");
+    assert_eq!(Value::Object(offered), json!({"amount": 5}));
+}
+
+/// Item 8 of the architect's review of `2d47678b` on #289: nobody consents
+/// to a constraint they did not see whole, on a single request too. A
+/// value the offer line would cut is not offered, and the line says that
+/// argument is left free.
+#[test]
+fn app_004_a_value_shown_cut_is_not_offered_and_is_left_free() {
+    let arguments = json!({"order": "x".repeat(MAX_VALUE_CHARS + 1), "amount": 5});
+    let offered = offer_constraints(&arguments, &HashSet::new()).expect("an offer");
+    assert_eq!(Value::Object(offered.clone()), json!({"amount": 5}));
+    let offer = Offer {
+        constraints: offered,
+        rules: vec!["refunds".to_owned()],
+        scopes: vec!["run".to_owned()],
+    };
+    let line = offer_line(&render_with_offers(
+        &request(arguments),
+        &[Some(offer)],
+        NOW_MS,
+    ));
+    assert!(line.contains("amount==5"), "{line}");
+    assert!(line.contains("left free: order"), "{line}");
+    assert!(
+        !line.contains("xxxxx"),
+        "the cut value is on the line: {line}"
+    );
 }
