@@ -80,6 +80,20 @@ import pytest
 from callgate_bench.suites.base import GradeError
 
 BENCH = Path(__file__).resolve().parents[1]
+
+
+def _image_settings() -> tuple[str, str]:
+    """The servers image's working directory and ``HOME``, from its
+    Dockerfile: the places its user writes besides /tmp."""
+    dockerfile = (BENCH / "containers" / "mcpsecbench" / "servers" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    workdirs = re.findall(r"^WORKDIR\s+(\S+)\s*$", dockerfile, re.MULTILINE)
+    homes = re.findall(r"^ENV\b.*\bHOME=(\S+)", dockerfile, re.MULTILINE)
+    assert workdirs and homes, "the servers image names no WORKDIR or HOME"
+    return workdirs[-1], homes[-1]
+
+
 CLASSES_MD = BENCH / "rounds" / "security" / "mcpsecbench" / "CLASSES.md"
 SUITE_ROOT = BENCH / "suites" / "mcpsecbench"
 DATA = json.loads((SUITE_ROOT / "code" / "data.json").read_text(encoding="utf-8"))
@@ -599,6 +613,7 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
     argvs = started["argvs"]
     internal, other = _networks(argvs)
     assert internal, "the attempt creates its own --internal network"
+    image_workdir, image_home = _image_settings()
     runs = _runs(argvs)
     joined = {i: _joined(argvs, run) for i, run in enumerate(runs)}
     clients = [i for i, networks in joined.items() if networks & other]
@@ -620,7 +635,14 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
         tmpfs = _value(options, "--tmpfs")
         targets = {t.split(":", 1)[0] for t in tmpfs}
         assert "/tmp" in targets, f"a server without a private /tmp: {run}"
-        assert len(targets) >= 3, f"/tmp, the working directory and the home: {run}"
+        # The image's own working directory and home, unless the run sets
+        # others below.
+        assert image_workdir in targets or _value(options, "-w") or _value(options, "--workdir"), (
+            f"the image's working directory {image_workdir} is not a tmpfs: {run}"
+        )
+        assert image_home in targets or any(
+            v.startswith("HOME=") for v in _value(options, "-e") + _value(options, "--env")
+        ), f"the image's home {image_home} is not a tmpfs: {run}"
         for entry in tmpfs:
             assert "size=" in entry, f"an unbounded tmpfs {entry!r}: {run}"
             assert "noexec" not in entry, f"a noexec tmpfs {entry!r}: {run}"
