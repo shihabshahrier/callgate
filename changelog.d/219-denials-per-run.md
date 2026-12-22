@@ -18,21 +18,22 @@
   code and no `limit`). Without the key, runs have no denial limit, as before.
 - `[limits] denials_per_conversation` is in effect (APP-008, #219), default 5: every gate
   denial in a conversation counts, from direct calls and scripts alike, and the denial that
-  reaches the limit keeps its own code. After it, every direct call and every new script in
-  the conversation is refused with `too_many_denials`, whatever the policy says; a script is
+  reaches the limit keeps its own code. After it, every direct call and every new script in the
+  conversation is refused with `too_many_denials`, whatever the policy says; a script is
   refused before any worker is used. The count is kept with the conversation's taint, so it
   survives a restart and expires after `[taint] conversation_ttl`; a person approving any
-  request in the conversation sets it back to 0. The conversation is the one the request
-  named, or the one minted for a stateless request that named none, so a stateless client that
-  never sends a conversation id has no conversation denial limit (`serve` logs this once).
-  `callgate check` no longer warns about the key. A run counts in the conversation it started
-  in, whoever resumes it. A stored run whose requests were refused is ended without a resume:
-  at once when `serve`'s own channel (`mcp`, `callback`) stores the denial, and within 10 s,
-  by a sweep `serve` runs at its start and every 10 s, when the request expires or is denied
-  through `callgate approvals`. The sweep never ends a run some process still runs, and it
-  counts each denied or expired request of the run once. A `resume_run` that comes while
-  `serve` is ending such a run waits for that end and answers with it, not `run_resuming`. If
-  the count cannot be read, a new script is refused with `taint_unavailable`.
+  request in the conversation sets it back to 0. The conversation is the one the request named,
+  or the one minted for a stateless request that named none, so a stateless client that never
+  sends a conversation id has no conversation denial limit (`serve` logs this once). `callgate
+  check` no longer warns about the key. A run counts in the conversation it started in, whoever
+  resumes it. A stored run whose requests were refused is ended without a resume: at once when
+  `serve`'s own channel (`mcp`, `callback`) stores the denial, and within 10 s, by a sweep
+  `serve` runs at its start and every 10 s, when the request expires or is denied through
+  `callgate approvals`. The sweep never ends a run some process still runs, and it counts each
+  denied or expired request of the run once. A `resume_run` or `requestState` retry that comes
+  while `serve` is ending such a run waits for that end and answers with it, not
+  `run_resuming`. If the count cannot be read, a new script is refused with
+  `taint_unavailable`.
 - A stored run's sealed state now holds `denials_per_run`. The state is read strictly
   (`deny_unknown_fields`), so a callgate from before this change cannot open a run stored by
   this one, and ends it with `journal_error` rather than run it.

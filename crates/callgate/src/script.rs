@@ -720,15 +720,10 @@ impl Scripts {
     }
 
     /// The answer to a resume of run `row`, found claimed: [`claimed`]'s,
-    /// once any end of the run under way in this process is done (the
-    /// stress run of #291 at `8f871d14`). The claim may be this process's
-    /// sweep, or another resume, ending the run on its request's refusal.
-    /// The resume waits for that end, at most until the claim's lease, and
-    /// then answers as the end left the run: with the journal's end once
-    /// its row is gone. Without the wait it would answer `run_resuming`,
-    /// naming another process, while its answer is a moment away. A claim
-    /// of another process, or of a resume replaying the run here, is not
-    /// waited for.
+    /// once any end of the run under way in this process is done
+    /// ([`after_ending_here`](Self::after_ending_here)). Without the wait it
+    /// would answer `run_resuming`, naming another process, while its
+    /// answer is a moment away (the stress run of #291 at `8f871d14`).
     async fn answer_claimed(
         &self,
         calls: &Calls,
@@ -737,26 +732,73 @@ impl Scripts {
         from: &CallContext,
     ) -> CallToolResult {
         hold_if_asked("answer_claimed").await;
+        match self.after_ending_here(calls, suspensions, row).await {
+            Ok(row) => claimed(calls, suspensions, &row, suspensions.now_ms(), from).await,
+            Err(answer) => answer.unwrap_or_else(|| error_result(&unknown_run())),
+        }
+    }
+
+    /// Run `row`, read as claimed, as it is once any end of it under way in
+    /// this process is done. The claim may be this process's sweep, a
+    /// resume or a `requestState` retry ending the run on its request's
+    /// refusal ([`end_refused`] marks it): the caller waits for that end, at
+    /// most until the claim's lease. A claim of another process, or of a
+    /// replay here, is not waited for. The row is read again either way (F4
+    /// of the review of the race fixes on #291): an end that finished
+    /// between the first read and the wait left no mark to wait for, and
+    /// the row first read would be stale. `Ok` with the row as it is now,
+    /// or as read when it has an answer (an ended run); `Err` once the row
+    /// is gone, with the run's end as its journal has it (`None` when it
+    /// has none), or with `store_unavailable`.
+    async fn after_ending_here(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: SuspendedRow,
+    ) -> Result<SuspendedRow, Option<CallToolResult>> {
+        if row.answer.is_some() {
+            return Ok(row);
+        }
         let run_id = row.run_id.clone();
-        let row =
-            if row.answer.is_none() && suspensions.ended_here(&run_id, row.lease_until_ms).await {
-                match suspensions.peek(&run_id).await {
-                    Ok(Some(row)) => row,
-                    Ok(None) => {
-                        return self
-                            .ended_answer(calls, &run_id)
-                            .await
-                            .unwrap_or_else(|| error_result(&unknown_run()));
-                    }
-                    Err(error) => {
-                        tracing::warn!(run_id, error = %error, "a stored run cannot be read");
-                        return error_result(&store_unavailable(&run_id));
-                    }
-                }
-            } else {
-                row
-            };
-        claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+        suspensions.ended_here(&run_id, row.lease_until_ms).await;
+        match suspensions.peek(&run_id).await {
+            Ok(Some(row)) => Ok(row),
+            Ok(None) => Err(self.ended_answer(calls, &run_id).await),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                Err(Some(error_result(&store_unavailable(&run_id))))
+            }
+        }
+    }
+
+    /// For a `requestState` retry ([`claim`](Self::claim)) that lost the
+    /// claim of run `run_id` to another claimer: what a `resume_run` gets
+    /// then. Once any end of the run under way here is done, the run's end
+    /// when its row is gone; `run_resuming` while the row is still claimed
+    /// with no answer; and `None` otherwise (the retry is told how its
+    /// request was decided).
+    async fn lost_claim(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        run_id: &str,
+    ) -> Option<Result<Claimed, CallToolResult>> {
+        let row = match suspensions.peek(run_id).await {
+            Ok(Some(row)) if row.taken && row.answer.is_none() => row,
+            Ok(Some(_)) => return None,
+            Ok(None) => return self.ended_answer(calls, run_id).await.map(Err),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                return Some(Err(error_result(&store_unavailable(run_id))));
+            }
+        };
+        match self.after_ending_here(calls, suspensions, row).await {
+            Ok(row) if row.taken && row.answer.is_none() => {
+                Some(Err(still_resuming(&row, suspensions.now_ms())))
+            }
+            Ok(_) => None,
+            Err(answer) => answer.map(Err),
+        }
     }
 
     /// Ends every stored run whose request refused its call (denied, or
@@ -961,9 +1003,11 @@ impl Scripts {
     /// a `requestState` retry that resumes it (Q3 on #280): `None` when it
     /// is not the caller's, waits for another request, or was claimed and
     /// its answer kept (the retry is told how the request was decided); an
-    /// error, and no claim, when it cannot run here. A run another claimer
-    /// holds under a lease, with no answer yet, answers `run_resuming`, as
-    /// `resume_run` does (E1 of the re-review of #280).
+    /// error, and no claim, when it cannot run here. A run found claimed
+    /// with no answer answers as `resume_run` does (E1 of the re-review of
+    /// #280; F3 of the review of the race fixes on #291): once any end of
+    /// it under way in this process is done, the run's end when its row is
+    /// gone, and `run_resuming` while another claimer still holds it.
     pub(crate) async fn claim(
         &self,
         calls: &Calls,
@@ -996,6 +1040,17 @@ impl Scripts {
         if !names {
             return None;
         }
+        // Claimed with no answer: this process's sweep may be ending it on
+        // the refusal this retry carries, and the retry waits for that end
+        // (F3 of the review of the race fixes on #291).
+        let row = if row.taken && row.answer.is_none() {
+            match self.after_ending_here(calls, suspensions, row).await {
+                Ok(row) => row,
+                Err(answer) => return answer.map(Err),
+            }
+        } else {
+            row
+        };
         // A row with an answer is an ended run, claimed or not: not here
         // (F1 of the re-check of #291 at `fc0021d5`).
         if row.answer.is_some() {
@@ -1018,11 +1073,15 @@ impl Scripts {
                     return Some(Err(still_running(suspensions, &row, now)));
                 }
                 // Every request refused its call: the run ends, unreplayed
-                // (A3 and A8).
+                // (A3 and A8). Another claimer may take it first, such as
+                // the sweep this retry's refusal woke (F3).
                 Ok(Standing::Refused(refused_id, refusal)) => {
-                    return end_refused(calls, suspensions, &row, waits, &refused_id, refusal)
-                        .await
-                        .map(Err);
+                    if let Some(answer) =
+                        end_refused(calls, suspensions, &row, waits, &refused_id, refusal).await
+                    {
+                        return Some(Err(answer));
+                    }
+                    return self.lost_claim(calls, suspensions, run_id).await;
                 }
                 Ok(Standing::Answered) => {}
                 // A request that cannot be read is no go-ahead (F7 of the
@@ -1052,13 +1111,8 @@ impl Scripts {
         match suspensions.take(run_id, &row.approval_id).await {
             Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
             // Another claimer took it between the peek and the take: it is
-            // being resumed there.
-            Ok(None) => match suspensions.peek(run_id).await {
-                Ok(Some(row)) if row.taken && row.answer.is_none() => {
-                    Some(Err(still_resuming(&row, suspensions.now_ms())))
-                }
-                _ => None,
-            },
+            // being resumed there, or ended (F3).
+            Ok(None) => self.lost_claim(calls, suspensions, run_id).await,
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
                 Some(Err(error_result(&store_unavailable(run_id))))
