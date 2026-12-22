@@ -824,10 +824,13 @@ async fn app_005_watch_json_applies_every_answer_it_read_before_its_stdin_ended(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_005_watch_json_prints_no_request_once_its_stdin_ended() {
-    // #412, criterion 3: once stdin has ended, nothing can answer a request,
-    // so `watch --json` writes none. A request asked after the end is not
-    // printed, and stays pending.
+async fn app_005_a_request_made_after_watch_json_ended_is_not_decided_by_it() {
+    // #412: stdin is closed first, so `watch --json` has ended, or is
+    // ending, before the request is made. The request is not printed, and
+    // the end of input does not decide it: it stays pending for another
+    // channel. This does not reach criterion 3's window, a read of the
+    // store in hand when stdin ends; `…prints_no_request_its_store_read_
+    // found_once_its_stdin_ended` does (the tester's review of #414).
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
     let mut watch = setup.watch(&["--json"]);
@@ -924,7 +927,11 @@ async fn app_005_watch_json_ends_on_sigterm_with_143_and_on_sigint_with_130() {
     // stdin still open, with 128 and the signal's number as a shell reports
     // a process a signal ended (143, 130), as `tools` and `doctor` do, and
     // the shared `interrupted` error as the `--json` document. A signal
-    // decides nothing: the request shown stays pending.
+    // decides nothing: the request shown stays pending. An answer being
+    // applied when the signal comes is finished first, because the loop
+    // does not poll the signal while it applies an answer; that holds by
+    // the loop's structure, and this test does not show it (the tester's
+    // review of #414).
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
     let call = call_in_background(&client, "refund");
