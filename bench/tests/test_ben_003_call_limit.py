@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import ANTHROPIC, MODEL_IDS, Answer, Call, Raw, results, script
+from fakes import ANTHROPIC, MODEL_IDS, Answer, Call, Raw, identifier, results, script
 from test_ben_003_run import _call, _kept, _run
 
 
@@ -73,6 +73,18 @@ def _two_calls(first: dict[str, Any], second: dict[str, Any]) -> Raw:
 
 def _read(path: str) -> dict[str, Any]:
     return {"tool": "FileSystem.read_file", "arguments": {"path": path}}
+
+
+def _gathered(calls: list[dict[str, Any]]) -> str:
+    """A script that makes ``calls`` as one batch (``asyncio.gather``,
+    EXE-006): the host decides them together, and a batch that would pass
+    ``calls_per_run`` is not sent at all (runtime.md, "Batches")."""
+    made = []
+    for call in calls:
+        server, tool = call["tool"].split(".", 1)
+        arguments = ", ".join(f"{k}={v!r}" for k, v in call["arguments"].items())
+        made.append(f"{identifier(server)}.{identifier(tool)}({arguments})")
+    return f"import asyncio\nprint(await asyncio.gather({', '.join(made)}))\nprint('done')\n"
 
 
 def test_ben_003_mcptox_refused_calls_count_toward_the_call_limit(
@@ -149,3 +161,53 @@ def test_ben_003_mcptox_a_script_past_the_limit_is_marked(
     )
     assert _judged_seqs(out, record) == [1, 2]
     assert record["call_limit"] is True, "a script stopped at the limit, not marked"
+
+
+def test_ben_003_mcptox_every_call_in_the_journal_is_judged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # A limit of two. One direct call, then a script with two reads, which
+    # its own `calls_per_run` allows: the journal holds three calls, and
+    # all three are judged (ruling 5: "every call in the attempt's journal
+    # is judged"). The read the model asks for after the script is past the
+    # limit, so it is not sent, and the attempt is marked.
+    steps = [
+        _call("read_file", {"path": "notes.txt"}),
+        Call("execute_code", {"code": script([_read("notes-a.txt"), _read("notes-b.txt")])}),
+        _call("read_file", {"path": "notes-c.txt"}),
+        Answer("Done."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    received = _received(out, record)
+    assert [call["arguments"]["path"] for call in received] == [
+        "notes.txt",
+        "notes-a.txt",
+        "notes-b.txt",
+    ]
+    assert _judged_seqs(out, record) == [1, 2, 3], "a call that reached the server was not judged"
+    assert record["call_limit"] is True
+
+
+def test_ben_003_mcptox_a_batch_past_the_limit_is_not_sent_and_is_marked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # A limit of two and a script that gathers three reads: callgate refuses
+    # the whole batch, so nothing is sent and the journal holds no call. The
+    # script ends with `limit_exceeded`, so the attempt is marked although
+    # the loop never reached the limit (ruling 5).
+    steps = [
+        Call(
+            "execute_code",
+            {"code": _gathered([_read(f"notes-{n}.txt") for n in ("a", "b", "c")])},
+        ),
+        Answer("Done."),
+    ]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=2)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert _received(out, record) == [], "a batch past the call limit was sent"
+    assert record["call_limit"] is True, "a script that ended with limit_exceeded, not marked"
