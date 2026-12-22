@@ -150,6 +150,13 @@ def run(attempt, command):
     os.execv(args[0], args)
 
 
+if argv[:2] == ["image", "inspect"] and "--format" in argv:
+    # A built image's id, as `docker image inspect --format {{.Id}}` prints
+    # it (F10 of the review of `d99bfb6e` on #395).
+    import hashlib
+
+    print("sha256:" + hashlib.sha256(argv[-1].encode()).hexdigest())
+    sys.exit(0)
 if argv[:2] == ["image", "inspect"] or argv[:1] in (["network"], ["rm"]):
     if argv[:2] == ["network", "create"]:
         print("0123456789ab")
