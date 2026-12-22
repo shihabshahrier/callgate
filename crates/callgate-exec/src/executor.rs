@@ -104,6 +104,29 @@ pub trait ToolHost: Send + Sync {
     fn paused(&self) -> Duration {
         Duration::ZERO
     }
+
+    /// The run's end, when the host has already made it certain but has
+    /// not yet sent it ([`ToolOutcome::End`]) at its call's turn: APP-008's
+    /// `denials_per_run`th denial, decided while other calls of its batch
+    /// are still out. `None` by default.
+    ///
+    /// The run's outcome is decided by what the host has decided, not by
+    /// what the worker does first (I2 of the ruling on #291's race). When
+    /// the run would conclude in any other way while an end is pending, it
+    /// ends there instead ([`RunOutcome::Ended`]). The ways it overrides are
+    /// the worker's `done` or `failed`, a request past `calls_per_run`,
+    /// output past its cap, the worker exiting, a [`ToolOutcome::Stop`] at
+    /// its turn, and the wall time. The executor then reads and answers
+    /// nothing more from the worker. It drives the host's batches until the
+    /// end arrives on `done`, so every call the host sent is back first. At
+    /// the wall time it stops waiting, and the run ends with
+    /// [`LimitKind::WallTime`] as its `limit`. The end does not override
+    /// two outcomes. A protocol violation keeps its outcome, so a
+    /// misbehaving worker is never hidden. A [`ToolOutcome::Halt`] keeps its
+    /// outcome too: the run is stored, and its resume reaches the same end.
+    fn ending(&self) -> Option<ModelError> {
+        None
+    }
 }
 
 /// One tool call of a batch (EXE-006), its name mapped back to
@@ -352,7 +375,8 @@ pub enum RunOutcome {
         limit: Option<LimitKind>,
     },
     /// The host ended the run at a call ([`ToolOutcome::End`]), and the
-    /// worker was stopped.
+    /// worker was stopped. Also a run that would have concluded otherwise
+    /// while its host's end was pending ([`ToolHost::ending`]).
     Ended {
         /// Why, as the host gave it.
         error: ModelError,
@@ -360,6 +384,10 @@ pub enum RunOutcome {
         partial_output: String,
         /// What the run used.
         stats: RunStats,
+        /// [`LimitKind::WallTime`] when the run's wall time passed while
+        /// the host's end was pending and calls were still out: those calls
+        /// were cut by the wall time, not by the end. `None` otherwise.
+        limit: Option<LimitKind>,
     },
     /// The host halted the run at a call ([`ToolOutcome::Halt`]); its
     /// worker was killed.

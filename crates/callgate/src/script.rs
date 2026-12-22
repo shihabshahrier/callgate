@@ -1025,11 +1025,20 @@ impl Scripts {
             .in_flight
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A run whose end was pending at its wall time ends at that end,
+        // and its calls still out were cut by the wall time (I2 of the
+        // ruling on #291's race).
         let reason = match &outcome {
-            Ok(RunOutcome::Failed {
-                limit: Some(LimitKind::WallTime),
-                ..
-            }) => "run_wall_time",
+            Ok(
+                RunOutcome::Failed {
+                    limit: Some(LimitKind::WallTime),
+                    ..
+                }
+                | RunOutcome::Ended {
+                    limit: Some(LimitKind::WallTime),
+                    ..
+                },
+            ) => "run_wall_time",
             _ => "run_ended",
         };
         let sent = host
@@ -1045,14 +1054,21 @@ impl Scripts {
             calls
                 .abandoned(&run_id, seq, if sent { reason } else { NOT_SENT })
                 .await;
-            summary.push(Summary {
+            // Each call is in the report once: a call decided and never
+            // answered (a denial the script never got) is abandoned in its
+            // place, as R5 has it. The journal keeps its decision.
+            let entry = Summary {
                 seq,
                 tool,
                 status: "abandoned",
                 error_code: None,
                 size: None,
                 unknown: sent && outcome_unknown("abandoned", None),
-            });
+            };
+            match summary.iter_mut().find(|call| call.seq == seq) {
+                Some(call) => *call = entry,
+                None => summary.push(entry),
+            }
         }
         summary.sort_by_key(|call| call.seq);
         if let Some((seq, error)) = ended_early {
@@ -2283,6 +2299,13 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// The run's end at its `denials_per_run`th denial, once it is certain
+    /// (APP-008): the run ends there whatever its worker does meanwhile (I2
+    /// of the ruling on #291's race).
+    fn ending(&self) -> Option<ModelError> {
+        self.denials.end().map(|error| self.redacted(&error))
+    }
+
     /// #135: what the run's worker sent outside the run is journaled in the
     /// run, as any protocol violation is (#102); the worker is already
     /// killed, and the run keeps its outcome.

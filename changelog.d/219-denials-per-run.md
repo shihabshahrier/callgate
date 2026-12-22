@@ -9,10 +9,12 @@
   order when the batch is decided, and an asking call counts when it is refused; no call waits
   for an ask. The calls before the one that ends the run keep their outcomes, and the calls
   after it are not sent (an allowed one ends `abandoned` with the new reason `not_sent`; an
-  asking one is never asked, and an approval found after the end is not acted on). A resumed
-  run counts the denials it is served, with the limit it started with. `callgate replay`
-  replays such a run to the same end. The answer names each
-  refused tool once, never its arguments, and the run ends `denied` (`run_finished` has the
+  asking one is never asked, and an approval found after the end is not acted on). Once the
+  run's end is certain it is the answer, whatever the script does meanwhile (finishes, fails,
+  calls again, or hits another limit); the calls still out come back and are recorded first.
+  Each call is in the report once. A resumed run counts the denials it is served, with the
+  limit it started with. `callgate replay` replays such a run to the same end. The answer
+  names each refused tool once, never its arguments, and the run ends `denied` (`run_finished` has the
   code and no `limit`). Without the key, runs have no denial limit, as before.
 - `[limits] denials_per_conversation` is in effect (APP-008, #219), default 5: every gate
   denial in a conversation counts, from direct calls and scripts alike, and the denial that
