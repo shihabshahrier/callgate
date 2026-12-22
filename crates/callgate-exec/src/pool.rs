@@ -838,6 +838,7 @@ impl Run<'_> {
                 }
                 Admitted::Tool(call) => batch.push(call),
                 Admitted::Refused(seq, message) => {
+                    host.refused(seq);
                     let _ = done.send((seq, ToolOutcome::TypeError(message)));
                 }
             }

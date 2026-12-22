@@ -1956,6 +1956,13 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// A call the executor refused itself (#399): settled, so the calls
+    /// after it are decided; it has no decision and no record, and a resume
+    /// or a replay refuses it again at the same `seq`.
+    fn refused(&self, seq: u64) {
+        self.settle(seq);
+    }
+
     /// #135: what the run's worker sent outside the run is journaled in the
     /// run, as any protocol violation is (#102); the worker is already
     /// killed, and the run keeps its outcome.

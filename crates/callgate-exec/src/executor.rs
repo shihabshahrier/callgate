@@ -70,6 +70,15 @@ pub trait ToolHost: Send + Sync {
     /// A chunk the script printed. The worker bounds the run's output.
     fn output(&self, stream: Stream, chunk: &str);
 
+    /// Call `seq` was answered by the executor itself, with the script's
+    /// `TypeError` (two keywords on one property, #399): the host never gets
+    /// it, so it is no decision and is recorded nowhere, but its `seq` is
+    /// settled, so a later call that waits for every earlier one goes on. The
+    /// default does nothing.
+    fn refused(&self, seq: u64) {
+        let _ = seq;
+    }
+
     /// Answers `callgate.read_output` (EXE-004): a page of an output an
     /// earlier run stored. It is a host function, not a tool call: `seq`
     /// counts it with the run's calls, but nothing is gated or sent
