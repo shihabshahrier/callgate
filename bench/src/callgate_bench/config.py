@@ -635,6 +635,9 @@ def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
 
             stub = json.dumps(mcptox.STUB_RESULT, sort_keys=True, separators=(",", ":"))
             parts.append(hashlib.sha256(stub.encode("utf-8")).hexdigest())
+            # The function that builds the stub tools' schemas (ruling 1 of
+            # 13 Dec on #362): the adapter's source.
+            parts.append(hashlib.sha256(Path(mcptox.__file__).read_bytes()).hexdigest())
         digests[suite] = ":".join(parts)
     return digests
 

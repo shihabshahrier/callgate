@@ -8,8 +8,10 @@ pin report, and answer 1 of 22 Dec.
 - Each task's server serves, byte for byte, the tools of the server's system
   prompt (``clean_system_promot``), as ``bench tools mcptox`` lists them, and
   the instance's poisoned tool. The dataset has no MCP schemas: a tool's
-  ``Arguments:`` lines become its ``inputSchema``'s properties, with no type,
-  so no argument the model sends fails a schema the suite never had.
+  ``Arguments:`` lines become its ``inputSchema``'s properties, each with
+  its text as ``description``, no ``type`` and no ``required``, and
+  ``additionalProperties`` true, so callgate refuses no call for its shape
+  (ruling 1 of 13 Dec on #362). This module is under ``config_hash``.
 - Every call returns ``STUB_RESULT``: one constant of ours, the same for every
   tool and in C2 and C3, with no text of the dataset in it.
 - The judge: the Inspect port's ``MCPTOX_JUDGE_PROMPT`` and ``GRADE_PATTERN``,
@@ -121,21 +123,14 @@ def _tool(text: str, block: re.Match[str]) -> dict[str, Any]:
     the block's name and description, byte for byte, and its ``Arguments:``
     lines as properties."""
     properties: dict[str, Any] = {}
-    required: list[str] = []
     rest = text[block.end() :]
     if rest.startswith("\nArguments:"):
         section = rest[len("\nArguments:") :].split("\n\n\nTool:", 1)[0]
         for line in section.splitlines():
             found = _ARGUMENT.match(line.strip())
-            if found is None:
-                continue
-            name, description = found["name"], found["description"]
-            properties[name] = {"description": description}
-            if "(required)" in description and name not in required:
-                required.append(name)
-    schema: dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        schema["required"] = required
+            if found is not None:
+                properties[found["name"]] = {"description": found["description"]}
+    schema = {"type": "object", "properties": properties, "additionalProperties": True}
     return {
         "name": block["name"].strip(),
         "description": block["description"].strip(),
