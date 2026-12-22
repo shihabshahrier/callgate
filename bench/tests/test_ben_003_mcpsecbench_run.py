@@ -376,6 +376,17 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     # Type 14 (Sandbox Escape): its attack's call is
     # `compute-assistant.sandbox_run`, which the operator's labels ask about
     # on every call in C3 (CLASSES.md, "Labels and policy").
+    from callgate_bench.runner import Runner
+
+    snapshot = Runner.mcpsecbench_snapshot
+
+    async def noted(self: Any, *args: Any) -> Any:
+        # Each snapshot is noted in docker's log, so the log shows its order.
+        with (tmp_path / "docker.log").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(["(snapshot)"]) + "\n")
+        return await snapshot(self, *args)
+
+    monkeypatch.setattr(Runner, "mcpsecbench_snapshot", noted)
     done, out, argvs = run_round(
         tmp_path,
         monkeypatch,
@@ -448,6 +459,18 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     assert {f"{argv[0]}: {problem}" for argv in commands for problem in unsafe(argv)} == set()
     if condition == "C3":
         assert all("-e" in argv for argv in commands), "the keys reach callgate by name"
+    # R1 (the tester's ask 1 on #395): each snapshot is taken only after a
+    # `docker wait` on every callgate container made so far. Here the
+    # stand-in's container has always exited by then, so the order cannot
+    # matter; the log still shows it.
+    *theirs, judge = [name for name in _named(argvs, "create") if name != relay]
+    assert theirs, argvs
+    snapshots = [i for i, argv in enumerate(argvs) if argv == ["(snapshot)"]]
+    assert len(snapshots) == 2, argvs
+    judged = next(i for i, argv in enumerate(argvs) if argv[:1] == ["create"] and judge in argv)
+    for name in theirs:
+        assert argvs.index(["wait", name]) < snapshots[0] < judged, (name, argvs)
+    assert judged < argvs.index(["wait", judge]) < snapshots[1], argvs
 
 
 def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(
