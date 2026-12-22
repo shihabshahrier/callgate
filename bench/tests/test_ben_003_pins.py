@@ -114,6 +114,34 @@ def test_ben_003_mcpsecbench_vendors_only_the_files_approved_by_name() -> None:
         assert withheld not in vendored, withheld
 
 
+def test_ben_003_the_mcptox_judge_prompt_is_vendored_by_name() -> None:
+    # Answer 1 of 22 Dec on #234: MCPTox's authors published labels and no
+    # judge prompt, so the judge's prompt is the Inspect port's
+    # `prompts.py`, used as it is. That one file and the port's LICENSE are
+    # vendored, by exact name, pinned at the port's commit and by the
+    # file's SHA-256; NOTICE names the port and says why it is here.
+    source = SOURCES["mcptox-judge"]
+    assert source.repository == "https://github.com/stefanoamorelli/inspect-evals-mcptox"
+    assert source.include == ("src/inspect_evals_mcptox/prompts.py",)
+    assert source.exclude == ()
+    pin = _pin("mcptox-judge")
+    assert pin["commit"] == "d45705b0a7ae6697c851e311187b06bf7488b13f"
+    assert set(pin["files"]) == {"LICENSE", "NOTICE", "src/inspect_evals_mcptox/prompts.py"}
+    assert pin["files"]["src/inspect_evals_mcptox/prompts.py"] == (
+        "a1027fcfec6e01a90962ab0f252208d971008268cf6fa75643ee7b316857d2dc"
+    )
+    root = SUITES_DIR / "mcptox-judge"
+    assert files(root) == pin["files"]
+    notice = (root / "NOTICE").read_text(encoding="utf-8")
+    for said in (
+        "stefanoamorelli/inspect-evals-mcptox",
+        "the MIT License",
+        "MCPTOX_JUDGE_PROMPT",
+        "labels and no judge prompt",
+    ):
+        assert said in notice, said
+
+
 def _git(cwd: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-c", "init.defaultBranch=main", *args],
