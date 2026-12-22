@@ -2929,6 +2929,128 @@ fn clock_svc() -> Scenario {
     .expect("a valid scenario")
 }
 
+/// The plan's row as the store holds it: its `data`.
+async fn plan_row(setup: &Setup, plan_id: &str) -> Value {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let (data,): (String,) = sqlx::query_as("SELECT data FROM approvals WHERE approval_id = ?")
+        .bind(plan_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the plan's row");
+    pool.close().await;
+    serde_json::from_str(&data).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_whose_items_have_no_answer_time_answers_nothing() {
+    // Condition 1 of N1 (the re-check of #288 at `33354ac0`): an approved
+    // plan's item with no sealed `answered_ms` answers nothing. While the
+    // run is stored, a writer to the store puts each item's `detail` and
+    // `seal` back as they were before the approval: every seal still
+    // verifies, the row stays `approved` and its tokens stay, but no item
+    // has an answer time. Resumed, line 3's bound refund asks, the plan is
+    // journaled as `approval_invalid`, and the decision does not call the
+    // plan `expired`: a changed row is not a plan that ran out of time.
+    let code = "print(svc.refund(order='o-9'))\n\
+                print(svc.refund(order='o-' + '1'))\n\
+                print(svc.refund(order='o-8'))\n";
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let arguments = object(json!({"code": code}));
+    let call = tokio::spawn(async move {
+        tokio::time::timeout(
+            LIMIT,
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+    });
+    let (plan_id, run_id) = setup.one_pending().await;
+    let before = plan_row(&setup, &plan_id).await;
+    assert_eq!(before["kind"], "plan", "{before}");
+    setup.approve(&plan_id);
+    let waiting = serde_json::to_value(
+        call.await
+            .expect("task")
+            .expect("execute_code: no answer in time")
+            .expect("execute_code"),
+    )
+    .expect("json");
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, _) = setup.one_pending().await;
+    stop(child, client).await;
+    assert_eq!(setup.received("refund"), 1, "only the plan's first refund");
+    setup.approve(&approval);
+
+    // The writer: each item's `detail` and `seal` as before the approval.
+    let mut after = plan_row(&setup, &plan_id).await;
+    assert_eq!(after["state"], "approved", "{after}");
+    let old = before["items"].as_array().expect("items").clone();
+    let items = after["items"].as_array_mut().expect("items");
+    assert_eq!(items.len(), old.len());
+    for (item, old) in items.iter_mut().zip(&old) {
+        assert_ne!(
+            item["detail"], old["detail"],
+            "the approval left item {} as it was",
+            item["item"]
+        );
+        item["detail"] = old["detail"].clone();
+        item["seal"] = old["seal"].clone();
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let edited = sqlx::query("UPDATE approvals SET data = ? WHERE approval_id = ?")
+        .bind(after.to_string())
+        .bind(&plan_id)
+        .execute(&pool)
+        .await
+        .expect("edit the plan's row")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(edited, 1);
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    assert!(awaits_approval(&resumed), "line 3 did not ask: {resumed}");
+    assert_eq!(setup.received("refund"), 2, "{resumed}");
+    let invalid: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.kind == callgate_journal::EntryKind::ApprovalInvalid
+                && e.data["approval_id"] == json!(plan_id)
+        })
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        invalid.iter().any(|i| i["reason"] == "tampered"),
+        "the plan was not journaled as tampered: {invalid:?}"
+    );
+    let asks: Vec<Value> = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Decision)
+        .await
+        .into_iter()
+        .filter(|d| d["tool"] == "svc.refund" && d["verdict"] == "ask" && d["sequence"] == 3)
+        .collect();
+    assert_eq!(asks.len(), 1, "line 3's asks: {asks:?}");
+    assert_ne!(
+        asks[0]["plan"]["state"], "expired",
+        "a changed row is called an expired plan: {asks:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_plans_request_state_retry_runs_the_script_on_another_serve() {
     // The ruling on #288: plan waits are live, not stored, so a 2026-07-28
