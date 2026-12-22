@@ -1092,16 +1092,16 @@ async fn refusal_then_new_run(
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
     let (mut child, mut client) = serve_clocked(setup, &clock).await;
-    let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
+    let (run, requests) = pending_run(&submit(setup, &client, Some("c1"), SCRIPT).await);
     refuse(&requests[0], &clock).await;
     if restart {
         stop(child, client).await;
         (child, client) = serve_clocked(setup, &clock).await;
     }
-    let refused = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    let refused = submit(setup, &client, Some("c1"), SCRIPT).await;
     let refused_calls = setup.called("ping");
     let refused_runs = setup.runs().await.len();
-    let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    let again = submit(setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert_eq!(code_of(&refused), code, "{refused}");
     assert_eq!(refused_calls, 1, "the first resubmission ran the script");
