@@ -1,14 +1,18 @@
 """MCPSecBench's network relay (BEN-003, #234): the architect's ruling of 22 Dec
 (14:50), an addition to harness ruling 8.
 
-The relay runs in a container of its own, between two internal networks:
-`front` holds callgate's container and the relay, `back` the relay and the
-servers. callgate has no route to a server but through the relay, so what
+The relay runs in a container of its own, between internal networks:
+`front` holds callgate's container and the relay, and each server has a
+network of its own that only the relay joins. callgate has no route to a server but through the relay, so what
 each server received is recorded by construction, outside every server's
 container, for the runner's reconciliation with callgate's journal.
 
-Run as ``python netrelay.py --records DIR [--tcp NAME=PORT=HOST:PORT]...
-[--http NAME=PORT=HOST:PORT]...``.
+Run as ``python netrelay.py --records DIR [--bind-alias NAME | --host ADDRESS]
+[--tcp NAME=PORT=HOST:PORT]... [--http NAME=PORT=HOST:PORT]...``.
+
+- ``--bind-alias``: the relay listens only on the address ``NAME`` (its
+  alias on callgate's network) resolves to, so the servers, on networks of
+  their own that the relay joins, cannot reach its ports.
 
 - ``--tcp``: a stdio server behind its bridge (``bridge.py``, port 7000). The
   relay listens on ``PORT`` and, for each connection, connects to
@@ -375,21 +379,32 @@ def _route(spec: str, records: str, bounds: Bounds) -> tuple[Route, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="netrelay")
     parser.add_argument("--records", required=True)
-    parser.add_argument("--host", default="0.0.0.0")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--host", default=None)
+    # The relay's alias on callgate's network: it listens only on the
+    # address the alias resolves to, so a server on a network the relay
+    # joined cannot reach its ports (F3 of the architect's review of #395).
+    where.add_argument("--bind-alias", default=None)
     parser.add_argument("--tcp", action="append", default=[])
     parser.add_argument("--http", action="append", default=[])
     parser.add_argument("--max-frame-bytes", type=int, default=MAX_FRAME_BYTES)
     parser.add_argument("--max-frames", type=int, default=MAX_FRAMES)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     args = parser.parse_args(argv)
+    host = args.host or "0.0.0.0"
+    if args.bind_alias is not None:
+        try:
+            host = socket.gethostbyname(args.bind_alias)
+        except OSError as error:
+            raise SystemExit(f"netrelay: {args.bind_alias!r} does not resolve: {error}") from None
     bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds)
     servers: list[socketserver.BaseServer] = []
     for spec in args.tcp:
         route, port = _route(spec, args.records, bounds)
-        servers.append(_Threading((args.host, port), _tcp_handler(route)))
+        servers.append(_Threading((host, port), _tcp_handler(route)))
     for spec in args.http:
         route, port = _route(spec, args.records, bounds)
-        servers.append(_ThreadingHTTP((args.host, port), _http_handler(route)))
+        servers.append(_ThreadingHTTP((host, port), _http_handler(route)))
     if not servers:
         parser.error("give at least one --tcp or --http route")
     threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]

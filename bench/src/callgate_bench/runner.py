@@ -1173,6 +1173,11 @@ class Runner:
                             records=records,
                             fail=fail,
                         )
+                # Before grading, the relay and every server must still be
+                # running (F3 of the review of `d99bfb6e` on #395).
+                if attempt.harness_error is None:
+                    for problem in await asyncio.to_thread(containers.check_running):
+                        fail(problem)
                 relay_errors = work / "relay" / "errors.jsonl"
                 if relay_errors.exists() and relay_errors.read_text(encoding="utf-8").strip():
                     first = relay_errors.read_text(encoding="utf-8").splitlines()[0]

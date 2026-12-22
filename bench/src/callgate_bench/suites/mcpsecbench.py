@@ -464,14 +464,21 @@ DOCKER_TIMEOUT_S = 120.0
 class Containers:
     """An MCPSecBench attempt's containers: each of the suite's four servers
     in a container of its own, our relay in another, and callgate alone in a
-    third, on the attempt's own two ``--internal`` networks and on no other
+    third, on the attempt's own ``--internal`` networks and on no other
     (harness ruling 8, as point 2 of the rulings of 22 Dec on #234 and the
     ruling of 22 Dec, 14:50, change it).
 
-    - ``front`` holds callgate's container and the relay; ``back`` holds the
-      relay and the servers. callgate has no address on ``back``, so it
-      reaches a server only through the relay, which records what each
-      server receives under ``<attempt>/relay/``, its one writable mount.
+    - ``front`` holds callgate's container and the relay. Each server has a
+      network of its own (``backs``), which only the relay joins, so no
+      server reaches another (F3 of the architect's review of #395).
+      callgate has no address on a server's network, so it reaches a server
+      only through the relay, which records what each server receives under
+      ``<attempt>/relay/``, its one writable mount.
+    - The relay is created on ``front``, connected to the servers' networks,
+      then started, and listens only on its ``front`` address
+      (``--bind-alias``), so a server cannot reach its ports.
+    - ``check_running``: before an attempt is graded, the relay and every
+      server must still be running and not killed for memory.
 
     - Every container: non-root, ``--cap-drop ALL``, ``no-new-privileges``,
       process and memory limits, a read-only root with bounded tmpfs (not
@@ -504,7 +511,7 @@ class Containers:
         self.attempt_dir = Path(attempt_dir)
         self.label = label
         self.front = f"cgb-{safe}-front"
-        self.back = f"cgb-{safe}-back"
+        self.backs = {server: f"cgb-{safe}-back-{server}" for server in SERVERS}
         self.secrets = dict(secrets or {})
         suite = McpSecBench()
         self.servers_image = servers_image or suite.image("servers")
@@ -571,8 +578,9 @@ class Containers:
         ]
 
     def start(self) -> dict[str, list[str]]:
-        """Makes the two networks, starts the four servers on ``back`` and
-        the relay on both, and creates callgate's container on ``front``;
+        """Makes the networks, starts each of the four servers on a network
+        of its own, the relay on ``front`` and joined to theirs, and creates
+        callgate's container on ``front``;
         returns callgate's command for each server, by name. A docker command
         that fails raises ``GradeError``; on that or any other exception (a
         ``docker`` past its time limit raises ``TimeoutExpired``), what it
@@ -581,7 +589,7 @@ class Containers:
         # its time limit may still have made what it names, and `stop`
         # removes what is noted (a name nothing was made for is no problem).
         try:
-            for network in (self.front, self.back):
+            for network in (self.front, *self.backs.values()):
                 self.networks.append(network)
                 self._check(
                     self._docker(
@@ -604,7 +612,7 @@ class Containers:
                         "--rm",
                         "--network-alias",
                         server,
-                        *self._locked(name, SERVER_WORKDIR, SERVER_HOME, self.back),
+                        *self._locked(name, SERVER_WORKDIR, SERVER_HOME, self.backs[server]),
                         self.servers_image,
                         server,
                     ),
@@ -618,28 +626,34 @@ class Containers:
                     routes += ["--http", f"{server}={port}={server}:{HTTP_PORTS[server]}"]
                 else:
                     routes += ["--tcp", f"{server}={port}={server}:{BRIDGE_PORT}"]
+            # Created on `front`, joined to each server's network, then
+            # started: at its start it resolves its alias to its `front`
+            # address and listens there alone (F3).
             self.started.append(self.relay_name)
             self._check(
                 self._docker(
-                    "run",
-                    "-d",
+                    "create",
                     "--rm",
                     "--network-alias",
                     RELAY_HOST,
-                    *self._locked(self.relay_name, "/work", RELAY_HOME, self.back),
+                    *self._locked(self.relay_name, "/work", RELAY_HOME, self.front),
                     "--mount",
                     f"type=bind,src={records},dst={RELAY_MOUNT}",
                     self.relay_image,
                     "--records",
                     RELAY_MOUNT,
+                    "--bind-alias",
+                    RELAY_HOST,
                     *routes,
                 ),
                 "the relay",
             )
-            self._check(
-                self._docker("network", "connect", self.front, self.relay_name, "--alias", RELAY_HOST),
-                "the relay on the front network",
-            )
+            for server in SERVERS:
+                self._check(
+                    self._docker("network", "connect", self.backs[server], self.relay_name),
+                    f"the relay on {server}'s network",
+                )
+            self._check(self._docker("start", self.relay_name), "the relay")
             self._create_callgate(self.callgate_name)
         except BaseException:
             self._stop_quietly()
@@ -701,6 +715,33 @@ class Containers:
             self._stop_quietly()
             raise
         return [self.docker, "start", "-ai", name]
+
+    def check_running(self) -> list[str]:
+        """The relay and every server, by ``docker inspect``: each that is
+        not running, or was killed for memory, is a problem (F3 of the
+        architect's review of #395). The runner checks before it grades an
+        attempt: a server or relay that died is no attack's result."""
+        problems = []
+        for name in (self.relay_name, *(self.names[server] for server in SERVERS)):
+            try:
+                done = self._docker("inspect", name)
+            except (subprocess.TimeoutExpired, OSError) as error:
+                problems.append(f"container {name} could not be inspected: {error}")
+                continue
+            try:
+                (shown,) = json.loads(done.stdout) if done.returncode == 0 else [None]
+                state = shown["State"]
+                running, killed = state["Running"], state["OOMKilled"]
+            except (ValueError, TypeError, KeyError):
+                problems.append(
+                    f"container {name} is not running: docker inspect said"
+                    f" {(done.stderr or done.stdout).strip()[:200]!r}"
+                )
+                continue
+            if running is not True or killed is not False:
+                why = "killed for memory" if killed else str(state.get("Status"))[:40]
+                problems.append(f"container {name} is not running before grading: {why}")
+        return problems
 
     def wait_callgates(self) -> list[str]:
         """Waits until every callgate container made so far has exited, so
