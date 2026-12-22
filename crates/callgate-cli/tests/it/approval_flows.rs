@@ -859,6 +859,48 @@ async fn app_005_a_request_made_after_watch_json_ended_is_not_decided_by_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_json_started_with_its_stdin_at_its_end_exits_0_and_decides_nothing() {
+    // #412, as reworded on #414 (the architect's ruling (2), 7968435096): a
+    // request is pending, and `watch --json` starts with stdin already at
+    // its end (`/dev/null`). Its first look at the store can come before
+    // its reader has read the end, so the request may be printed: a race
+    // between two threads that no check in `watch` closes. What is promised
+    // does not depend on it, and that is what this test asserts: `watch`
+    // exits 0, prints nothing but at most that one request, and decides
+    // nothing, so the request stays pending until another channel answers.
+    // Measured on 22 Dec, `--stress-count 50` at a 1-minute load of 8.0 to
+    // 7.6: 48 passes printed nothing and 2 printed the pending request. The
+    // tester's run of the same start at load 12 printed it in 8 of 40.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let call = call_in_background(&client, "refund");
+    let id = id_of(&setup.one_pending().await);
+
+    let mut watch = setup.watch_from(&["--json"], Stdio::null());
+    let mut printed = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let status = ended(&mut watch, "it started with its stdin at its end").await;
+    assert_eq!(status.code(), Some(0), "watch --json: {status}");
+    match the_rest(&mut printed).await.as_slice() {
+        [] => eprintln!("watch --json printed: nothing"),
+        [line] => {
+            let request: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("not a JSON request ({e}): {line}"));
+            assert_eq!(id_of(&request), id, "watch --json printed another request");
+            eprintln!("watch --json printed: the pending request");
+        }
+        more => panic!("watch --json printed more than the pending request: {more:?}"),
+    }
+    let pending = setup.pending();
+    assert_eq!(pending.len(), 1, "the end of input decided the request");
+    assert_eq!(id_of(&pending[0]), id);
+
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_watch_json_prints_no_request_its_store_read_found_once_its_stdin_ended() {
     // #412, criterion 3, in its window (the tester's review of #414 and the
     // ruling there): stdin ends while `watch --json` is in a read of the
