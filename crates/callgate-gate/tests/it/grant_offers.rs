@@ -220,3 +220,17 @@ fn app_004_a_value_shown_cut_is_not_offered_and_is_left_free() {
         "the cut value is on the line: {line}"
     );
 }
+
+/// Item 11 of the architect's review of `2d47678b` on #289: the offer
+/// line's key filter. A key the plan rule would show escaped (a quote, or a
+/// character outside printable ASCII) is not offered, as R8 refuses a key
+/// the item's line shows other than it is.
+#[test]
+fn app_004_a_key_the_offer_line_escapes_is_not_offered() {
+    let offered = offer_constraints(
+        &json!({"ключ": "v", "a\"b": "v", "plain": "v"}),
+        &HashSet::new(),
+    )
+    .expect("an offer");
+    assert_eq!(Value::Object(offered), json!({"plain": "v"}));
+}

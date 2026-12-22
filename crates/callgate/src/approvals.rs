@@ -3362,6 +3362,89 @@ mod tests {
         }
     }
 
+    /// Item 11 of the architect's review of `2d47678b` on #289 (G3): a
+    /// listed site's offer is whole in the body, never cut. One argument of
+    /// 93 newlines fits the offer line (each `\\n`, two characters), and its
+    /// JSON in the body is past the 256 bytes the body once cut it at.
+    #[tokio::test]
+    async fn app_004_a_listed_sites_offer_is_whole_in_the_body() {
+        let value = "\n".repeat(93);
+        let site = plan_item(
+            1,
+            json!({"k": value, "n": "dynamic(x)"}),
+            "once",
+            false,
+            &["n"],
+        );
+        let summary = PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![site.clone()], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let offer = &body["items"][0]["offer"];
+            assert!(offer.to_string().len() > 256, "{name}: {offer}");
+            assert_eq!(
+                *offer,
+                callgate_gate::approvals::shown_arguments(&json!({"k": value})),
+                "{name}: the body's offer is cut"
+            );
+            assert!(
+                pending.text.contains("[grant: "),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// Item 11 of the architect's review of `2d47678b` on #289 (G6): the
+    /// labels a listed site's offer line names are the labels its sealed
+    /// detail carries, which its grant is made with (`make_grants` reads
+    /// `detail.labels`).
+    #[tokio::test]
+    async fn app_004_a_listed_sites_line_names_the_labels_its_grant_takes() {
+        let mut site = plan_item(
+            1,
+            json!({"order": "o-1", "n": "dynamic(x)"}),
+            "once",
+            false,
+            &["n"],
+        );
+        site.asked.labels = vec!["egress".to_owned(), "public".to_owned()];
+        let summary = PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![site.clone()], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let sealed: Vec<String> = pending.row.items[0].detail["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .filter_map(|label| label.as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(sealed, ["egress", "public"], "{name}");
+            assert!(
+                pending
+                    .text
+                    .contains(&format!("with labels {}]", sealed.join(", "))),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
     const SUMMARY: PlanSummary = PlanSummary {
         sites_total: 5,
         sites_shown: 4,
