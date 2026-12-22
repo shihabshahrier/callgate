@@ -6,9 +6,12 @@ Each attempt (one task, condition, model and repetition):
    journal of its own, the fixture servers (each recording the calls it
    receives), and the condition's policy (C2: every tool allowed; C3: the
    committed by-name allow-list, ``dogfood/c3-policy.toml``).
-2. Pins the fixture servers' tools, as an operator does at setup (CON-004):
-   ``callgate tools list`` records them and ``callgate tools accept --all``
-   writes ``callgate.lock``; a tool the lock does not pin is quarantined.
+2. Copies in the condition's ``callgate.lock``, which pins the fixture
+   servers' tools as an operator does at setup (CON-004); a tool the lock
+   does not pin is quarantined. The round pins once a condition, before its
+   first attempt (``callgate tools list`` records the tools and ``callgate
+   tools accept --all`` writes the lock): the fixture servers, and so the
+   lock, are the same in every attempt (#379; ``Runner.dogfood_lock``).
 3. Starts ``CALLGATE_BIN serve --stdio`` with that config and a cleared
    environment (``PATH`` and a temporary ``HOME``: no key), and lists its
    tools, which the model gets as they are.
@@ -25,11 +28,16 @@ loop with the suite's servers, each in a fresh locked-down container
 (``containers``) behind a relay that records what it received (``relay``):
 in C1 the runner is the client of each server and the model calls their
 tools directly; in C2 callgate is, as for dogfood, with the suite's tools
-pinned first. A server that needs the internet reaches it only through the
+pinned first, by each attempt itself: its servers depend on its task. A server that needs the internet reaches it only through the
 attempt's egress proxy (``egress``). The attempt directory, which holds the
 task's state and the final answer, is kept under ``raw/<attempt>/``, listed
 in the record's ``attempt_files``, and graded there by the suite's own
 grader. C3 waits for GAT-006 and APP-005.
+
+Every step of an attempt that waits on another process has a limit (#379;
+the constants below, and bench/README.md, "Time limits"): a step that passes
+it ends the attempt with a ``harness_error`` that names the step, the process
+is killed and reaped, and the round goes on to the next attempt.
 
 Cost is added up from each response's usage at the round's prices. Before
 each request the run takes the most it could cost (an upper bound on its
@@ -106,12 +114,25 @@ ATTEMPT_DIR_LIMIT_BYTES = 1 << 30
 # provider's own framing of tools and messages, which the body does not hold.
 FRAMING_TOKENS = 1024
 
-# How long one meta-tool call to callgate may take before the attempt fails.
+# Every step of an attempt that waits on another process has a limit (#379).
+# A step that passes its limit ends the attempt with a `harness_error` that
+# names the step; the process is killed and reaped, and the round goes on.
+#
+# How long the MCP handshake (`initialize`) with callgate, or in C1 with a
+# suite's server, may take. callgate starts its servers first, the work
+# `callgate tools list` has JOURNAL_TIMEOUT_S for.
+INITIALIZE_TIMEOUT_S = 60.0
+# How long listing the tools (`tools/list`, every page) may take.
+LIST_TOOLS_TIMEOUT_S = 60.0
+# How long one tool call (`tools/call`) may take.
 TOOL_TIMEOUT_S = 300.0
-# How long reading the journal may take.
+# How long each other `callgate` start may take: `tools list` and `tools
+# accept` (pinning), `runs list` and `runs show` (reading the journal).
 JOURNAL_TIMEOUT_S = 60.0
 
 ALLOW_ALL = [{"id": "allow-all", "tools": ["*"], "verdict": "allow"}]
+# What `callgate tools accept` writes beside the config (CON-004).
+LOCK = "callgate.lock"
 
 
 class BudgetStop(Exception):
@@ -446,6 +467,9 @@ class Runner:
         self.budget = Budget(config.budget_usd)
         # The judge's client, for a round with `[judge]` (ruling 3 on #259).
         self.judge_client: Client | None = None
+        # The `callgate.lock` of each condition's dogfood attempts, pinned once
+        # in the round (#379): see `dogfood_lock`.
+        self.locks: dict[str, bytes] = {}
 
     def tasks(self) -> list[dogfood.Task]:
         tasks = list(dogfood.load_tasks())
@@ -548,6 +572,8 @@ class Runner:
     async def attempt(
         self, client: Client, condition: str, repetition: int, task: dogfood.Task
     ) -> tuple[dict[str, Any], Attempt, bool]:
+        # The round's pinning is not the attempt's: it is outside its time.
+        lock, pin_error = await self.dogfood_lock(condition)
         started_at = _now()
         began = time.monotonic()
         attempt = Attempt()
@@ -557,10 +583,10 @@ class Runner:
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
             config_path, records = callgate_config(directory, condition)
-            pin_error = await self.pin(directory, config_path)
-            if pin_error is not None:
+            if lock is None:
                 attempt.harness_error = pin_error
             else:
+                (directory / LOCK).write_bytes(lock)
                 await self.converse(
                     client, attempt, directory, config_path, dogfood.SYSTEM, task.prompt
                 )
@@ -661,8 +687,7 @@ class Runner:
                     stdio_client(parameters, errlog=log) as (read, write),
                     ClientSession(read, write) as session,
                 ):
-                    await session.initialize()
-                    tools = await _list_tools(session)
+                    tools = await _handshake(session)
                     await self.loop(client, attempt, session, tools, system, prompt, limit=limit)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             # The MCP client's task groups may wrap what the loop raised.
@@ -815,8 +840,10 @@ class Runner:
             attempt.transcript.append({"kind": "tool", "name": call.name, "error": text})
             return call, text, True
         try:
-            result = await asyncio.wait_for(
-                session.call_tool(call.name, call.arguments), timeout=TOOL_TIMEOUT_S
+            result = await _within(
+                f"tools/call {call.name}",
+                TOOL_TIMEOUT_S,
+                session.call_tool(call.name, call.arguments),
             )
         except MCPError as err:
             text = f"error: {err.error.message}"
@@ -1310,8 +1337,7 @@ class Runner:
                             stdio_client(parameters, errlog=log)
                         )
                         session = await stack.enter_async_context(ClientSession(read, write))
-                        await session.initialize()
-                        direct.add(server, session, await _list_tools(session))
+                        direct.add(server, session, await _handshake(session, server))
                     await self.loop(client, attempt, direct, direct.tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             error = _unwrap(err)
@@ -1437,10 +1463,38 @@ class Runner:
                     )
         return calls
 
+    async def dogfood_lock(self, condition: str) -> tuple[bytes | None, str | None]:
+        """The ``callgate.lock`` every dogfood attempt in ``condition`` starts
+        with, or why there is none.
+
+        The fixture servers are the same programs in every attempt, and a
+        lock pins their tool definitions, not their arguments, so the lock is
+        the same for every attempt of the round (#379). It is pinned once a
+        condition, in a directory of its own that is removed afterwards; each
+        attempt gets a copy in its own fresh directory, and nothing else.
+        A pin that fails is not kept: the next attempt pins again."""
+        if condition in self.locks:
+            return self.locks[condition], None
+        directory = Path(tempfile.mkdtemp(prefix="callgate-bench-pin-"))
+        try:
+            config_path, _ = callgate_config(directory, condition)
+            error = await self.pin(directory, config_path)
+            if error is not None:
+                return None, error
+            try:
+                lock = (directory / LOCK).read_bytes()
+            except OSError as err:
+                return None, f"callgate tools accept wrote no {LOCK}: {_short(err)}"
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        self.locks[condition] = lock
+        return lock, None
+
     async def pin(
         self, directory: Path, config_path: Path, env: dict[str, str] | None = None
     ) -> str | None:
-        """Pins every fixture tool, as an operator does at setup (CON-004)."""
+        """Pins every server's tools, as an operator does at setup (CON-004):
+        ``callgate tools accept --all`` writes ``callgate.lock`` beside the config."""
         for args in (("tools", "list"), ("tools", "accept", "--all")):
             _, error = await self._callgate(
                 directory, *args, "--json", "--config", str(config_path), env=env
@@ -1820,6 +1874,23 @@ def reconcile(received: list[dict[str, Any]], documents: list[dict[str, Any]]) -
     if not problems:
         return None
     return "I1 reconciliation failed: " + "; ".join(problems)
+
+
+async def _within[T](step: str, limit_s: float, awaitable: Awaitable[T]) -> T:
+    """What ``awaitable`` gives, or a ``TimeoutError`` naming ``step`` once
+    ``limit_s`` has passed. The caller's MCP client then stops the process:
+    it closes its input, then kills it and reaps it (#379)."""
+    try:
+        return await asyncio.wait_for(awaitable, limit_s)
+    except TimeoutError:
+        raise TimeoutError(f"{step} did not answer in {limit_s:g} s") from None
+
+
+async def _handshake(session: Any, server: str | None = None) -> list[dict[str, Any]]:
+    """``initialize``, then the tools ``tools/list`` gives, each step within its limit."""
+    named = f"{server}: " if server else ""
+    await _within(f"{named}initialize", INITIALIZE_TIMEOUT_S, session.initialize())
+    return await _within(f"{named}tools/list", LIST_TOOLS_TIMEOUT_S, _list_tools(session))
 
 
 async def _list_tools(session: Any) -> list[dict[str, Any]]:

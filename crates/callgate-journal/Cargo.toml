@@ -36,6 +36,8 @@ proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+# #70: a test reads the error event the defensive no-MAC-key path logs.
+tracing-subscriber.workspace = true
 
 [features]
 # `CALLGATE_TEST_RUNS_SHOW_PAUSE` (#148): `JournalReader::run` waits between

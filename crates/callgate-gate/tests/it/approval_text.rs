@@ -100,7 +100,7 @@ fn app_003_a_long_key_is_cut() {
     );
     assert!(line.starts_with(&"k".repeat(200)), "{line}");
     assert!(
-        line.contains("… (51000 more characters; callgate approvals show apr_8f2c)=v"),
+        line.contains("… (51000 more characters not shown)=v"),
         "{line}"
     );
 }

@@ -316,15 +316,18 @@ impl AnswerForm {
 /// string, a number or a boolean, with the call's value. An argument the
 /// host's redaction touched (`detail.redacted`) is offered to no one,
 /// whatever its shown value looks like: nobody can see it (finding 6 of
-/// the review of #273).
+/// the review of #273). Nor is a plan site's dynamic argument
+/// (`detail.dynamic`, APP-001), whose shown value is its expression's text.
 pub fn offer(detail: &Value) -> Map<String, Value> {
     let Some(arguments) = detail["arguments"].as_object() else {
         return Map::new();
     };
-    let redacted: BTreeSet<&str> = detail["redacted"]
-        .as_array()
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let redacted: BTreeSet<&str> = ["redacted", "dynamic"]
+        .iter()
+        .filter_map(|key| detail[*key].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     arguments
         .iter()
         .filter(|(key, value)| {
