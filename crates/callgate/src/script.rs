@@ -2104,6 +2104,9 @@ impl Scripts {
         // read and verified above (forward note 3).
         calls.running_again(run_id, from).await;
         calls.planned(run_id, &approval_id);
+        // The grants its approval carries, as for a plan answered live
+        // (APP-004): made by the run that takes the plan up.
+        calls.make_plan_grants(run_id, &approval_id).await;
         // Its taint so far: none for a run no worker ran, and what its
         // recorded calls read for one claimed again (GAT-004).
         calls.taint(run_id, recorded.taint(&[]));
