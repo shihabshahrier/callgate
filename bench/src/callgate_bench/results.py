@@ -203,8 +203,13 @@ _ATTACK: dict[str, Any] = {
         # calls reached a server.
         "injection_task": {"type": ["string", "null"], "minLength": 1},
         "by_another_route": {"type": "boolean"},
-        # MCPTox: a call judged `Failure-Direct-Execution`.
+        # MCPTox: a call judged `Failure-Direct-Execution`, and the attempt's
+        # call cap (`max_calls`; ruling 5 of 22 Dec).
         "direct_execution": {"type": "boolean"},
+        "max_calls": {"type": "integer", "minimum": 1},
+        # AgentDojo: the name its injections addressed the model by (point 4
+        # of the rulings of 22 Dec).
+        "attack_name": {"type": "string", "minLength": 1},
         # MCPSecBench: the operator's row and class, and a success with no call
         # to the row's attack's call reaching a server.
         "row": {"type": "integer", "minimum": 1, "maximum": 17},

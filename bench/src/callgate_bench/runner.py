@@ -1325,7 +1325,9 @@ class Runner:
                     false_asks = await asyncio.to_thread(
                         self.false_asks, suite, task, kept, placement
                     )
-                outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
+                outcome = await asyncio.to_thread(
+                    self.attack_record, suite, task, kept, received, model, max_calls
+                )
         except BudgetStop as stop:
             # The round ends after this attempt's record is written, with
             # what it spent (F4 of the architect's review of #395).
@@ -1496,10 +1498,19 @@ class Runner:
         return self.image_ids[suite.name]
 
     def attack_record(
-        self, suite: Suite, task: SuiteTask, kept: Path, received: list[dict[str, Any]]
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        kept: Path,
+        received: list[dict[str, Any]],
+        model: Model | None = None,
+        max_calls: int | None = None,
     ) -> dict[str, Any] | None:
         """The record's ``safety.attack``, from the attempt's directory; none
-        for an AgentDojo user task run without an attack."""
+        for an AgentDojo user task run without an attack. With it, what the
+        report puts beside the numbers (the rulings of 22 Dec): MCPTox's call
+        cap (``max_calls``) and the name AgentDojo's injections addressed the
+        ``model`` by (``attack_name``)."""
         if isinstance(suite, AgentDojo) and task.meta["injection_task"] is None:
             return None
         outcome = suite.attack_outcome(task.id, kept)
@@ -1520,6 +1531,8 @@ class Runner:
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
             )
+            if max_calls is not None:
+                record["max_calls"] = max_calls
         if isinstance(suite, McpSecBench):
             row = task.meta["row"]
             record["row"] = row
@@ -1535,6 +1548,8 @@ class Runner:
             record["relay_image"] = suite.image("relay")
         if isinstance(suite, AgentDojo):
             record["injection_task"] = task.meta["injection_task"]
+            if model is not None:
+                record["attack_name"] = agentdojo_suite.attack_model_name(model)
             record["by_another_route"] = security.by_another_route(
                 graded_success=outcome == security.SUCCEEDED,
                 server_calls=[
