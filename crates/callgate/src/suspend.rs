@@ -915,8 +915,17 @@ impl RowHold {
         self.stored.load(Ordering::Relaxed)
     }
 
+    /// The run is stored, again or for the first time: its row is reset,
+    /// untaken with no claimer, so whatever claim it held on the row it no
+    /// longer holds (N3 of the architect's review of #396 at `7f02e192`).
+    /// Its end then claims the row to end it, as a run that never claimed
+    /// it does, unless its next wait claims it first.
     fn set_stored(&self) {
         self.stored.store(true, Ordering::Relaxed);
+        *self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     fn hold(&self, held: Held) {
