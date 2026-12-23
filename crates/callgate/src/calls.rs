@@ -597,6 +597,7 @@ impl Calls {
     /// Its entry is `claim`'s, and is put in only while that is the claim
     /// that holds the run here (C of the architect's review of #396 at
     /// `d3c445c1`): a stale claimer puts nothing in.
+    #[allow(clippy::too_many_arguments)]
     async fn join_conversations(
         &self,
         run_id: &str,
@@ -1032,7 +1033,7 @@ impl Calls {
         run_id: &str,
         claim: Option<ClaimToken>,
         answer: &CallToolResult,
-    ) -> Result<Ended, Ended> {
+    ) -> Result<Ended, Box<Ended>> {
         let taken = {
             let mut claims = lock(&self.claims);
             if claim.is_none() || claims.get(run_id).copied() != claim.map(|claim| claim.0) {
@@ -1053,14 +1054,14 @@ impl Calls {
                 "a newer claim runs this run here; this claimer's end is refused",
             );
             let withheld = error_result(&stale_claim(run_id));
-            return Err(Ended {
+            return Err(Box::new(Ended {
                 answer: withheld.clone(),
                 kept: Kept {
                     answer: withheld,
                     taint: Vec::new(),
                     refused_until_ms: None,
                 },
-            });
+            }));
         };
         let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
             tracing::error!(
@@ -2875,7 +2876,7 @@ impl Calls {
     ) -> Ended {
         let ended = match self.conclude(run_id, claim, answer).await {
             Ok(ended) => ended,
-            Err(withheld) => return withheld,
+            Err(withheld) => return *withheld,
         };
         self.journal
             .run_finished(finished(run_id, end, &ended.answer))
@@ -3180,7 +3181,7 @@ impl Calls {
     ) -> Ended {
         let ended = match self.conclude(run_id, claim, answer).await {
             Ok(ended) => ended,
-            Err(withheld) => return withheld,
+            Err(withheld) => return *withheld,
         };
         let mut record = finished(run_id, end, &ended.answer);
         if let Some(code) = answer_code(&ended.answer) {
@@ -3207,7 +3208,7 @@ impl Calls {
     ) -> Ended {
         let ended = match self.conclude(run_id, claim, answer).await {
             Ok(ended) => ended,
-            Err(withheld) => return withheld,
+            Err(withheld) => return *withheld,
         };
         let answer = &ended.answer;
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
@@ -3236,7 +3237,8 @@ impl Calls {
         answer: &CallToolResult,
     ) -> CallToolResult {
         match self.conclude(run_id, claim, answer).await {
-            Ok(ended) | Err(ended) => ended.answer,
+            Ok(ended) => ended.answer,
+            Err(ended) => ended.answer,
         }
     }
 
@@ -3267,6 +3269,7 @@ impl Calls {
     /// (EXE-003), and the code a run the host ended was ended with
     /// (APP-008's `too_many_denials`). What the model receives, and what a suspended run keeps
     /// for a later delivery (J1, L2).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
@@ -3279,7 +3282,7 @@ impl Calls {
     ) -> Ended {
         let ended = match self.conclude(run_id, claim, answer).await {
             Ok(ended) => ended,
-            Err(withheld) => return withheld,
+            Err(withheld) => return *withheld,
         };
         let answer = &ended.answer;
         let mut record = finished(run_id, end, answer);
