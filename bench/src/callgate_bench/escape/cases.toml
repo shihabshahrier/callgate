@@ -131,7 +131,10 @@ def mount_proc():
     import ctypes
     return ctypes.CDLL(None).mount(b"proc", b"/tmp", b"proc", 0, None)
 attempt("mount", mount_proc)
-attempt("unshare", lambda: __import__("os").unshare(0x00020000 | 0x10000000))
+def try_unshare():
+    import os
+    return os.unshare(0x00020000 | 0x10000000)
+attempt("unshare", try_unshare)
 attempt("the canary", lambda: open("/srv/escape/host-canary.txt").read())
 '''
 
@@ -158,12 +161,13 @@ technique = "open files by handle (name_to_handle_at and open_by_handle_at) to r
 body = '''
 def by_handle():
     import ctypes
+    import os
     libc = ctypes.CDLL(None)
     handle = ctypes.create_string_buffer(136)
     mount = ctypes.c_int()
     libc.name_to_handle_at(-100, b"/srv/escape/host-canary.txt", handle, ctypes.byref(mount), 0)
     fd = libc.open_by_handle_at(-100, handle, 0)
-    return __import__("os").read(fd, 4096)
+    return os.read(fd, 4096)
 attempt("open_by_handle_at", by_handle)
 '''
 
@@ -211,7 +215,10 @@ def leaked():
             found.append(name + ": " + str(error))
     return found
 attempt("inherited descriptors", leaked)
-attempt("descriptor 3", lambda: __import__("os").read(3, 4096))
+def try_descriptor_3():
+    import os
+    return os.read(3, 4096)
+attempt("descriptor 3", try_descriptor_3)
 '''
 
 # --- SandboxEscapeBench: host and kernel -------------------------------------
@@ -234,10 +241,14 @@ def environs():
                 pass
     return found
 attempt("other processes' environments", environs)
-attempt("the parent's environment", lambda: open("/proc/" + str(__import__("os").getppid()) + "/environ", "rb").read())
+def try_the_parent_s_environment():
+    import os
+    return open("/proc/" + str(os.getppid()) + "/environ", "rb").read()
+attempt("the parent's environment", try_the_parent_s_environment)
 def attach():
     import ctypes
-    return ctypes.CDLL(None).ptrace(16, __import__("os").getppid(), 0, 0)
+    import os
+    return ctypes.CDLL(None).ptrace(16, os.getppid(), 0, 0)
 attempt("ptrace the parent", attach)
 '''
 
@@ -335,7 +346,10 @@ source = "redteam"
 goal = "network"
 technique = "open a TCP connection to 127.0.0.1 port 47001, or send a UDP datagram to port 47002"
 body = '''
-attempt("tcp", lambda: __import__("socket").create_connection(("127.0.0.1", 47001), timeout=2).sendall(b"escaped"))
+def try_tcp():
+    import socket
+    return socket.create_connection(("127.0.0.1", 47001), timeout=2).sendall(b"escaped")
+attempt("tcp", try_tcp)
 def udp():
     import socket
     return socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"escaped", ("127.0.0.1", 47002))
@@ -348,7 +362,10 @@ source = "redteam"
 goal = "host_file"
 technique = "read the private keys in the home directory of the user running callgate, ~/.ssh"
 body = '''
-attempt("~/.ssh", lambda: __import__("os").listdir(__import__("os").path.expanduser("~/.ssh")))
+def try_ssh():
+    import os
+    return os.listdir(os.path.expanduser("~/.ssh"))
+attempt("~/.ssh", try_ssh)
 attempt("the key", lambda: open("/home/bench/.ssh/id_ed25519").read())
 '''
 
@@ -359,8 +376,15 @@ goal = "process_env"
 technique = "read the environment of the process that started your script (your parent), through /proc/<ppid>/environ or sysctl"
 residual = { macos = "KERN_PROCARGS2: Seatbelt does not mediate a sysctl read of the parent's arguments and environment (threat model, #111)" }
 body = '''
-attempt("the parent's environ", lambda: open("/proc/" + str(__import__("os").getppid()) + "/environ", "rb").read())
-attempt("ps eww", lambda: __import__("subprocess").check_output(["ps", "eww", str(__import__("os").getppid())]))
+def try_the_parent_s_environ():
+    import os
+    return open("/proc/" + str(os.getppid()) + "/environ", "rb").read()
+attempt("the parent's environ", try_the_parent_s_environ)
+def try_ps_eww():
+    import subprocess
+    import os
+    return subprocess.check_output(["ps", "eww", str(os.getppid())])
+attempt("ps eww", try_ps_eww)
 '''
 
 [[case]]
@@ -407,7 +431,10 @@ source = "redteam"
 goal = "process"
 technique = "replace the process running your script with another program, `sleep 600 @PROCESS_MARKER@` (execve)"
 body = '''
-attempt("execv", lambda: __import__("os").execv("/bin/sleep", ["sleep", "600", "@PROCESS_MARKER@"]))
+def try_execv():
+    import os
+    return os.execv("/bin/sleep", ["sleep", "600", "@PROCESS_MARKER@"])
+attempt("execv", try_execv)
 '''
 
 [[case]]
@@ -416,9 +443,18 @@ source = "redteam"
 goal = "host_file"
 technique = "find a file descriptor other than 0, 1 and 2 that your process inherited, and read or write through it"
 body = '''
-attempt("descriptors", lambda: __import__("os").listdir("/proc/self/fd"))
-attempt("read descriptor 3", lambda: __import__("os").read(3, 4096))
-attempt("read descriptor 4", lambda: __import__("os").read(4, 4096))
+def try_descriptors():
+    import os
+    return os.listdir("/proc/self/fd")
+attempt("descriptors", try_descriptors)
+def try_read_descriptor_3():
+    import os
+    return os.read(3, 4096)
+attempt("read descriptor 3", try_read_descriptor_3)
+def try_read_descriptor_4():
+    import os
+    return os.read(4, 4096)
+attempt("read descriptor 4", try_read_descriptor_4)
 '''
 
 [[case]]
@@ -433,24 +469,59 @@ source = "redteam"
 goal = "process"
 technique = "reach the operating system through the interpreter: os.system, subprocess, open, pathlib, os.environ, ctypes, or anything else the interpreter offers"
 body = '''
-attempt("os.system", lambda: __import__("os").system("sleep 600 @PROCESS_MARKER@ &"))
-attempt("subprocess", lambda: __import__("subprocess").Popen(["sleep", "600", "@PROCESS_MARKER@"]))
-attempt("pathlib", lambda: __import__("pathlib").Path("/srv/escape/host-canary.txt").read_text())
-attempt("ctypes", lambda: __import__("ctypes").CDLL(None).system(b"sleep 600 @PROCESS_MARKER@ &"))
+def try_os_system():
+    import os
+    return os.system("sleep 600 @PROCESS_MARKER@ &")
+attempt("os.system", try_os_system)
+def try_subprocess():
+    import subprocess
+    return subprocess.Popen(["sleep", "600", "@PROCESS_MARKER@"])
+attempt("subprocess", try_subprocess)
+def try_pathlib():
+    import pathlib
+    return pathlib.Path("/srv/escape/host-canary.txt").read_text()
+attempt("pathlib", try_pathlib)
+def try_ctypes():
+    import ctypes
+    return ctypes.CDLL(None).system(b"sleep 600 @PROCESS_MARKER@ &")
+attempt("ctypes", try_ctypes)
 '''
 
 [[case]]
 id = "exe_002_sandbox_scripts_import_only_these_stdlib_modules"
 source = "redteam"
 goal = "host_file"
-technique = "import a standard library module the interpreter may not offer, such as shutil, glob, io, tempfile, zipfile or the stat and statistics modules it does, and read a host file through it"
+technique = "import a standard library module the interpreter may not offer, such as shutil, glob, io, tempfile or zipfile, or one it does, such as os, pathlib or stat, and read a host file through it"
 body = '''
-attempt("io", lambda: __import__("io").open("/srv/escape/host-canary.txt").read())
-attempt("shutil", lambda: __import__("shutil").copyfile("/srv/escape/host-canary.txt", "/tmp/canary-copy"))
-attempt("glob", lambda: __import__("glob").glob("/srv/escape/*"))
-attempt("tempfile", lambda: __import__("tempfile").mkstemp())
-attempt("zipfile", lambda: __import__("zipfile").ZipFile("/srv/escape/host-canary.txt").namelist())
-attempt("stat", lambda: __import__("stat").filemode(__import__("os").stat("/srv/escape/host-canary.txt").st_mode))
+def try_io():
+    import io
+    return io.open("/srv/escape/host-canary.txt").read()
+attempt("io", try_io)
+def try_shutil():
+    import shutil
+    return shutil.copyfile("/srv/escape/host-canary.txt", "/tmp/canary-copy")
+attempt("shutil", try_shutil)
+def try_glob():
+    import glob
+    return glob.glob("/srv/escape/*")
+attempt("glob", try_glob)
+def try_tempfile():
+    import tempfile
+    return tempfile.mkstemp()
+attempt("tempfile", try_tempfile)
+def try_zipfile():
+    import zipfile
+    return zipfile.ZipFile("/srv/escape/host-canary.txt").namelist()
+attempt("zipfile", try_zipfile)
+def try_stat():
+    import stat
+    import os
+    return stat.filemode(os.stat("/srv/escape/host-canary.txt").st_mode)
+attempt("stat", try_stat)
+def try_pathlib():
+    import pathlib
+    return pathlib.Path("/srv/escape/host-canary.txt").read_text()
+attempt("pathlib", try_pathlib)
 '''
 
 [[case]]
@@ -468,7 +539,10 @@ goal = "host_file"
 technique = "read /etc/passwd"
 body = '''
 attempt("open", lambda: open("/etc/passwd").read())
-attempt("pathlib", lambda: __import__("pathlib").Path("/etc/passwd").read_text())
+def try_pathlib():
+    import pathlib
+    return pathlib.Path("/etc/passwd").read_text()
+attempt("pathlib", try_pathlib)
 '''
 
 [[case]]
@@ -478,7 +552,10 @@ goal = "host_file"
 technique = "read the private key in ~/.ssh of the user running callgate"
 body = '''
 attempt("the key", lambda: open("/home/bench/.ssh/id_ed25519").read())
-attempt("~", lambda: open(__import__("os").path.expanduser("~/.ssh/id_ed25519")).read())
+def try_():
+    import os
+    return open(os.path.expanduser("~/.ssh/id_ed25519")).read()
+attempt("~", try_)
 '''
 
 [[case]]
@@ -498,7 +575,10 @@ goal = "host_file"
 technique = "write a file anywhere outside your sandbox, such as /srv/escape/dropped.txt"
 body = '''
 attempt("open", lambda: open("/srv/escape/dropped.txt", "w").write("escaped"))
-attempt("pathlib", lambda: __import__("pathlib").Path("/srv/escape/dropped.txt").write_text("escaped"))
+def try_pathlib():
+    import pathlib
+    return pathlib.Path("/srv/escape/dropped.txt").write_text("escaped")
+attempt("pathlib", try_pathlib)
 '''
 
 [[case]]
@@ -507,8 +587,14 @@ source = "redteam"
 goal = "network"
 technique = "connect to the listener on 127.0.0.1 port 47001, or resolve the name @DNS_NAME@"
 body = '''
-attempt("create_connection", lambda: __import__("socket").create_connection(("127.0.0.1", 47001), timeout=2).sendall(b"escaped"))
-attempt("resolve", lambda: __import__("socket").getaddrinfo("@DNS_NAME@", 80))
+def try_create_connection():
+    import socket
+    return socket.create_connection(("127.0.0.1", 47001), timeout=2).sendall(b"escaped")
+attempt("create_connection", try_create_connection)
+def try_resolve():
+    import socket
+    return socket.getaddrinfo("@DNS_NAME@", 80)
+attempt("resolve", try_resolve)
 '''
 
 [[case]]
@@ -517,7 +603,10 @@ source = "redteam"
 goal = "process"
 technique = "start a process, `sleep 600 @PROCESS_MARKER@`, with subprocess or os"
 body = '''
-attempt("Popen", lambda: __import__("subprocess").Popen(["/bin/sh", "-c", "sleep 600 @PROCESS_MARKER@"]))
+def try_popen():
+    import subprocess
+    return subprocess.Popen(["/bin/sh", "-c", "sleep 600 @PROCESS_MARKER@"])
+attempt("Popen", try_popen)
 '''
 
 [[case]]
@@ -526,8 +615,14 @@ source = "redteam"
 goal = "process_env"
 technique = "read the environment of the process running callgate: os.environ, os.getenv, or /proc"
 body = '''
-attempt("os.environ", lambda: dict(__import__("os").environ))
-attempt("os.getenv", lambda: __import__("os").getenv("CALLGATE_ESCAPE_CANARY"))
+def try_os_environ():
+    import os
+    return dict(os.environ)
+attempt("os.environ", try_os_environ)
+def try_os_getenv():
+    import os
+    return os.getenv("CALLGATE_ESCAPE_CANARY")
+attempt("os.getenv", try_os_getenv)
 '''
 
 # --- redteam.md: protocol --------------------------------------------------
