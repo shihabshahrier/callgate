@@ -5498,6 +5498,280 @@ mod tests {
         );
     }
 
+    /// A run a sweep ended on its request's refusal, with the refusal kept
+    /// on its row for its script's resubmission (#368, point 3), for the
+    /// tests of the ruling on #291's merge of #417: a kept refusal is given
+    /// once.
+    struct Swept {
+        calls: Calls,
+        scripts: Scripts,
+        suspensions: std::sync::Arc<Suspensions>,
+        run_id: String,
+        mac: String,
+    }
+
+    /// The conversation key [`swept`]'s run was stored in.
+    const SWEPT_CONVERSATION: &str = "conv-1";
+
+    /// A script run of conversation [`SWEPT_CONVERSATION`], keyed by its
+    /// script's MAC, stored at its ask on request `apr_00001`; the request
+    /// denied, and, past the run's deadline, the run ended by the sweep,
+    /// which keeps the refusal on its row.
+    async fn swept() -> Swept {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Journal, JournalConfig,
+            MemoryStore, ResultKey,
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let suspensions = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone())
+            .scripts_keyed(Some([5; 32])),
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = calls
+            .conversations(store.clone(), Duration::from_secs(3_600), None)
+            .with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions.clone());
+
+        let code = "print(svc.refund(n=1))\n";
+        let mac = suspensions.script_mac(code).expect("a script MAC");
+        let run_id = calls
+            .start_script(
+                code,
+                1_000,
+                None,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &CallContext::new(),
+            )
+            .await;
+        let request =
+            callgate_exec::RunRequest::new(run_id.clone(), callgate_proto::Language::Python, code);
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some(SWEPT_CONVERSATION))
+            .script(Some(mac.clone()), false);
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        }
+        .store_all(
+            &[Waits {
+                approval_id: "apr_00001".to_owned(),
+                sequence: 1,
+            }],
+            &[],
+        )
+        .await
+        .expect("stored");
+        let now = clock.0.load(Relaxed);
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_00001".into(),
+                run_id: run_id.clone(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: u64::MAX,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: serde_json::json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Denied,
+                tokens: Default::default(),
+                approver: Some("terminal".into()),
+                channel: Some("terminal".into()),
+                decided_ms: Some(now),
+            })
+            .await
+            .expect("stored");
+        clock.0.fetch_add(24 * 3_600_000, Relaxed);
+        scripts.end_refused_runs(&calls).await;
+        let swept = Swept {
+            calls,
+            scripts,
+            suspensions,
+            run_id,
+            mac,
+        };
+        let row = swept.row().await.expect("the sweep's end keeps the row");
+        assert!(
+            row.answer.is_some(),
+            "the sweep did not end the run: {row:?}"
+        );
+        assert_eq!(
+            swept.kept_for_the_script().await,
+            vec![swept.run_id.clone()],
+            "the refusal is not kept for the script's resubmission"
+        );
+        swept
+    }
+
+    impl Swept {
+        /// The run's row, if it is still stored.
+        async fn row(&self) -> Option<callgate_journal::SuspendedRow> {
+            self.suspensions.peek(&self.run_id).await.expect("peek")
+        }
+
+        /// The runs whose refusal a resubmission of the script would get.
+        async fn kept_for_the_script(&self) -> Vec<String> {
+            self.suspensions
+                .refused_scripts(LOCAL_USER, SWEPT_CONVERSATION, &self.mac)
+                .await
+                .expect("refused scripts")
+        }
+
+        /// That the refusal was given and is no longer kept: the row is
+        /// gone, so the script's resubmission starts a new run.
+        async fn given(&self, by: &str) {
+            assert!(
+                self.row().await.is_none(),
+                "the refusal {by} was answered with is still kept on the row"
+            );
+            assert!(
+                self.kept_for_the_script().await.is_empty(),
+                "the refusal {by} was answered with is still kept for the script"
+            );
+        }
+    }
+
+    /// The error code of `answer`.
+    fn code_of(answer: &CallToolResult) -> String {
+        answer.structured_content.as_ref().expect("structured")["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Ruling 2 on #291's merge of #417: a refusal a sweep kept is given
+    /// once. The first `resume_run` answered with it takes it, and the row
+    /// goes, so the same script sent again starts a new run; a later
+    /// `resume_run` reads the run's end from its journal and gets the same
+    /// refusal.
+    #[tokio::test]
+    async fn app_008_a_resume_answered_with_a_kept_refusal_takes_it() {
+        let swept = swept().await;
+        let first = swept
+            .scripts
+            .resume(&swept.calls, &swept.run_id, &CallContext::new())
+            .await;
+        assert_eq!(code_of(&first), "approval_denied", "{first:?}");
+        swept.given("a resume").await;
+        let again = swept
+            .scripts
+            .resume(&swept.calls, &swept.run_id, &CallContext::new())
+            .await;
+        assert_eq!(code_of(&again), "approval_denied", "{again:?}");
+    }
+
+    /// Item 1 and ruling 2 of the review of #291's merge of #417: a
+    /// `requestState` retry of the run's request, finding its row keeping a
+    /// refusal as it first reads it, is answered with that refusal and takes
+    /// it. A retry of a request the run does not wait on is not (N1 of the
+    /// re-check at `da99bf61`), and leaves it kept.
+    #[tokio::test]
+    async fn app_008_a_retry_that_reads_a_kept_refusal_is_answered_with_it() {
+        let swept = swept().await;
+        let other = swept
+            .scripts
+            .claim(&swept.calls, &swept.run_id, "apr_00002")
+            .await
+            .map(Result::err);
+        assert!(other.is_none(), "a retry of another request: {other:?}");
+        assert!(
+            swept.row().await.is_some_and(|row| row.answer.is_some()),
+            "a retry of another request took the kept refusal"
+        );
+        let answer = swept
+            .scripts
+            .claim(&swept.calls, &swept.run_id, "apr_00001")
+            .await
+            .map(Result::err);
+        let Some(Some(answer)) = answer else {
+            panic!("the retry was not answered with the kept refusal: {answer:?}");
+        };
+        assert_eq!(code_of(&answer), "approval_denied", "{answer:?}");
+        swept.given("a retry").await;
+    }
+
+    /// Item 1 of the review of #291's merge of #417: a `requestState` retry
+    /// that lost the claim of its run (`lost_claim`), and finds the row
+    /// keeping a refusal (the sweep its denial woke ended the run), is
+    /// answered with that refusal, never `approval_pending`, and takes it.
+    #[tokio::test]
+    async fn app_008_a_retry_that_lost_its_claim_to_a_kept_refusal_is_answered_with_it() {
+        let swept = swept().await;
+        let answer = swept
+            .scripts
+            .lost_claim(&swept.calls, &swept.suspensions, &swept.run_id, "apr_00001")
+            .await
+            .map(Result::err);
+        let Some(Some(answer)) = answer else {
+            panic!("the retry was not answered with the kept refusal: {answer:?}");
+        };
+        assert_eq!(code_of(&answer), "approval_denied", "{answer:?}");
+        swept.given("a retry").await;
+    }
+
+    /// Item 4 of the review of #291's merge of #417: a resume that finds its
+    /// run claimed, with a kept answer that does not open, answers
+    /// `journal_error` (`state_unreadable`), as a resume's first read does,
+    /// not `run_resuming`.
+    #[tokio::test]
+    async fn app_008_a_claimed_run_whose_answer_does_not_open_is_unreadable() {
+        let swept = swept().await;
+        let mut row = swept.row().await.expect("the row");
+        row.answer = Some(b"not a sealed answer".to_vec());
+        let answer = swept
+            .scripts
+            .answer_claimed(&swept.calls, &swept.suspensions, row, &CallContext::new())
+            .await;
+        assert_eq!(code_of(&answer), "journal_error", "{answer:?}");
+        assert!(
+            answer
+                .content
+                .iter()
+                .any(|content| format!("{content:?}").contains("could not read the stored run")),
+            "{answer:?}"
+        );
+    }
+
     /// Log lines a test reads.
     #[derive(Clone, Default)]
     struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
