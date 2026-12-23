@@ -1635,7 +1635,11 @@ mod tests {
     #[test]
     fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
         let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
-        let shown = with_resume_line(text.to_owned(), "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8");
+        let shown = with_resume_line(
+            text.to_owned(),
+            "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+            ResumeLine::ResumeRun,
+        );
         assert_eq!(
             shown,
             "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \

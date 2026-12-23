@@ -1906,6 +1906,7 @@ mod tests {
             stored: &stored,
             waited: &[],
             floor: &[],
+            resume_run: true,
         };
         // With its request, in one write (N1 of the re-check of #368).
         suspend
@@ -1932,6 +1933,7 @@ mod tests {
             stored: &stored,
             waited: &[],
             floor: &[],
+            resume_run: true,
         };
         suspend
             .store("apr_1", 2, &request("apr_1", &unscripted.run_id))
@@ -1962,6 +1964,7 @@ mod tests {
             stored: &stored,
             waited: &[],
             floor: &[],
+            resume_run: true,
         };
         suspend
             .store("apr_1", 2, &request("apr_1", "run_01"))
@@ -2080,6 +2083,7 @@ mod tests {
             stored: &stored,
             waited: &[],
             floor: &[],
+            resume_run: true,
         };
         suspend
             .store("apr_1", 1, &request("apr_1", "run_01"))
@@ -2129,6 +2133,7 @@ mod tests {
                 stored: &stored,
                 waited: &[],
                 floor: &[],
+                resume_run: true,
             }
             .store("apr_1", 1, &request("apr_1", "run_01"))
             .await
@@ -2209,6 +2214,7 @@ mod tests {
             stored: &stored,
             waited: &waited,
             floor: &[],
+            resume_run: true,
         };
         resumed.store_again("apr_2", 3).await.expect("stored");
         let row = suspensions
@@ -2383,6 +2389,7 @@ mod tests {
             stored: &stored,
             waited: &[],
             floor: &[],
+            resume_run: true,
         };
         suspend
             .store("apr_1", 2, &request("apr_1", &snapshot.run_id))
