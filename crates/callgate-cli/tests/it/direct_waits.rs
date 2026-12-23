@@ -252,6 +252,21 @@ impl Setup {
         self.answer("approve", id).await;
     }
 
+    /// [`approve`](Self::approve), with the CLI on the test clock `clock`:
+    /// a plan's sites answer for its `timeout` after the answer time the
+    /// CLI seals, so a plan approved on the real clock is already past
+    /// that on a test clock years ahead.
+    async fn approve_at(&self, id: &str, clock: &Path) {
+        let run = self
+            .command(&["approvals", "approve", id])
+            .env("CALLGATE_TEST_CLOCK", clock)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("callgate approvals");
+        assert!(run.status.success(), "approve {id}");
+    }
+
     async fn deny(&self, id: &str) {
         self.answer("deny", id).await;
     }
@@ -3314,7 +3329,7 @@ async fn plan_given_back(
     );
     let occupier = occupy(&client);
     wait_held(holds, "script_call").await;
-    setup.approve(&plan).await;
+    setup.approve_at(&plan, clock).await;
     let answer = {
         let a = resume_run(&client, Some("c1"), &run);
         tokio::pin!(a);
@@ -3376,12 +3391,20 @@ async fn app_006_f1_a_plan_continuation_that_gave_its_row_back_runs_at_the_next_
         .filter(|a| a["approval_id"] == plan.as_str())
         .collect();
     assert_eq!(answers.len(), 1, "the plan's answer: {answers:#?}");
-    let refunds: Vec<Value> = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision)
-        .await
-        .into_iter()
-        .filter(|d| d["tool"] == "svc.refund")
-        .collect();
-    assert_eq!(refunds.len(), 1, "the refund's decisions: {refunds:#?}");
+    // A call its plan answers is journaled as its ask, then its allow by
+    // the plan (plan_preview.rs): decided once is those two records.
+    let refunds: Vec<(Value, Value)> =
+        of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision)
+            .await
+            .into_iter()
+            .filter(|d| d["tool"] == "svc.refund")
+            .map(|d| (d["verdict"].clone(), d["allowed_by"].clone()))
+            .collect();
+    assert_eq!(
+        refunds,
+        [(json!("ask"), Value::Null), (json!("allow"), json!("plan"))],
+        "the refund's decisions"
+    );
 }
 
 /// Finding 1, the sweep: a plan row given back (as in the test above) and
