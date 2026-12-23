@@ -1074,6 +1074,23 @@ impl<'a> Suspend<'a> {
         Ok(Some(send_by - now))
     }
 
+    /// The longest a claimed one-call run's send may wait for its answer:
+    /// the server's timeout stored at the ask, which its claim's lease is
+    /// measured by (N9 of the architect's review of #396 at `34b9457c`).
+    /// The dispatcher bounds the send by it when the server's timeout now
+    /// is longer (after a restart with another config), so the send always
+    /// ends within the lease. `None` as for [`send_window`](Self::send_window).
+    pub(crate) fn send_timeout(&self) -> Option<std::time::Duration> {
+        self.snapshot.call.as_ref()?;
+        self.stored.held()?;
+        Some(std::time::Duration::from_millis(
+            self.snapshot
+                .limits
+                .duration_ms
+                .saturating_sub(CALL_PRE_SEND_MS),
+        ))
+    }
+
     /// This way to store the run, with `floor`, the run's floor at the call
     /// that asks (J2 of the delta re-review of #281).
     pub(crate) fn with_floor(self, floor: &'a [String]) -> Self {

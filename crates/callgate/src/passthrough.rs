@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::approvals::{Replay, Resume};
 use crate::calling::CallingMode;
 use crate::calls::{
-    Calls, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
     unknown_tool,
 };
 use crate::listing::Lookup;
@@ -158,13 +158,12 @@ impl Resume for Passthrough {
             .split_once(SEPARATOR)
             .map(|(server, tool)| format!("{server}.{tool}"));
         let arguments = Value::Object(retried.arguments.clone().unwrap_or_default());
+        let retried = match tool.as_deref() {
+            Some(tool) => Retried::Call(tool, &arguments),
+            None => Retried::Other,
+        };
         self.calls
-            .retry_refused(
-                run_id,
-                approval_id,
-                tool.as_deref().map(|tool| (tool, &arguments)),
-                false,
-            )
+            .retry_refused(run_id, approval_id, retried, false)
             .await
     }
 

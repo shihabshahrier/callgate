@@ -306,6 +306,14 @@ fn unknown(id: &str) -> Refusal {
 ///   `requestState` retry or the identical call), after its claim and its
 ///   chain's check, before the tool is looked up. So a test can make the
 ///   claimer slow past its time to send (B of the review of #396).
+/// - `call_looked_up`: a stored one-call run's claimer, after its tool's
+///   lookup, before its call is decided. With `call_claimed`, a test can
+///   hold two claimers of one run in one `serve` in turn (B1 of the
+///   architect's review of #396 at `34b9457c`).
+/// - `call_asking`: a resume's call, decided (`ask`), right before it
+///   checks its time to send again and takes the request's answer. So a
+///   test can let that time run out between the two (N2 of the review at
+///   `34b9457c`).
 /// - `call_allowed`: a stored one-call run's call, once it is decided and
 ///   allowed and the journal is found writable, right before its time to
 ///   send is read for the dispatcher. So a test can let that time run out

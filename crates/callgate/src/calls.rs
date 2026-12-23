@@ -54,7 +54,7 @@ use crate::tool_labels::ToolLabels;
 const SEQUENCE: u64 = 1;
 
 mod direct;
-pub(crate) use direct::Shaper;
+pub(crate) use direct::{Retried, Shaper};
 
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user
@@ -132,6 +132,15 @@ pub(crate) struct Calls {
     conversation_mac_key: [u8; 32],
     /// Each running run's conversation, from its start until it ends.
     run_conversations: Mutex<HashMap<String, RunConversation>>,
+    /// The runs this process joined to their conversations without starting
+    /// them (a resume, a plan's continuation), from that join until the
+    /// run ends here or this process drops what it keeps for it (ruling 2
+    /// on B1 of the architect's review of #396 at `34b9457c`). Such a run
+    /// always has its entry in `run_conversations`, so one gone is an
+    /// error that fails its calls and its answer closed, never "joined no
+    /// conversation". Not cleared by [`leave`](Self::leave), so an entry
+    /// another path removed under a live claimer still finds it.
+    resumed: Mutex<std::collections::HashSet<String>>,
     /// The latest stored activity this process read or wrote for each
     /// conversation, by key (#373): one whose activity is known to be
     /// within the touch margin is not touched again. A value is never later
@@ -281,6 +290,7 @@ impl Calls {
                 .unwrap_or(i64::MAX),
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
+            resumed: Mutex::default(),
             stored_activity: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
             suspensions: None,
@@ -635,13 +645,22 @@ impl Calls {
     /// which is activity in them, and joined to everything read for the
     /// run before, so it never shrinks within a run (F1 of the review of
     /// #281). `Err` when the store cannot return it, which fails the call
-    /// closed (`taint_unavailable`). A run that joined no conversation (one
-    /// this process did not start) has none.
+    /// closed (`taint_unavailable`), and for a run this process resumed
+    /// whose entry is gone (ruling 2 on B1 of the architect's review of
+    /// #396 at `34b9457c`). A run that joined no conversation here, and was
+    /// not resumed here, has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
         let Some(keys) = lock(&self.run_conversations)
             .get(run_id)
             .map(|conversation| conversation.keys.clone())
         else {
+            if lock(&self.resumed).contains(run_id) {
+                tracing::error!(
+                    run_id = %run_id,
+                    "a resumed run's conversations are not known here; its call is refused",
+                );
+                return Err(());
+            }
             return Ok(Vec::new());
         };
         let read = self.read_taint(&keys).await.map_err(|error| {
@@ -673,10 +692,29 @@ impl Calls {
     /// before any conversation took it, so an answer withheld now, for a
     /// store that failed, is withheld or delivered again by each later
     /// delivery (L2 of the re-check of #281).
+    ///
+    /// A run this process resumed whose entry is gone (ruling 2 on B1 of
+    /// the architect's review of #396 at `34b9457c`) has no conversation to
+    /// taint and no floor to carry: its answer is withheld
+    /// (`taint_unavailable`), now and for every later delivery.
     async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> Ended {
-        let conversation = lock(&self.run_conversations)
-            .remove(run_id)
-            .unwrap_or_default();
+        let conversation = lock(&self.run_conversations).remove(run_id);
+        let resumed = lock(&self.resumed).remove(run_id);
+        let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
+            tracing::error!(
+                run_id = %run_id,
+                "a resumed run's conversations are not known here; its answer is withheld",
+            );
+            let withheld = error_result(&taint_unavailable_answer());
+            return Ended {
+                answer: withheld.clone(),
+                kept: Kept {
+                    answer: withheld,
+                    taint: self.run_taint(run_id),
+                    refused_until_ms: None,
+                },
+            };
+        };
         let taint = union(&self.run_taint(run_id), &conversation.floor);
         let delivered = self
             .deliver(
@@ -1872,6 +1910,13 @@ impl Calls {
                 // past it, nothing is spent here, and the next claimer
                 // sends. A live run claims its row in its ask, so it
                 // starts with its whole time.
+                //
+                // The test stage `call_asking`: a resume's call, decided
+                // (`ask`), right before that check (N2 of the review of
+                // `34b9457c`).
+                if resume.is_some() {
+                    crate::approvals::terminal::hold_if_asked("call_asking").await;
+                }
                 if resume.is_some()
                     && let Some(suspend) = &suspend
                     && let Err(lease_until_ms) = suspend.send_window()
@@ -2015,6 +2060,12 @@ impl Calls {
                 }
                 Ok(None) => {}
                 Err(_) => call = call.send_within(std::time::Duration::ZERO),
+            }
+            // Its send waits for its answer no longer than the timeout its
+            // claim's lease was measured by (N9 of the review of
+            // `34b9457c`).
+            if let Some(timeout) = suspend.send_timeout() {
+                call = call.timeout_within(timeout);
             }
         }
         Resolved::Ready(Box::new(Ready {
@@ -2357,6 +2408,7 @@ impl Calls {
             .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
         self.join_conversations(run_id, from, started_in.as_deref(), &[], false)
             .await;
+        lock(&self.resumed).insert(run_id.to_owned());
         Ok(())
     }
 
@@ -2429,6 +2481,21 @@ impl Calls {
         // that (#373), so it keeps no start rows here.
         self.join_conversations(run_id, from, started_in, floor, false)
             .await;
+        lock(&self.resumed).insert(run_id.to_owned());
+    }
+
+    /// Drops what this process keeps for run `run_id` in its calls: its
+    /// conversations' entry and the mark that it was resumed here, its
+    /// taint and plan, and its telemetry span, ended ([`script::let_go`],
+    /// which also drops the journal writer's state; ruling 4 on B1 of the
+    /// architect's review of #396 at `34b9457c`).
+    ///
+    /// [`script::let_go`]: crate::script::let_go
+    pub(crate) fn drop_run(&self, run_id: &str) {
+        self.leave(run_id);
+        lock(&self.resumed).remove(run_id);
+        self.forget_run(run_id);
+        self.telemetry.run_finished(run_id, None);
     }
 
     /// Stored script run `run_id`, joined to its conversations, goes on for
@@ -3117,21 +3184,7 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         .details(json!({"server": server, "cause": "listing_changed"}));
     }
     if error.code() == "not_sent_in_time" {
-        // A stored one-call run's claim ran out of time before the send (B
-        // of the review of #396).
-        let server = error.server().unwrap_or("?");
-        return ModelError::new(
-            ErrorCode::ServerUnavailable,
-            format!(
-                "{} was not made: server `{server}` was busy or still starting when its time to \
-                 be sent ran out.",
-                the_call(name)
-            ),
-            "A resumed call is sent within a bounded time after it is claimed, so that no other \
-             claimer can take its run while it is still being sent.",
-            "Make the call again; it asks for approval again if the policy asks.",
-        )
-        .details(json!({"server": server, "cause": "not_sent_in_time"}));
+        return not_sent_in_time(name, error.server().unwrap_or("?"));
     }
     if error.code() == "not_allowed" {
         // The URL is the server's, so it is not quoted to the model.
@@ -3183,6 +3236,28 @@ fn message_too_large(name: &str, server: &str) -> ModelError {
         "Use another tool, or ask for less (a narrower query or a smaller page).",
     )
     .details(json!({"server": server, "cause": "message_too_large"}))
+}
+
+/// `server_unavailable`, cause `not_sent_in_time`: a stored one-call run's
+/// call `name`, to `server`, whose claim's time to send ran out before the
+/// server took it. The server's slot or start held it (B of the review of
+/// #396), or the call was decided too late to send (N1 and N2 of the
+/// architect's reviews of #396 at `7f02e192` and `34b9457c`); one text is
+/// true of both.
+fn not_sent_in_time(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: its time to be sent ran out before server `{server}` could take \
+             it.",
+            the_call(name)
+        ),
+        "A resumed call is sent only within a bounded time after it is claimed, so that no \
+         other claimer can take its run while it is still being sent; deciding it, or the \
+         server being busy or still starting, took that time.",
+        "Make the call again; it asks for approval again if the policy asks.",
+    )
+    .details(json!({"server": server, "cause": "not_sent_in_time"}))
 }
 
 /// The call `name`, as an error's first sentence starts: the model's name,
@@ -3413,6 +3488,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N1 and N2 of the architect's reviews of #396: `not_sent_in_time` is
+    /// true whether the server held the call or the call was decided too
+    /// late, as errors.md's fifth `server_unavailable` example shows.
+    #[test]
+    fn app_002_not_sent_in_time_is_errors_md_golden() {
+        let error = not_sent_in_time("svc.refund", "svc");
+        let text = error.text();
+        eprintln!("GOLDEN server_unavailable (not_sent_in_time)\n{text}");
+        assert_eq!(
+            text,
+            crate::suspend::errors_md_example("server_unavailable", 5)
+        );
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"server": "svc", "cause": "not_sent_in_time"})
+        );
+    }
 
     /// `Calls` over no servers and an in-memory journal, its conversations
     /// in `store`, secret `tok-CANARY-conv-0123456789` loaded.

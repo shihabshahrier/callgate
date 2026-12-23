@@ -244,6 +244,7 @@ impl Dispatcher {
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
             let page = request(
                 server,
+                server.timeout(),
                 redactor.as_deref(),
                 list_page(&lease.peer, &lease.oversized, params),
             )
@@ -378,8 +379,9 @@ impl Dispatcher {
             DispatchError::new(
                 "not_sent_in_time",
                 Some(server_name),
-                "the server was busy or still starting when the call's time to be sent \
-                 ran out, so it was not sent",
+                "the call's time to be sent ran out before the server could take it (the \
+                 server was busy or still starting, or the call was decided too late), so \
+                 it was not sent",
             )
         };
         let lease = match call.send_wait() {
@@ -443,9 +445,16 @@ impl Dispatcher {
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
+        // A resumed one-call run's send is bounded by the timeout its claim's
+        // lease was measured by, when that is shorter (N9 of the review of
+        // `34b9457c`).
+        let timeout = call
+            .timeout_bound()
+            .map_or(server.timeout(), |bound| bound.min(server.timeout()));
         let response = match progress {
             None => request(
                 server,
+                timeout,
                 redactor.as_deref(),
                 call_once(&lease.peer, &lease.oversized, params, sent),
             )
@@ -467,7 +476,7 @@ impl Dispatcher {
                     redactor.as_deref(),
                     sent,
                 );
-                let (response, dropped) = request(server, redactor.as_deref(), followed)
+                let (response, dropped) = request(server, timeout, redactor.as_deref(), followed)
                     .await?
                     .map_err(ended)?;
                 if dropped > 0 {
@@ -991,15 +1000,17 @@ impl Drop for Abandoned {
     }
 }
 
-/// One request to `server`, bounded by its timeout.
+/// One request to `server`, bounded by `timeout`: its own timeout, or a
+/// shorter bound the call carries.
 async fn request<T>(
     server: &Server,
+    timeout: Duration,
     redactor: Option<&dyn LineRedactor>,
     request: impl Future<Output = Result<T, ServiceError>>,
 ) -> Result<T, DispatchError> {
-    match tokio::time::timeout(server.timeout(), request).await {
+    match tokio::time::timeout(timeout, request).await {
         Ok(result) => result.map_err(|error| service_error(server.name(), error, redactor)),
-        Err(_) => Err(timed_out(server.name(), server.timeout())),
+        Err(_) => Err(timed_out(server.name(), timeout)),
     }
 }
 

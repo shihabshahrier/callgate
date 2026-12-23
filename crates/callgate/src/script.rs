@@ -3086,38 +3086,70 @@ pub(crate) async fn claimed(
     still_resuming(suspensions, row, now_ms)
 }
 
-/// A live run whose row a resume claimed before its stop
-/// ([`AtStop::Claimed`]) leaves the run to that claimer, a script's run and
-/// a one-call run alike (F of the architect's review of #396, #393).
+/// A claimer that stops with run `row`, as it read it, held by another
+/// claim or by none: a live run whose row a resume claimed before its stop
+/// ([`AtStop::Claimed`]), or a claimer whose claim another took
+/// ([`lost_claim`]). It leaves the run to that claim, a script's run and a
+/// one-call run alike (F of the architect's review of #396, #393).
 ///
-/// - A claimer in this process goes on with what this process keeps for
-///   the run, by its id: the journal writer's state (its chain, and the
-///   asking call it re-admits before deciding it again) and the run's
-///   conversations. Neither is dropped: dropping the writer's would lose
-///   that re-admitted call before its decision, and dropping the
-///   conversations would decide the claimer's calls with less taint than
-///   the run has.
+/// - A claimer in this process, or a row no claim holds (stored again, or
+///   given back), which this process may claim next: it goes on with what
+///   this process keeps for the run, by its id: the journal writer's state
+///   (its chain, and the asking call it re-admits before deciding it
+///   again) and the run's conversations. Neither is dropped: dropping the
+///   writer's would lose that re-admitted call before its decision, and
+///   dropping the conversations would decide the claimer's calls with less
+///   taint than the run has.
 /// - A claimer in another process leaves nothing here that ends the run,
 ///   so both are dropped: the writer's state once the records queued
 ///   before are written ([`callgate_journal::Journal::forget`]), and the conversations'
 ///   entry ([`Calls::leave`]). Otherwise they would stay until `serve`
 ///   stops.
 pub(crate) fn hand_over(calls: &Calls, suspensions: &Suspensions, row: &SuspendedRow) {
-    if suspensions.claimed_here(row) {
+    // A row untaken (stored again, or given back) or taken here may be
+    // claimed by this process, now or next: what it keeps for the run
+    // stays (ruling 1 on B1 of the architect's review of #396 at
+    // `34b9457c`).
+    if !row.taken || suspensions.claimed_here(row) {
         return;
     }
     let_go(calls, &row.run_id);
 }
 
+/// [`let_go`] of run `run_id`, unless a claim of this process may hold its
+/// row (ruling 1 on B1 of the architect's review of #396 at `34b9457c`):
+/// only when the row is gone, or another process holds it
+/// ([`hand_over`]). A store that cannot tell keeps everything.
+pub(crate) async fn let_go_unless_held_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+) {
+    match suspensions.peek(run_id).await {
+        Ok(Some(row)) => hand_over(calls, suspensions, &row),
+        Ok(None) => let_go(calls, run_id),
+        Err(error) => {
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a stored run cannot be read; what this process keeps for it stays",
+            );
+        }
+    }
+}
+
 /// Drops what this process keeps for run `run_id`, which stops running
 /// here with no record that says so: its journal's chain state, call
 /// records and asks (once what is queued is written), the conversations it
-/// joined, and its taint and plan (F and N4 of the architect's reviews of
-/// #396). Journals nothing.
+/// joined, its taint and plan, and its telemetry span, ended (F and N4 of
+/// the architect's reviews of #396; ruling 4 on B1 of the review at
+/// `34b9457c`). Journals nothing. All of it is keyed by run id, so its
+/// callers drop it only once no claim of this process can hold the row:
+/// given back, gone, or another process's ([`hand_over`],
+/// [`let_go_unless_held_here`]).
 pub(crate) fn let_go(calls: &Calls, run_id: &str) {
     calls.journal().forget(run_id);
-    calls.leave(run_id);
-    calls.forget_run(run_id);
+    calls.drop_run(run_id);
 }
 
 /// Whether the claimer of `row`, as its claim returned it, may journal its

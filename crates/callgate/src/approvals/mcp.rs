@@ -475,10 +475,11 @@ impl Approver {
         if let Some(refused) = self.not_the_plans_script(&state, script).await {
             return Ok(refused.into());
         }
-        // A state of a run this surface does not resume (a script's, on a
-        // direct tool), or of a one-call run on any call but its own, is
-        // refused the same way, before its answer is taken (A and N7 of the
-        // review of #396).
+        // A state opens only the call it was issued for: a script's run's
+        // only `execute_code` of that same script, nothing on a direct tool,
+        // and a one-call run's only that same call. Anything else is
+        // refused the same way, before its answer is taken (A, N7 and N13
+        // of the reviews of #396).
         if let (Some(resume), Some(run_id), Some(retried)) =
             (resume, state.run_id.as_deref(), retried)
             && let Some(refused) = resume.refused(run_id, &state.approval_id, retried).await

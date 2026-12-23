@@ -210,7 +210,7 @@ The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what h
 
 ### invalid_answer
 
-An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). So is a script's `requestState` retried on a direct tool (a passthrough tool, or one of hybrid's `[expose] direct` tools): a script's request is answered by retrying its `execute_code` (#390). And the reverse: a one-call run's `requestState` opens only its own call, the same tool with the same canonical arguments, compared as a join compares them, on every surface (on a direct tool, that tool; in code mode, `call_tool` of it). Any other call, another tool, other arguments or another meta-tool, is refused the same way, with the cause `not_the_same_call`, and its answer is not taken (the second example; N7 of the architect's review of #396). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). A state opens only the call it was issued for, on every surface. A script's stored run's `requestState` opens only `execute_code` of that same script, matched as a resubmission joins it, by the script's MAC and the script itself: retried on a direct tool (a passthrough tool, or one of hybrid's `[expose] direct` tools, #390), on another meta-tool such as `call_tool` or `search_tools`, or with another script, it is refused the same way, with the cause `not_the_same_call`, before its answer is taken (the third example; N13 of the architect's review of #396). And a one-call run's `requestState` opens only its own call, the same tool with the same canonical arguments, compared as a join compares them, on every surface (on a direct tool, that tool; in code mode, `call_tool` of it). Any other call, another tool, other arguments or another meta-tool, is refused the same way, with the cause `not_the_same_call`, and its answer is not taken (the second example; N7 of the architect's review of #396). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
 
 ```text
 invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
@@ -218,6 +218,10 @@ invalid_answer: The approval answer was refused. The requestState does not verif
 
 ```text
 invalid_answer: The requestState is for a request of another call, so its answer was not taken. A call's request is answered by retrying that same call: the same tool with the same arguments. Retry that call with the requestState, or make this call without it.
+```
+
+```text
+invalid_answer: The requestState is for a request of a script's run, and this call is not that script, so its answer was not taken. A script's request is answered by retrying `execute_code` with that same script. Retry that `execute_code` with the requestState, or make this call without it.
 ```
 
 ### approval_decided
@@ -423,8 +427,6 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: 
 
 The tool's server could not be started or reached, or its connection closed during the call.
 
-A resumed direct call (a stored one-call run, #390) that its server's concurrency slot, or its start, held past the claim's time to send gets it too, with the cause `not_sent_in_time`: the call was not sent (data.md, "Suspended runs").
-
 ```text
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
 ```
@@ -443,6 +445,12 @@ A server that `[servers]` in the config excludes (CON-006) is never started; a c
 
 ```text
 server_unavailable: The call to `b__ping` was not made: server `b` is not allowed. The config's [servers] lists exclude it: the deny entry { name = "b" } in [servers] matches it. callgate never starts it. Use another tool; only an operator can change [servers] in the config.
+```
+
+A resumed direct call (a stored one-call run, #390) whose claim's time to send ran out before the server took it gets it too, with the cause `not_sent_in_time`, and the call was not sent: the server's concurrency slot or its start held it past that time, or the call was decided too late, after that time ran out while it was being decided (N1 and N2 of the architect's reviews of #396; data.md, "Suspended runs"). `details` is `{"server", "cause": "not_sent_in_time"}`.
+
+```text
+server_unavailable: The call to `svc.refund` was not made: its time to be sent ran out before server `svc` could take it. A resumed call is sent only within a bounded time after it is claimed, so that no other claimer can take its run while it is still being sent; deciding it, or the server being busy or still starting, took that time. Make the call again; it asks for approval again if the policy asks.
 ```
 
 ### timeout

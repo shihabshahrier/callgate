@@ -214,9 +214,13 @@ impl SuspendedRow {
 /// The claim a stored run's end is kept under (rule 3 of B of the
 /// architect's review of #396): who claimed the row, and until when, as
 /// the claim set them. Every claim of a row sets a later lease than the
-/// one before it, since a row is claimed again only once that lease
-/// passed, so the two name one claim, even of two claimers in one
-/// process.
+/// one before it, so the two name one claim, even of two claimers in one
+/// process: a row is claimed again only once that lease passed, or once
+/// its claimer gave it back ([`SuspendedStore::give_back`]), which a
+/// one-call run's claimer does only past its time to send, so the next
+/// claim starts at least that long after it and, for the same wall-time
+/// limit, sets a later lease (N4 of that review, and its review at
+/// `34b9457c`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     /// The claiming process, as it names itself.

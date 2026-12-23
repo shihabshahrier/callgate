@@ -36,8 +36,8 @@ use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
     BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, hand_over, joined,
-    journal_decided_once, kept_refusal, let_go, lost_claim, retried_row, take, take_retried,
-    waiting_run,
+    journal_decided_once, kept_refusal, let_go, let_go_unless_held_here, lost_claim, retried_row,
+    take, take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -123,24 +123,26 @@ impl Calls {
     /// run that is not stored or not the caller's, and a row that does not
     /// open.
     ///
-    /// A script's state is refused on a surface that does not resume
-    /// scripts, a direct tool (A of the review of #396): a script's request
-    /// is answered by the script's own retry.
+    /// A state opens only the call it was issued for, on every surface;
+    /// anything else is refused, with the cause `not_the_same_call`:
     ///
-    /// A retry carrying a one-call run's state must name the stored call:
-    /// the same tool and the same canonical arguments, as a join compares
-    /// them, on every surface (N7 of the architect's review of #396 at
-    /// `7f02e192`). `called` is the tool (`server.tool`) and the arguments
-    /// the retry calls, `None` for a retry that calls no tool (a meta-tool
-    /// other than `call_tool`). Anything else is refused the same way, so
-    /// a state opens only the call it was issued for. `scripts` is whether
-    /// the surface resumes a script's run (code mode); a direct tool does
-    /// not.
+    /// - A script's state opens only `execute_code` of that same script,
+    ///   matched as a resubmission joins it: by the script's MAC and the
+    ///   script itself, both sealed in the stored run (N13 of the
+    ///   architect's review of #396 at `34b9457c`). On a surface that does
+    ///   not run scripts, a direct tool, nothing matches it (A of the
+    ///   review of #396). A run stored with no MAC matches nothing.
+    /// - A one-call run's state opens only the stored call: the same tool
+    ///   with the same canonical arguments, as a join compares them (N7 of
+    ///   the review at `7f02e192`).
+    ///
+    /// `retried` is what the retry does; `scripts` is whether the surface
+    /// runs scripts (code mode and hybrid).
     pub(crate) async fn retry_refused(
         &self,
         run_id: &str,
         approval_id: &str,
-        called: Option<(&str, &Value)>,
+        retried: Retried<'_>,
         scripts: bool,
     ) -> Option<CallToolResult> {
         let suspensions = self.suspensions.as_deref()?;
@@ -156,13 +158,27 @@ impl Calls {
         }
         let stored = suspensions.open(&row).ok()?;
         match &stored.snapshot.call {
-            None => (!scripts).then(|| error_result(&not_a_call(run_id, approval_id))),
+            None => {
+                let same = match retried {
+                    Retried::Script(code) if scripts => {
+                        let mac = suspensions.script_mac(code);
+                        mac.is_some()
+                            && stored.snapshot.script_mac == mac
+                            && stored.snapshot.code == code
+                    }
+                    _ => false,
+                };
+                (!same).then(|| error_result(&not_the_script(run_id, approval_id)))
+            }
             Some(call) => {
-                let same = called.is_some_and(|(tool, arguments)| {
-                    tool == call.full_name()
-                        && callgate_gate::canonical_json(arguments)
-                            == callgate_gate::canonical_json(&call.arguments)
-                });
+                let same = match retried {
+                    Retried::Call(tool, arguments) => {
+                        tool == call.full_name()
+                            && callgate_gate::canonical_json(arguments)
+                                == callgate_gate::canonical_json(&call.arguments)
+                    }
+                    Retried::Script(_) | Retried::Other => false,
+                };
                 (!same).then(|| error_result(&not_the_same_call(run_id, approval_id)))
             }
         }
@@ -467,6 +483,10 @@ impl Calls {
                 return ended.answer;
             }
         };
+        // The test stage `call_looked_up`: a claimer after its tool's
+        // lookup, before its call is decided (B1 of the architect's review
+        // of #396 at `34b9457c`).
+        crate::approvals::terminal::hold_if_asked("call_looked_up").await;
         let waits = stored.waits();
         let storing = Storing {
             suspensions,
@@ -531,20 +551,30 @@ impl Calls {
             // process keeps for the run goes, and the claimer gives the row
             // back, so the next claimer sends the call at once, not once
             // this claim's lease passed (N4 of the review of `7f02e192`).
+            //
+            // The row goes back first, and what this process keeps for the
+            // run goes only once nothing of this process's needs it (B1 of
+            // the review of `34b9457c`): it is keyed by run id, so a newer
+            // claimer of the run in this process shares it. Given back,
+            // the compare-and-set says no claim holds the row; not given
+            // back, it goes only when the row is gone or another process
+            // holds it.
             CallEnd::Unheld { lease_until_ms } => {
-                let_go(self, run_id);
                 let Some(storing) = storing else {
                     // Not reached: only a call with a store holds a claim.
                     return error_result(&resuming_call(run_id, 0));
                 };
-                let now = storing.suspensions.now_ms();
+                let suspensions = storing.suspensions;
+                let now = suspensions.now_ms();
                 let given = match storing.stored.held() {
-                    Some(held) => storing.suspensions.give_back(run_id, &held).await,
+                    Some(held) => suspensions.give_back(run_id, &held).await,
                     None => false,
                 };
                 let left = if given {
+                    let_go(self, run_id);
                     0
                 } else {
+                    let_go_unless_held_here(self, suspensions, run_id).await;
                     lease_until_ms.saturating_sub(now)
                 };
                 return error_result(&resuming_call(run_id, left));
@@ -714,18 +744,37 @@ impl Calls {
     }
 }
 
+/// What a retry that carries a `requestState` does, to match against the
+/// run the state is for ([`Calls::retry_refused`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Retried<'a> {
+    /// Calls the tool `server.tool` with these arguments: a direct tool, or
+    /// code mode's `call_tool`.
+    Call(&'a str, &'a Value),
+    /// Runs this script: `execute_code`.
+    Script(&'a str),
+    /// Anything else: another meta-tool, or a call no tool answers.
+    Other,
+}
+
 /// `invalid_answer`: a `requestState` of script run `run_id`'s request
-/// `approval_id`, retried on a direct tool (A of the review of #396). Its
-/// answer was not taken.
-fn not_a_call(run_id: &str, approval_id: &str) -> ModelError {
+/// `approval_id`, retried on a call that is not `execute_code` of that same
+/// script: a direct tool (A of the review of #396), another meta-tool, or
+/// another script (N13 of the architect's review of #396 at `34b9457c`).
+/// Its answer was not taken.
+pub(crate) fn not_the_script(run_id: &str, approval_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::InvalidAnswer,
-        "The requestState is for a request of a script's run, not of this call, so its answer \
-         was not taken.",
-        "A script's request is answered by retrying the `execute_code` call it came with.",
-        "Retry that `execute_code` call with the requestState, or make this call without it.",
+        "The requestState is for a request of a script's run, and this call is not that \
+         script, so its answer was not taken.",
+        "A script's request is answered by retrying `execute_code` with that same script.",
+        "Retry that `execute_code` with the requestState, or make this call without it.",
     )
-    .details(json!({"run_id": run_id, "approval_id": approval_id}))
+    .details(json!({
+        "run_id": run_id,
+        "approval_id": approval_id,
+        "cause": "not_the_same_call",
+    }))
 }
 
 /// `invalid_answer`: a retry carried one-call run `run_id`'s state, for
@@ -825,6 +874,21 @@ mod tests {
         eprintln!("GOLDEN journal_error (one call)\n{}", join.text());
         assert_eq!(join.text(), errors_md_example("journal_error", 3));
         assert!(!join.text().contains("resume_run"), "{}", join.text());
+    }
+
+    /// N13 of the architect's review of #396 at `34b9457c`: a script's
+    /// `requestState` retried on any call but `execute_code` of that same
+    /// script, as errors.md's third `invalid_answer` example shows.
+    #[test]
+    fn app_002_n13_not_the_script_is_errors_md_golden() {
+        let error = not_the_script(RUN, "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P");
+        let text = error.text();
+        eprintln!("GOLDEN invalid_answer (not the script)\n{text}");
+        assert_eq!(text, errors_md_example("invalid_answer", 3));
+        assert_eq!(
+            error.details_value().expect("details")["cause"],
+            "not_the_same_call"
+        );
     }
 
     /// N7 of the architect's review of #396 at `7f02e192`: a one-call

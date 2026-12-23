@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
     unknown_tool,
 };
 use crate::listing::Lookup;
@@ -377,7 +377,8 @@ impl Shaper for CodeMode {
 #[async_trait]
 impl Resume for CodeMode {
     /// A one-call run's state opens only `call_tool` of its own call (N7 of
-    /// the architect's review of #396 at `7f02e192`); a script's goes on.
+    /// the architect's review of #396 at `7f02e192`), and a script's only
+    /// `execute_code` of its own script (N13 of the review at `34b9457c`).
     async fn refused(
         &self,
         run_id: &str,
@@ -385,22 +386,18 @@ impl Resume for CodeMode {
         retried: &CallToolRequestParams,
     ) -> Option<CallToolResult> {
         let arguments = retried.arguments.clone().unwrap_or_default();
-        let called = match MetaToolCall::parse(retried.name.as_ref(), &arguments) {
-            Ok(MetaToolCall::CallTool { tool, arguments }) => Some((
-                tool.to_owned(),
-                Value::Object(arguments.cloned().unwrap_or_default()),
-            )),
-            _ => None,
+        let parsed = MetaToolCall::parse(retried.name.as_ref(), &arguments);
+        let called;
+        let retried = match &parsed {
+            Ok(MetaToolCall::CallTool { tool, arguments }) => {
+                called = Value::Object(arguments.cloned().unwrap_or_default());
+                Retried::Call(tool, &called)
+            }
+            Ok(MetaToolCall::ExecuteCode { code }) => Retried::Script(code),
+            _ => Retried::Other,
         };
         self.calls
-            .retry_refused(
-                run_id,
-                approval_id,
-                called
-                    .as_ref()
-                    .map(|(tool, arguments)| (tool.as_str(), arguments)),
-                true,
-            )
+            .retry_refused(run_id, approval_id, retried, true)
             .await
     }
 

@@ -1984,7 +1984,7 @@ impl Writer {
     /// Builds and stores the entries of `records`, one append per run.
     async fn write(&mut self, records: Vec<(String, u64, Body)>) {
         let mut groups: Vec<Group> = Vec::new();
-        for (run_id, at_ms, body) in records {
+        for (run_id, at_ms, mut body) in records {
             // A sealed result is a row of `results`, not an entry: it needs
             // no chain.
             if let Body::Recorded(row) = body {
@@ -2023,10 +2023,28 @@ impl Writer {
                     }
                 }
             }
-            // A state queued after the run's end (a stop that read the run
-            // as waiting just before a join ended it) is dropped.
-            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
-                continue;
+            // After a run's end, its state and its calls' outcomes are not
+            // journaled: a state queued after it (a stop that read the run
+            // as waiting just before a join ended it, point 2 of the
+            // re-check of #368) is dropped, and so is a call's result, such
+            // as that of a send that outlived its claim (N9 of the
+            // architect's review of #396 at `34b9457c`): the run ended
+            // without it. Records about a request (item 2 of the review of
+            // #394) and a replay's records after an end whose answer was
+            // not kept go on as before.
+            if self.finished.contains(&run_id) {
+                match body {
+                    Body::RunState(_) => continue,
+                    Body::Result(result) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            seq = result.sequence,
+                            "a call's result queued after its run's end is not journaled",
+                        );
+                        continue;
+                    }
+                    other => body = other,
+                }
             }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;
