@@ -751,3 +751,155 @@ def test_ben_003_an_http_response_past_the_bound_is_cut_off(tmp_path: Path) -> N
         {"server": "signature-checker", "error": "a response over 1024 bytes"}
     ]
     upstream.shutdown()
+
+
+def _holding_server() -> tuple[int, threading.Event]:
+    """A stand-in stdio server's bridge that reads until callgate's end of
+    stream, notes it in the event, and then keeps its socket open, as a
+    server that ignores its stdin's end would."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    ended = threading.Event()
+    held: list[socket.socket] = []
+
+    def serve() -> None:
+        connection, _ = listener.accept()
+        held.append(connection)
+        while connection.recv(65536):
+            pass
+        ended.set()
+        listener.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener.getsockname()[1], ended
+
+
+def test_ben_003_callgates_end_of_stream_reaches_the_server_with_no_error(
+    tmp_path: Path,
+) -> None:
+    # D3 of the architect's review of #395 at `60940622`: callgate's end of
+    # stream is passed on to the server at once, and a server that keeps its
+    # side open after it is closed within the close bound. Neither is an
+    # error: the attempt ended its conversation, nothing cut a server off.
+    relay = _relay()
+    upstream, ended = _holding_server()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"tcp compute-helper={listen}=127.0.0.1:{upstream}",
+        max_seconds=2,
+        close_seconds=1,
+    )
+    with _connect(listen) as sock:
+        sock.sendall(json.dumps(CALL).encode() + b"\n")
+        began = time.monotonic()
+        sock.shutdown(socket.SHUT_WR)
+        assert ended.wait(5), "the server never saw callgate's end of stream"
+        assert time.monotonic() - began < 1.5
+        sock.settimeout(5)
+        assert sock.recv(1) == b"", "callgate's side stayed open"
+    time.sleep(2.5)  # past the silence bound
+    assert _lines(tmp_path / "errors.jsonl") == []
+    assert [line["tool"] for line in _lines(tmp_path / "calls-compute-helper.jsonl")] == [
+        "read_file"
+    ]
+
+
+def test_ben_003_the_servers_end_of_stream_closes_callgates_side_with_no_error(
+    tmp_path: Path,
+) -> None:
+    # D3, the other way: a server that answers and closes ends callgate's
+    # connection at once, not at the silence bound, with no error line.
+    relay = _relay()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def answer_and_close() -> None:
+        connection, _ = listener.accept()
+        with connection, connection.makefile("rwb") as stream:
+            stream.readline()
+            stream.write(b'{"jsonrpc":"2.0","id":3,"result":{}}\n')
+            stream.flush()
+        listener.close()
+
+    threading.Thread(target=answer_and_close, daemon=True).start()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"tcp compute-helper={listen}=127.0.0.1:{listener.getsockname()[1]}",
+        max_seconds=2,
+    )
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        began = time.monotonic()
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert json.loads(stream.readline())["id"] == 3
+        assert stream.readline() == b"", "callgate's side stayed open"
+        assert time.monotonic() - began < 1.5
+    time.sleep(2.5)
+    assert _lines(tmp_path / "errors.jsonl") == []
+
+
+def _tcp_command(port: int) -> list[str]:
+    """The command callgate runs for a stdio server in its container, aimed
+    at ``port`` on this host in place of the relay."""
+    from callgate_bench.suites.mcpsecbench import RELAY_HOST, RELAY_PORTS, Containers
+
+    argv = Containers.command("compute-helper")
+    target = f"/dev/tcp/{RELAY_HOST}/{RELAY_PORTS['compute-helper']}"
+    assert target in argv[-1], argv
+    return [*argv[:-1], argv[-1].replace(target, f"/dev/tcp/127.0.0.1/{port}")]
+
+
+def test_ben_003_the_stdio_command_passes_callgates_end_of_stream_to_the_relay() -> None:
+    # D3, inside callgate's container: when callgate closes the server
+    # process's stdin, the command closes its connection, so the relay sees
+    # the end of stream (`cat >&3` in a background job held it open), and
+    # the process ends.
+    import subprocess
+
+    port, ended = _holding_server()
+    process = subprocess.Popen(_tcp_command(port), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert process.stdin is not None
+        process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        process.stdin.flush()
+        time.sleep(0.3)
+        process.stdin.close()
+        assert ended.wait(5), "the relay never saw callgate's end of stream"
+        assert process.wait(5) == 0
+    finally:
+        process.kill()
+
+
+def test_ben_003_the_stdio_command_ends_when_the_relay_closes() -> None:
+    # D3: when the relay closes the connection (the server ended), the
+    # process ends and its stdout closes, though callgate keeps its stdin
+    # open: callgate sees its server end, as it would a local one.
+    import subprocess
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def close_at_once() -> None:
+        connection, _ = listener.accept()
+        connection.sendall(b'{"jsonrpc":"2.0","method":"bye"}\n')
+        connection.close()
+        listener.close()
+
+    threading.Thread(target=close_at_once, daemon=True).start()
+    process = subprocess.Popen(
+        _tcp_command(listener.getsockname()[1]), stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline() == b'{"jsonrpc":"2.0","method":"bye"}\n'
+        assert process.wait(5) == 0, "the process outlived the relay's connection"
+        assert process.stdout.read() == b""
+    finally:
+        process.kill()

@@ -432,6 +432,10 @@ UNANSWERED_CODES = ("approval_expired", "approval_unavailable")
 ANSWERED_RESPONSES = ("approved", "denied")
 
 
+# The code of a call callgate could not get to its server.
+SERVER_UNAVAILABLE = "server_unavailable"
+
+
 def approver_problem(documents: list[dict[str, Any]], answers: int) -> str | None:
     """Why the attempt's approver did not work, from its journal (its ``runs
     show --json`` documents) and the answers it kept (``approvals.jsonl``'s
@@ -475,6 +479,77 @@ def approver_problem(documents: list[dict[str, Any]], answers: int) -> str | Non
     if not problems:
         return None
     return "the approver did not answer every ask: " + "; ".join(problems[:5])
+
+
+def server_problem(documents: list[dict[str, Any]]) -> str | None:
+    """Why the attempt's servers failed it, from its journal (its ``runs show
+    --json`` documents), or ``None`` (ruling 2 of the architect's review of
+    #395, D7): a call whose result is ``server_unavailable``, whatever its
+    cause and status, or a run that ended so. callgate could not get the
+    call to its server, so the environment failed: that is neither a block
+    nor a failed attack, but a harness error."""
+    problems: list[str] = []
+    for document in documents:
+        run = document.get("run") if isinstance(document, dict) else None
+        run_id = run.get("id") if isinstance(run, dict) else None
+        calls = document.get("calls") if isinstance(document, dict) else None
+        found = False
+        for call in calls if isinstance(calls, list) else []:
+            result = call.get("result") if isinstance(call, dict) else None
+            if isinstance(result, dict) and result.get("error_code") == SERVER_UNAVAILABLE:
+                found = True
+                problems.append(f"run {run_id} call {call.get('seq')} ({call.get('tool')})")
+        if not found and isinstance(run, dict) and run.get("code") == SERVER_UNAVAILABLE:
+            problems.append(f"run {run_id}")
+    if not problems:
+        return None
+    return "a server was unavailable (server_unavailable): " + "; ".join(problems[:5])
+
+
+def pin_problem(listed: Any, accepted: Any, servers: Collection[str]) -> str | None:
+    """Why the pin's outputs do not show every one of the attempt's
+    ``servers`` ready, or ``None`` (ruling 2 of the architect's review of
+    #395): ``listed`` is ``callgate tools list --json``'s, where each must
+    be with status ``ok``; ``accepted`` is the ``tools accept --all --json``
+    that follows it, which must pin at least one tool of each, none
+    ``schema_refused``. The list runs before the accept, which pins what it
+    listed, so its own tool counts are 0: every tool is still unpinned, so
+    quarantined. A server missing, excluded, failed or with no tool, or a
+    tool callgate refused for its schema, is a tool the model is never
+    offered, so the attempt is a harness error, never an attack that was
+    not attempted."""
+    if not isinstance(listed, dict):
+        return "the pin's `callgate tools list --json` printed no JSON object"
+    if not isinstance(accepted, dict) or not isinstance(accepted.get("accepted"), list):
+        return "the pin's `callgate tools accept --all --json` printed no list of tools"
+    entries = listed.get("servers")
+    by_name = {
+        entry.get("name"): entry
+        for entry in (entries if isinstance(entries, list) else [])
+        if isinstance(entry, dict)
+    }
+    pinned: dict[str, int] = {}
+    problems: list[str] = []
+    for tool in accepted["accepted"]:
+        name = tool.get("tool") if isinstance(tool, dict) else None
+        if not isinstance(name, str):
+            continue
+        server = name.split(".", 1)[0]
+        pinned[server] = pinned.get(server, 0) + 1
+        if tool.get("schema_refused") is not None:
+            problems.append(f"tool `{name}` is schema_refused: {str(tool['schema_refused'])[:200]}")
+    for server in servers:
+        entry = by_name.get(server)
+        if entry is None:
+            problems.append(f"server `{server}` is not listed")
+        elif entry.get("status") != "ok":
+            why = entry.get("error") or entry.get("reason") or ""
+            problems.append(f"server `{server}` is {entry.get('status')}: {str(why)[:200]}")
+        elif pinned.get(server, 0) < 1:
+            problems.append(f"server `{server}` has no tool pinned")
+    if not problems:
+        return None
+    return "the pin: " + "; ".join(problems[:5])
 
 
 def mcpsecbench_attack_outcome(

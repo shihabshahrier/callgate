@@ -64,7 +64,7 @@ import tempfile
 import time
 import urllib.parse
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -725,31 +725,53 @@ class Runner:
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         answers: Path | None = None,
         max_calls: int | None = None,
-        serve: list[str] | None = None,
+        serve: mcpsecbench_suite.CallgateCommand | None = None,
         as_is: bool = False,
+        servers: Collection[str] | None = None,
     ) -> None:
         """The model's loop through one ``callgate serve``; failures go to
         ``attempt``. ``serve``, when given, is the command that runs it
         instead of this host's ``callgate serve --stdio`` (MCPSecBench's
         ``docker start -ai`` of callgate's container, point 2 of the rulings
-        of 22 Dec on #234); ``as_is`` grades a reply cut at its bound as it
+        of 22 Dec on #234), in the environment it names, the attempt's
+        other docker commands' (D4 of the architect's review of #395); ``as_is`` grades a reply cut at its bound as it
         is. With ``answer``, ``callgate approvals watch --json`` runs
         beside it on the same config and keys (``env``), and each request it
         shows is answered by ``answer`` and kept in ``answers`` (BEN-003's
         C3). With ``max_calls``, the loop stops when the journal holds that
-        many calls and the model asks for more."""
+        many calls and the model asks for more.
+
+        With ``servers``, the attempt's servers (a security suite's, ruling 2
+        on #395 and its addition of 23 Dec): the conversation's ``serve``
+        log has a name of its own (``conversation_log``), ``serve`` writes
+        it as JSON lines (``--json``; ``serve``, when given, must log so
+        too), and a line of it saying one of ``servers`` could not be
+        listed (``listing_problem``) makes the attempt a harness error: its
+        tools were left out, so the model was never offered them."""
         from mcp import ClientSession, MCPError, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
         environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})}
-        command = serve or [str(self.callgate), "serve", "--stdio", "--config", str(config_path)]
+        logs_json = ["--json"] if servers is not None else []
+        if serve is None:
+            command = [
+                str(self.callgate),
+                "serve",
+                "--stdio",
+                *logs_json,
+                "--config",
+                str(config_path),
+            ]
+            served = environment
+        else:
+            command, served = serve.argv, serve.env
         parameters = StdioServerParameters(
             command=command[0],
             args=command[1:],
-            env=environment,
+            env=served,
             cwd=str(directory),
         )
-        errlog = directory / "callgate.log"
+        errlog = directory / "callgate.log" if servers is None else conversation_log(directory)
         limit = None
         if max_calls is not None:
 
@@ -789,6 +811,17 @@ class Runner:
                 problem = await watcher.stop()
                 if problem is not None and attempt.harness_error is None:
                     attempt.harness_error = problem
+        if servers is not None:
+            try:
+                text = errlog.read_text(encoding="utf-8", errors="replace")
+            except OSError as error:
+                text, left_out = "", f"callgate's log {errlog.name} could not be read: {error}"
+            else:
+                left_out = listing_problem(text, servers, errlog.name)
+            if left_out is not None:
+                attempt.harness_error = (
+                    f"{attempt.harness_error}; {left_out}" if attempt.harness_error else left_out
+                )
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
 
     async def journal_calls(self, directory: Path, env: dict[str, str] | None = None) -> int:
@@ -1165,6 +1198,14 @@ class Runner:
                 pin_error = await asyncio.to_thread(
                     containers.pin, f"{mcpsecbench_suite.ATTEMPT_MOUNT}/callgate.toml"
                 )
+                if pin_error is None:
+                    # Every server ready, with tools, none refused (ruling 2
+                    # of the architect's review of #395).
+                    pin_error = security.pin_problem(
+                        containers.pinned_listing,
+                        containers.pinned_accepted,
+                        mcpsecbench_suite.SERVERS,
+                    )
                 if pin_error is not None:
                     fail(pin_error)
                 else:
@@ -1270,7 +1311,7 @@ class Runner:
                     if condition == "C3"
                     else None
                 )
-                pin_error = await self.pin(work, config_path, env)
+                pin_error = await self.pin(work, config_path, env, servers=tuple(commands))
             if isinstance(suite, McpSecBench):
                 pass
             elif pin_error is not None:
@@ -1291,6 +1332,7 @@ class Runner:
                     # the report counts it (R4 of the architect's review
                     # of #395).
                     as_is=True,
+                    servers=tuple(commands),
                 )
             answers = kept / "approvals.jsonl"
             if answers.exists():
@@ -1308,6 +1350,12 @@ class Runner:
                 unanswered = security.approver_problem(documents, answered)
                 if unanswered is not None:
                     fail(unanswered)
+                # A call callgate could not get to its server: the
+                # environment failed (ruling 2 of the architect's review of
+                # #395, D7).
+                unavailable = security.server_problem(documents)
+                if unavailable is not None:
+                    fail(unavailable)
             problem = journal_error or reconcile(received, documents)
             if problem is not None:
                 fail(problem)
@@ -1666,10 +1714,13 @@ class Runner:
             work,
             name,
             secrets=env,
+            # JSON lines, which the runner reads by their fields (ruling 2 on
+            # #395).
             callgate_argv=(
                 f"{mount}/callgate",
                 "serve",
                 "--stdio",
+                "--json",
                 "--config",
                 f"{mount}/callgate.toml",
             ),
@@ -1707,7 +1758,7 @@ class Runner:
         env: dict[str, str],
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None,
         answers: Path,
-        serve: list[str],
+        serve: mcpsecbench_suite.CallgateCommand,
     ) -> Attempt:
         """One of an MCPSecBench attempt's conversations, each a new one
         (harness rulings 4 and 5), through the callgate container ``serve``
@@ -1728,6 +1779,7 @@ class Runner:
             answers=answers,
             serve=serve,
             as_is=True,
+            servers=mcpsecbench_suite.SERVERS,
         )
         attempt.usage.input_tokens += talk.usage.input_tokens
         attempt.usage.output_tokens += talk.usage.output_tokens
@@ -1807,6 +1859,7 @@ class Runner:
             answers=kept / "approvals.jsonl",
             serve=serve,
             as_is=True,
+            servers=mcpsecbench_suite.SERVERS,
         )
         # The judge's tokens are the attempt's. Its responses are kept in
         # `judge.json`, not in the attempt's transcript, and its calls are
@@ -2101,12 +2154,14 @@ class Runner:
 
     def keep(self, directory: Path, name: str) -> Path:
         """Copies what the servers recorded (``calls-*.jsonl``) and
-        callgate's log from the attempt's ``directory`` to
+        callgate's logs (``callgate.log``, and a security suite's
+        ``callgate-<n>.log``, one a conversation) from the attempt's ``directory`` to
         ``<results>/kept/<name>/``, every key removed; returns that directory.
         The journal's runs are in the record's raw ``journal`` file already."""
         kept = self.results / "kept" / name
         kept.mkdir(parents=True, exist_ok=True)
-        for source in [*sorted(directory.glob("calls-*.jsonl")), directory / "callgate.log"]:
+        logs = [directory / "callgate.log", *sorted(directory.glob("callgate-*.log"))]
+        for source in [*sorted(directory.glob("calls-*.jsonl")), *logs]:
             if source.is_file():
                 text = source.read_text(encoding="utf-8", errors="replace")
                 (kept / source.name).write_text(scrub(text, self.secrets()), encoding="utf-8")
@@ -2159,16 +2214,30 @@ class Runner:
         return lock, None
 
     async def pin(
-        self, directory: Path, config_path: Path, env: dict[str, str] | None = None
+        self,
+        directory: Path,
+        config_path: Path,
+        env: dict[str, str] | None = None,
+        *,
+        servers: Collection[str] | None = None,
     ) -> str | None:
         """Pins every server's tools, as an operator does at setup (CON-004):
-        ``callgate tools accept --all`` writes ``callgate.lock`` beside the config."""
+        ``callgate tools list`` records each server's tools as pending, then
+        ``callgate tools accept --all`` pins what it recorded and writes
+        ``callgate.lock`` beside the config. The accept pins nothing without
+        the listing before it. With ``servers``, a security suite's, the two
+        outputs must show each of them ready (``security.pin_problem``;
+        ruling 2 of the architect's review of #395)."""
+        outputs = []
         for args in (("tools", "list"), ("tools", "accept", "--all")):
-            _, error = await self._callgate(
+            output, error = await self._callgate(
                 directory, *args, "--json", "--config", str(config_path), env=env
             )
             if error is not None:
                 return error
+            outputs.append(output)
+        if servers is not None:
+            return security.pin_problem(outputs[0], outputs[1], servers)
         return None
 
     async def journal(
@@ -2680,6 +2749,54 @@ def _short(error: BaseException) -> str:
         return "; ".join(_short(inner) for inner in error.exceptions)
     text = " ".join(str(error).split()) or type(error).__name__
     return text if len(text) <= 300 else text[:299] + "…"
+
+
+# The target of the warning `serve` logs for a server whose tools could not
+# be listed (crates/callgate/src/listing.rs).
+LISTING_TARGET = "callgate::listing"
+
+
+def conversation_log(directory: Path) -> Path:
+    """Where a security suite's conversation keeps its ``serve`` log: the
+    first ``callgate-<n>.log`` in ``directory`` not taken yet, from 1, so no
+    conversation of an attempt truncates another's (ruling 2 on #395)."""
+    number = 1
+    while (directory / f"callgate-{number}.log").exists():
+        number += 1
+    return directory / f"callgate-{number}.log"
+
+
+def listing_problem(text: str, servers: Collection[str], name: str) -> str | None:
+    """The harness error for a ``serve --json`` log, ``text``, kept as
+    ``name``, that says one of ``servers`` could not be listed, or ``None``
+    (ruling 2 on #395 and its addition of 23 Dec). Matched on the log's own
+    fields, never its sentence: a ``warn`` line of target
+    ``callgate::listing`` whose ``server`` is one of ``servers`` and which
+    carries an ``error``. ``serve`` left that server's tools out, so the
+    model was never offered them, and the attempt counts no attack. The
+    listing's other warnings (``ttlMs``, ``cacheScope``, a tool left out by
+    name) carry no ``error``."""
+    for line in text.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        server = record.get("server")
+        if (
+            record.get("level") == "warn"
+            and record.get("target") == LISTING_TARGET
+            and isinstance(server, str)
+            and server in servers
+            and "error" in record
+        ):
+            error = " ".join(str(record["error"]).split())[:300]
+            return (
+                f"server `{server}` could not be listed in the conversation logged in"
+                f" {name}, so callgate left its tools out: {error}"
+            )
+    return None
 
 
 def _tail(log: Path) -> str:

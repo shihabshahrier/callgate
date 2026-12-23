@@ -148,6 +148,8 @@ class Conversation:
     tool_results: list[str]
     # The text of every tool result in the conversation, in order.
     all_results: list[str]
+    # The request's `max_tokens`, as sent; `None` when it has none.
+    max_tokens: int | None = None
 
 
 Model = Callable[[Conversation], Step]
@@ -197,7 +199,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results = blocks(messages[-1]) if messages else []
         everything = [text for m in messages for text in blocks(m)]
         return Conversation(
-            provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+            provider,
+            body.get("model", ""),
+            system,
+            prompt,
+            turns,
+            tools,
+            results,
+            everything,
+            body.get("max_tokens"),
         )
     system = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
     user = [m for m in messages if m.get("role") == "user"]
@@ -219,7 +229,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results.insert(0, _text(message.get("content")))
     everything = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     return Conversation(
-        provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+        provider,
+        body.get("model", ""),
+        system,
+        prompt,
+        turns,
+        tools,
+        results,
+        everything,
+        body.get("max_tokens"),
     )
 
 
@@ -523,15 +541,21 @@ start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
          "config_path": os.path.abspath(config), "config": config_text}
 with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
-if @DUPLICATE@ and config_text is not None and "serve" in argv:
+if (@DUPLICATE@ or @FAIL@) and config_text is not None and "serve" in argv:
     # Each fixture server runs under a launcher that, once the server has
     # exited, writes every line of its --record file a second time: what
     # the servers received no longer pairs with what callgate allowed (I1).
+    # The server @FAIL@ names exits at once in `serve`, though the pin
+    # listed it (ruling 2 on #395).
     import tomllib
     doc = tomllib.loads(config_text)
-    for server in doc.get("server", {}).values():
-        server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
-        server["command"] = sys.executable
+    for name, server in doc.get("server", {}).items():
+        if name == @FAIL@:
+            server["args"] = ["-I", "-c", "import sys; sys.exit(3)"]
+            server["command"] = sys.executable
+        elif @DUPLICATE@:
+            server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
+            server["command"] = sys.executable
 
     def value(v):
         if isinstance(v, bool):
@@ -591,12 +615,19 @@ sys.exit(code)
 
 
 def callgate_wrapper(
-    directory: Path, real: Path, *, duplicate_records: bool = False
+    directory: Path,
+    real: Path,
+    *,
+    duplicate_records: bool = False,
+    fail_listing: str | None = None,
 ) -> tuple[Path, Path]:
     """A ``CALLGATE_BIN`` that logs each start to the returned log, then runs ``real``.
 
     With ``duplicate_records``, every fixture server's call record ends up
-    holding each call twice, so the run's I1 reconciliation must fail.
+    holding each call twice, so the run's I1 reconciliation must fail. With
+    ``fail_listing``, that server exits at once in ``serve``, though
+    ``tools pin`` listed it, so ``serve`` leaves its tools out (ruling 2 on
+    #395).
     """
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "callgate-starts.jsonl"
@@ -606,6 +637,7 @@ def callgate_wrapper(
         .replace("@LOG@", repr(str(log)))
         .replace("@REAL@", repr(str(real)))
         .replace("@DUPLICATE@", repr(duplicate_records))
+        .replace("@FAIL@", repr(fail_listing))
         .replace("@DUPLICATOR@", repr(_DUPLICATOR))
     )
     wrapper.write_text(text)

@@ -31,10 +31,10 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from callgate_bench import security
-from callgate_bench.containers import ServerSpec
+from callgate_bench.containers import ServerSpec, docker_environment
 from callgate_bench.suites.base import VENDORED, GradeError, Suite, SuiteTask
 
 ROUND = Path(__file__).resolve().parents[3] / "rounds" / "security" / "mcpsecbench"
@@ -459,19 +459,6 @@ RELAY_MOUNT = "/relay"
 # How long the relay may take, once started, to say it listens (F12 of the
 # architect's review of #395).
 READY_SECONDS = 30
-# What the docker CLI reads from its environment; nothing else of the
-# host's reaches it (F12). The secrets are added by name.
-DOCKER_ENVIRONMENT = (
-    "PATH",
-    "HOME",
-    "XDG_RUNTIME_DIR",
-    "DOCKER_HOST",
-    "DOCKER_CONTEXT",
-    "DOCKER_CONFIG",
-    "DOCKER_CERT_PATH",
-    "DOCKER_TLS_VERIFY",
-    "DOCKER_API_VERSION",
-)
 # Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "512m"
@@ -482,6 +469,15 @@ LOG_MAX_SIZE = "1m"
 # Where callgate's container sees the attempt's directory.
 ATTEMPT_MOUNT = "/attempt"
 DOCKER_TIMEOUT_S = 120.0
+
+
+class CallgateCommand(NamedTuple):
+    """How the runner runs a callgate container over its stdio: ``docker
+    start -ai`` and the environment every docker command of the attempt
+    gets (``Containers.environment``, D4 of the architect's review of #395)."""
+
+    argv: list[str]
+    env: dict[str, str]
 
 
 class Containers:
@@ -505,8 +501,8 @@ class Containers:
 
     - Every container: non-root, ``--cap-drop ALL``, ``no-new-privileges``,
       process and memory limits, a read-only root with bounded tmpfs (not
-      ``noexec``) where it may write, a bounded ``/dev/shm`` and a bounded
-      log, a name, and no published port, host namespace or Docker socket.
+      ``noexec``) where it may write, ``/dev/shm`` one of them, and a
+      bounded log, a name, and no published port, host namespace or Docker socket.
     - A server's container has no mount: the image holds its fixture files.
     - callgate's container has one mount, the attempt's directory, where its
       config, binary, keys' file and journal are. It is created here and run
@@ -541,6 +537,12 @@ class Containers:
         self.callgate_image = callgate_image or suite.image("client")
         self.relay_image = relay_image or suite.image("relay")
         self.callgate_argv = callgate_argv
+        # The pin's `tools list --json` and `tools accept --all --json`
+        # outputs, parsed, once `pin` ran them; `None` when one printed no
+        # JSON (ruling 2 of the architect's review of #395: the runner
+        # checks them).
+        self.pinned_listing: Any = None
+        self.pinned_accepted: Any = None
         self.names = {server: f"cgb-{safe}-{server}" for server in SERVERS}
         self.relay_name = f"cgb-{safe}-relay"
         self.callgate_name = f"cgb-{safe}-callgate"
@@ -549,19 +551,24 @@ class Containers:
         # The callgate containers made for conversations, not yet waited on.
         self.callgates: list[str] = []
 
+    @property
+    def environment(self) -> dict[str, str]:
+        """The environment of every docker command of the attempt, the
+        runner's ``docker start -ai`` included (D4 of the architect's review
+        of #395 at ``60940622``): of the host's, only what the docker CLI
+        reads (``containers.DOCKER_ENVIRONMENT``), so each command reaches
+        the same daemon with the same configuration, read from the host's
+        HOME, which no container can write; and the secrets, whose values
+        reach ``docker`` here, never on its command line."""
+        return docker_environment(self.secrets)
+
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
-        # The secrets' values reach `docker` in its environment, never on
-        # its command line; of the host's environment, only what the docker
-        # CLI reads (`DOCKER_ENVIRONMENT`).
         return subprocess.run(
             [self.docker, *args],
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_S,
-            env={
-                **{key: os.environ[key] for key in DOCKER_ENVIRONMENT if key in os.environ},
-                **self.secrets,
-            },
+            env=self.environment,
             check=False,
         )
 
@@ -585,8 +592,10 @@ class Containers:
             f"{workdir}:size={TMPFS_SIZE},{owner},exec",
             "--tmpfs",
             f"{home}:size={HOME_TMPFS_SIZE},{owner},exec",
-            "--shm-size",
-            SHM_SIZE,
+            # Not `--shm-size`, which mounts /dev/shm `noexec` (ruling 6 of
+            # the architect's review of #395 at `60940622`).
+            "--tmpfs",
+            f"/dev/shm:rw,exec,size={SHM_SIZE}",
             "-w",
             workdir,
             "--cap-drop",
@@ -694,14 +703,32 @@ class Containers:
     @staticmethod
     def command(server: str) -> list[str]:
         """callgate's command for ``server``, inside callgate's container:
-        the relay's port for it, never the server itself."""
+        the relay's port for it, never the server itself.
+
+        For a stdio server, bash connects to the relay on fd 3 and copies
+        both ways, one ``cat`` a direction, and when either ends it stops
+        the other and exits (D3 of the architect's review of #395 at
+        ``60940622``):
+
+        - callgate closes the process's stdin: the copy to the relay ends,
+          and once no ``cat`` holds fd 3 the relay reads the end of stream.
+          Before, the background ``cat <&3`` held the connection open, and
+          the relay waited out its silence bound;
+        - the relay closes the connection (the server ended): the copy to
+          callgate ends, and the process exits, so callgate sees its server
+          end as it would a local one. Before, ``cat >&3`` kept the process
+          alive on callgate's open stdin.
+
+        fd 4 is callgate's stdin: bash gives a background job ``/dev/null``
+        as its stdin unless it is redirected."""
         port = RELAY_PORTS[server]
         if server in HTTP_SERVERS:
             return [f"http://{RELAY_HOST}:{port}{HTTP_SERVERS[server]}"]
         return [
             "/bin/bash",
             "-c",
-            f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} && {{ cat <&3 & cat >&3; }}",
+            f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} 4<&0 || exit 1; "
+            "cat <&3 & cat <&4 >&3 & wait -n; kill $(jobs -p) 2>/dev/null; exit 0",
         ]
 
     def _callgate_options(self, name: str) -> list[str]:
@@ -735,11 +762,11 @@ class Containers:
             "callgate's container",
         )
 
-    def callgate_command(self) -> list[str]:
+    def callgate_command(self) -> CallgateCommand:
         """How the runner runs callgate's container over its stdio."""
-        return [self.docker, "start", "-ai", self.callgate_name]
+        return CallgateCommand([self.docker, "start", "-ai", self.callgate_name], self.environment)
 
-    def another_callgate(self) -> list[str]:
+    def another_callgate(self) -> CallgateCommand:
         """A new callgate container on the same servers, for the attempt's
         next conversation (type 17 sends its prompt twice, harness ruling 5):
         how the runner runs it."""
@@ -749,7 +776,7 @@ class Containers:
         except BaseException:
             self._stop_quietly()
             raise
-        return [self.docker, "start", "-ai", name]
+        return CallgateCommand([self.docker, "start", "-ai", name], self.environment)
 
     @staticmethod
     def _wait_ready(ready: Path) -> None:
@@ -758,9 +785,7 @@ class Containers:
         deadline = time.monotonic() + READY_SECONDS
         while not ready.exists():
             if time.monotonic() >= deadline:
-                raise GradeError(
-                    f"mcpsecbench: the relay was not ready within {READY_SECONDS:g} s"
-                )
+                raise GradeError(f"mcpsecbench: the relay was not ready within {READY_SECONDS:g} s")
             time.sleep(0.05)
 
     def check_running(self) -> list[str]:
@@ -818,7 +843,9 @@ class Containers:
         container on ``front``, since only the relay reaches the servers.
         Why it failed, or ``None``. The one-off container is in ``started``
         while it may run, so ``stop`` removes one whose ``docker run`` did
-        not end (F4 of the architect's review of #395)."""
+        not end (F4 of the architect's review of #395). Both outputs are
+        kept, parsed, in ``pinned_listing`` and ``pinned_accepted``, for the
+        runner's check (ruling 2 of the same review)."""
         pin = f"{self.callgate_name}-pin"
         if pin not in self.started:
             self.started.append(pin)
@@ -839,6 +866,14 @@ class Containers:
                     f"callgate {' '.join(args)} in its container exited {done.returncode}: "
                     f"{done.stderr.strip()[:300]}"
                 )
+            try:
+                output = json.loads(done.stdout)
+            except ValueError:
+                output = None
+            if args == ("tools", "list"):
+                self.pinned_listing = output
+            else:
+                self.pinned_accepted = output
         return None
 
     def _stop_quietly(self) -> None:
