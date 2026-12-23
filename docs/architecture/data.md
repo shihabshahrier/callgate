@@ -454,6 +454,7 @@ Each cell is calls per 2,000 of the bench (`counted`, one direct call at a time)
 **Known remainders.**
 - Another command's own autocheckpoint (`callgate tools`, `approvals approve`) can copy the whole WAL; the restart is then left to `serve`'s next commit, which waits for the new header's sync once.
 - Under sustained writes, a close holds the write turn for its tail and restart write: the calls in flight at that moment queue for its length (a median of 14 ms on the dev box's disk, 12.5 to 23 ms, over 19 untraced closes), at most once per R of WAL written.
+- Case 2 holds the write turn for a `FULL` of the whole WAL, about 64 MiB: the call that waits for the turn queues for its length. On the dev box's disk (`b013b7d9`, the 1-minute load 6.4 to 10.4) it was 160 to 987 ms under `process` (median 371) and 143 to 582 ms under `fsync` (median 223), over six Case 2s each: with the task ended, and with it stopped but counted as alive, so behind. Each started a new store, written in 256 KiB results; the behind ones at the `counted` bench's rate (18 MiB/s under `process`, 3 MiB/s under `fsync`). Each Case 2 restarted the WAL, at 64.2 MiB in use. It comes only when the task has ended, is behind, or is without effect, never in the ordinary course.
 
 Retention and export (JRN-007): configurable retention by age, export to JSON Lines, and redaction rules applied at write time.
 
