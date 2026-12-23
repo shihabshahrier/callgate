@@ -233,6 +233,7 @@ def _run(
         stand_in = tmp_path / "bin" / "callgate-worker"
         stand_in.unlink(missing_ok=True)
         stand_in.write_bytes(worker)
+        stand_in.chmod(0o755)
     if no_worker:
         (tmp_path / "bin" / "callgate-worker").unlink(missing_ok=True)
     if schema_worker is not None:
@@ -240,6 +241,7 @@ def _run(
         stand_in = tmp_path / "bin" / "callgate-schema-worker"
         stand_in.unlink(missing_ok=True)
         stand_in.write_bytes(schema_worker)
+        stand_in.chmod(0o755)
     if no_schema_worker:
         (tmp_path / "bin" / "callgate-schema-worker").unlink(missing_ok=True)
     if watch is not None:
