@@ -106,3 +106,32 @@ async fn app_002_n1_a_call_with_no_time_left_to_send_is_not_sent() {
         .expect("a call with time left is sent");
     assert_eq!(server.recorder().calls_to("get_issue").len(), 2);
 }
+
+/// Z of the architect's review of #396 at `d3c445c1`: a call whose answer
+/// may be waited for no time at all (a zero bound from N9's stored timeout)
+/// is refused before it is sent, as a zero time to send is. A timeout of
+/// zero polls its future once, so the call could go out to a free server
+/// and then be reported `timeout`, though the server may have acted on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_002_z_a_call_with_a_zero_answer_bound_is_not_sent() {
+    let server = github_mock(false);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let warm = call("github.get_issue", issue_args());
+    within(dispatcher.call(permit(&warm).await, warm))
+        .await
+        .expect("a call with no bound is sent");
+
+    let unbounded =
+        call("github.get_issue", issue_args()).timeout_within(std::time::Duration::ZERO);
+    let error = within(dispatcher.call(permit(&unbounded).await, unbounded))
+        .await
+        .expect_err("no time to wait for its answer");
+    assert_eq!(error.code(), "not_sent_in_time");
+    assert_eq!(
+        server.recorder().calls_to("get_issue").len(),
+        1,
+        "it was sent"
+    );
+}
