@@ -5688,7 +5688,11 @@ mod tests {
     /// N3 of the re-check of #291 at `7030a333`: a sweep goes through every
     /// stored run, in pages. 1,000 runs that never clear (their requests
     /// cannot be read, so they wait for a resume) come first by run id; the
-    /// refused run after them is still ended.
+    /// refused run after them is still ended. Half of them were claimed by
+    /// a claimer that stopped, their leases passed: a sweep lists those too,
+    /// as a claim would take them (ruling 1 on the tester's H tests of
+    /// #419), and they stay listed; they do not hide the refused run either
+    /// (the architect on #419, for its merge with #291).
     #[tokio::test]
     async fn app_008_a_sweep_reaches_a_refused_run_past_runs_that_never_clear() {
         use std::sync::Arc;
@@ -5738,6 +5742,15 @@ mod tests {
             .await
             .expect("stored");
         }
+        // Every other one of the first 1,000, claimed by a claimer that
+        // stopped.
+        for n in (0..1_000).step_by(2) {
+            let taken = suspensions
+                .take(&format!("run_{n:05}"), &format!("apr_{n:05}"))
+                .await
+                .expect("take");
+            assert!(taken.is_some(), "run_{n:05} was not taken");
+        }
         // Only the last run's request is stored, denied.
         let now = clock.0.load(Relaxed);
         store
@@ -5786,6 +5799,15 @@ mod tests {
             Outputs::default(),
         )
         .suspending(suspensions.clone());
+        // The claims' leases passed: the sweep's list holds every run, the
+        // 500 taken ones among them.
+        let listed = suspensions.unclaimed("", 2_000).await.expect("listed");
+        assert_eq!(listed.len(), 1_001, "not every run is listed");
+        assert_eq!(
+            listed.iter().filter(|row| row.taken).count(),
+            500,
+            "the claims past their lease are not listed"
+        );
         scripts.end_refused_runs(&calls).await;
         // A sweep's end keeps the refusal on the run's row until its sealed
         // end (#368, point 3; the ruling on #291's merge of #417).
@@ -5802,14 +5824,16 @@ mod tests {
             vec!["run_01000".to_owned()],
             "the kept answer is not a refusal with its end"
         );
-        assert!(
-            suspensions
-                .peek("run_00000")
-                .await
-                .expect("peek")
-                .is_some_and(|row| row.answer.is_none()),
-            "a run with no refusal was ended"
-        );
+        for run_id in ["run_00000", "run_00001"] {
+            assert!(
+                suspensions
+                    .peek(run_id)
+                    .await
+                    .expect("peek")
+                    .is_some_and(|row| row.answer.is_none()),
+                "{run_id}, with no refusal, was ended"
+            );
+        }
     }
 
     /// What [`FailsOnce`] fails, the first time.
