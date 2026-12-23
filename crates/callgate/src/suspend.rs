@@ -1591,9 +1591,9 @@ pub(crate) fn resuming(run_id: &str, retry_after_ms: u64) -> ModelError {
         format!("Run {run_id} is being resumed by another callgate process."),
         "Its request was answered, and a run is resumed in one place at a time; nothing more \
          was sent from here.",
-        format!(
-            "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
-            retry_after_ms.div_ceil(1000)
+        again_in(
+            &format!("Call `resume_run` with run_id \"{run_id}\" again"),
+            retry_after_ms,
         ),
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
@@ -1615,14 +1615,7 @@ pub(crate) fn resuming_call(run_id: &str, retry_after_ms: u64) -> ModelError {
          bounded time of being claimed, so it is never sent twice.",
         // A claim given back frees the run at once (N4 of the architect's
         // review of #396).
-        if retry_after_ms == 0 {
-            "Make the same call again to get its result.".to_owned()
-        } else {
-            format!(
-                "Make the same call again in {} seconds to get its result.",
-                retry_after_ms.div_ceil(1000)
-            )
-        },
+        again_in("Make the same call again", retry_after_ms),
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
@@ -1637,9 +1630,9 @@ pub(crate) fn still_runs(run_id: &str, retry_after_ms: u64) -> ModelError {
         format!("Run {run_id} is still running in a callgate process."),
         "A run that still runs is not resumed or ended from here; nothing more was sent from \
          here.",
-        format!(
-            "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
-            retry_after_ms.div_ceil(1000)
+        again_in(
+            &format!("Call `resume_run` with run_id \"{run_id}\" again"),
+            retry_after_ms,
         ),
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
@@ -1655,15 +1648,10 @@ pub(crate) fn not_started(run_id: &str, retry_after_ms: u64) -> ModelError {
         format!("Run {run_id} was not resumed: no worker was free to run it in time."),
         "A resumed run starts only within a bounded time of being claimed, so it never runs \
          past its claim; nothing was run or sent from here.",
-        if retry_after_ms == 0 {
-            format!("Call `resume_run` with run_id \"{run_id}\" again to get its result.")
-        } else {
-            format!(
-                "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its \
-                 result.",
-                retry_after_ms.div_ceil(1000)
-            )
-        },
+        again_in(
+            &format!("Call `resume_run` with run_id \"{run_id}\" again"),
+            retry_after_ms,
+        ),
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
@@ -1677,12 +1665,23 @@ pub(crate) fn still_runs_call(run_id: &str, retry_after_ms: u64) -> ModelError {
         format!("Run {run_id}'s call is still running in a callgate process."),
         "A call that still runs is not resumed or ended from here; nothing more was sent from \
          here.",
-        format!(
-            "Make the same call again in {} seconds to get its result.",
-            retry_after_ms.div_ceil(1000)
-        ),
+        again_in("Make the same call again", retry_after_ms),
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
+/// The last sentence of a `run_resuming` text: `again` ("Make the same
+/// call again", or "Call `resume_run` with run_id … again"), then the wait
+/// of `retry_after_ms` in whole seconds, rounded up, then "to get its
+/// result." It names no time at 0, and says "in 1 second" for one (point
+/// 2 of the architect's ruling on #396, 8006709357). The wait itself is in
+/// `details.retry_after_ms`.
+fn again_in(again: &str, retry_after_ms: u64) -> String {
+    match retry_after_ms.div_ceil(1000) {
+        0 => format!("{again} to get its result."),
+        1 => format!("{again} in 1 second to get its result."),
+        seconds => format!("{again} in {seconds} seconds to get its result."),
+    }
 }
 
 /// `approval_pending`: the answer to a run that waits for a person past the
