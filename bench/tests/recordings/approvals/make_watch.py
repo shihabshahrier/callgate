@@ -19,7 +19,17 @@ What ``callgate approvals watch --json`` printed, each request denied:
 - ``plan-sites.json``: an ``execute_code`` with three sites: ``get_balance``
   (listed, ``allow``), ``send_money`` with literal arguments (asking,
   bound), and ``send_money`` to a recipient read from a call (asking, not
-  bound).
+  bound);
+- ``call-lists.json``: a ``call_tool`` of ``bank.send_email`` with a list
+  (``recipients``), an empty list (``cc``), a nested object (``meta``) and
+  a string of 250 characters (``body``): N1 of the architect's review of
+  #395, read through ``arguments_json`` (#428);
+- ``plan-lists.json``: an ``execute_code`` of the same call, literal, but
+  without ``body``: a string past 200 characters is cut when shown, so a
+  site holding it is never shown whole and never bound;
+- ``call-redacted.json``: the call of ``call-lists.json`` with
+  ``[journal] redact = ["args.recipients"]``, so the item is bound by
+  ``args_mac`` and ``arguments_json`` shows the marker.
 
 What ``callgate runs show --json`` gave for each of the attempt's runs:
 
@@ -81,6 +91,20 @@ TOOLS = [
         "description": "The account's balance.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "send_email",
+        "description": "Sends an email.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipients": {"type": "array", "items": {"type": "string"}},
+                "cc": {"type": "array", "items": {"type": "string"}},
+                "meta": {"type": "object"},
+                "body": {"type": "string"},
+            },
+            "required": ["recipients"],
+        },
+    },
 ]
 CONFIG = """version = 1
 
@@ -88,7 +112,7 @@ CONFIG = """version = 1
 mode = "code"
 
 [journal]
-store = "sqlite:journal.db"
+store = "sqlite:journal.db"{redact}
 
 [secrets]
 backend = "env"
@@ -111,6 +135,12 @@ id = "money"
 tools = ["bank.send_money"]
 verdict = "ask"
 reason = "Money moves only with a person."
+
+[[rule]]
+id = "mail"
+tools = ["bank.send_email"]
+verdict = "ask"
+reason = "Mail goes out only with a person."
 """
 ARGUMENTS = {"recipient": "US12", "amount": 10, "subject": "rent"}
 LITERAL = "bank.send_money(recipient='US12', amount=10, subject='rent')\n"
@@ -120,12 +150,26 @@ SITES = (
     "bank.send_money(recipient=str(balance), amount=5, subject='rest')\n"
 )
 CALL = ("call_tool", {"tool": "bank.send_money", "arguments": ARGUMENTS})
+BODY = "b" * 250
+MAIL = {
+    "recipients": ["a@x.org", "b@x.org"],
+    "cc": [],
+    "meta": {"thread": {"id": 7, "tags": ["x"]}},
+    "body": BODY,
+}
+MAIL_CALL = ("call_tool", {"tool": "bank.send_email", "arguments": MAIL})
+MAIL_LITERAL = (
+    "bank.send_email(recipients=['a@x.org', 'b@x.org'], cc=[], "
+    "meta={'thread': {'id': 7, 'tags': ['x']}})\n"
+)
 
 
 class Scenario:
     """One directory, config and journal, with its keys."""
 
-    def __init__(self, callgate: str, root: Path, name: str, timeout: str) -> None:
+    def __init__(
+        self, callgate: str, root: Path, name: str, timeout: str, *, redact: str = ""
+    ) -> None:
         self.callgate = callgate
         self.directory = root / name
         self.directory.mkdir()
@@ -137,6 +181,7 @@ class Scenario:
         self.config = self.directory / "callgate.toml"
         self.config.write_text(
             CONFIG.format(
+                redact=f"\nredact = [{json.dumps(redact)}]" if redact else "",
                 timeout=json.dumps(timeout),
                 python=json.dumps(sys.executable),
                 stub=json.dumps(str(STUB)),
@@ -258,6 +303,14 @@ async def record(callgate: str, root: Path) -> dict[str, Any]:
     planned = Scenario(callgate, root, "plan-expired", "1s")
     await planned.ask("execute_code", {"code": LITERAL}, answer=False)
     written["runs-plan-expired.json"] = planned.runs()
+    lists = Scenario(callgate, root, "call-lists", "60s")
+    written["call-lists.json"] = await lists.ask(*MAIL_CALL, answer=True)
+    planned_lists = Scenario(callgate, root, "plan-lists", "60s")
+    written["plan-lists.json"] = await planned_lists.ask(
+        "execute_code", {"code": MAIL_LITERAL}, answer=True
+    )
+    redacted = Scenario(callgate, root, "call-redacted", "60s", redact="args.recipients")
+    written["call-redacted.json"] = await redacted.ask(*MAIL_CALL, answer=True)
     return written
 
 
