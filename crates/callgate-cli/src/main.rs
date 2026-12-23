@@ -300,7 +300,19 @@ fn cli() -> Command {
         )
 }
 
+/// Removes the process's workers' scratch homes when `main` returns, however
+/// the command ended (EXE-003, #422): a command killed instead leaves its
+/// homes to the next one's sweep.
+struct ReleaseScratch;
+
+impl Drop for ReleaseScratch {
+    fn drop(&mut self) {
+        callgate::release_scratch();
+    }
+}
+
 fn main() -> ExitCode {
+    let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
