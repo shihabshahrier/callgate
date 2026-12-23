@@ -481,7 +481,7 @@ impl Approver {
             return match self.take(&id, retry.responses.get(KEY)).await {
                 Err(refused) => Ok(refused.into()),
                 Ok(Took::Left) => Ok(left_elsewhere().into()),
-                Ok(Took::Stored | Took::Decided) => {
+                Ok(Took::Stored { .. } | Took::Decided) => {
                     let planned = self.start(from, call);
                     self.drive(mcp, planned).await
                 }
@@ -522,17 +522,36 @@ impl Approver {
             // same, and the process whose call waits takes it from there
             // (finding 4).
             return Ok(match self.take(&id, retry.responses.get(KEY)).await {
-                Ok(Took::Stored) => stored_elsewhere().into(),
+                Ok(Took::Stored { .. }) => stored_elsewhere().into(),
                 Ok(Took::Left) => left_elsewhere().into(),
                 Ok(Took::Decided) => self.ended(&id, now).await.into(),
                 Err(refused) => refused.into(),
             });
         };
-        if let Err(refused) = self.take(&id, retry.responses.get(KEY)).await {
-            lock(&mcp.waiting).insert(id, waiting);
-            return Ok(refused.into());
+        let took = match self.take(&id, retry.responses.get(KEY)).await {
+            Ok(took) => took,
+            Err(refused) => {
+                lock(&mcp.waiting).insert(id, waiting);
+                return Ok(refused.into());
+            }
+        };
+        let answer = self.drive(mcp, waiting).await?;
+        // The call had given up its wait before the answer could reach it
+        // (#431): past its short wait, it stored its run and ended with
+        // `approval_pending`, the request now decided. The retry goes on
+        // as a stored run's retry does, now that the call has ended: asked
+        // the run's next request, or the run claimed once and replayed. A
+        // run the call went on with live is claimed already, and the
+        // call's answer stands.
+        if matches!(answer, CallToolResponse::Complete(_))
+            && !matches!(took, Took::Stored { reached: true } | Took::Left)
+            && let (Some(run_id), Some(resume)) = (state.run_id.as_deref(), resume)
+            && (!state.plan || stored_plan)
+            && let Some(went_on) = self.went_on(mcp, from, resume, &id, run_id).await
+        {
+            return went_on;
         }
-        self.drive(mcp, waiting).await
+        Ok(answer)
     }
 
     /// The retry of stored run `run_id`'s call, with `state`, when the call
@@ -571,25 +590,41 @@ impl Approver {
                     None => Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into()),
                 };
             }
-            Ok(Took::Stored | Took::Decided) => {}
+            Ok(Took::Stored { .. } | Took::Decided) => {}
         }
-        // A run waiting on several requests resumes once all are answered:
-        // until then, the retry is asked the next one (K4 of the review of
-        // #285).
-        if let Some(next) = resume.next_open(run_id, id).await
-            && let Ok(Some(row)) = self.engine().row(&next).await
-            && let Some(asked) = self.input_required(&row, true)
-        {
-            return Ok(CallToolResponse::InputRequired(asked));
-        }
-        if let Some(replay) = resume.claim(run_id, id).await {
-            let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
-            return self.drive(mcp, replaying).await;
+        if let Some(went_on) = self.went_on(mcp, from, resume, id, run_id).await {
+            return went_on;
         }
         match waiting {
             Some(waiting) => self.drive(mcp, waiting).await,
             None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
         }
+    }
+
+    /// What a retry of stored run `run_id`, its answer to request `id`
+    /// taken, goes on with when no call of this process holds the run:
+    /// `input_required` for the next request the run waits on, as a run
+    /// waiting on several resumes once all are answered (K4 of the review
+    /// of #285); or the run, claimed once and replayed. `None` when it has
+    /// neither: the run is not stored to be claimed here (another retry, a
+    /// resume or the call that asked has it, or it ended).
+    async fn went_on(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        from: &CallContext,
+        resume: &dyn Resume,
+        id: &str,
+        run_id: &str,
+    ) -> Option<Result<CallToolResponse, ErrorData>> {
+        if let Some(next) = resume.next_open(run_id, id).await
+            && let Ok(Some(row)) = self.engine().row(&next).await
+            && let Some(asked) = self.input_required(&row, true)
+        {
+            return Some(Ok(CallToolResponse::InputRequired(asked)));
+        }
+        let replay = resume.claim(run_id, id).await?;
+        let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
+        Some(self.drive(mcp, replaying).await)
     }
 
     /// Joins the run whose call asked request `id` to `from`'s
@@ -634,7 +669,8 @@ impl Approver {
     /// The call's result, or `input_required` as soon as it asks about a
     /// request that is still pending. An input request whose request was
     /// decided or expired meanwhile is skipped, so the client is never asked
-    /// about a decided request (finding 1).
+    /// about a decided request (finding 1). One whose request cannot be
+    /// read is not skipped: the client is asked (criterion 3 of #431).
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
@@ -666,10 +702,20 @@ impl Approver {
                         continue;
                     };
                     let now = self.engine().now_ms();
-                    let pending = matches!(
-                        self.engine().row(&state.approval_id).await,
-                        Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > now
-                    );
+                    let pending = match self.engine().row(&state.approval_id).await {
+                        Ok(Some(row)) => {
+                            row.state == ApprovalState::Pending && row.expires_at_ms > now
+                        }
+                        Ok(None) => false,
+                        // A read that fails says nothing of the request:
+                        // the client is asked, and its retry is answered
+                        // with how the request stands then (criterion 3
+                        // of #431).
+                        Err(error) => {
+                            tracing::warn!(approval_id = %state.approval_id, error = %error, "an approval request cannot be read");
+                            true
+                        }
+                    };
                     if !pending {
                         continue;
                     }
@@ -904,10 +950,9 @@ impl Approver {
             .answer(id, answer, APPROVER, CHANNEL, engine.now_ms())
             .await
         {
-            Ok(()) => {
-                self.answered(id);
-                Ok(Took::Stored)
-            }
+            Ok(()) => Ok(Took::Stored {
+                reached: self.answered(id),
+            }),
             // Another channel decided first: the call goes on with that.
             Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
             Err(AnswerError::Unknown) => Err(refused(unknown(), false)),
@@ -1020,8 +1065,9 @@ impl Approver {
 
 /// What became of a client's answer.
 enum Took {
-    /// It decided the request.
-    Stored,
+    /// It decided the request: `reached` when a wait of this process was
+    /// there to take it, so the call that waits goes on with it (#431).
+    Stored { reached: bool },
     /// A `cancel`: the request stays pending, for the other channels.
     Left,
     /// Another channel, or the timeout, decided the request first.

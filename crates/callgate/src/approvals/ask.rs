@@ -295,12 +295,18 @@ impl Approver {
     }
 
     /// Wakes the wait for request `approval_id`, once an answer to it was
-    /// stored in this process.
-    pub(crate) fn answered(&self, approval_id: &str) {
-        if let Some(woken) = lock(&self.waiting).get(approval_id) {
-            lock(&self.answered_here).insert(approval_id.to_owned());
-            woken.notify_one();
-        }
+    /// stored in this process: whether a wait of this process was there to
+    /// take it. A wait that is there takes it, even one that has just
+    /// found its short wait over ([`waited_here`](Self::waited_here));
+    /// one that has given up does not, and its call stores its run (#431).
+    pub(crate) fn answered(&self, approval_id: &str) -> bool {
+        let waiting = lock(&self.waiting);
+        let Some(woken) = waiting.get(approval_id) else {
+            return false;
+        };
+        lock(&self.answered_here).insert(approval_id.to_owned());
+        woken.notify_one();
+        true
     }
 
     /// The answer to `ask`: a request is made, the run waits for it, and
@@ -637,12 +643,25 @@ impl Approver {
 
     /// [`waited`](Self::waited), and whether the answer was taken in this
     /// process (APP-001).
+    ///
+    /// An answer taken here while the wait is registered is this wait's
+    /// ([`answered`](Self::answered) says so to its taker): one taken after
+    /// the wait last read its request, as it found its short wait over, is
+    /// read again here, so the call goes on with it rather than storing its
+    /// run with the request decided (#431). Once the wait is no longer
+    /// registered, an answer reaches no wait here, and its taker goes on
+    /// with the stored run.
     async fn waited_here(&self, approval_id: &str, short_wait: Option<Instant>) -> (WaitEnd, bool) {
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
-        let end = self.wait(approval_id, &woken, short_wait).await;
+        let mut end = self.wait(approval_id, &woken, short_wait).await;
         lock(&self.waiting).remove(approval_id);
         let here = lock(&self.answered_here).remove(approval_id);
+        if here && matches!(end, WaitEnd::ShortWaitOver) {
+            // The answer was stored before `answered` marked it, so this
+            // read finds the request decided.
+            end = self.wait(approval_id, &woken, Some(Instant::now())).await;
+        }
         if matches!(end, WaitEnd::ShortWaitOver) {
             crate::script::hold_if_asked("past_wait").await;
         }
