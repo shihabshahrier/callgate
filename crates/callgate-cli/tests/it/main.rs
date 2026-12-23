@@ -71,6 +71,9 @@ mod runtime_ask;
 mod schema;
 mod schema_serve;
 mod schema_worker;
+// Workers' scratch directories (EXE-003, #422).
+#[cfg(unix)]
+mod scratch_dirs;
 mod secrets;
 mod serve;
 mod serve_logs;
