@@ -1025,13 +1025,7 @@ async fn app_002_n4_a_claimer_out_of_time_gives_its_row_back() {
 /// it: the resumed refund is denied and not sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_n5_a_resumed_call_is_decided_on_its_conversations_taint_now() {
-    let setup = Setup::with(
-        "code",
-        "0s",
-        "[[label]]\ntools = [\"svc.ping\"]\nadd = [\"untrusted\"]\n\n\
-         [[rule]]\nid = \"no-refund-after-untrusted\"\ntools = [\"svc.refund\"]\n\
-         when = 'conv.seen(\"untrusted\")'\nverdict = \"deny\"\n",
-    );
+    let setup = Setup::with("code", "0s", NO_REFUND_AFTER_UNTRUSTED);
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:call_claimed:{}", holds.display());
@@ -1071,6 +1065,195 @@ async fn app_002_n5_a_resumed_call_is_decided_on_its_conversations_taint_now() {
     );
     assert!(!refunded(&resumed), "{resumed}");
     assert_eq!(code_of(&resumed), "denied", "{resumed}");
+}
+
+/// Polls `pending`, a claimer's call, until the test stage `stage` holds
+/// it (`<stage>-held` in `holds`): it must not answer first.
+async fn until_held<F: std::future::Future<Output = Value>>(
+    pending: &mut std::pin::Pin<&mut F>,
+    holds: &Path,
+    stage: &str,
+) {
+    let held = holds.join(format!("{stage}-held"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        tokio::select! {
+            answer = pending.as_mut() => panic!("the claimer was not held at {stage}: {answer}"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        if held.exists() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{stage} was never reached");
+    }
+}
+
+/// The config of N5's and B1's tests: `svc.ping` returns `untrusted`
+/// data, and a refund is denied once its conversation has seen it.
+const NO_REFUND_AFTER_UNTRUSTED: &str = "[[label]]\ntools = [\"svc.ping\"]\nadd = [\"untrusted\"]\n\n\
+     [[rule]]\nid = \"no-refund-after-untrusted\"\ntools = [\"svc.refund\"]\n\
+     when = 'conv.seen(\"untrusted\")'\nverdict = \"deny\"\n";
+
+/// B1 of the architect's review of #396 at `34b9457c`: two claimers of one
+/// run in one `serve`. Claimer A holds after its lookup (`call_looked_up`)
+/// while its whole lease passes; claimer B then takes the run and holds
+/// after its join (`call_claimed`), its conversation's `untrusted` taint
+/// in hand. A goes on: out of time, it answers `run_resuming`, and its
+/// row is not its own to give back. Before, A dropped what this process
+/// keeps for the run first, B's conversations with it, so B decided its
+/// refund with no conversation taint and sent it. Now A drops nothing a
+/// claim of this process holds, and B's refund is denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_b1_a_stale_claimer_drops_nothing_a_newer_claimer_here_holds() {
+    let setup = Setup::with("code", "0s", NO_REFUND_AFTER_UNTRUSTED);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed,call_looked_up:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    // The conversation reads untrusted data before either claim.
+    let pinged = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
+    assert!(code_of(&pinged).is_empty(), "the ping failed: {pinged}");
+    let (unheld, resumed) = {
+        // A claims, passes `call_claimed`, and holds after its lookup.
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "call_claimed").await;
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        until_held(&mut a, &holds, "call_looked_up").await;
+        // `call_claimed` holds the next claimer again.
+        std::fs::remove_file(holds.join("call_claimed-release")).expect("re-arm");
+        std::fs::remove_file(holds.join("call_claimed-held")).expect("re-arm");
+        // A's whole lease passes: its 60 s to send, the server's 60 s and
+        // the 30 s grace.
+        set_clock(&clock, 151);
+        let b = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(b);
+        until_held(&mut b, &holds, "call_claimed").await;
+        std::fs::write(holds.join("call_looked_up-release"), b"").expect("release");
+        let unheld = a.await;
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        (unheld, b.await)
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "B decided its refund with no conversation taint: {resumed}"
+    );
+    assert_eq!(code_of(&resumed), "denied", "{resumed}");
+}
+
+/// N2 of the architect's review of #396 at `34b9457c`: the check before a
+/// resume's ask. The claimer passes `begin`'s check, decides its call (an
+/// `ask`), and holds right before it would take the request's answer
+/// (`call_asking`) while its 60 s pass. It takes nothing: it answers
+/// `run_resuming` with its row given back, the approval is not spent, and
+/// the next `resume_run` sends the call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n2_a_resume_out_of_time_before_its_ask_spends_nothing() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_asking:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let unheld = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "call_asking").await;
+        set_clock(&clock, 61);
+        std::fs::write(holds.join("call_asking-release"), b"").expect("release");
+        resume.await
+    };
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        unheld["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the row was not given back: {unheld}"
+    );
+    assert!(
+        refunded(&resumed),
+        "the approval was spent by the claimer out of time: {resumed}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+}
+
+/// N9 of the architect's review of #396 at `34b9457c` (the reversal): a
+/// resumed one-call run's send is bounded by the smaller of the server's
+/// timeout stored at the ask, which its claim's lease is measured by, and
+/// the server's timeout now. Here `svc.transfer` asks with a 3 s timeout
+/// (time for the server to start and list its tools), `serve` restarts
+/// with 30 s, and the server answers after 5 s: the resumed call ends by
+/// the 3 s bound with `timeout`, where a 30 s bound would have let the
+/// answer through, its run has one `run_finished`, and nothing is
+/// journaled for it after that, even once the server's answer could have
+/// come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n9_a_resumed_send_is_bounded_by_the_timeout_its_lease_was_measured_by() {
+    let setup = Setup::with(
+        "code",
+        "0s",
+        "[[rule]]\nid = \"transfers\"\ntools = [\"svc.transfer\"]\nverdict = \"ask\"\n",
+    );
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("the config");
+    assert_eq!(text.matches("[server.svc]\n").count(), 1, "{text}");
+    let timeout = |seconds: u64| {
+        let with = text.replace(
+            "[server.svc]\n",
+            &format!("[server.svc]\ntimeout = \"{seconds}s\"\n"),
+        );
+        std::fs::write(&config, with).expect("write the config");
+    };
+    timeout(3);
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.transfer", json!({})).await);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    timeout(30);
+    let (child, client) = setup.serve().await;
+    let started = Instant::now();
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    // Past the server's 5 s: an answer it sent would have been journaled.
+    tokio::time::sleep(Duration::from_secs(6).saturating_sub(started.elapsed())).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "timeout", "{resumed}");
+    let entries: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run)
+        .collect();
+    let finished: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == callgate_journal::EntryKind::RunFinished)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(finished.len(), 1, "{entries:#?}");
+    assert_eq!(
+        finished[0],
+        entries.len() - 1,
+        "a record follows the run's end: {entries:#?}"
+    );
 }
 
 // --- criterion 5: the three details on every path --------------------------------------------
@@ -1689,6 +1872,90 @@ async fn app_002_n7_a_one_call_runs_request_state_opens_only_its_own_call(#[case
     stop_answering(child, client).await;
     assert_ne!(resumed.is_error, Some(true), "{mode}: {resumed:?}");
     assert!(texts(&resumed).contains("refunded"), "{mode}: {resumed:?}");
+    assert_eq!(setup.called("refund"), 1, "{mode}: not sent once");
+}
+
+/// N13 of the architect's review of #396 at `34b9457c` (N7's rule on the
+/// last surface): a script's stored run's `requestState` opens only
+/// `execute_code` of that same script, matched by the script's MAC and
+/// its sealed text, as a plan's state is. `call_tool` (even of the call
+/// that asked), `search_tools`, `resume_run` and `execute_code` of another
+/// script are refused with `invalid_answer`, cause `not_the_same_call`,
+/// before the answer is taken: nothing is sent or journaled, and the
+/// request stays pending. Before, any of them resumed the script and
+/// answered that call with the script's result. The same script, retried,
+/// still goes on, and its call is sent once.
+#[rstest::rstest]
+#[case::code("code")]
+#[case::hybrid("hybrid")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n13_a_scripts_request_state_opens_only_its_own_execute_code(#[case] mode: &str) {
+    let setup = Setup::mcp(mode, "0s");
+    let (child, client) = setup.serve_answering().await;
+    let script = "for _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
+    let execute = |code: &str| {
+        CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": code})))
+    };
+    let mut asked = input_required(once(&client, execute(script)).await);
+    // Past the plan, if one is asked for first (APP-001).
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(execute(script), &state, approve())).await);
+    }
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run_id = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run_id).await;
+    let entries = journal_entries(setup.path()).await.len();
+
+    let others: Vec<(&str, CallToolRequestParams)> = vec![
+        ("call_tool of the call that asked", call_tool_refund("o-1")),
+        (
+            "search_tools",
+            CallToolRequestParams::new("search_tools")
+                .with_arguments(object(json!({"query": "refund"}))),
+        ),
+        (
+            "resume_run",
+            CallToolRequestParams::new("resume_run")
+                .with_arguments(object(json!({"run_id": run_id}))),
+        ),
+        ("execute_code of another script", execute("print('done')\n")),
+    ];
+    for (what, other) in others {
+        let refused = complete(once(&client, retry(other, &state, approve())).await);
+        let refused = serde_json::to_value(refused).expect("json");
+        assert_eq!(
+            code_of(&refused),
+            "invalid_answer",
+            "{mode}, {what}: {refused}"
+        );
+        assert_eq!(
+            refused["structuredContent"]["details"]["cause"], "not_the_same_call",
+            "{mode}, {what}: {refused}"
+        );
+    }
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "{mode}: the script's call was sent"
+    );
+    let still = setup.pending().await;
+    assert_eq!(
+        still.len(),
+        1,
+        "{mode}: the request was answered: {still:?}"
+    );
+    assert_eq!(
+        journal_entries(setup.path()).await.len(),
+        entries,
+        "{mode}: a refused retry journaled something"
+    );
+
+    let resumed = complete(once(&client, retry(execute(script), &state, approve())).await);
+    stop_answering(child, client).await;
+    assert_ne!(resumed.is_error, Some(true), "{mode}: {resumed:?}");
+    assert!(texts(&resumed).contains("done"), "{mode}: {resumed:?}");
     assert_eq!(setup.called("refund"), 1, "{mode}: not sent once");
 }
 

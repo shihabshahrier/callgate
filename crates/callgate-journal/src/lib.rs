@@ -3103,6 +3103,107 @@ mod tests {
         assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
     }
 
+    /// N9 of the architect's review of #396 at `34b9457c`: no call's result
+    /// is journaled for a run after its `run_finished`. A result queued
+    /// after the end (a send that outlived its claim, say) is dropped, by
+    /// the writer that wrote the end and by a later one that finds the end
+    /// in the stored chain.
+    #[tokio::test]
+    async fn jrn_001_no_result_follows_a_runs_end() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("direct"))
+            .await;
+        journal
+            .call(CallRecord::new("run_1", 1, "svc.slow", json!({})))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Failed))
+            .await;
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"late": true}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"late": true}),
+            ))
+            .await;
+        later.flush().await.expect("flush");
+        let entries = store.entries("run_1").await.expect("entries");
+        let kinds: Vec<EntryKind> = entries.iter().map(|entry| entry.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::RunStarted,
+                EntryKind::Call,
+                EntryKind::RunFinished
+            ]
+        );
+        verify_chain(&entries).expect("the chain holds");
+    }
+
+    /// Ruling 3 on B1 of the architect's review of #396 at `34b9457c`: two
+    /// claimers of one run in one process. Claimer B re-admits the run's
+    /// asked call (`readmit`), and claimer A's `forget` lands after it,
+    /// dropping B's admission with the rest of the run's state. B's
+    /// decision is then refused (no call record before it, as the writer
+    /// now holds it): the gate denies with `decision_log_unavailable`, the
+    /// run is marked failed, so nothing more of it is written here, and the
+    /// stored chain is whole and unchanged. It ends as a refused decision,
+    /// never as a decision on a chain with no state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_forget_after_a_readmit_refuses_the_decision_it_admitted() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let run_id = "run-two-claimers";
+        let args = json!({"order": 7});
+        let asked = CallRecord::new(run_id, 1, "svc.refund", args.clone());
+        journal
+            .run_started(RunRecord::without_script(run_id).mode("direct"))
+            .await;
+        journal.call(asked.clone()).await;
+        // The run is stored: what the writer kept of its call goes.
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        journal.flush().await.expect("stored");
+        let stored = store.entries(run_id).await.expect("entries");
+
+        journal.readmit(asked).await;
+        journal.forget(run_id);
+        let outcome = gate
+            .check(
+                &Call::new("svc.refund", args).sequence(1),
+                &RunState::new(run_id),
+            )
+            .await;
+        let Outcome::Denied(decision) = outcome else {
+            panic!("a decision on a forgotten admission: {outcome:?}");
+        };
+        assert_eq!(decision.code.as_deref(), Some("decision_log_unavailable"));
+        assert!(
+            journal.ensure_writable(run_id).is_err(),
+            "the run is failed"
+        );
+        let entries = store.entries(run_id).await.expect("entries");
+        assert_eq!(
+            entries, stored,
+            "nothing was written for the refused decision"
+        );
+        verify_chain(&entries).expect("the chain holds");
+    }
+
     /// A memory store that refuses an append holding a `run_finished`
     /// while `refuse` is set.
     struct NoEnd {

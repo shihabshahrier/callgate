@@ -1917,6 +1917,90 @@ mod tests {
         );
     }
 
+    /// N4 of the architect's review of #396, and its review at `34b9457c`:
+    /// `give_back` returns a row untaken only from the claim that holds it,
+    /// while it keeps no answer. Given back, the row has no claimer and no
+    /// lease, and the next claim takes it at once. Refused, and the row
+    /// unchanged: from a claim another claim replaced, once an answer is
+    /// kept, from a lease that is not the claim's, and on a row nobody
+    /// claimed or that is gone.
+    async fn gives_back_only_from_its_own_claim(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        let first = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        assert!(store.give_back("run_1", &first).await.expect("give back"));
+        let given = store.suspended("run_1").await.expect("peek").expect("row");
+        assert!(!given.taken, "{given:?}");
+        assert_eq!(given.claimer, None, "{given:?}");
+        assert_eq!(given.lease_until_ms, 0, "{given:?}");
+        // At once: no lease to wait out.
+        let second = store
+            .take_suspended("run_1", "apr_1", &claim("srv_b", 11))
+            .await
+            .expect("take")
+            .expect("taken again at once")
+            .held();
+        // Another claim holds it now.
+        assert!(!store.give_back("run_1", &first).await.expect("give back"));
+        // Not the claim's lease.
+        let other_lease = Held {
+            claimer: second.claimer.clone(),
+            lease_until_ms: second.lease_until_ms + 1,
+        };
+        assert!(
+            !store
+                .give_back("run_1", &other_lease)
+                .await
+                .expect("give back")
+        );
+        let held = store.suspended("run_1").await.expect("peek").expect("row");
+        assert!(held.taken, "{held:?}");
+        assert_eq!(held.held(), second, "{held:?}");
+        // An answer kept under the claim: the row is not given back.
+        assert!(
+            store
+                .put_answer("run_1", b"DONE", &second)
+                .await
+                .expect("answer")
+        );
+        assert!(!store.give_back("run_1", &second).await.expect("give back"));
+        let kept = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(kept.answer.as_deref(), Some(b"DONE".as_slice()));
+        assert!(kept.taken, "{kept:?}");
+        // A row nobody claimed, and a row that is gone.
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("put");
+        assert!(!store.give_back("run_2", &first).await.expect("give back"));
+        assert_eq!(
+            store.suspended("run_2").await.expect("peek"),
+            Some(row("run_2", "apr_2"))
+        );
+        assert!(!store.give_back("run_9", &first).await.expect("give back"));
+    }
+
+    #[tokio::test]
+    async fn app_002_n4_a_row_is_given_back_only_from_its_own_claim_in_memory() {
+        gives_back_only_from_its_own_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_002_n4_a_row_is_given_back_only_from_its_own_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        gives_back_only_from_its_own_claim(&store).await;
+    }
+
     #[tokio::test]
     async fn app_002_b_an_end_is_kept_only_under_its_claim_in_memory() {
         keeps_an_end_only_under_its_claim(&MemoryStore::new()).await;

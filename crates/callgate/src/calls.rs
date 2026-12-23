@@ -4136,6 +4136,48 @@ mod tests {
         assert_eq!(store.take(), (0, 0), "at delivery: (reads, writes)");
     }
 
+    /// Ruling 2 on B1 of the architect's review of #396 at `34b9457c`: a run
+    /// this process resumed has its conversations' entry from
+    /// `resume_here` on, so an entry gone (removed by hand here, as a stale
+    /// claimer's drop once removed a newer claimer's) is an error, never
+    /// "joined no conversation": its call's decision fails closed
+    /// (`taint_unavailable`), and its end withholds its result, now and for
+    /// a later delivery. A run this process never joined decides with no
+    /// conversation taint, as before.
+    #[tokio::test]
+    async fn gat_005_a_resumed_run_whose_conversation_entry_is_gone_fails_closed() {
+        let store = Arc::new(Counted::default());
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named("chat-r1").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let from = CallContext::new().with_conversation(conversation);
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        calls.resume_here(run_id, &from, None, &[], "direct").await;
+        assert_eq!(
+            calls.decision_taint(run_id, Caller::Direct).await,
+            Ok(vec!["untrusted".to_owned()])
+        );
+        lock(&calls.run_conversations).remove(run_id);
+        assert_eq!(calls.decision_taint(run_id, Caller::Direct).await, Err(()));
+        let read = CallToolResult::success(vec![rmcp::model::ContentBlock::text("read")]);
+        let ended = calls.finish_ended(run_id, RunEnd::Done, &read).await;
+        for (what, answer) in [("now", &ended.answer), ("kept", &ended.kept.answer)] {
+            assert_eq!(answer.is_error, Some(true), "{what}: {answer:?}");
+            let text = serde_json::to_string(answer).expect("json");
+            assert!(text.contains("taint_unavailable"), "{what}: {text}");
+            assert!(!text.contains("\"read\""), "{what}: {text}");
+        }
+        assert_eq!(
+            calls
+                .decision_taint("run_01NEVERJOINEDHEREXXXXXXXXX", Caller::Direct)
+                .await,
+            Ok(Vec::new())
+        );
+    }
+
     /// Criterion 2 of #373: the same call in a conversation whose stored
     /// activity is past the margin makes exactly one write, the touch, and
     /// one read. Delivery, within the margin of that touch, does neither
