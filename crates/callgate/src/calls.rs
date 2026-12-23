@@ -6479,4 +6479,18 @@ mod tests {
         assert!(text.contains("is not of type"), "{text}");
         assert!(!text.contains("the value:"), "{text}");
     }
+
+    /// F4 of the review of #289 at `ad454994`: a plan's retry whose run's
+    /// start names no conversation has no conversation of its own, so it
+    /// keys no `conversation` grant, whatever the retry names: a record
+    /// without the key fails toward asking.
+    #[tokio::test]
+    async fn app_004_a_plans_retry_with_no_start_conversation_has_none_of_its_own() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-f4").expect("an id"));
+        // No `run_started` for the run: its start names no conversation.
+        calls.join_planned("run_f4", &named).await.expect("joined");
+        assert_eq!(calls.grant_scopes("run_f4"), ["run"]);
+    }
 }

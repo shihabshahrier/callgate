@@ -4210,3 +4210,218 @@ async fn app_004_a_retry_naming_no_conversation_makes_no_conversation_grant_and_
         "a pull request was sent"
     );
 }
+
+// F1 of the review of #289 at `ad454994`: a grant that was ever made is
+// never made again, a revoked one included.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_revoked_grant_is_not_made_again_when_its_run_is_claimed_again() {
+    // THIRD_ASKS's plan is stored at once (`short_wait = "0s"`) and
+    // approved with a grant on site 3, for `run` and for `conversation`.
+    // `serve` A takes the plan up, makes the grant, and is killed there
+    // (held at `plan_grants_made`), its claim's lease then run out. The
+    // operator revokes the grant. `serve` B, started after the revocation
+    // (its start sweeps the store) or before it, claims the run again:
+    // the grant is not made again. One `grant` record for it, no live
+    // grant, and site 3 asks: the pull request is not sent.
+    for scope in ["run", "conversation"] {
+        for started_after in [true, false] {
+            let case = format!("{scope}, B started after the revocation: {started_after}");
+            let setup = Setup::new("code", "");
+            rewrite(
+                &setup,
+                "timeout = \"60s\"",
+                "timeout = \"60s\"\nshort_wait = \"0s\"",
+            );
+            let (child, client) = setup.serve(&[]).await;
+            let waiting = direct(&client, "c-1", "execute_code", json!({"code": THIRD_ASKS}))
+                .await
+                .expect("task");
+            stop(child, client).await;
+            assert_eq!(code_of(&waiting), "approval_pending", "{case}: {waiting}");
+
+            let mut watch = setup.watch();
+            let request = watch.next().await;
+            let run_id = request["run_id"].as_str().expect("its run").to_owned();
+            let offer = &request["items"][2]["offer"];
+            assert!(
+                offer.is_object(),
+                "{case}: site 3 offers no grant: {request}"
+            );
+            watch
+                .answer(json!({"id": request["id"], "answer": "grant", "item": 3,
+                               "scope": scope, "constraints": {"owner": offer["owner"]}}))
+                .await;
+            until_answered(&setup).await;
+
+            // A takes the plan up and stops once it made the grant.
+            let hold = setup.path().join("hold");
+            std::fs::create_dir_all(&hold).expect("a hold directory");
+            let held = format!("hold:plan_grants_made:{}", hold.display());
+            let (mut child_a, client_a) = setup.serve(&[("CALLGATE_TEST_STORE", &held)]).await;
+            let resumed_a = direct(&client_a, "c-1", "resume_run", json!({"run_id": run_id}));
+            let started = std::time::Instant::now();
+            while !hold.join("plan_grants_made-held").exists() {
+                assert!(started.elapsed() < LIMIT, "{case}: A never made the grant");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let live = setup.grants();
+            assert_eq!(live.len(), 1, "{case}: A made no grant: {live:?}");
+            let grant_id = live[0]["grant_id"].as_str().expect("its id").to_owned();
+            child_a.start_kill().expect("kill A");
+            let _ = child_a.wait().await;
+            resumed_a.abort();
+            drop(client_a);
+            // A's claim is a stopped claimer's: its lease has run out.
+            edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+
+            let revoke = |setup: &Setup| {
+                let revoked = setup.callgate(&["grants", "revoke", &grant_id]);
+                assert_eq!(revoked.code, Some(0), "{case}: {}", revoked.stderr);
+            };
+            let (child_b, client_b) = if started_after {
+                revoke(&setup);
+                setup.serve(&[]).await
+            } else {
+                let started = setup.serve(&[]).await;
+                revoke(&setup);
+                started
+            };
+            let again = resume_in(&client_b, "c-1", &run_id).await;
+            stop(child_b, client_b).await;
+
+            let entries = journal_entries(setup.path()).await;
+            let made: Vec<Value> = grant_records(&entries)
+                .into_iter()
+                .filter(|record| record["grant_id"] == json!(grant_id))
+                .collect();
+            assert_eq!(
+                made.len(),
+                1,
+                "{case}: the grant was recorded again: {made:?}"
+            );
+            assert_eq!(setup.grants(), Vec::<Value>::new(), "{case}: a live grant");
+            let sent = setup
+                .gh
+                .requests()
+                .iter()
+                .filter(|r| {
+                    r.method == "tools/call" && r.tool.as_deref() == Some("create_pull_request")
+                })
+                .count();
+            assert_eq!(sent, 0, "{case}: site 3 was allowed: {again}");
+        }
+    }
+}
+
+/// THIRD_ASKS's plan, run in `c-1` and stored at once, approved through the
+/// terminal with a grant on site 3 for `scope`: `(setup, run_id)`.
+async fn granted_plan(scope: &str) -> (Setup, String) {
+    let setup = Setup::new("code", "");
+    rewrite(
+        &setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"0s\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = direct(&client, "c-1", "execute_code", json!({"code": THIRD_ASKS}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let mut watch = setup.watch();
+    let request = watch.next().await;
+    let run_id = request["run_id"].as_str().expect("its run").to_owned();
+    let offer = &request["items"][2]["offer"];
+    watch
+        .answer(json!({"id": request["id"], "answer": "grant", "item": 3,
+                       "scope": scope, "constraints": {"owner": offer["owner"]}}))
+        .await;
+    until_answered(&setup).await;
+    (setup, run_id)
+}
+
+/// How many pull requests `gh` was sent.
+fn pull_requests(setup: &Setup) -> usize {
+    setup
+        .gh
+        .requests()
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("create_pull_request"))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_stored_plan_resumed_from_another_conversation_makes_its_grant_for_its_own() {
+    // F2 of the review of #289 at `ad454994`: a stored run's own
+    // conversation is the one its snapshot names, whatever the request
+    // that continues it names. The plan, approved with a `conversation`
+    // grant, is resumed from `c-2`: the grant is made for `c-1`, site 3 is
+    // allowed by it, a later run in `c-1` is covered, and one in `c-2` asks.
+    let (setup, run_id) = granted_plan("conversation").await;
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-2", &run_id).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        pull_requests(&setup),
+        1,
+        "site 3 was not allowed: {resumed}"
+    );
+    let later = "pr = gh.create_pull_request\npr(owner='acme', title='later')\n";
+    let in_c1 = direct(&client, "c-1", "execute_code", json!({"code": later}))
+        .await
+        .expect("task");
+    let in_c2 = direct(&client, "c-2", "execute_code", json!({"code": later}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_ne!(in_c1["isError"], json!(true), "c-1's later run: {in_c1}");
+    assert_eq!(pull_requests(&setup), 2, "c-1's later run was not covered");
+    assert_eq!(
+        code_of(&in_c2),
+        "approval_pending",
+        "c-2's later run: {in_c2}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let made = grant_records(&entries);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0]["scope"], "conversation", "{made:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_claimed_again_whose_plan_changed_ends_its_run_grants() {
+    // F3 of the review of #289 at `ad454994`: every writer of
+    // `run_finished` ends the run's grants. `serve` A takes the plan up,
+    // makes a `run` grant, and is killed there. The policy then changes,
+    // so `serve` B, claiming the run again, finds a plan that is not the
+    // one answered and ends the run (`plan_changed`): its run grant goes.
+    let (setup, run_id) = granted_plan("run").await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:plan_grants_made:{}", hold.display());
+    let (mut child_a, client_a) = setup.serve(&[("CALLGATE_TEST_STORE", &held)]).await;
+    let resumed_a = direct(&client_a, "c-1", "resume_run", json!({"run_id": run_id}));
+    let started = std::time::Instant::now();
+    while !hold.join("plan_grants_made-held").exists() {
+        assert!(started.elapsed() < LIMIT, "A never made the grant");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(setup.grants().len(), 1, "A made no grant");
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    resumed_a.abort();
+    drop(client_a);
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    // The reads now ask too: the plan is not the one the person answered.
+    rewrite(
+        &setup,
+        "id      = \"reads\"\ntools   = [\"gh.list_repos\"]\nverdict = \"allow\"",
+        "id      = \"reads\"\ntools   = [\"gh.list_repos\"]\nverdict = \"ask\"",
+    );
+    let (child, client) = setup.serve(&[]).await;
+    let again = resume_in(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    // `plan_changed`'s code (`invalid_answer`): the approval no longer holds.
+    assert_eq!(code_of(&again), "invalid_answer", "{again}");
+    assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
+}
