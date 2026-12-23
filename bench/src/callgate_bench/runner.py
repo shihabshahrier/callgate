@@ -441,6 +441,19 @@ def _script_calls(structured: Any) -> list[str]:
     ]
 
 
+
+def callgate_environment(directory: Path) -> dict[str, str]:
+    """The environment of each ``callgate`` the bench starts: ``PATH``, the
+    attempt's directory as ``HOME``, and the bench's own ``TMPDIR`` when it
+    has one, where ``serve``'s workers' scratch homes are made (EXE-003,
+    #422: ``cargo xtask ci`` gives the bench step a ``TMPDIR`` of the run's
+    own and counts what is left in it)."""
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory)}
+    if "TMPDIR" in os.environ:
+        environment["TMPDIR"] = os.environ["TMPDIR"]
+    return environment
+
+
 class Runner:
     def __init__(
         self,
@@ -635,7 +648,7 @@ class Runner:
         parameters = StdioServerParameters(
             command=str(self.callgate),
             args=["serve", "--stdio", "--config", str(config_path)],
-            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            env=callgate_environment(directory),
             cwd=str(directory),
         )
         errlog = directory / "callgate.log"
@@ -1168,7 +1181,7 @@ class Runner:
             str(self.callgate),
             *args,
             cwd=str(directory),
-            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            env=callgate_environment(directory),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
