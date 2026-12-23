@@ -27,10 +27,11 @@
 //! - **Criterion 7:** a retry and `resume_run` racing on two `serve`
 //!   processes send the call once.
 //! - **Criterion 8:** listed as a waiting run; its result taints its
-//!   conversation as a live call's does; it takes its budget once. The
-//!   sweep and denial count (APP-008, #291), `live_until_ms` and `may_run`
-//!   (#291), and a graceful stop (#383) are not in this branch's base;
-//!   asked on #390.
+//!   conversation as a live call's does; it takes its budget once. Since
+//!   the merge of main: a refused stored call is ended by the sweep (on its
+//!   timer, and at start) and counts once (APP-008); no sweep ends a call
+//!   its process still runs (`live_until_ms`, `may_run`, #291); a call
+//!   waiting live is released by a graceful stop (#383).
 //! - **Criterion 9:** gate.md no longer says a direct call waits live.
 
 use std::path::Path;
@@ -3595,4 +3596,263 @@ async fn app_006_f4_a_row_stored_without_the_window_gets_it_at_its_first_claim()
     );
     assert_eq!(setup.called("refund"), 1);
     assert_eq!(ends(setup.path(), &run).await.len(), 1);
+}
+
+// --- criterion 8: what every stored run has (APP-008, #291, #383) ---------------------------
+
+/// Run `run`'s ends once it has one, within a minute.
+async fn ended_within_a_minute(dir: &Path, run: &str) -> Vec<Value> {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let ended = ends(dir, run).await;
+        if !ended.is_empty() {
+            return ended;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "run {run} was not ended within a minute"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// How a stored call's request is refused.
+#[derive(Debug, Clone, Copy)]
+enum Refused {
+    /// Denied by another process (`callgate approvals deny`) while `serve`
+    /// runs: its sweep, on its timer, ends the run.
+    Denied,
+    /// Left to expire, the clock moved past its expiry while `serve` runs.
+    Expired,
+    /// Denied while no `serve` runs: the next one's sweep at its start.
+    DeniedWhileNoServeRuns,
+}
+
+/// Criterion 8 (APP-008, #291): a stored one-call run is ended when its
+/// request is refused, not when someone next calls. `serve`'s sweep ends
+/// it with no retry, once, and its denial counts in its conversation once:
+/// the kept refusal then answers the first identical call and counts
+/// nothing more. With `denials_per_conversation = 2`, `c1` still calls
+/// after its first refused call, and is spent at its second: every call in
+/// it is then refused, and `c2`'s are not.
+#[rstest::rstest]
+#[case::denied(Refused::Denied)]
+#[case::expired(Refused::Expired)]
+#[case::denied_while_no_serve_runs(Refused::DeniedWhileNoServeRuns)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_c8_a_refused_stored_call_is_ended_by_the_sweep_and_counts_once(
+    #[case] how: Refused,
+) {
+    let setup = Setup::with("code", "0s", "[limits]\ndenials_per_conversation = 2\n");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (mut child, mut client) = setup.serve_with(&[clock_env]).await;
+    let code = match how {
+        Refused::Expired => "approval_expired",
+        Refused::Denied | Refused::DeniedWhileNoServeRuns => "approval_denied",
+    };
+    let mut now = 0;
+    for (n, order) in ["o-1", "o-2"].into_iter().enumerate() {
+        let (run, id) = waiting(&refund(&client, Some("c1"), order).await);
+        match how {
+            Refused::Denied => setup.deny(&id).await,
+            Refused::Expired => {
+                now += 2 * 3600;
+                set_clock(&clock, now);
+            }
+            Refused::DeniedWhileNoServeRuns => {
+                stop(child, client).await;
+                setup.deny(&id).await;
+                (child, client) = setup.serve_with(&[clock_env]).await;
+            }
+        }
+        let ended = ended_within_a_minute(setup.path(), &run).await;
+        assert_eq!(ended.len(), 1, "{how:?}, call {n}: {ended:?}");
+        assert_eq!(ended[0]["code"], code, "{how:?}, call {n}: {ended:?}");
+        if n == 0 {
+            let again = refund(&client, Some("c1"), order).await;
+            assert_eq!(code_of(&again), code, "{how:?}: {again}");
+            let ping = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
+            assert_ne!(
+                ping["isError"],
+                json!(true),
+                "{how:?}: c1 is spent after one refused call: {ping}"
+            );
+        }
+    }
+    let spent = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
+    let other = call_tool(&client, Some("c2"), "svc.ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&spent), "too_many_denials", "{how:?}: {spent}");
+    assert_ne!(other["isError"], json!(true), "{how:?}: {other}");
+    assert_eq!(setup.called("refund"), 0, "{how:?}");
+    assert_eq!(setup.called("ping"), 2, "{how:?}");
+}
+
+/// Criterion 8 (`live_until_ms` and `may_run`, #291): no sweep ends a
+/// one-call run that a process still runs, though its request is refused.
+/// The live call's short wait gives up and it holds at `run_stopping`, its
+/// row stored, and another process denies its request.
+/// - In the first case a second `serve` starts on the same store and clock
+///   (its sweep at start, then a pass on its timer): the row's
+///   `live_until_ms` (its store, plus the server's timeout, the short wait
+///   and the grace) keeps that sweep off the run.
+/// - In the second the clock moves ten minutes on, past the row's
+///   `live_until_ms`, and the holding `serve`'s own sweep passes on its
+///   timer: only its own set of the runs it runs keeps it off.
+///
+/// Nothing ends the run while it is held. Once released, it is ended once,
+/// `approval_denied`, its denial counts once, and nothing is sent.
+#[rstest::rstest]
+#[case::another_serves_sweep(false)]
+#[case::its_own_sweep_past_its_live_until(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_c8_a_sweep_never_ends_a_stored_call_its_process_still_runs(
+    #[case] past_live_until: bool,
+) {
+    let setup = Setup::with("code", "0s", "[limits]\ndenials_per_conversation = 2\n");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_stopping:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (live, run) = {
+        // A minute's limit: the call is held for longer than the helpers'.
+        let call = call_within(
+            LIMIT,
+            &client,
+            Some("c1"),
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+        );
+        tokio::pin!(call);
+        until_held(&mut call, &holds, "run_stopping").await;
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("an id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+        setup.deny(&id).await;
+        let other = if past_live_until {
+            set_clock(&clock, 600);
+            None
+        } else {
+            Some(setup.serve_with(&[clock_env]).await)
+        };
+        // Past a sweep pass on a timer (every 10 s).
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let held = ends(setup.path(), &run).await;
+        if let Some((other_child, other_client)) = other {
+            stop(other_child, other_client).await;
+        }
+        assert!(
+            held.is_empty(),
+            "past its live_until: {past_live_until}: a sweep ended a run its process still runs: \
+             {held:?}"
+        );
+        std::fs::write(holds.join("run_stopping-release"), b"").expect("release");
+        (call.await, run)
+    };
+    let ended = ended_within_a_minute(setup.path(), &run).await;
+    let ping = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
+    stop(child, client).await;
+    assert!(
+        ["approval_denied", "approval_pending"].contains(&code_of(&live)),
+        "past its live_until: {past_live_until}: {live}"
+    );
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["code"], "approval_denied", "{ended:?}");
+    assert_ne!(
+        ping["isError"],
+        json!(true),
+        "the one denial counted twice: {ping}"
+    );
+    assert_eq!(setup.called("refund"), 0);
+}
+
+/// How `serve` is stopped in order.
+#[derive(Debug, Clone, Copy)]
+enum StopBy {
+    Sigterm,
+    /// The end of its stdin: the client closes its end.
+    Eof,
+}
+
+/// Stops `serve` `how`, and checks that it exits by itself, with 0,
+/// within 30 s: it is never killed.
+async fn stop_in_order(mut child: Child, client: Client, how: StopBy) {
+    let waited = match how {
+        StopBy::Sigterm => {
+            let pid = child.id().expect("pid");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            let waited = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
+            drop(client);
+            waited
+        }
+        StopBy::Eof => {
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(30), child.wait()).await
+        }
+    };
+    let status = waited
+        .unwrap_or_else(|_| panic!("serve did not exit in 30 s after {how:?}"))
+        .expect("wait");
+    assert!(status.success(), "{how:?}: serve exited with {status:?}");
+}
+
+/// Criterion 8 (#383): `serve` stops in order while a direct call waits
+/// live for its approval, within a five-minute short wait. A stop is not a
+/// crash: the run is released as `serve` stops, so once its request is
+/// approved a new `serve` resumes it at once, by the identical call or by
+/// `resume_run`: no `run_resuming`, the refund's result, and one refund.
+#[rstest::rstest]
+#[case::sigterm_then_the_identical_call(StopBy::Sigterm, false)]
+#[case::end_of_stdin_then_resume_run(StopBy::Eof, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_c8_a_call_waiting_live_is_released_when_serve_stops_in_order(
+    #[case] how: StopBy,
+    #[case] by_resume_run: bool,
+) {
+    let setup = Setup::new("code", "5m");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("an id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+    stop_in_order(child, client, how).await;
+    live.abort();
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "{how:?}: sent before its approval"
+    );
+
+    let (child, client) = setup.serve().await;
+    setup.approve(&id).await;
+    let resumed = if by_resume_run {
+        resume_run(&client, Some("c1"), &run).await
+    } else {
+        refund(&client, Some("c1"), "o-1").await
+    };
+    stop(child, client).await;
+    assert_ne!(
+        code_of(&resumed),
+        "run_resuming",
+        "{how:?}: a call its serve stopped in order waits for its deadline: {resumed}"
+    );
+    assert!(refunded(&resumed), "{how:?}: {resumed}");
+    assert_eq!(setup.called("refund"), 1, "{how:?}");
 }
