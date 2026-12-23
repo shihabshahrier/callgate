@@ -3669,8 +3669,7 @@ mod tests {
     /// - one more argument, sorted after them and so not shown, filling the
     ///   rest.
     #[tokio::test]
-    async fn app_005_the_largest_call_request_with_its_arguments_json_fits_the_callbacks_limit()
-    {
+    async fn app_005_the_largest_call_request_with_its_arguments_json_fits_the_callbacks_limit() {
         use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
         let mut arguments = serde_json::Map::new();
         for key in 0..MAX_SHOWN_ARGUMENTS {
@@ -3712,6 +3711,41 @@ mod tests {
                 "{name}: the largest call request's body is {bytes} bytes"
             );
             println!("{name}: body {bytes} bytes for the largest call request");
+        }
+    }
+
+    /// #434: a call's request holds exactly one item. `prepare_for` refuses
+    /// one with no item or with two, so the bound is a rule and not a habit
+    /// of its two callers: nothing is stored, and the caller answers
+    /// `Unavailable`, as for any request that cannot be made.
+    #[tokio::test]
+    async fn app_005_a_call_request_of_other_than_one_item_is_refused_and_nothing_stored() {
+        for (name, fixture) in fixtures().await {
+            for items in [Vec::new(), vec![asked(), asked()]] {
+                let count = items.len();
+                let error = fixture
+                    .engine
+                    .request("run_1", Kind::Call, items, NOW_MS)
+                    .await
+                    .err();
+                assert!(
+                    matches!(error, Some(RequestError::CallItems(n)) if n == count),
+                    "{name}: {count} items: {error:?}"
+                );
+                assert_eq!(
+                    fixture.engine.pending(NOW_MS).await.expect("listed").len(),
+                    0,
+                    "{name}: {count} items stored a request"
+                );
+            }
+            assert!(
+                fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked()], NOW_MS)
+                    .await
+                    .is_ok(),
+                "{name}: one item"
+            );
         }
     }
 }
