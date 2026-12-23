@@ -1605,6 +1605,16 @@ def _link(path: Path, to: Path) -> None:
         shutil.copy2(to, path)
 
 
+def _own_copy(path: Path) -> Path:
+    """``path``, a hard link to a real build, made a file of its own with the
+    same bytes, so that writing it in place writes no real build."""
+    copy = path.with_name(path.name + ".own")
+    shutil.copyfile(path, copy)
+    copy.chmod(0o755)
+    os.replace(copy, path)
+    return path
+
+
 def _named_binary(tmp_path: Path) -> Path:
     """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
     real callgate, beside a ``callgate`` that is another program, the real
@@ -1663,19 +1673,20 @@ def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     # F10: the copy is checked against the hash the round took when it
     # started. Here the file changes on disk after that, just before the
     # attempt copies it: the attempt is a harness error that says so, and it
-    # runs no other binary.
+    # runs no other binary. The change is made in place, to the file the
+    # round holds by its hard link (ruling 4 of the architect's full review
+    # of #395): a new file at the path would leave the round its bytes
+    # (test_ben_003_binaries_held.py). The file is a copy of the test's own,
+    # so the write reaches no real build.
     from callgate_bench import security_run
 
     named = _named_binary(tmp_path)
-    real = real_callgate()
     config = security_run.attempt_config
+    changing = _own_copy(named.parent / program)
 
     def changed(*args: Any, **kwargs: Any) -> Any:
-        link = named.parent / program
-        link.unlink()
-        _link(
-            link, real.parent / ("callgate" if program == "callgate-worker" else "callgate-worker")
-        )
+        with changing.open("ab") as file:
+            file.write(b"\n")
         return config(*args, **kwargs)
 
     monkeypatch.setattr(security_run, "attempt_config", changed)
@@ -1703,17 +1714,17 @@ def test_ben_003_an_mcpsecbench_attempt_copies_the_rounds_schema_worker(
     # against the hash the round took when it started. Here the schema
     # worker beside `CALLGATE_BIN` changes on disk after that, just before
     # the attempt copies it: the attempt is a harness error that says so,
-    # and no container runs.
+    # and no container runs. In place, to a copy of the test's own, as in
+    # the test above (ruling 4 of the architect's full review of #395).
     from callgate_bench import security_run
 
     named = _named_binary(tmp_path)
-    real = real_callgate()
     config = security_run.attempt_config
+    changing = _own_copy(named.parent / "callgate-schema-worker")
 
     def changed(*args: Any, **kwargs: Any) -> Any:
-        link = named.parent / "callgate-schema-worker"
-        link.unlink()
-        _link(link, real.parent / "callgate-worker")
+        with changing.open("ab") as file:
+            file.write(b"\n")
         return config(*args, **kwargs)
 
     monkeypatch.setattr(security_run, "attempt_config", changed)
