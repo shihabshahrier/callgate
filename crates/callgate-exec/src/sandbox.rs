@@ -17,11 +17,11 @@ use std::time::Duration;
 use callgate_proto::Language;
 use callgate_proto::text::Redact;
 use serde_json::Value;
-use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+use crate::scratch::WorkerDir;
 use crate::{ExecError, WorkerChannel};
 
 /// How long a worker may take to confine itself and say `ready`.
@@ -79,7 +79,10 @@ impl Sandbox {
     }
 
     /// Where each worker's fresh working directory is made (the system's
-    /// temporary directory by default). It is removed when the worker stops.
+    /// temporary directory by default): in this process's home under it,
+    /// `callgate-serve-*`, which [`crate::release_scratch`] removes, or the
+    /// next process's sweep when this one is killed (EXE-003, #422). A
+    /// worker's directory is removed when the worker stops.
     #[must_use]
     pub fn scratch_root(mut self, dir: impl AsRef<Path>) -> Self {
         self.scratch_root = dir.as_ref().to_path_buf();
@@ -221,20 +224,18 @@ impl Sandbox {
         }
     }
 
-    /// A fresh working directory under the scratch root, owner-only. The
-    /// root is resolved first (#144): Seatbelt matches canonical paths, and
-    /// `$TMPDIR` on macOS is under `/var`, a link to `/private/var`.
-    fn scratch(&self) -> Result<TempDir, ExecError> {
+    /// A fresh working directory under the scratch root, owner-only, in this
+    /// process's home there (`scratch.rs`). The root is resolved first
+    /// (#144): Seatbelt matches canonical paths, and `$TMPDIR` on macOS is
+    /// under `/var`, a link to `/private/var`.
+    fn scratch(&self) -> Result<WorkerDir, ExecError> {
         let root = canonical(&self.scratch_root, "the scratch directory's root")?;
-        tempfile::Builder::new()
-            .prefix("callgate-worker-")
-            .tempdir_in(&root)
-            .map_err(|e| {
-                start_error(&format!(
-                    "no scratch directory under {}: {e}",
-                    self.scratch_root.display()
-                ))
-            })
+        crate::scratch::worker_dir(&root).map_err(|e| {
+            start_error(&format!(
+                "no scratch directory under {}: {e}",
+                self.scratch_root.display()
+            ))
+        })
     }
 
     /// The command that starts a worker in `scratch`, before its arguments.
@@ -501,7 +502,7 @@ struct Started {
     child: Child,
     stdout: ChildStdout,
     stdin: ChildStdin,
-    scratch: TempDir,
+    scratch: WorkerDir,
     stderr: Arc<Mutex<Tail>>,
     drain: Option<JoinHandle<()>>,
 }
@@ -511,7 +512,7 @@ struct Started {
 /// directory.
 pub(crate) struct Process {
     child: Child,
-    _scratch: TempDir,
+    _scratch: WorkerDir,
     /// The task reading its stderr, so a child that writes much never
     /// blocks on the pipe; what it wrote is never used (a hostile library
     /// chooses it).
@@ -557,7 +558,7 @@ impl Process {
 pub(crate) struct Worker {
     child: Child,
     pub(crate) channel: WorkerChannel<ChildStdout, ChildStdin>,
-    _scratch: TempDir,
+    _scratch: WorkerDir,
     stderr: Arc<Mutex<Tail>>,
     /// The task reading `stderr`, until it has been waited for.
     drain: Option<JoinHandle<()>>,

@@ -98,6 +98,7 @@ impl Project {
             .env_clear()
             .env("PATH", self.path_value())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
