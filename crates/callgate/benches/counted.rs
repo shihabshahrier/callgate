@@ -22,6 +22,17 @@
 //! (`getrusage(RUSAGE_SELF)`, every thread) are read around the loop and
 //! printed per call as one JSON line.
 //!
+//! `COUNTED_DURABILITY` is the journal's `durability`, `process` (the
+//! default) or `fsync`. With `COUNTED_TIMES=<file>`, each call of the loop
+//! is timed and written to `<file>` when the loop ends: a first line
+//! `# pid <pid> mode <mode> durability <durability> n <n>`, then one line
+//! per call, `<start> <end>`, in microseconds since 1970 on the system's
+//! wall clock, so they line up with `strace -ttt` (#378). With
+//! `COUNTED_LOG=<filter>` (a `tracing` filter such as
+//! `callgate_journal=debug`), callgate's log goes to stderr, so the
+//! checkpoint task's closes and how long each held the write turn can be
+//! read.
+//!
 //! With `COUNTED_GATE` set, the process prints `ready <pid>` after the
 //! warm-up, lets any process of the user trace it (Yama's
 //! `PR_SET_PTRACER`), and waits for a line on stdin; after the loop it
@@ -52,7 +63,7 @@ fn main() {
 mod linux {
     use std::io::{BufRead, Write};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use std::time::{Instant, UNIX_EPOCH};
 
     use callgate_testkit::{Revision, connect_http};
     use nix::sys::resource::{UsageWho, getrusage};
@@ -112,12 +123,26 @@ mod linux {
             }
         };
         let fresh = mode.starts_with("new");
+        let durability =
+            std::env::var("COUNTED_DURABILITY").unwrap_or_else(|_| "process".to_owned());
+        assert!(
+            matches!(durability.as_str(), "process" | "fsync"),
+            "COUNTED_DURABILITY is process or fsync, not {durability}"
+        );
+        let times_to = std::env::var_os("COUNTED_TIMES").map(std::path::PathBuf::from);
+        if let Ok(filter) = std::env::var("COUNTED_LOG") {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .init();
+        }
 
         let runtime = support::runtime();
         let fixture = if fresh {
-            support::fixture_with(&runtime, "process", UNTRUSTED, false)
+            support::fixture_with(&runtime, &durability, UNTRUSTED, false)
         } else {
-            support::fixture(&runtime, "process")
+            support::fixture(&runtime, &durability)
         };
         let bench = &fixture.bench;
         let tool = runtime
@@ -165,6 +190,25 @@ mod linux {
             wait_for_line(&mut stdin);
         }
 
+        // `COUNTED_TIMES`: each call's start and end on the wall clock.
+        let times = std::sync::Mutex::new(Vec::<(u128, u128)>::new());
+        let wall_us = || {
+            // The system's clock, read as callgate reads it (#266).
+            callgate::clock::Clock::now(&callgate::clock::SystemClock)
+                .expect("the system's clock")
+                .duration_since(UNIX_EPOCH)
+                .expect("after 1970")
+                .as_micros()
+        };
+        let call = || async {
+            if times_to.is_none() {
+                return one().await;
+            }
+            let start = wall_us();
+            one().await;
+            let end = wall_us();
+            times.lock().expect("the times").push((start, end));
+        };
         let before = usage();
         let begun = Instant::now();
         let scripts = std::sync::atomic::AtomicUsize::new(0);
@@ -172,7 +216,7 @@ mod linux {
             match mode.as_str() {
                 "pair" | "new_pair" => {
                     for _ in 0..n / 2 {
-                        tokio::join!(one(), one());
+                        tokio::join!(call(), call());
                     }
                 }
                 "script" => {
@@ -185,7 +229,7 @@ mod linux {
                     };
                     let direct = async {
                         for _ in 0..n {
-                            one().await;
+                            call().await;
                         }
                         stop.store(true, Ordering::Relaxed);
                     };
@@ -193,13 +237,24 @@ mod linux {
                 }
                 _ => {
                     for _ in 0..n {
-                        one().await;
+                        call().await;
                     }
                 }
             }
         });
         let wall = begun.elapsed();
         let after = usage();
+        if let Some(path) = &times_to {
+            use std::fmt::Write as _;
+            let mut text = format!(
+                "# pid {} mode {mode} durability {durability} n {n}\n",
+                std::process::id()
+            );
+            for (start, end) in times.lock().expect("the times").iter() {
+                writeln!(text, "{start} {end}").expect("a string");
+            }
+            std::fs::write(path, text).expect("write COUNTED_TIMES");
+        }
 
         if gated {
             println!("done");

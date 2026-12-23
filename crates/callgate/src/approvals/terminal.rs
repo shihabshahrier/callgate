@@ -286,3 +286,49 @@ fn unknown(id: &str) -> Refusal {
     Refusal::new("unknown_approval", format!("there is no approval {id}"))
         .hint("`callgate approvals list` shows the pending ones")
 }
+
+/// `CALLGATE_TEST_STORE=hold:<stage>[,<stage>…]:<dir>` (test-hooks builds
+/// only; the ruling on the review of #414): each named stage holds when it
+/// is reached, so a test can place a race. A stage creates
+/// `<dir>/<stage>-held`, then waits until `<dir>/<stage>-release` exists,
+/// at most two minutes. The stage:
+///
+/// - `new_requests`: `approvals watch`, right after a read of the store has
+///   found the requests it has not shown yet, before it decides whether to
+///   print them. So a test can end `watch --json`'s stdin while a request
+///   that read found is in hand (criterion 3 of #412).
+///
+/// It is the same protocol as the stages of #291's runs. Without the
+/// `test-hooks` feature it does nothing, and the variable's name is not in
+/// the build: `cargo xtask package` fails a release binary that holds any
+/// `CALLGATE_TEST_` string.
+#[cfg(feature = "test-hooks")]
+pub async fn hold_if_asked(stage: &str) {
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return;
+    };
+    let Some((stages, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return;
+    };
+    if !stages.split(',').any(|named| named == stage) {
+        return;
+    }
+    let dir = std::path::Path::new(dir);
+    let release = dir.join(format!("{stage}-release"));
+    if std::fs::write(dir.join(format!("{stage}-held")), b"").is_err() {
+        return;
+    }
+    for _ in 0..6_000 {
+        if release.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [`hold_if_asked`] in a build without test hooks: nothing.
+#[cfg(not(feature = "test-hooks"))]
+pub async fn hold_if_asked(_stage: &str) {}

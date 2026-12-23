@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use callgate_catalog::lock::{Lock, definition};
-use callgate_catalog::{MAX_RESULTS, python_tool_stub_with};
+use callgate_catalog::{MAX_RESULTS, python_tool_stub_named};
 use callgate_journal::PendingTools;
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::ConditionalLabels;
@@ -501,15 +501,18 @@ impl Tools {
                  server the config names"
             )));
         };
-        let found = match self.listings.lookup(server, tool).await {
-            Ok(Lookup::Offered(found, _)) => found,
-            Ok(Lookup::Quarantined(changed)) => {
+        // The tool comes with its name in its server's one naming, from the
+        // listing the lookup used, as `get_tool` takes it (#404, item 2 of
+        // the review of #416).
+        let shown = match self.listings.lookup_shown(server, tool).await {
+            Ok((Lookup::Offered(..), shown)) => shown,
+            Ok((Lookup::Quarantined(changed), _)) => {
                 return Err(ShowError::Quarantined(format!(
                     "`{name}` is quarantined: {changed}; review it with `callgate tools diff \
                      {name}` and accept it with `callgate tools accept {name}`"
                 )));
             }
-            Ok(Lookup::NotListed) => {
+            Ok((Lookup::NotListed, _)) => {
                 return Err(ShowError::NoSuchTool(format!(
                     "there is no tool `{name}`: server `{server}` does not list a tool `{tool}`"
                 )));
@@ -523,20 +526,28 @@ impl Tools {
                 });
             }
         };
-        // Written from the redacted tool, as `get_tool` writes it (CRD-003).
-        let Some(shown) = self.secrets.tools(vec![found]).pop() else {
+        // Written from the redacted tool, as `get_tool` writes it (CRD-003),
+        // under its name: one redaction left unusable, or whose name is
+        // refused, is not shown, never named some other way.
+        let stub = shown.and_then(|(shown, function)| {
+            python_tool_stub_named(
+                server,
+                &shown,
+                &function,
+                self.listings.note(server, tool).as_ref(),
+                self.listings.pins().hash().as_deref(),
+            )
+            .ok()
+            .map(|stub| (shown, stub))
+        });
+        let Some((shown, stub)) = stub else {
             return Err(ShowError::NoSuchTool(format!(
                 "there is no tool `{name}` to show: server `{server}` lists `{tool}`, but it \
                  cannot be shown"
             )));
         };
         Ok(Shown {
-            stub: python_tool_stub_with(
-                server,
-                &shown,
-                self.listings.note(server, tool).as_ref(),
-                self.listings.pins().hash().as_deref(),
-            ),
+            stub: stub.text,
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema

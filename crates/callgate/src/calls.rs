@@ -505,6 +505,13 @@ impl Calls {
         Ok(())
     }
 
+    /// `[taint] conversation_ttl`, in milliseconds: how long a refusal a
+    /// sweep kept is given to the first resubmission (point 3 of the
+    /// re-check of #368).
+    pub(crate) fn conversation_ttl_ms(&self) -> u64 {
+        u64::try_from(self.conversation_ttl_ms).unwrap_or(0)
+    }
+
     /// Now on `serve`'s clock, for the conversation store.
     fn conversation_now(&self) -> i64 {
         i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
@@ -616,6 +623,24 @@ impl Calls {
                 (vec![key], None)
             }
         }
+    }
+
+    /// The key of `from`'s own conversation, as the store keys it, with no
+    /// side effect (#341): the one a run started from `from` names first.
+    /// A stateless request that named none has the id minted for it, which
+    /// no earlier request had; with no conversation at all, `None`.
+    pub(crate) fn own_conversation_key(&self, from: &CallContext) -> Option<String> {
+        from.conversation()
+            .map(|conversation| self.conversation_key(conversation))
+    }
+
+    /// Whether callgate minted `from`'s conversation, a transport
+    /// session's or a stateless request's, rather than the client naming
+    /// it (#341, criterion 9): such a conversation does not survive a
+    /// restart.
+    pub(crate) fn minted(&self, from: &CallContext) -> bool {
+        from.conversation()
+            .is_none_or(|conversation| conversation.source() != ConversationSource::Client)
     }
 
     /// The key of the conversation run `run_id` joined, as its
@@ -924,6 +949,7 @@ impl Calls {
             kept: Kept {
                 answer: answer.clone(),
                 taint,
+                refused_until_ms: None,
             },
         }
     }
@@ -1369,6 +1395,17 @@ impl Calls {
     /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
     pub(crate) fn lock_hash(&self) -> Option<String> {
         self.listings.pins().hash()
+    }
+
+    /// [`lookup`](Self::lookup), and for a tool offered, its shown form and
+    /// its function's name, from the same listing
+    /// ([`Listings::lookup_shown`]; #404).
+    pub(crate) async fn lookup_shown(
+        &self,
+        server: &str,
+        tool: &str,
+    ) -> Result<(Lookup, Option<(Tool, String)>), DispatchError> {
+        self.listings.lookup_shown(server, tool).await
     }
 
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
@@ -2818,7 +2855,7 @@ fn random_key() -> [u8; 32] {
 }
 
 /// The model-facing code (DX-002) of `answer`, when it is an error.
-fn answer_code(answer: &CallToolResult) -> Option<&str> {
+pub(crate) fn answer_code(answer: &CallToolResult) -> Option<&str> {
     if answer.is_error != Some(true) {
         return None;
     }

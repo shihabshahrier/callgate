@@ -25,7 +25,9 @@
 
 mod approvals;
 mod chain;
+pub mod checkpoint;
 mod conversations;
+pub mod hold;
 mod observed;
 mod pending;
 mod results;
@@ -55,6 +57,10 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use checkpoint::{
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
+    WAL_FILE_LIMIT, WalCounts,
+};
 pub use conversations::{
     ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
     touch_margin_ms,
@@ -67,9 +73,11 @@ pub use results::{
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
+    wal_path,
 };
 pub use suspended::{
-    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+    AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
+    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -1358,6 +1366,7 @@ impl Journal {
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config: config.clone(),
             chains: HashMap::new(),
+            finished: std::collections::HashSet::new(),
             max_chains,
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
@@ -1866,6 +1875,10 @@ struct Writer {
     /// run's records on the stored head (#393). Dropped once the run's
     /// `run_finished` or `suspended` state is stored.
     chains: HashMap<String, (u64, Option<String>)>,
+    /// The runs whose chain has its `run_finished`: a `run_state` queued
+    /// after it is dropped, so no state follows a run's end (point 2 of the
+    /// re-check of #368).
+    finished: std::collections::HashSet<String>,
     /// The most runs `chains` keeps between writes ([`MAX_CHAINS`]).
     max_chains: usize,
     /// Per run: call records no decision has used yet, by sequence.
@@ -1996,6 +2009,12 @@ impl Writer {
                             .last()
                             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
                         self.chains.insert(run_id.clone(), state);
+                        if entries
+                            .iter()
+                            .any(|entry| entry.kind == EntryKind::RunFinished)
+                        {
+                            self.finished.insert(run_id.clone());
+                        }
                     }
                     Err(error) => {
                         let message = error.to_string();
@@ -2007,9 +2026,17 @@ impl Writer {
                     }
                 }
             }
+            // A state queued after the run's end (a stop that read the run
+            // as waiting just before a join ended it) is dropped.
+            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
+                continue;
+            }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;
             };
+            if kind == EntryKind::RunFinished {
+                self.finished.insert(run_id.clone());
+            }
             let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
             let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
             self.chains
@@ -2034,6 +2061,9 @@ impl Writer {
             // Any other failure, or a second one, fails the run.
             if result.as_ref().is_err_and(StoreError::is_index_taken) {
                 result = match self.rebuild(&mut group).await {
+                    // Nothing left to store: the group held only states of
+                    // a run another process ended meanwhile (#368).
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(()),
                     Ok(()) => {
                         tracing::info!(
                             run_id = %group.run_id,
@@ -2050,7 +2080,12 @@ impl Writer {
                 Err(message) => {
                     // Not stored, or not known to be: the cached chain state
                     // may be wrong now; reload it from the store next time.
+                    // Whether the run has its `run_finished` is reloaded with
+                    // it, from what the store holds (the re-check of #368 at
+                    // `4cf7ae16`): a `run_state` is dropped only after an end
+                    // that was stored.
                     self.chains.remove(&group.run_id);
+                    self.finished.remove(&group.run_id);
                     self.fail(&group.run_id, message);
                 }
                 Ok(()) => self.forget(&group),
@@ -2060,9 +2095,12 @@ impl Writer {
             }
         }
         // A cache, cleared only between writes: never while a group is
-        // built or waits to be appended (ruling 1 on #393).
+        // built or waits to be appended (ruling 1 on #393). Which runs have
+        // their `run_finished` is read from the store with each chain, so it
+        // goes with them (#368).
         if self.chains.len() > self.max_chains {
             self.chains.clear();
+            self.finished.clear();
         }
     }
 
@@ -2077,10 +2115,24 @@ impl Writer {
 
     /// Builds `group`'s entries again on the run's head as the store holds
     /// it: each entry's index, `prev_hash` and hash, its data unchanged.
+    /// When the stored chain holds the run's `run_finished`, written by
+    /// another process meanwhile, the group's `run_state` entries are dropped
+    /// first, since no state follows a run's end (point 2 of the re-check of
+    /// #368), and the run is marked finished; its other records are built on
+    /// the head after the end, as any record of another process is (#393).
     async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
         let stored = self
             .within_timeout(self.store.entries(&group.run_id))
             .await?;
+        if stored
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished)
+        {
+            group
+                .entries
+                .retain(|entry| entry.kind != EntryKind::RunState);
+            self.finished.insert(group.run_id.clone());
+        }
         let (mut index, mut prev_hash) = stored
             .last()
             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
@@ -2118,6 +2170,9 @@ impl Writer {
         });
         if finished || suspended {
             self.chains.remove(&group.run_id);
+            // Read from the store again with the chain (#368): a `run_state`
+            // queued after the stored end still finds it there.
+            self.finished.remove(&group.run_id);
         }
         if finished {
             lock(&self.shared.failed_runs).remove(&group.run_id);
@@ -2129,6 +2184,7 @@ impl Writer {
     /// stays (ruling 3 on #393).
     fn drop_run(&mut self, run_id: &str) {
         self.chains.remove(run_id);
+        self.finished.remove(run_id);
         self.unmatched_calls.remove(run_id);
         self.asked.remove(run_id);
     }
@@ -3021,6 +3077,102 @@ fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 2 of the re-check of #368: a `run_state` queued after a run's
+    /// `run_finished` is dropped, by the writer that wrote the end and by a
+    /// later one that finds it in the stored chain.
+    #[tokio::test]
+    async fn app_006_no_run_state_follows_a_runs_end() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later.run_state("run_1", RunStateKind::Suspended).await;
+        later.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
+    }
+
+    /// A memory store that refuses an append holding a `run_finished`
+    /// while `refuse` is set.
+    struct NoEnd {
+        store: MemoryStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for NoEnd {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                && entries.iter().any(|e| e.kind == EntryKind::RunFinished)
+            {
+                return Err(StoreError::new("the end is refused"));
+            }
+            self.store.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.store.entries(run_id).await
+        }
+    }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 4: a `run_finished`
+    /// the store refused does not drop the run's later `run_state`; once the
+    /// end is stored, a state after it is dropped as before.
+    #[tokio::test]
+    async fn app_006_a_run_state_follows_an_end_that_was_not_stored() {
+        let store = Arc::new(NoEnd {
+            store: MemoryStore::new(),
+            refuse: std::sync::atomic::AtomicBool::new(true),
+        });
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        assert!(journal.flush().await.is_err(), "the end was stored");
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::RunStarted,
+                EntryKind::RunState,
+                EntryKind::RunFinished
+            ]
+        );
+    }
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
