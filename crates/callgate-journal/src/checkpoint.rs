@@ -27,7 +27,8 @@
 //!
 //! A supervisor owns the task: one that ends while the store is open (a
 //! panic, or its connection lost) is logged once and started again on a
-//! new connection, at most once per [`WARN_EVERY`].
+//! new connection, at once the first time and then at most once per
+//! [`WARN_EVERY`].
 //!
 //! Restart writes, closes, Case 2 checkpoints and Case 1 warnings are
 //! counted in `wal_restart`'s one row ([`WalCounts`]), each in the write
@@ -55,8 +56,9 @@
 //! connections on `journal.db`: the pool's four, the task's and the
 //! bound's. Keeping the bound needs no open when it is passed.
 //!
-//! Every warning here is shown at most once per [`WARN_EVERY`], with a
-//! count of those not shown.
+//! Every warning here but Case 1's is shown at most once per
+//! [`WARN_EVERY`], with a count of those not shown; Case 1's is shown once
+//! per episode, until the WAL restarts under B.
 //!
 //! A close whose tail did not copy everything (a reader holds frames, or
 //! another process checkpoints) is not tried again before
@@ -374,14 +376,23 @@ async fn count_write(
     };
     let written = write_count(conn, all, staged).await;
     if !matches!(written, Ok(true)) {
-        // A restart write that was not made is not one.
-        let kept = Count { restarts: 0, ..all };
-        let mut pending = pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *pending = pending.and(kept);
+        keep(pending, all);
     }
     written
+}
+
+/// `count`, kept in `pending` for the next write to `wal_restart`, as an
+/// event that happened and could not be counted yet. A restart write that
+/// was not made is not one, so its restart is not kept.
+fn keep(pending: &Mutex<Count>, count: Count) {
+    let kept = Count {
+        restarts: 0,
+        ..count
+    };
+    let mut pending = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *pending = pending.and(kept);
 }
 
 /// [`count_write`]'s transaction.
@@ -519,9 +530,15 @@ pub(crate) struct Shared {
     cycle_ended: AtomicU64,
     /// When `dirty` was last set by a turn's end.
     armed_at: AtomicU64,
-    /// When the last checkpoint (the task's or Case 2's) found a reader
-    /// holding frames; 0 when it found none.
-    reader_seen: AtomicU64,
+    /// The last reader event: when the last checkpoint (the task's or Case
+    /// 2's) that found a reader holding frames ran, or the first after it
+    /// that found the reader gone, whichever is later; 0 before any. A
+    /// checkpoint that finds no reader never sets it back to none, and one
+    /// that saw nothing (another checkpoint ran) does not touch it (the
+    /// ruling on the tester's change 3 finding, #417).
+    reader_event: AtomicU64,
+    /// The last checkpoint that saw anything found a reader holding frames.
+    reader_present: AtomicBool,
     /// When a writer first found `-wal` past B, since it was last found
     /// under it; 0 when it is under.
     past_b_since: AtomicU64,
@@ -533,9 +550,12 @@ pub(crate) struct Shared {
     reader_warning_armed: AtomicBool,
     /// Counts a write to `wal_restart` could not make, for the next one.
     pending: Mutex<Count>,
-    /// The task's `PASSIVE` checkpoint is running: a writer's `FULL` that
-    /// finds a checkpoint running elsewhere then waits for no one.
+    /// The task's `PASSIVE` checkpoint is running.
     task_checkpointing: AtomicBool,
+    /// `PASSIVE` checkpoints the task began. With `task_checkpointing`,
+    /// read before and after Case 2's `FULL`, it tells whether the
+    /// checkpoint that held the lock was this process's task's.
+    task_checkpoints: AtomicU64,
     /// Case 2's warning.
     writers_warned: Mutex<Limited>,
     /// The warning that `-wal` is past B with another process's checkpoint
@@ -543,17 +563,21 @@ pub(crate) struct Shared {
     checkpoint_warned: Mutex<Limited>,
     /// The warning that Case 2 failed.
     bound_failed: Mutex<Limited>,
+    /// The warning that the size of `-wal` could not be read.
+    stat_failed: Mutex<Limited>,
     /// The task's connection's `busy_timeout`, read on it at each open.
     #[cfg(test)]
     task_busy_timeout: Mutex<Option<i64>>,
 }
 
-/// Clears [`Shared::bound_job`] when the job ends, however it ends.
-struct BoundJob<'a>(&'a AtomicBool);
+/// A Case 2 job's claim on [`Shared::bound_job`]: made before the job is
+/// spawned and moved into it, so the flag is cleared when the job ends
+/// however it ends, a job dropped before it first ran included.
+struct BoundJob(Arc<Shared>);
 
-impl Drop for BoundJob<'_> {
+impl Drop for BoundJob {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.bound_job.store(false, Ordering::Release);
     }
 }
 
@@ -589,15 +613,18 @@ impl Shared {
             task_alive: AtomicBool::new(true),
             cycle_ended: AtomicU64::new(0),
             armed_at: AtomicU64::new(0),
-            reader_seen: AtomicU64::new(0),
+            reader_event: AtomicU64::new(0),
+            reader_present: AtomicBool::new(false),
             past_b_since: AtomicU64::new(0),
             reader_past_b_since: AtomicU64::new(0),
             reader_warning_armed: AtomicBool::new(true),
             pending: Mutex::new(Count::default()),
             task_checkpointing: AtomicBool::new(false),
+            task_checkpoints: AtomicU64::new(0),
             writers_warned: Mutex::default(),
             checkpoint_warned: Mutex::default(),
             bound_failed: Mutex::default(),
+            stat_failed: Mutex::default(),
             #[cfg(test)]
             task_busy_timeout: Mutex::new(None),
         };
@@ -636,8 +663,9 @@ impl Shared {
     /// A turn's end read `bytes` in `-wal`. Past B, the WAL is the task's
     /// while it keeps it: the task is woken for a trigger at once. A writer
     /// checkpoints itself (Case 2) only when the task is [`Late`], and
-    /// never while a checkpoint younger than [`TASK_LATE`] found a reader,
-    /// at which a `FULL` would stop short too.
+    /// never while the last reader event is younger than [`TASK_LATE`]: a
+    /// reader that still holds would stop a `FULL` short too, and one that
+    /// just let go leaves the task that long to copy and close the WAL.
     fn bound_read(self: &Arc<Self>, bytes: u64, turn: &WriteTurn) {
         if bytes <= WAL_BOUND {
             self.past_b_since.store(0, Ordering::Release);
@@ -652,7 +680,7 @@ impl Shared {
                 Ok(_) => now,
                 Err(since) => since,
             };
-        let reader = self.reader_seen.load(Ordering::Acquire);
+        let reader = self.reader_event.load(Ordering::Acquire);
         if reader != 0 && now.saturating_sub(reader) < TASK_LATE_MS {
             return;
         }
@@ -666,8 +694,9 @@ impl Shared {
     }
 
     /// Whether, at `now`, with `-wal` past B since `past_b_since` and the
-    /// last checkpoint's reader seen at `reader`, the task is late with the
-    /// bound, and why.
+    /// last reader event at `reader` (0 for none), the task is late with
+    /// the bound, and why. Without effect: past B for [`TASK_LATE`], with
+    /// the last reader event at least that old.
     fn late(&self, now: u64, past_b_since: u64, reader: u64) -> Option<Late> {
         if !self.task_alive.load(Ordering::Acquire) {
             return Some(Late::Ended);
@@ -677,7 +706,8 @@ impl Shared {
         if waited(&self.cycle_ended) && waited(&self.armed_at) {
             return Some(Late::Behind);
         }
-        if now.saturating_sub(past_b_since) >= TASK_LATE_MS && reader == 0 {
+        let reader_old = reader == 0 || now.saturating_sub(reader) >= TASK_LATE_MS;
+        if now.saturating_sub(past_b_since) >= TASK_LATE_MS && reader_old {
             return Some(Late::WithoutEffect);
         }
         None
@@ -688,15 +718,14 @@ impl Shared {
         if self.bound_job.swap(true, Ordering::AcqRel) {
             return;
         }
+        let job = BoundJob(Arc::clone(self));
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.bound_job.store(false, Ordering::Release);
             return;
         };
-        let shared = Arc::clone(self);
         let turn = turn.clone();
         runtime.spawn(async move {
-            let _job = BoundJob(&shared.bound_job);
-            shared.run_bound_job(late, &turn).await;
+            job.0.run_bound_job(late, &turn).await;
+            drop(job);
         });
     }
 
@@ -742,20 +771,37 @@ impl Shared {
 
     /// The bytes of `-wal` on disk, if it can be read. Past
     /// [`WAL_FILE_LIMIT`], every turn's end reads it from now on, until a
-    /// read finds it back.
+    /// read finds it back. A file that is not there holds nothing; a read
+    /// that fails otherwise turns the writers' bound off until one works,
+    /// and is said, at most once per [`WARN_EVERY`].
     fn wal_file_bytes(&self) -> Option<u64> {
-        let bytes = std::fs::metadata(&self.wal_path).ok()?.len();
+        let bytes = match std::fs::metadata(&self.wal_path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                if let Some(not_shown) = due(&self.stat_failed) {
+                    tracing::warn!(
+                        error = %error,
+                        not_shown,
+                        "the size of the journal's WAL cannot be read, so the writers cannot \
+                         keep its bound until it can",
+                    );
+                }
+                return None;
+            }
+        };
         self.bound_every_turn
             .store(bytes > WAL_FILE_LIMIT, Ordering::Relaxed);
         Some(bytes)
     }
 
     /// What a checkpoint's report `wal`, with `wal_bytes` in use, says of
-    /// readers. One that found none ends a reader episode. One that stopped
-    /// short at a reader is remembered, so writers leave the WAL alone for
-    /// [`TASK_LATE`]; past B, the second such checkpoint at least a quiet
-    /// interval after the first raises Case 1's warning, once until the WAL
-    /// restarts. `true` when it warned: the caller counts it under the
+    /// readers. One that stopped short at a reader, and the first after it
+    /// that found the reader gone, set the last reader event, so writers
+    /// leave the WAL alone for [`TASK_LATE`] after either. One that found
+    /// none ends Case 1's episode; past B, the second checkpoint stopped
+    /// short at least a quiet interval after the first raises Case 1's
+    /// warning, once until the WAL restarts. `true` when it warned: the caller counts it under the
     /// write turn. (`serve`'s own reads pin frames as an outside reader
     /// does, and the report does not say whose; none of them lasts a
     /// second.)
@@ -763,13 +809,16 @@ impl Shared {
         if wal.elsewhere() {
             return false;
         }
+        let now = self.now();
         if !wal.reader_held() {
-            self.reader_seen.store(0, Ordering::Release);
+            if self.reader_present.swap(false, Ordering::AcqRel) {
+                self.reader_event.store(now, Ordering::Release);
+            }
             self.reader_past_b_since.store(0, Ordering::Release);
             return false;
         }
-        let now = self.now();
-        self.reader_seen.store(now, Ordering::Release);
+        self.reader_present.store(true, Ordering::Release);
+        self.reader_event.store(now, Ordering::Release);
         if wal_bytes <= WAL_BOUND {
             return false;
         }
@@ -790,10 +839,10 @@ impl Shared {
                 held_by = "reader",
                 bound = WAL_BOUND,
                 held_ms,
-                "the journal's WAL is past its bound and a reader of the store has held it for \
-                 at least this long: it cannot be copied into journal.db or restarted until \
-                 that reader ends (`callgate runs`, or any SQLite client of the file); writes \
-                 go on",
+                "the journal's WAL is past its bound and readers kept two checkpoints, held_ms \
+                 apart, from copying it: it cannot be copied into journal.db or restarted \
+                 while readers hold it (`callgate runs`, any SQLite client of the file, or \
+                 `serve`'s own reads); writes go on",
             );
         }
         warns
@@ -805,6 +854,12 @@ impl Shared {
         if wal_bytes <= WAL_BOUND {
             self.reader_warning_armed.store(true, Ordering::Release);
         }
+    }
+
+    /// The checkpoints the task began, and whether one runs now.
+    fn task_checkpoint_seen(&self) -> (u64, bool) {
+        let running = self.task_checkpointing.load(Ordering::Acquire);
+        (self.task_checkpoints.load(Ordering::Acquire), running)
     }
 
     /// Closes the bound's connection, as the store closes: after a Case 2
@@ -850,26 +905,39 @@ impl Shared {
             // The task, or another process, brought it back meanwhile.
             return Ok(());
         }
+        let task_before = self.task_checkpoint_seen();
         let wal = wal_checkpoint(conn, FULL).await?;
+        let task_after = self.task_checkpoint_seen();
         let wal_bytes = in_use(before.log, self.page);
         if wal.elsewhere() {
             // Another checkpoint is running. This process's own task's
-            // `PASSIVE` ends soon, and a later read looks again; another
-            // process's may not, and the WAL then grows past B with no one
-            // here able to bring it back.
-            if !self.task_checkpointing.load(Ordering::Acquire)
-                && let Some(not_shown) = due(&self.checkpoint_warned)
-            {
-                tracing::warn!(
-                    wal_bytes,
-                    held_by = "checkpoint",
-                    bound = WAL_BOUND,
-                    not_shown,
-                    "the journal's WAL is past its bound and another process's checkpoint \
-                     of the store is running: it cannot be restarted until that checkpoint \
-                     ends (another `serve` on the store, or any SQLite client of the file); \
-                     writes go on",
-                );
+            // `PASSIVE`, running all through the `FULL`, ends soon, and a
+            // later read looks again. Another process's may not, and the WAL
+            // then grows past B with no one here able to bring it back.
+            let task_throughout = task_before == task_after && task_before.1;
+            let task_never = task_before == task_after && !task_before.1;
+            if !task_throughout && let Some(not_shown) = due(&self.checkpoint_warned) {
+                if task_never {
+                    tracing::warn!(
+                        wal_bytes,
+                        held_by = "checkpoint",
+                        bound = WAL_BOUND,
+                        not_shown,
+                        "the journal's WAL is past its bound and another process's checkpoint \
+                         of the store is running: it cannot be restarted until that checkpoint \
+                         ends (another `serve` on the store, or any SQLite client of the file); \
+                         writes go on",
+                    );
+                } else {
+                    tracing::warn!(
+                        wal_bytes,
+                        held_by = "checkpoint",
+                        bound = WAL_BOUND,
+                        not_shown,
+                        "the journal's WAL is past its bound and a checkpoint of the store was \
+                         running: it could not be restarted then; writes go on",
+                    );
+                }
             }
             return Ok(());
         }
@@ -893,26 +961,45 @@ impl Shared {
         // Without the restart write, another process held the write lock,
         // and its commit restarts the WAL; the checkpoint is counted all
         // the same.
+        let mut restarted = false;
         if count_write(conn, count, &self.pending, false).await? {
             let after = wal_checkpoint(conn, NOOP).await?;
-            if after.restarted_since(wal) {
+            restarted = after.restarted_since(wal);
+            if restarted {
                 self.restarted(in_use(after.log, self.page));
             }
         }
         let held_ms = began.elapsed().as_secs_f64() * 1e3;
         if let Some(not_shown) = due(&self.writers_warned) {
-            tracing::warn!(
-                wal_bytes,
-                held_by = "writers",
-                cause = late.cause(),
-                mode = mode(FULL),
-                bound = WAL_BOUND,
-                held_ms,
-                not_shown,
-                "the journal's WAL passed its bound and {}, so a writer checkpointed and \
-                 restarted it under the write turn",
-                late.what(),
-            );
+            if restarted {
+                tracing::warn!(
+                    wal_bytes,
+                    held_by = "writers",
+                    cause = late.cause(),
+                    mode = mode(FULL),
+                    bound = WAL_BOUND,
+                    held_ms,
+                    restarted,
+                    not_shown,
+                    "the journal's WAL passed its bound and {}, so a writer checkpointed and \
+                     restarted it under the write turn",
+                    late.what(),
+                );
+            } else {
+                tracing::warn!(
+                    wal_bytes,
+                    held_by = "writers",
+                    cause = late.cause(),
+                    mode = mode(FULL),
+                    bound = WAL_BOUND,
+                    held_ms,
+                    restarted,
+                    not_shown,
+                    "the journal's WAL passed its bound and {}, so a writer checkpointed it \
+                     under the write turn; it restarts at the next commit that can restart it",
+                    late.what(),
+                );
+            }
         }
         Ok(())
     }
@@ -943,6 +1030,7 @@ impl Checkpointer {
             turn,
             stopped,
             page,
+            last_restart: None,
         };
         Ok(Self {
             stop,
@@ -994,14 +1082,18 @@ async fn connect(
 
 /// Owns the task: when it ends while the store is open (a panic, or its
 /// connection lost), says so once, at once, and starts it again on a new
-/// connection, at most once per [`WARN_EVERY`]. Meanwhile the writers keep
-/// the bound (Case 2). Nothing starts after the store's stop.
+/// connection, at once unless it last did so within [`WARN_EVERY`]
+/// ([`Supervisor::reopen`]). Meanwhile the writers keep the bound (Case
+/// 2). Nothing starts after the store's stop.
 struct Supervisor {
     options: SqliteConnectOptions,
     shared: Arc<Shared>,
     turn: WriteTurn,
     stopped: watch::Receiver<bool>,
     page: u64,
+    /// When the supervisor last started the task again (or tried to);
+    /// `None` before the first time.
+    last_restart: Option<tokio::time::Instant>,
 }
 
 impl Supervisor {
@@ -1010,6 +1102,7 @@ impl Supervisor {
             let task = Task {
                 conn,
                 unfinished_close: None,
+                count_armed: true,
                 cycle_failed: Limited::default(),
                 read_failed: Limited::default(),
                 page: self.page,
@@ -1056,24 +1149,36 @@ impl Supervisor {
         }
     }
 
-    /// A new connection for the task, after [`WARN_EVERY`] (in a test-hooks
-    /// build that names the `task_restart` stage, after its release) and
-    /// again after each that fails; `None` once the store stops.
+    /// A new connection for the task: at once when the supervisor last
+    /// started it again at least [`WARN_EVERY`] ago (or never), so one
+    /// failure costs nothing; otherwise once that time has passed, so a
+    /// task that fails at every start is started once a minute (review of
+    /// #417, C). In a test-hooks build that names the `task_restart`
+    /// stage, a wait there is for its release instead. A connection that
+    /// cannot be opened is tried again after the same wait. `None` once
+    /// the store stops.
     async fn reopen(&mut self) -> Option<SqliteConnection> {
         let mut failed = Limited::default();
         loop {
-            let wait = async {
-                if !hold_each_time(CheckpointStage::TaskRestart.name()).await {
-                    tokio::time::sleep(WARN_EVERY).await;
+            if let Some(due) = self
+                .last_restart
+                .map(|at| at + WARN_EVERY)
+                .filter(|due| *due > tokio::time::Instant::now())
+            {
+                let wait = async {
+                    if !hold_each_time(CheckpointStage::TaskRestart.name()).await {
+                        tokio::time::sleep_until(due).await;
+                    }
+                };
+                tokio::select! {
+                    () = wait => {}
+                    changed = self.stopped.changed() => if changed.is_err() { return None; },
                 }
-            };
-            tokio::select! {
-                () = wait => {}
-                changed = self.stopped.changed() => if changed.is_err() { return None; },
             }
             if *self.stopped.borrow() {
                 return None;
             }
+            self.last_restart = Some(tokio::time::Instant::now());
             match connect(&self.options, &self.shared).await {
                 Ok((conn, page)) => {
                     self.page = page;
@@ -1127,6 +1232,14 @@ struct Task {
     /// When the last close whose tail did not copy everything ended: no
     /// close for [`CHECKPOINT_QUIET`] after it (criterion 10b).
     unfinished_close: Option<tokio::time::Instant>,
+    /// The count trigger counts. `false` after a cycle whose checkpoint
+    /// left frames it saw uncopied (a reader held them, or another
+    /// process's checkpoint ran) or that failed: the next cycle then starts
+    /// at the quiet interval's end or when a writer finds `-wal` past B,
+    /// and at nothing else, so the task does not spin on frames it cannot
+    /// copy. `true` again after a cycle that leaves none: it copied all it
+    /// saw, or the WAL restarted (the second review of #417, A).
+    count_armed: bool,
     /// The warning that a cycle failed.
     cycle_failed: Limited,
     /// The warning that the count trigger could not read the WAL's size.
@@ -1149,8 +1262,8 @@ impl Task {
             if hold_each_time(CheckpointStage::Panic.name()).await {
                 panic!("the journal's checkpoint task panics, as a test asked");
             }
-            let uncopied = match self.cycle(trigger).await {
-                Ok(uncopied) => uncopied,
+            let left = match self.cycle(trigger).await {
+                Ok(left) => left,
                 Err(error) => {
                     if self.conn.ping().await.is_err() {
                         return Ended::Gone(error);
@@ -1169,9 +1282,11 @@ impl Task {
             self.shared
                 .cycle_ended
                 .store(self.shared.now(), Ordering::Release);
-            if uncopied {
+            self.count_armed = !left;
+            if left {
                 // Frames are left in the WAL: the quiet trigger stays armed,
-                // with no further commit.
+                // with no further commit, and only it or a writer past B
+                // starts the next cycle.
                 self.shared.dirty.store(true, Ordering::Release);
             }
         }
@@ -1182,14 +1297,17 @@ impl Task {
     }
 
     /// Waits for a commit not yet copied, then for a writer past B, the
-    /// count, or the quiet trigger. The count is read on every wake, so
-    /// once per commit, and wakes that come during a read are one.
+    /// count, or the quiet trigger. While the count is armed it is read on
+    /// every wake, so once per commit, and wakes that come during a read
+    /// are one; while it is not ([`Task::count_armed`]), only the quiet
+    /// trigger or a writer past B ends the wait.
     async fn next_trigger(&mut self) -> Next {
         let Task {
             conn,
             shared,
             stopped,
             read_failed,
+            count_armed,
             ..
         } = self;
         // A commit not yet copied: the first since the last checkpoint
@@ -1220,21 +1338,23 @@ impl Task {
             }
             // The wake that brought the task here came with a commit, as
             // each later one does.
-            match wal_checkpoint(conn, NOOP).await {
-                Ok(wal) if wal.log - wal.copied >= CHECKPOINT_FRAMES => {
-                    return Next::Trigger(Trigger::Count);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    if conn.ping().await.is_err() {
-                        return Next::Gone(error);
+            if *count_armed {
+                match wal_checkpoint(conn, NOOP).await {
+                    Ok(wal) if wal.log - wal.copied >= CHECKPOINT_FRAMES => {
+                        return Next::Trigger(Trigger::Count);
                     }
-                    if let Some(not_shown) = read_failed.due() {
-                        tracing::warn!(
-                            error = %error,
-                            not_shown,
-                            "the journal's checkpoint task could not read the WAL's size",
-                        );
+                    Ok(_) => {}
+                    Err(error) => {
+                        if conn.ping().await.is_err() {
+                            return Next::Gone(error);
+                        }
+                        if let Some(not_shown) = read_failed.due() {
+                            tracing::warn!(
+                                error = %error,
+                                not_shown,
+                                "the journal's checkpoint task could not read the WAL's size",
+                            );
+                        }
                     }
                 }
             }
@@ -1247,11 +1367,14 @@ impl Task {
     }
 
     /// One checkpoint, then the restart write or a close, as the WAL needs.
-    /// `true` when it left frames in the WAL that it could not copy.
+    /// `true` when its checkpoint left frames it saw uncopied (a reader held
+    /// them, or another process's checkpoint ran); frames written while it
+    /// ran are not that.
     async fn cycle(&mut self, trigger: Trigger) -> Result<bool, StoreError> {
         // A commit from here on arms the next trigger.
         self.shared.dirty.store(false, Ordering::Release);
         hold_if_asked(CheckpointStage::Checkpoint.name()).await;
+        self.shared.task_checkpoints.fetch_add(1, Ordering::AcqRel);
         self.shared
             .task_checkpointing
             .store(true, Ordering::Release);
@@ -1270,19 +1393,26 @@ impl Task {
         // The WAL in use as the checkpoint found it.
         let seen = in_use(copy.log, self.page);
         if self.shared.checkpoint_saw(copy, seen) {
-            // Case 1 warned: the warning is counted under the turn.
+            // Case 1 warned: the warning is counted under the turn, or kept
+            // for the next write when the turn cannot be taken.
             hold_if_asked(CheckpointStage::Counted.name()).await;
-            let _turn = self.turn.take_unsignalled().await?;
             let count = Count {
                 reader: 1,
                 last_reader_ms: self.shared.now_ms(),
                 ..Count::default()
             };
+            let _turn = match self.turn.take_unsignalled().await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    keep(&self.shared.pending, count);
+                    return Err(error);
+                }
+            };
             count_write(&mut self.conn, count, &self.shared.pending, false).await?;
         }
         let now = wal_checkpoint(&mut self.conn, NOOP).await?;
         if now.all_copied() {
-            self.restart().await?;
+            self.restart(now).await?;
             return Ok(false);
         }
         if now.restarted_since(copy) {
@@ -1300,18 +1430,25 @@ impl Task {
         if seen > WAL_CLOSE_AT && !backing_off {
             return self.close(seen).await;
         }
-        Ok(true)
+        Ok(copy.reader_held())
     }
 
-    /// The restart write after a checkpoint that copied the whole WAL,
-    /// under the write turn, if no writer wrote first.
-    async fn restart(&mut self) -> Result<(), StoreError> {
+    /// The restart write after a checkpoint that copied the whole WAL (as
+    /// the report `copied` found it), under the write turn, if no writer
+    /// wrote first. A writer that restarted the WAL first re-arms Case 1's
+    /// warning as the task's own restart would.
+    async fn restart(&mut self, copied: Wal) -> Result<(), StoreError> {
         hold_if_asked(CheckpointStage::RestartWrite.name()).await;
         let _turn = self.turn.take_unsignalled().await?;
         let before = wal_checkpoint(&mut self.conn, NOOP).await?;
+        if before.restarted_since(copied) {
+            // A writer wrote first and restarted the WAL itself.
+            self.shared.restarted(in_use(before.log, self.page));
+            return Ok(());
+        }
         if !before.all_copied() || before.log == 0 {
-            // A writer wrote first, and restarted the WAL itself if it
-            // could; or the WAL is empty, with nothing to start over.
+            // A writer wrote first and could not restart it; or the WAL is
+            // empty, with nothing to start over.
             return Ok(());
         }
         let count = Count {
@@ -1339,7 +1476,19 @@ impl Task {
         hold_each_time(CheckpointStage::Close.name()).await;
         let turn = self.turn.take_unsignalled().await?;
         let began = Instant::now();
-        let tail = wal_checkpoint(&mut self.conn, FULL).await?;
+        let tail = match wal_checkpoint(&mut self.conn, FULL).await {
+            Ok(tail) => tail,
+            Err(error) => {
+                // Tried, and fell short: counted at the next write.
+                let count = Count {
+                    closes: 1,
+                    short_closes: 1,
+                    ..Count::default()
+                };
+                keep(&self.shared.pending, count);
+                return Err(error);
+            }
+        };
         hold_each_time(CheckpointStage::Checkpointed.name()).await;
         let now_ms = self.shared.now_ms();
         let pending = &self.shared.pending;

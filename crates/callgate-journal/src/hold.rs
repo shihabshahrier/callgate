@@ -43,8 +43,8 @@ pub enum CheckpointStage {
     /// Inside the restart write: the task holds the write turn and has
     /// written its row to `wal_restart`, and has not yet committed.
     RestartCommit,
-    /// Each time a trigger wakes the task (the count or the quiet time;
-    /// the bound is kept by the writers), before it acts on it. Held and
+    /// Each time a trigger wakes the task (the count, the quiet time, or a
+    /// writer that found `-wal` past B), before it acts on it. Held and
     /// never released, the task is stopped.
     Trigger,
     /// The quiet trigger's wait: while the quiet timer is armed and this
@@ -59,9 +59,11 @@ pub enum CheckpointStage {
     /// ([`hold_each_time`]), so a task the supervisor started again holds
     /// here at its first trigger, which shows that it runs.
     Panic,
-    /// The supervisor's wait before it starts an ended task again: while
-    /// this stage is named, the wait is for `task_restart-release` instead
-    /// of a minute. It holds at every hit ([`hold_each_time`]).
+    /// The supervisor's wait before it starts an ended task again, when
+    /// there is one (its last restart was within a minute; the first
+    /// restart has none): while this stage is named, the wait is for
+    /// `task_restart-release` instead of the rest of the minute. It holds at
+    /// every hit ([`hold_each_time`]).
     TaskRestart,
     /// A Case 2 job, begun by a turn's end that found `-wal` past B, before
     /// it waits for the write turn.

@@ -380,12 +380,16 @@ const WAL_EVENT_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
 /// The journal's WAL as `doctor` reads it: the size of `-wal` on disk and
 /// `wal_restart`'s row (#378); `None` when the row could not be read.
 struct WalState {
-    file_bytes: u64,
-    counts: Option<callgate_journal::WalCounts>,
+    /// The bytes of `-wal` (0 when there is none), or why its size could
+    /// not be read.
+    file_bytes: Result<u64, String>,
+    /// `wal_restart`'s row, or why it could not be read.
+    counts: Result<callgate_journal::WalCounts, String>,
 }
 
 /// The journal's WAL, read without changing it; `None` when the journal
-/// does not exist yet or cannot be read, which `serve` reports itself.
+/// does not exist yet. A size or a row that cannot be read is kept with its
+/// reason, so the check says so.
 async fn wal_state(loaded: &Loaded) -> Option<WalState> {
     let path = loaded.journal.path.as_deref()?;
     if !path.exists() {
@@ -393,10 +397,14 @@ async fn wal_state(loaded: &Loaded) -> Option<WalState> {
     }
     // The size alone says whether `-wal` is past its bound now, so it does
     // not depend on the row being readable.
-    let file_bytes = std::fs::metadata(callgate_journal::wal_path(path)).map_or(0, |m| m.len());
+    let file_bytes = match std::fs::metadata(callgate_journal::wal_path(path)) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.to_string()),
+    };
     let counts = match callgate_journal::JournalReader::open(path).await {
-        Ok(reader) => reader.wal_counts().await.ok(),
-        Err(_) => None,
+        Ok(reader) => reader.wal_counts().await.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
     };
     Some(WalState { file_bytes, counts })
 }
@@ -432,31 +440,46 @@ fn ago(now_ms: u64, at_ms: u64) -> String {
 /// decides "past its bound now": a row that cannot be read leaves out the
 /// totals, not that warning.
 fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
-    let read = wal.counts.is_some();
-    let counts = wal.counts.unwrap_or_default();
-    if read {
-        let _ = write!(
-            check.message,
-            "; journal WAL {}: {} restart writes, {} closes at {} tried ({} fell short), {} \
-             bound checkpoints, {} reader warnings",
-            mib(wal.file_bytes),
-            counts.restarts,
-            counts.closes,
-            mib(callgate_journal::WAL_CLOSE_AT),
-            counts.short_closes,
-            counts.bound_checkpoints,
-            counts.reader_warnings,
-        );
-    } else {
-        let _ = write!(
-            check.message,
-            "; journal WAL {}: its totals could not be read",
-            mib(wal.file_bytes),
-        );
+    let size = match &wal.file_bytes {
+        Ok(bytes) => mib(*bytes),
+        Err(reason) => format!("of a size that could not be read ({reason})"),
+    };
+    match &wal.counts {
+        Ok(counts) => {
+            let _ = write!(
+                check.message,
+                "; journal WAL {size}: {} restart writes, {} closes at {} tried ({} fell \
+                 short), {} bound checkpoints, {} reader warnings",
+                counts.restarts,
+                counts.closes,
+                mib(callgate_journal::WAL_CLOSE_AT),
+                counts.short_closes,
+                counts.bound_checkpoints,
+                counts.reader_warnings,
+            );
+        }
+        Err(reason) => {
+            let _ = write!(
+                check.message,
+                "; journal WAL {size}: its totals could not be read ({reason})",
+            );
+        }
     }
+    let counts = wal.counts.clone().unwrap_or_default();
     let recent = |at: Option<u64>| at.filter(|&at| now_ms.saturating_sub(at) < WAL_EVENT_RECENT_MS);
     let mut causes: Vec<(String, &str)> = Vec::new();
-    if wal.file_bytes > callgate_journal::WAL_BOUND {
+    if wal.file_bytes.is_err() {
+        causes.push((
+            "whether the WAL is past its bound cannot be told".to_owned(),
+            "make the journal's `-wal` file readable by this user: `serve` reads its size to \
+             keep the WAL's bound",
+        ));
+    }
+    if wal
+        .file_bytes
+        .as_ref()
+        .is_ok_and(|&bytes| bytes > callgate_journal::WAL_BOUND)
+    {
         causes.push((
             format!(
                 "the WAL is past its bound of {} now",
@@ -469,7 +492,10 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
     }
     if let Some(at) = recent(counts.last_reader_ms) {
         causes.push((
-            format!("a reader held the WAL past its bound {}", ago(now_ms, at)),
+            format!(
+                "readers kept the WAL's checkpoints from copying it past its bound {}",
+                ago(now_ms, at)
+            ),
             "end the reader that holds the journal open: `callgate runs` left running, or \
              another SQLite client of the journal",
         ));
@@ -498,15 +524,17 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
         details.insert(
             "wal".into(),
             json!({
-                "file_bytes": wal.file_bytes,
+                "file_bytes": wal.file_bytes.as_ref().ok(),
+                "file_error": wal.file_bytes.as_ref().err(),
                 "bound_bytes": callgate_journal::WAL_BOUND,
                 "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
-                "totals_read": read,
-                "restarts": wal.counts.map(|c| c.restarts),
-                "closes": wal.counts.map(|c| c.closes),
-                "short_closes": wal.counts.map(|c| c.short_closes),
-                "bound_checkpoints": wal.counts.map(|c| c.bound_checkpoints),
-                "reader_warnings": wal.counts.map(|c| c.reader_warnings),
+                "totals_read": wal.counts.is_ok(),
+                "totals_error": wal.counts.as_ref().err(),
+                "restarts": wal.counts.as_ref().ok().map(|c| c.restarts),
+                "closes": wal.counts.as_ref().ok().map(|c| c.closes),
+                "short_closes": wal.counts.as_ref().ok().map(|c| c.short_closes),
+                "bound_checkpoints": wal.counts.as_ref().ok().map(|c| c.bound_checkpoints),
+                "reader_warnings": wal.counts.as_ref().ok().map(|c| c.reader_warnings),
                 "last_bound_ms": counts.last_bound_ms,
                 "last_reader_ms": counts.last_reader_ms,
             }),
