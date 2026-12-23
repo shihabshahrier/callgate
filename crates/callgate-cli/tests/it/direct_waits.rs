@@ -251,12 +251,13 @@ impl Setup {
         self.answer("deny", id).await;
     }
 
-    /// `execute_code` of `code` in `conversation`, each plan request it
-    /// raises approved (APP-001): its answer.
-    async fn past_plans(&self, client: &Client, conversation: &str, code: &str) -> Value {
+    /// `execute_code` of `code` in `conversation_id`, each plan request it
+    /// raises approved (APP-001): its answer. A plan wait stored past the
+    /// short wait (#397) is gone past by `resume_run` once approved.
+    async fn past_plans(&self, client: &Client, conversation_id: &str, code: &str) -> Value {
         let peer = client.peer().clone();
         let arguments = json!({"code": code});
-        let conversation = conversation.to_owned();
+        let conversation = conversation_id.to_owned();
         let run = tokio::spawn(async move {
             tokio::time::timeout(
                 PAST_THE_SHORT_WAIT,
@@ -281,7 +282,34 @@ impl Setup {
             .expect("task")
             .unwrap_or_else(|_| panic!("execute_code: no answer within {PAST_THE_SHORT_WAIT:?}"))
             .expect("execute_code");
-        serde_json::to_value(answer).expect("json")
+        let mut answer = serde_json::to_value(answer).expect("json");
+        // A plan not answered within the short wait is stored (#397): the
+        // script gets its `approval_pending`, and `resume_run` runs it
+        // under the plan once the plan is approved. Each plan is gone past
+        // once.
+        let mut resumed = std::collections::BTreeSet::new();
+        while code_of(&answer) == "approval_pending" {
+            let details = &answer["structuredContent"]["details"];
+            let (Some(id), Some(run)) = (
+                details["approval_id"].as_str().map(str::to_owned),
+                details["run_id"].as_str().map(str::to_owned),
+            ) else {
+                break;
+            };
+            let pending_plan = self
+                .pending()
+                .await
+                .iter()
+                .any(|request| request["kind"] == "plan" && request["id"] == id.as_str());
+            if pending_plan && answered.insert(id.clone()) {
+                self.approve(&id).await;
+            }
+            if !answered.contains(&id) || !resumed.insert(id) {
+                break;
+            }
+            answer = resume_run(client, Some(conversation_id), &run).await;
+        }
+        answer
     }
 
     /// `runs list --json`'s runs.
