@@ -39,10 +39,11 @@ use callgate_proto::{
 };
 use monty::{FunctionCall, MontyRun, NameLookup, ResolveFutures, RunProgress};
 use monty_types::{
-    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
-    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
-    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
-    ResourceTracker, SleepMode, memory_limit_with_headroom,
+    AssertMessageAnnotations, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult,
+    LIVE_MEMORY, MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall,
+    OsPolicy, PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart,
+    ResourceLimits, ResourceTracker, SOURCE_SCAN_THRESHOLD, SandboxTimeZone, SleepMode,
+    memory_limit_with_headroom,
 };
 use serde_json::{Map, Value};
 
@@ -78,7 +79,7 @@ pub(crate) fn warm_up() {
         "x = [n * n for n in range(3)]\nstr(sum(x))".to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         let _ = run.run_no_limits(Vec::new());
     }
@@ -141,17 +142,28 @@ fn execute(
         script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
         Err(exception) => return Ok(script.failed(&exception, true)),
     };
+    // Every field is written out (no `..default()`), so a field a later
+    // Monty adds fails to compile here and a person decides its value. The
+    // tracker keeps `ResourceTracker::new`'s wall clock: monty-types'
+    // `cpu-clock` feature is compiled in, but nothing selects its clock.
     let tracker = ResourceTracker::new(ResourceLimits {
         max_feed_duration: Some(Duration::from_millis(limits.duration_ms)),
+        // A turn is the stretch between two host calls; the host's
+        // wall-time kill of the worker bounds it.
+        max_turn_duration: None,
         max_memory: Some(memory),
+        // Monty's own interval, `DEFAULT_GC_INTERVAL`.
+        gc_interval: None,
         max_recursion_depth: usize::try_from(limits.recursion_depth).unwrap_or(usize::MAX),
         max_suspensions: usize::try_from(limits.suspensions).unwrap_or(usize::MAX),
-        ..ResourceLimits::default()
+        // `SleepMode::Zero` (`os_policy`): no sleep is real, so none is
+        // counted.
+        max_total_sleep: None,
     });
     let mut progress = runner.start(
         Vec::new(),
@@ -214,10 +226,27 @@ fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
             unix_seconds,
             microsecond,
         },
+        // UTC, never the host's zone.
+        timezone: SandboxTimeZone::utc(),
         sleep: SleepMode::Zero,
         process_time: ProcessTime::Zero,
         random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
-        ..OsPolicy::default()
+    }
+}
+
+/// How the interpreter compiles a script, every field written out (no
+/// `..default()`), so a field a later Monty adds fails to compile here and
+/// a person decides its value.
+fn compile_options() -> CompileOptions {
+    CompileOptions {
+        // Monty's default: a failed `assert` names its operands' values,
+        // each cut to 120 bytes; the message is the script's own output.
+        assert_message_annotations: AssertMessageAnnotations::MaxBytes(
+            AssertMessageAnnotations::DEFAULT_MAX_BYTES,
+        ),
+        // Monty's default: a source over this many bytes is scanned for
+        // nesting before the parser reads it.
+        source_scan_threshold: SOURCE_SCAN_THRESHOLD,
     }
 }
 
