@@ -2096,6 +2096,18 @@ impl Calls {
             });
             return Started::Ended(CallEnd::Rejected(error));
         }
+        // A stored one-call run's claimer decides its call only within its
+        // claim's time to send (rule 2 of B of the architect's review of
+        // #396): past it, nothing is journaled for the call, and nothing
+        // is sent. Checked before its claim here: a newer claim of this
+        // process takes the run only once this one's lease passed, so a
+        // stale one-call claimer's time to send is gone too, and it answers
+        // `run_resuming`, as (iv) of C of the review at `d3c445c1` has it.
+        if let Some(suspend) = &suspend
+            && let Err(lease_until_ms) = suspend.send_window()
+        {
+            return Started::Ended(CallEnd::Unheld { lease_until_ms });
+        }
         // The claim the call's runner holds on what this process keeps for
         // the run (C of the architect's review of #396 at `d3c445c1`). A
         // run with no way to be stored is never claimed again, so its
@@ -2223,15 +2235,6 @@ impl Calls {
                 }
                 Err(None) => {}
             }
-        }
-        // A stored one-call run's claimer decides its call only within its
-        // claim's time to send (rule 2 of B of the architect's review of
-        // #396): past it, nothing is journaled for the call, and nothing
-        // is sent.
-        if let Some(suspend) = &suspend
-            && let Err(lease_until_ms) = suspend.send_window()
-        {
-            return Started::Ended(CallEnd::Unheld { lease_until_ms });
         }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint

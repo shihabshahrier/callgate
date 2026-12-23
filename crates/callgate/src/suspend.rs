@@ -1097,6 +1097,10 @@ pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
 #[derive(Debug, Default)]
 pub(crate) struct RowHold {
     stored: AtomicBool,
+    /// Whether this runner stored the run, for the first time or again,
+    /// and not only resumed it from its row: its row's `live_until_ms` is
+    /// then this runner's to clear (N2 of the re-check of #291).
+    stored_here: AtomicBool,
     held: std::sync::Mutex<Option<Held>>,
     /// Whether its claimer journaled the request's answer already, once
     /// (E of the architect's review of #396): the call it decides again
@@ -1120,6 +1124,7 @@ impl RowHold {
     pub(crate) fn claimed(row: &SuspendedRow) -> Self {
         Self {
             stored: AtomicBool::new(true),
+            stored_here: AtomicBool::new(false),
             held: std::sync::Mutex::new(Some(row.held())),
             answer_journaled: AtomicBool::new(false),
             claim: std::sync::Mutex::new(None),
@@ -1158,6 +1163,13 @@ impl RowHold {
         self.stored.load(Ordering::Relaxed)
     }
 
+    /// Whether this runner stored the run's row, for the first time or
+    /// again ([`is_stored`](Self::is_stored) is also true for a run resumed
+    /// from its row).
+    pub(crate) fn stored_here(&self) -> bool {
+        self.stored_here.load(Ordering::Relaxed)
+    }
+
     /// The run is stored, again or for the first time: its row is reset,
     /// untaken with no claimer, so whatever claim it held on the row it no
     /// longer holds (N3 of the architect's review of #396 at `7f02e192`).
@@ -1165,6 +1177,7 @@ impl RowHold {
     /// it does, unless its next wait claims it first.
     fn set_stored(&self) {
         self.stored.store(true, Ordering::Relaxed);
+        self.stored_here.store(true, Ordering::Relaxed);
         *self
             .held
             .lock()

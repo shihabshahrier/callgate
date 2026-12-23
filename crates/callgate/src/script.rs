@@ -472,10 +472,13 @@ impl Scripts {
     }
 
     /// Run `run_id` stopped running here, suspended or ended (N2 of the
-    /// re-check of #291). A stored run's row is marked as run by no process
-    /// and `running` is dropped, so a sweep may end it at once; then the
-    /// sweep is woken, since a request the run waits on may have been
-    /// refused while it still ran, which the sweep left to it.
+    /// re-check of #291). A row it stored here, for the first time or
+    /// again, is marked as run by no process and `running` is dropped, so
+    /// a sweep may end it at once; then the sweep is woken, since a request
+    /// the run waits on may have been refused while it still ran, which the
+    /// sweep left to it. A row it only resumed is left as it is: its claim
+    /// may have passed to another claimer (C of the architect's review of
+    /// #396 at `d3c445c1`).
     async fn stopped_running(
         &self,
         calls: &Calls,
@@ -486,7 +489,7 @@ impl Scripts {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return;
         };
-        if !stored.is_stored() {
+        if !stored.stored_here() {
             return;
         }
         suspensions.not_running(run_id).await;
@@ -1308,10 +1311,15 @@ impl Scripts {
             // The limit the run started with (M1 of the review of #323).
             results: Results::new(snapshot.run_results_mb),
         };
-        let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
+        // A replay runs under its claim, and is not marked as running here:
+        // its lease keeps every other claimer and sweep off it, and once
+        // the lease passed, a newer claim, of this process or another, takes
+        // it over and this one is refused (C of the architect's review of
+        // #396 at `d3c445c1`). Stored again, its row is cleared of
+        // `live_until_ms` once it stops.
         let outcome = pool.run(request, &host).await;
         let answer = self.conclude(calls, run_id, host, outcome).await;
-        self.stopped_running(calls, run_id, &resumed, running).await;
+        self.stopped_running(calls, run_id, &resumed, None).await;
         answer
     }
 
@@ -1539,12 +1547,11 @@ impl Scripts {
             stop: Mutex::new(None),
             results: Results::new(snapshot.run_results_mb),
         };
-        // Run here from now to its end or suspension, as a replay is (N2
-        // of the re-check of #291): no sweep ends it meanwhile.
-        let running = self.suspensions.as_deref().map(|s| s.running_here(run_id));
+        // Run under its claim, as a replay is: not marked as running here
+        // (C of the architect's review of #396 at `d3c445c1`).
         let outcome = pool.run(request, &host).await;
         let answer = self.conclude(calls, run_id, host, outcome).await;
-        self.stopped_running(calls, run_id, &resumed, running).await;
+        self.stopped_running(calls, run_id, &resumed, None).await;
         answer
     }
 

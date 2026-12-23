@@ -297,10 +297,12 @@ impl Calls {
     }
 
     /// One-call run `run_id` stopped running here, suspended or ended, as a
-    /// script's run does (N2 of the re-check of #291): a stored run's row
-    /// is marked as run by no process, then `running` is dropped, so a
-    /// sweep or a resume may take it at once; and the sweep is woken, since
-    /// its request may have been refused while the call still waited.
+    /// script's run does (N2 of the re-check of #291): a row it stored here,
+    /// for the first time or again, is marked as run by no process, then
+    /// `running` is dropped, so a sweep or a resume may take it at once; and
+    /// the sweep is woken, since its request may have been refused while
+    /// the call still waited. A row it only resumed is left as it is: its
+    /// claim may have passed to another claimer.
     async fn stopped_running(
         &self,
         suspensions: Option<&Suspensions>,
@@ -311,7 +313,7 @@ impl Calls {
         let Some(suspensions) = suspensions else {
             return;
         };
-        if !stored.is_stored() {
+        if !stored.stored_here() {
             return;
         }
         suspensions.not_running(run_id).await;
@@ -576,10 +578,11 @@ impl Calls {
             resume: Some(&stored.approval_id),
             recorded: None,
         };
-        // Run here to its end or suspension, as a script's replay is (N2 of
-        // the re-check of #291): stored again, its row is not swept under
-        // the call.
-        let running = suspensions.running_here(run_id);
+        // A claimed run is not marked as running here: its claim's lease
+        // keeps every other claimer and sweep off it, and once the lease
+        // passed, the next claimer takes it and this one ends nothing (W of
+        // the architect's review of #396 at `d3c445c1`). Stored again, its
+        // row is cleared of `live_until_ms` once it stops.
         let end = self
             .call(dispatch, call.arguments.clone(), |result| {
                 shaper.shape(self, run_id, &call.name, &found, result, from)
@@ -588,7 +591,7 @@ impl Calls {
         let answer = self
             .end_call(run_id, end, &call.name, from, shaper, Some(&storing))
             .await;
-        self.stopped_running(Some(suspensions), run_id, &resumed, Some(running))
+        self.stopped_running(Some(suspensions), run_id, &resumed, None)
             .await;
         answer
     }
