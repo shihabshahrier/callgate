@@ -3492,7 +3492,9 @@ async fn app_006_f2_a_live_start_with_no_worker_by_its_window_gives_its_row_back
         .find(|r| r["kind"] == "plan")
         .expect("S's plan");
     let run = plan["run_id"].as_str().expect("run_id").to_owned();
-    setup.approve(plan["id"].as_str().expect("id")).await;
+    setup
+        .approve_at(plan["id"].as_str().expect("id"), &clock)
+        .await;
     // S's start claims its row at 0 s (its lease set), then waits for the
     // worker O holds; the clock then passes its window.
     let deadline = Instant::now() + LIMIT;
