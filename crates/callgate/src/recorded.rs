@@ -925,15 +925,34 @@ mod tests {
             let stored = store.inner.entries(RUN).await.expect("entries");
             assert!(stored.iter().position(first) < Some(stored.len() - 1));
 
+            let before = store.inner.entries(RUN).await.expect("entries").len();
             let refused = Recorded::read(&journal, RUN)
                 .await
                 .expect_err("a broken chain is not resumed");
             assert_eq!(refused.code(), ErrorCode::JournalError, "{what}");
-            // Its claimer journals the end, once its claim holds (N8 of the
-            // architect's review of #396 at `7f02e192`).
+            // `read` alone journals nothing: a claimer whose claim no longer
+            // holds must leave the run as it is (N8 of the architect's review
+            // of #396 at `7f02e192`; the tester's part (a), 7991748260).
+            journal.flush().await.expect("stored");
+            let read_only = store.inner.entries(RUN).await.expect("entries");
+            assert_eq!(
+                read_only.len(),
+                before,
+                "{what}: `read` journaled something"
+            );
+            assert!(
+                !read_only.iter().any(|e| e.kind == EntryKind::RunFinished),
+                "{what}: `read` journaled the end"
+            );
+            // Its claimer journals the end, once its claim holds.
             Recorded::refuse(&journal, RUN).await;
             journal.flush().await.expect("stored");
             let entries = store.inner.entries(RUN).await.expect("entries");
+            let ends: Vec<_> = entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::RunFinished)
+                .collect();
+            assert_eq!(ends.len(), 1, "{what}: {ends:?}");
             let end = entries.last().expect("an entry");
             assert_eq!(end.kind, EntryKind::RunFinished, "{what}");
             assert_eq!(end.data["code"], "journal_error", "{what}");

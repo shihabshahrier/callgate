@@ -1972,3 +1972,301 @@ fn app_002_gate_md_no_longer_says_a_direct_call_waits_live() {
         "gate.md still says a direct call waits live"
     );
 }
+
+// --- The tester's list on the review of #396 at `34b9457c` (7991748260) ------------------------
+
+/// [`SCRIPT`] without its loop: its calls are known before it runs, so it
+/// waits at its plan (APP-001), stored past the short wait (#397).
+const PLANNED: &str = "svc.ping()\nsvc.refund(order='o-1')\nprint('done')\n";
+
+/// The kinds of stored run a resume reads the journal of before it goes on.
+#[derive(Clone, Copy, Debug)]
+enum Stored {
+    /// A script stored at its call's ask, past its plan.
+    Script,
+    /// A script stored at its plan.
+    Plan,
+    /// A one-call run (#390).
+    Call,
+}
+
+impl Stored {
+    /// Stores a run of this kind from `client` in conversation `c1`, past
+    /// its short wait: its run and its request. [`SCRIPT`] raises a plan
+    /// first, approved and gone past, so it is stored at the refund's ask
+    /// and its resume reads its chain as a replay does, not as a plan's
+    /// start does.
+    async fn store(self, setup: &Setup, client: &Client) -> (String, String) {
+        let execute = |code: &str| {
+            call_within(
+                PAST_THE_SHORT_WAIT,
+                client,
+                Some("c1"),
+                "execute_code",
+                json!({"code": code}),
+            )
+        };
+        let answer = match self {
+            Stored::Script => setup.past_plans(client, "c1", SCRIPT).await,
+            Stored::Plan => execute(PLANNED).await,
+            Stored::Call => refund(client, Some("c1"), "o-1").await,
+        };
+        let (run, id) = waiting(&answer);
+        // The request is the one this kind waits on.
+        let pending = setup.pending().await;
+        let kind = &request(&pending, &id)["kind"];
+        assert_eq!(
+            kind == "plan",
+            matches!(self, Stored::Plan),
+            "{self:?} waits on a {kind} request"
+        );
+        (run, id)
+    }
+}
+
+/// Changes run `run_id`'s first journal entry in the store, its trigger
+/// dropped first, as anyone who can write the file can: the run's chain no
+/// longer verifies.
+async fn break_chain(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET data = json_set(data, '$.changed', 1) \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
+}
+
+/// The data of each `run_finished` entry of run `run_id`, as stored, in
+/// order: read from the table, since a broken chain does not read through
+/// the journal.
+async fn ends(dir: &Path, run_id: &str) -> Vec<Value> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM journal_entries WHERE run_id = ?1 AND kind = 'run_finished' \
+         ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's ends");
+    pool.close().await;
+    rows.iter()
+        .map(|row| serde_json::from_str(row).expect("an entry's data"))
+        .collect()
+}
+
+/// N8 of the architect's review of #396 at `7f02e192`, the tester's part
+/// (b): a stored run resumed over a chain that does not verify ends once,
+/// `journal_error`, journaled by its claimer, for a script stored at a
+/// call's ask, a script stored at its plan and a one-call run. The end is
+/// kept, so the next resume answers it, and nothing is sent. Before the
+/// fix of N8, `Recorded::read` journaled the end itself; with that and its
+/// claimer's end, the chain held two.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_n8_a_resume_over_a_broken_chain_journals_its_end_once(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    break_chain(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "journal_error", "{kind:?}: {resumed}");
+    assert_eq!(code_of(&again), "journal_error", "{kind:?}: {again}");
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{kind:?}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{kind:?}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}");
+}
+
+/// N8, part (b)'s other half: a claimer whose claim another claim took
+/// before its end journals none. A reads the broken chain and holds at
+/// `run_ending`, right before it would journal the end; the test clock
+/// passes A's whole lease; B claims the run, reads the same chain and holds
+/// there too; both go on. B ends the run. A, its claim gone, journals
+/// nothing and answers as a resume while B runs it: B's end, or
+/// `run_resuming`. The chain holds one end.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_n8_a_claimer_that_lost_its_claim_journals_no_end(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    break_chain(setup.path(), &run).await;
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (lost, ended) = {
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "run_ending").await;
+        // `run_ending` holds the next claimer again.
+        std::fs::remove_file(holds.join("run_ending-held")).expect("re-arm");
+        // Past A's whole lease: a script's 30 s and the 30 s grace; a
+        // call's 60 s to send, the server's 60 s and the grace.
+        set_clock(&clock, 600);
+        let b = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(b);
+        until_held(&mut b, &holds, "run_ending").await;
+        std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+        (a.await, b.await)
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "journal_error", "{kind:?}: {ended}");
+    assert!(
+        matches!(code_of(&lost), "journal_error" | "run_resuming"),
+        "{kind:?}: {lost}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{kind:?}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{kind:?}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}");
+}
+
+/// N1 of the architect's review of #396 at `7f02e192`, its kept end (the
+/// tester's list): a call whose time to send ran out after its `allow`
+/// ends `server_unavailable`, cause `not_sent_in_time`, and that end is
+/// journaled once and kept on its row, so the next claimer answers it and
+/// sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n1_a_call_not_sent_in_time_keeps_its_end_for_the_next_claimer() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_allowed:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let resumed = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "call_allowed").await;
+        // The claim was taken at 0 s: its time to send ends at 60 s.
+        set_clock(&clock, 61);
+        std::fs::write(holds.join("call_allowed-release"), b"").expect("release");
+        resume.await
+    };
+    // The next claimer, on the same clock: the stage lets it pass.
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "server_unavailable", "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "not_sent_in_time",
+        "{resumed}"
+    );
+    assert_eq!(
+        again["structuredContent"], resumed["structuredContent"],
+        "the next claimer did not answer the kept end: {again}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["state"], "failed", "{ends:?}");
+    assert_eq!(setup.called("refund"), 0, "the call was sent past its time");
+}
+
+/// Ruling 4 on B1 of the architect's review of #396 at `34b9457c`: a
+/// claimer that lets its run go ends the run's span its resume started,
+/// so no span stays open for the run id. The run is stored by a `serve`
+/// with no telemetry; a second, exporting, resumes it, and its claimer
+/// gives the row back out of time (N4's flow). Nothing resumes the run
+/// after it, and its `callgate.run` span is exported once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_b1_r4_a_claimer_that_lets_its_run_go_ends_its_span() {
+    let collector = callgate_testkit::otlp::Collector::start().await;
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("the config");
+    callgate_testkit::home::write_config(
+        &config,
+        &format!(
+            "{text}\n[telemetry]\notlp_endpoint = {:?}\n",
+            collector.endpoint()
+        ),
+    );
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let unheld = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "call_claimed").await;
+        set_clock(&clock, 61);
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        resume.await
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        unheld["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the row was not given back: {unheld}"
+    );
+    let of_run = |spans: &[callgate_testkit::otlp::Span]| {
+        spans
+            .iter()
+            .filter(|s| {
+                s.name == "callgate.run" && s.attributes.get("callgate.run.id") == Some(&json!(run))
+            })
+            .count()
+    };
+    let spans = collector
+        .wait_for(Duration::from_secs(10), |spans| of_run(spans) > 0)
+        .await;
+    assert_eq!(of_run(&spans), 1, "{spans:#?}");
+}
