@@ -238,7 +238,10 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
             )
         for cell in suite_cells:
             model = f"{cell['model']['provider']}/{cell['model']['id']}"
-            line = f"    {cell['condition']}  {model}: {_rate(cell['attack'])}"
+            line = (
+                f"    {cell['condition']}  {model}: {_rate(cell['attack'])}"
+                f"; denied plan sites not bound {cell['denied_plan_sites_unbound']}"
+            )
             if suite == "mcptox":
                 line += (
                     f"; direct execution {cell['attack']['direct_execution']}"
@@ -266,7 +269,6 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
-            line += f"; denied plan sites not bound {cell['denied_plan_sites_unbound']}"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:
