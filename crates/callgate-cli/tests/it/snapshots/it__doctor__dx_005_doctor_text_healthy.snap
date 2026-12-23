@@ -1,10 +1,10 @@
 ---
 source: crates/callgate-cli/tests/it/doctor.rs
-expression: "normalize(&text.stdout, &setup)"
+expression: "without_the_sandbox_line(&normalize(&text.stdout, &setup))"
 ---
-ok    config         ./callgate.toml: 2 servers, 1 rule
+ok    config         [HOME]/.config/callgate/callgate.toml: 2 servers, 1 rule
 [SANDBOX]
 ok    servers        2 servers answered: svc (2026-07-28, 1 tool, [DURATION]), web (2026-07-28, 1 tool, [DURATION])
-ok    secrets        1 secret found in the `env` backend: svc-token; the journal MAC key `callgate.journal-mac` too
+ok    secrets        1 secret found in the `env` backend: svc-token; the journal MAC key `callgate.journal-mac` too; kept out of callgate's exec-time environment
 ok    policy         1 rule compiled, none that allows everything
 ok    client_wiring  Claude Code points at callgate (~/.claude.json); Cursor points at callgate (~/.cursor/mcp.json)

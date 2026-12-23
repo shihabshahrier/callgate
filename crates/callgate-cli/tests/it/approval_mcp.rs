@@ -134,6 +134,63 @@ pub(crate) fn approve() -> Value {
     serde_json::from_str(APPROVE).expect("json")
 }
 
+/// Waits until stored run `run_id` in the store at `store` is free: its
+/// row is there with `live_until_ms = 0`, so no process may still run it,
+/// and a retry, a `resume_run`, the identical script or a kill acts on the
+/// stored run. The MCP channel answers `input_required` on its timer,
+/// before the run's task has marked the row, so a test that acts at once
+/// can meet the teardown (#291's 200-pass stress run; the architect's
+/// ruling 7953257466 there). #405 makes the answer wait for the row, and
+/// its criterion 6 removes every use of this helper. `last` is the answer the client last had: on
+/// the time limit, the panic says it and what the row held.
+pub(crate) async fn wait_until_stored_and_free(
+    store: &std::path::Path,
+    run_id: &str,
+    last: &impl std::fmt::Debug,
+) {
+    const FREE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(store)
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let deadline = std::time::Instant::now() + FREE_LIMIT;
+    let held = loop {
+        let row: Option<(i64, i64, i64, String, bool)> = sqlx::query_as(
+            "SELECT taken, live_until_ms, lease_until_ms, approval_id, answer IS NOT NULL
+             FROM suspended WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the stored run");
+        if matches!(row, Some((_, 0, _, _, _))) {
+            pool.close().await;
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break row;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    pool.close().await;
+    let held = match held {
+        None => "no row".to_owned(),
+        Some((taken, live_until_ms, lease_until_ms, approval_id, answered)) => format!(
+            "taken {taken}, live_until_ms {live_until_ms}, lease_until_ms {lease_until_ms}, \
+             approval_id {approval_id}, answered {answered}"
+        ),
+    };
+    panic!(
+        "run {run_id} was not stored and free within {FREE_LIMIT:?}: its row held {held}; \
+         the last answer was {last:?}"
+    );
+}
+
 // --- 2026-07-28: input_required ------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -166,6 +223,42 @@ async fn app_005_a_2026_client_answers_input_required_and_the_call_is_made_once(
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(approvals[0]["channel"], "mcp", "{approvals:?}");
     assert_eq!(approvals[0]["approver"], "local", "{approvals:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tru_003_a_request_state_over_2048_characters_is_invalid_answer() {
+    // N2 of the design review of #370: a `requestState` longer than
+    // `MAX_REQUEST_STATE_CHARS` (2,048) is refused before it is decoded. A
+    // state callgate wrote, padded past the bound, gets `invalid_answer`,
+    // makes no call, and leaves the request waiting: the retry with the
+    // state as written is answered as usual, and the call is made once.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let asked = input_required(once(&client, refund()).await);
+    let (_, state) = the_request(&asked);
+    let padded = format!("{state}{}", "A".repeat(2_049 - state.len().min(2_048)));
+    assert!(
+        padded.len() > callgate::MAX_REQUEST_STATE_CHARS,
+        "{}",
+        padded.len()
+    );
+
+    let refused = complete(once(&client, retry(refund(), &padded, approve())).await);
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0, "made on a refused state");
+    setup.one_pending().await;
+
+    let result = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(texts(&result), "refunded");
+    assert_eq!(setup.received("refund"), 1, "made once");
+    stop(child, client).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

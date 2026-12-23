@@ -30,11 +30,12 @@ pub mod model;
 pub mod otlp;
 pub mod outside_group;
 mod recorder;
+pub mod replay;
 pub mod stdio;
 
 pub use mock::{
     Client, GeneratedTools, Heard, HttpServer, Listener, ListeningClient, MockServer,
     MockServerBuilder, MockTool, Notice, Response, Revision, StderrLine, call_tool_tracked,
-    connect_http, connect_http_listening,
+    connect_http, connect_http_listening, connect_http_with_headers,
 };
 pub use recorder::{Call, Channel, Outcome, Recorder, Request};

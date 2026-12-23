@@ -24,7 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every target in fuzz/Cargo.toml (TRU-003; testing.md, "Fuzzing").
+        # Every target in fuzz/Cargo.toml (TRU-003; testing.md, "Fuzzing"):
+        # `cargo xtask check-fuzz` fails for one missing here.
         target:
           - sandbox_host_parser
           - sandbox_round_trip
@@ -38,6 +39,20 @@ jobs:
           - http_body
           - meta_tool_arguments
           - lock_parse
+          - approval_answer
+          - approval_body
+          - traceparent
+          - policy_fixtures
+          - policy_call
+          - redact_json
+          - schema_answer
+          - schema_paths
+          - protected_paths
+          - repeated_keys
+          - plan_extract
+          - approval_token
+          - key_ring
+          - request_state
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -56,7 +71,10 @@ jobs:
       - name: Fuzz for 30 minutes
         run: |
           mkdir -p "fuzz/corpus/$TARGET"
-          cargo +"$NIGHTLY" fuzz run "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time=1800 -rss_limit_mb=2048
+          # The target's own libFuzzer flags (fuzz/flags/<target>), after these, so they win.
+          flags=()
+          if [ -f "fuzz/flags/$TARGET" ]; then read -ra flags < "fuzz/flags/$TARGET"; fi
+          cargo +"$NIGHTLY" fuzz run "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time=1800 -rss_limit_mb=2048 "${flags[@]}"
       # A crash leaves its input in fuzz/artifacts/<target>/; keep it to reproduce with
       # `cargo +nightly fuzz run <target> <file>`.
       - name: Upload the crashing input

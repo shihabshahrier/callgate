@@ -30,12 +30,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
-use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, Position,
-    ProtocolError, Stats, Stream, WorkerMessage,
+use callgate_proto::python::{
+    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
 };
-use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
+use callgate_proto::{
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
+    Position, ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
+};
+use monty::{FunctionCall, MontyRun, NameLookup, ResolveFutures, RunProgress};
 use monty_types::{
     CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
     MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
@@ -44,6 +46,7 @@ use monty_types::{
 };
 use serde_json::{Map, Value};
 
+use crate::gather::FutureCalls;
 use crate::serve::{Fatal, recv, send, write_frame};
 use crate::value::{json_form, to_json, to_monty};
 
@@ -81,6 +84,15 @@ pub(crate) fn warm_up() {
     }
 }
 
+/// How a run ended: its `done` or `failed`, and the calls whose results it
+/// never read.
+pub(crate) struct Ended {
+    pub(crate) message: WorkerMessage,
+    /// The results the host may still send for this run: the worker drops
+    /// exactly these before the next `start` (K2 of the review of #285).
+    pub(crate) unread: BTreeSet<u64>,
+}
+
 /// Runs `code` and returns its `done` or `failed`.
 pub(crate) fn run(
     code: &str,
@@ -88,7 +100,7 @@ pub(crate) fn run(
     limits: Limits,
     seed: u64,
     clock_ms: u64,
-) -> Result<WorkerMessage, Fatal> {
+) -> Result<Ended, Fatal> {
     let started = Instant::now();
     let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     // The allocator's ceiling sits above the interpreter's own limit, so a
@@ -105,10 +117,28 @@ pub(crate) fn run(
         max_suspensions: limits.suspensions,
         baseline,
         peak: 0,
+        futures: FutureCalls::of(code),
+        unsent: Vec::new(),
+        outstanding: BTreeMap::new(),
+        buffered: Vec::new(),
     };
+    let message = execute(&mut script, limits, (seed, clock_ms), started)?;
+    Ok(Ended {
+        message,
+        unread: script.unread(),
+    })
+}
 
+/// [`run`]'s script, from its compilation to its end.
+fn execute(
+    script: &mut Script<'_>,
+    limits: Limits,
+    (seed, clock_ms): (u64, u64),
+    started: Instant,
+) -> Result<WorkerMessage, Fatal> {
+    let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     let runner = match MontyRun::new(
-        code.to_owned(),
+        script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
         CompileOptions::default(),
@@ -164,17 +194,10 @@ pub(crate) fn run(
                 let result = script.modules.lookup(&lookup);
                 lookup.resume(result, PrintWriter::Callback(&mut script.printer))
             }
-            RunProgress::ResolveFutures(futures) => futures.abort(
-                MontyException::new(
-                    ExcType::NotImplementedError,
-                    Some(
-                        "awaiting several tool calls at once is not supported yet; call them one \
-                         after another"
-                            .into(),
-                    ),
-                ),
-                PrintWriter::Callback(&mut script.printer),
-            ),
+            RunProgress::ResolveFutures(futures) => match script.resolve(futures)? {
+                Step::Progress(progress) => *progress,
+                Step::End(message) => return Ok(message),
+            },
             RunProgress::Complete(_) => unreachable!("handled above"),
         };
     }
@@ -210,6 +233,15 @@ struct Script<'c> {
     baseline: usize,
     /// Most live bytes above `baseline` seen at a suspension or the end.
     peak: usize,
+    /// The calls whose value is a future: gathered or awaited (EXE-006).
+    futures: FutureCalls,
+    /// Future calls made and not sent yet, by Monty's call id: they go as one
+    /// `calls` message when every task waits.
+    unsent: Vec<(u32, ToolCall)>,
+    /// Calls sent as futures and not answered yet: `seq` to call id.
+    outstanding: BTreeMap<u64, u32>,
+    /// Answers to futures that no task awaits yet, by call id.
+    buffered: Vec<(u32, ExtFunctionResult)>,
 }
 
 impl Script<'_> {
@@ -330,64 +362,216 @@ impl Script<'_> {
         };
         self.calls += 1;
         let seq = u64::from(self.calls);
+        let at = position(self.code, call.position.start);
+        // EXE-006: a gathered or awaited call is a future. Unless it is awaited
+        // at once with nothing else to run, it waits to go out with the rest
+        // of its batch, when every task waits on one.
+        let future = self
+            .futures
+            .contains(call.position.start, call.position.end);
+        if future && !call.allow_eager_await {
+            self.unsent.push((
+                call.call_id,
+                ToolCall {
+                    seq,
+                    tool: name,
+                    arguments,
+                    position: at,
+                },
+            ));
+            return Ok(Step::Progress(Box::new(
+                call.resume_pending(PrintWriter::Callback(&mut self.printer)),
+            )));
+        }
+        // The futures made before this call have lower `seq`s, and the host
+        // takes each `seq` in turn: they go first (K1 of the review of
+        // #285), and this call waits for room among the calls out.
+        if let Some(end) = self.flush()? {
+            return Ok(Step::End(end));
+        }
+        while u64::try_from(self.outstanding.len()).unwrap_or(u64::MAX) >= MAX_CALLS_IN_FLIGHT {
+            self.keep_next_result()?;
+        }
         let message = WorkerMessage::Call {
             seq,
             tool: name,
             arguments,
-            position: position(self.code, call.position.start),
+            position: at,
         };
-        match message.encode() {
-            Ok(frame) => write_frame(&frame)?,
-            // Too large for the protocol: the call is never sent (EXE-003).
-            Err(ProtocolError::TooLarge { max, .. }) => {
-                return Ok(Step::End(self.limit(
-                    LimitKind::MessageSize,
-                    format!(
-                        "a tool call's arguments are larger than the protocol's {} MiB message \
-                         limit",
-                        max / (1024 * 1024)
-                    ),
-                )));
-            }
-            Err(error) => return Err(error.into()),
+        if let Some(end) = self.send_calls(&message)? {
+            return Ok(Step::End(end));
         }
-        let outcome = match recv()? {
-            Some(HostMessage::Result {
-                seq: answered,
-                outcome,
-            }) if answered == seq => outcome,
-            Some(HostMessage::Result { seq: answered, .. }) => {
+        let outcome = self.await_result(seq)?;
+        let print = PrintWriter::Callback(&mut self.printer);
+        Ok(Step::Progress(Box::new(if future {
+            call.resume_eager(settled(outcome), print)
+        } else {
+            call.resume(result_of(outcome), print)
+        })))
+    }
+
+    /// Sends a `call` or `calls` message; the run's end instead when it is
+    /// too large for the protocol (EXE-003): nothing is sent for it.
+    fn send_calls(&mut self, message: &WorkerMessage) -> Result<Option<WorkerMessage>, Fatal> {
+        match message.encode() {
+            Ok(frame) => {
+                // What the script printed so far goes first, a line not yet
+                // ended included: the host keeps the output as it was when
+                // each call was made, and a run that a call ends prints only
+                // that much (D1 of the ruling on #291's replay).
+                self.printer.flush()?;
+                write_frame(&frame)?;
+                Ok(None)
+            }
+            Err(ProtocolError::TooLarge { max, .. }) => Ok(Some(self.limit(
+                LimitKind::MessageSize,
+                format!(
+                    "a tool call's arguments are larger than the protocol's {} MiB message limit",
+                    max / (1024 * 1024)
+                ),
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The host's next `result`, which must be for an outstanding call.
+    fn next_result(&mut self) -> Result<(u64, CallOutcome), Fatal> {
+        match recv()? {
+            Some(HostMessage::Result { seq, outcome }) => Ok((seq, outcome)),
+            Some(other) => Err(Fatal::Protocol(format!(
+                "`{}` while calls wait for their results",
+                other.kind()
+            ))),
+            None => Err(Fatal::Protocol(
+                "the host closed the channel while calls wait".into(),
+            )),
+        }
+    }
+
+    /// Call `seq`'s outcome. The host answers in `seq` order, so the results
+    /// of earlier futures may come first: they are kept for the task that
+    /// awaits them.
+    fn await_result(&mut self, seq: u64) -> Result<CallOutcome, Fatal> {
+        loop {
+            let (answered, outcome) = self.next_result()?;
+            if answered == seq {
+                return Ok(outcome);
+            }
+            let Some(call_id) = self.outstanding.remove(&answered) else {
                 return Err(Fatal::Protocol(format!(
                     "a result for call {answered} while call {seq} waits"
                 )));
-            }
-            Some(other) => {
-                return Err(Fatal::Protocol(format!(
-                    "`{}` while call {seq} waits for its result",
-                    other.kind()
+            };
+            self.buffered.push((call_id, result_of(outcome)));
+        }
+    }
+
+    /// Every task waits on a future (EXE-006): the answers kept for them go
+    /// in; else the futures not sent yet go as one `calls` message, at most
+    /// [`MAX_CALLS_IN_FLIGHT`] out at once (ruling 5 on #229: a gather of
+    /// more is a `script_error`, and nothing of it is sent), and the next
+    /// result is read.
+    fn resolve(&mut self, futures: ResolveFutures) -> Result<Step, Fatal> {
+        let pending: BTreeSet<u32> = futures.pending_call_ids().iter().copied().collect();
+        loop {
+            let (ready, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.buffered)
+                .into_iter()
+                .partition(|(call_id, _)| pending.contains(call_id));
+            self.buffered = kept;
+            if !ready.is_empty() {
+                return Ok(Step::Progress(Box::new(
+                    futures.resume(ready, PrintWriter::Callback(&mut self.printer)),
                 )));
             }
-            None => {
-                return Err(Fatal::Protocol(format!(
-                    "the host closed the channel while call {seq} waits"
-                )));
+            if let Some(end) = self.flush()? {
+                return Ok(Step::End(end));
             }
-        };
-        let result = match outcome {
-            CallOutcome::Value(value) => ExtFunctionResult::Return(to_monty(&value)),
-            CallOutcome::Error { kind, message } => {
-                let exc_type = match kind {
-                    CallErrorKind::Denied | CallErrorKind::ApprovalExpired => {
-                        ExcType::PermissionError
-                    }
-                    CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
-                };
-                ExtFunctionResult::Error(MontyException::new(exc_type, Some(message)))
+            if self.outstanding.is_empty() {
+                // A future no call of this worker made: never the case.
+                return Ok(Step::Progress(Box::new(futures.abort(
+                    MontyException::new(
+                        ExcType::RuntimeError,
+                        Some("the script waits on a call that was never made".into()),
+                    ),
+                    PrintWriter::Callback(&mut self.printer),
+                ))));
             }
+            self.keep_next_result()?;
+        }
+    }
+
+    /// Sends the futures not sent yet as one `calls` message, at most
+    /// [`MAX_CALLS_IN_FLIGHT`] out at once (ruling 5 on #229: a gather of
+    /// more is a `script_error`, and nothing of it is sent). The run's end
+    /// instead when they cannot go.
+    fn flush(&mut self) -> Result<Option<WorkerMessage>, Fatal> {
+        if self.unsent.is_empty() {
+            return Ok(None);
+        }
+        let out = u64::try_from(self.unsent.len() + self.outstanding.len()).unwrap_or(u64::MAX);
+        if out > MAX_CALLS_IN_FLIGHT {
+            let exception = MontyException::new(
+                ExcType::RuntimeError,
+                Some(format!(
+                    "the script awaits {out} tool calls at once; at most \
+                     {MAX_CALLS_IN_FLIGHT} can be out together, so gather fewer"
+                )),
+            );
+            return Ok(Some(self.failed(&exception, false)));
+        }
+        let unsent = std::mem::take(&mut self.unsent);
+        for (call_id, call) in &unsent {
+            self.outstanding.insert(call.seq, *call_id);
+        }
+        let message = WorkerMessage::Calls {
+            calls: unsent.into_iter().map(|(_, call)| call).collect(),
         };
-        Ok(Step::Progress(Box::new(
-            call.resume(result, PrintWriter::Callback(&mut self.printer)),
-        )))
+        self.send_calls(&message)
+    }
+
+    /// Reads the host's next result, for a future that is out, and keeps it
+    /// for the task that awaits it.
+    fn keep_next_result(&mut self) -> Result<(), Fatal> {
+        let (answered, outcome) = self.next_result()?;
+        let Some(call_id) = self.outstanding.remove(&answered) else {
+            return Err(Fatal::Protocol(format!(
+                "a result for call {answered}, which is not out"
+            )));
+        };
+        self.buffered.push((call_id, result_of(outcome)));
+        Ok(())
+    }
+
+    /// The calls sent whose results the run never read: when it ends with
+    /// some out (a gather that raised, its error caught), the host may
+    /// already have sent them (K2 of the review of #285).
+    pub(crate) fn unread(&self) -> BTreeSet<u64> {
+        self.outstanding.keys().copied().collect()
+    }
+}
+
+/// A call's outcome as the script gets it: its value, or the exception
+/// it raises.
+fn result_of(outcome: CallOutcome) -> ExtFunctionResult {
+    match settled(outcome) {
+        Ok(value) => ExtFunctionResult::Return(value),
+        Err(exception) => ExtFunctionResult::Error(exception),
+    }
+}
+
+/// [`result_of`] as a settled awaitable's value or exception.
+fn settled(outcome: CallOutcome) -> Result<MontyObject, MontyException> {
+    match outcome {
+        CallOutcome::Value(value) => Ok(to_monty(&value)),
+        CallOutcome::Error { kind, message } => {
+            let exc_type = match kind {
+                CallErrorKind::Denied | CallErrorKind::ApprovalExpired => ExcType::PermissionError,
+                CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
+                // Two keywords on one argument (#399), as Python says it.
+                CallErrorKind::TypeError => ExcType::TypeError,
+            };
+            Err(MontyException::new(exc_type, Some(message)))
+        }
     }
 }
 
@@ -502,6 +686,17 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
             ));
         }
     };
+    // The host takes no longer handle: one from the worker would be a
+    // protocol violation, which a script must not be able to cause (F1 of
+    // the review of the race fixes on #291).
+    if handle.len() > READ_OUTPUT_HANDLE_BYTES {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!(
+                "read_output() handle must be at most {READ_OUTPUT_HANDLE_BYTES} bytes"
+            )),
+        ));
+    }
     let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
         None => Ok(default),
         Some(value) if value.type_name() == "int" => value
@@ -928,6 +1123,34 @@ def get_customer(*, id: str) -> Any: ...
             ExcType::TypeError,
             "offset must be an int",
         );
+    }
+
+    #[test]
+    fn exe_004_read_output_refuses_a_handle_longer_than_the_host_takes() {
+        // F1 of the architect's review of the race fixes on #291: the host
+        // takes a handle of at most 128 bytes and reads a longer one as a
+        // worker that is not ours (a protocol violation). A script must not
+        // be able to cause that, so the worker refuses such a handle first:
+        // the script gets a `ValueError`, as for a bad `offset` or `limit`,
+        // and nothing is sent.
+        let read = |handle: String| {
+            read_output_arguments(&args(vec![MontyObject::string(handle)], vec![]))
+        };
+        let longest = "h".repeat(128);
+        let taken = read(longest.clone()).unwrap_or_else(|e| panic!("refused: {}", e.summary()));
+        assert_eq!(taken["handle"], Value::String(longest));
+        // Counted in bytes, as the host counts them: 64 two-byte
+        // characters are 128 bytes, 65 are 130.
+        assert!(read("é".repeat(64)).is_ok(), "64 two-byte characters");
+        for long in ["h".repeat(129), "é".repeat(65)] {
+            let error = read(long).expect_err("a handle over 128 bytes was taken");
+            assert_eq!(error.exc_type(), ExcType::ValueError, "{}", error.summary());
+            assert!(
+                error.summary().contains("handle must be at most 128 bytes"),
+                "{}",
+                error.summary()
+            );
+        }
     }
 
     #[test]

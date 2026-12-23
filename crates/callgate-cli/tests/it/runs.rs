@@ -105,6 +105,7 @@ verdict = "allow"
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.home.path())
+            .env("TMPDIR", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join(".config"))
             .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
@@ -384,8 +385,22 @@ async fn jrn_002_runs_list_json_has_the_documented_fields_newest_first() {
             entry["client"].as_str().is_some_and(|c| !c.is_empty()),
             "{id}: the client's name: {entry}"
         );
-        assert_eq!(entry["conversation_id"], Value::Null, "{id}: {entry}");
+        // GAT-005 (#209): a run is in the conversation of the session that
+        // served it, when the client names none: a minted `conv_` id.
+        let conversation = entry["conversation_id"].as_str().unwrap_or_default();
+        assert!(
+            conversation
+                .strip_prefix("conv_")
+                .is_some_and(|rest| rest.len() == 26),
+            "{id}: {entry}"
+        );
     }
+    // The passthrough run came from a second `serve`, another session; the
+    // other three share the first one's conversation.
+    let conversations: Vec<&Value> = entries.iter().map(|r| &r["conversation_id"]).collect();
+    assert_ne!(conversations[0], conversations[1], "{document}");
+    assert_eq!(conversations[1], conversations[2], "{document}");
+    assert_eq!(conversations[2], conversations[3], "{document}");
     let started: Vec<&str> = entries
         .iter()
         .filter_map(|r| r["started_at"].as_str())
@@ -554,6 +569,11 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         "script",
         "script_hash",
         "output_size",
+        // Phase 2 (cli.md, "runs show"): the run's state now, and, with no
+        // approval channel here, the note that its plan preview was skipped
+        // (APP-001, ruling on #213).
+        "state",
+        "plan",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it
@@ -655,6 +675,7 @@ fn assert_call_fields(call: &Value) {
             "rules",
             "labels",
             "run_taint",
+            "conversation_taint",
             "policy_hash"
         ]),
         "{call}"
@@ -903,9 +924,11 @@ async fn jrn_002_runs_reads_the_journal_read_only_while_serve_writes() {
         use std::os::unix::fs::PermissionsExt;
         let journal = setup.journal();
         let before = std::fs::read(&journal).expect("the journal");
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        // Read-only to its owner alone: a store file others can read is
+        // refused (#299).
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o400)).expect("chmod");
         let listed = setup.callgate(&["runs", "list", "--json"]);
-        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         assert!(!listed_ids(&listed).is_empty(), "{}", listed.stderr);
         assert_eq!(
             std::fs::read(&journal).expect("the journal"),
@@ -1284,6 +1307,64 @@ async fn jrn_002_every_journal_value_is_printed_escaped() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exe_003_a_recorded_limit_reaches_runs_show_json_escaped() {
+    // #409, criterion 4: `serve` records a limit's name from a fixed set
+    // (`LimitKind::as_str`), but `runs show` reads whatever the journal
+    // file holds. A crafted `limit` with an escape sequence, a bidi
+    // override, a zero-width space, C1's CSI and a newline reaches
+    // `runs show --json` escaped as every other field is, and parses back
+    // to the recorded value; the text view escapes it on its one line.
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01LIMITESCAPED0000000000";
+    let crafted = "wall_time\u{1b}[2J\u{202E}\u{200B}\u{9B}\nFORGED-limit ok";
+    let store = SqliteStore::open(&setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    journal
+        .run_started(
+            RunRecord::new(id, "python")
+                .mode("code")
+                .client("c")
+                .script("s")
+                .tier(0),
+        )
+        .await;
+    journal
+        .run_finished(
+            RunFinished::new(id, RunEnd::Failed)
+                .failure("limit")
+                .limit(crafted),
+        )
+        .await;
+    journal.close().await.expect("close");
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    let document = document("runs show --json", &shown);
+    assert_eq!(
+        raw_chars(&shown.stdout),
+        Vec::<String>::new(),
+        "raw characters reached the terminal: {}",
+        shown.stdout
+    );
+    assert_eq!(document["run"]["limit"], crafted, "{}", document["run"]);
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(
+        raw_chars(&text.stdout),
+        Vec::<String>::new(),
+        "{}",
+        text.stdout
+    );
+    assert_eq!(
+        forged_lines(&text.stdout),
+        Vec::<&str>::new(),
+        "{}",
+        text.stdout
+    );
+}
+
 /// Runs `callgate <args>` in `setup`'s project and returns its stdout and
 /// the largest resident set it reached (Linux: `VmHWM`, read until it
 /// exits).
@@ -1296,6 +1377,7 @@ fn with_peak_memory(setup: &Setup, args: &[&str]) -> (String, u64) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.home.path())
+        .env("TMPDIR", setup.home.path())
         .env("XDG_CONFIG_HOME", setup.home.path().join(".config"))
         .env("XDG_DATA_HOME", setup.home.path().join(".local/share"))
         .stdout(std::process::Stdio::piped())
@@ -1864,6 +1946,13 @@ async fn crafted_copy(
         .expect("insert");
     }
     out.close().await;
+    // A store file is the user's alone, or `runs` refuses it (#299).
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        copy,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .expect("chmod 600");
 }
 
 /// The lines of `text` that a forged value started.
@@ -1975,6 +2064,7 @@ async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.home.path())
+        .env("TMPDIR", setup.home.path())
         .env("CALLGATE_TEST_RUNS_SHOW_PAUSE", hook.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

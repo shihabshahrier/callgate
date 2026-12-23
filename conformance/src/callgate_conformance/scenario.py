@@ -41,6 +41,7 @@ _STEP_KEYS = {
     "expect_timeout",
     "hold",
     "same_nonce_as",
+    "await_answer",
 }
 _TOP_KEYS = {
     "id",
@@ -76,6 +77,10 @@ class Step:
     expect_timeout: bool = False
     hold: bool = False
     same_nonce_as: str | None = None
+    # When the step asked for approval: it closes only once the approver
+    # answered, or its timeout passed (CONF-31; N3 of the architect's
+    # re-review of #317).
+    await_answer: bool = False
 
 
 @dataclass

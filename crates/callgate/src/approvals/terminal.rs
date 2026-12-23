@@ -115,6 +115,9 @@ impl Terminal {
         let conversation_ttl = super::answer::CONVERSATION_TTL;
         let clock = crate::clock::from_env();
         let path: Option<PathBuf> = loaded.journal.path.clone();
+        if let Some(path) = &path {
+            crate::journal_store::migrate(path).map_err(|error| Refusal::new("io_error", error))?;
+        }
         let Some(path) = path.filter(|path| path.exists()) else {
             return Ok(Terminal {
                 engine: None,
@@ -122,6 +125,10 @@ impl Terminal {
                 clock,
             });
         };
+        // #299: refused as every opener refuses it.
+        let cwd = std::env::current_dir().unwrap_or_default();
+        crate::protected::journal_access(&path, Some(&loaded.path), &cwd)
+            .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
             Refusal::new(
                 "io_error",
@@ -279,3 +286,54 @@ fn unknown(id: &str) -> Refusal {
     Refusal::new("unknown_approval", format!("there is no approval {id}"))
         .hint("`callgate approvals list` shows the pending ones")
 }
+
+/// `CALLGATE_TEST_STORE=hold:<stage>[,<stage>…]:<dir>` (test-hooks builds
+/// only; the ruling on the review of #414): each named stage holds when it
+/// is reached, so a test can place a race. A stage creates
+/// `<dir>/<stage>-held`, then waits until `<dir>/<stage>-release` exists,
+/// at most two minutes. The stages:
+///
+/// - `new_requests`: `approvals watch`, right after a read of the store has
+///   found the requests it has not shown yet, before it decides whether to
+///   print them. So a test can end `watch --json`'s stdin while a request
+///   that read found is in hand (criterion 3 of #412).
+/// - `approval_journaled`: a continuation of a stored run (a resume, a
+///   `requestState` retry, the same script, or the start-up sweep) that
+///   journaled a request's `approval` record, once the record is in the
+///   store and before the run goes on or ends. So a test can stop a
+///   claimer after its record was stored (H of the review of #419).
+///
+/// It is the same protocol as the stages of #291's runs. Without the
+/// `test-hooks` feature it does nothing, and the variable's name is not in
+/// the build: `cargo xtask package` fails a release binary that holds any
+/// `CALLGATE_TEST_` string.
+#[cfg(feature = "test-hooks")]
+pub async fn hold_if_asked(stage: &str) {
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return;
+    };
+    let Some((stages, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return;
+    };
+    if !stages.split(',').any(|named| named == stage) {
+        return;
+    }
+    let dir = std::path::Path::new(dir);
+    let release = dir.join(format!("{stage}-release"));
+    if std::fs::write(dir.join(format!("{stage}-held")), b"").is_err() {
+        return;
+    }
+    for _ in 0..6_000 {
+        if release.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [`hold_if_asked`] in a build without test hooks: nothing.
+#[cfg(not(feature = "test-hooks"))]
+pub async fn hold_if_asked(_stage: &str) {}

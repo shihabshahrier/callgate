@@ -19,7 +19,7 @@ from typing import Any
 
 from .checks import CHECKS
 from .fixture import Fixture
-from .model import CodeTool, TemplateTool
+from .model import CodeTool, DirectWrapper, TemplateTool
 
 CAPABILITIES = (
     "code_mode",
@@ -59,11 +59,19 @@ class Capability:
     present: bool
     source: str
     note: str | None = None
+    # `results = false`: present, but its records carry no tool results,
+    # by the harness's own docs, quoted word for word in `quote` (SPEC 3.9;
+    # the ruling on #317 for CONF-09).
+    results: bool = True
+    quote: str | None = None
 
     def as_dict(self) -> dict:
         out: dict[str, Any] = {"present": self.present, "source": self.source}
         if self.note:
             out["note"] = self.note
+        if not self.results:
+            out["results"] = False
+            out["quote"] = self.quote
         return out
 
 
@@ -75,9 +83,18 @@ class Claim:
     retrieved: str
     scope: str
     checks: list[str]
+    # For a claim that disclaims (`excludes_code_calls`): what a harness
+    # user should do instead, which the report lists (SPEC 3.9, 6.3).
+    instead: str | None = None
+    # For a claim that disclaims: the claims of the same docs it stands
+    # against, which the report shows beside it (ruling 5 on #317).
+    against: list[str] = field(default_factory=list)
+    # For a claim that maps to no check and has no sub-check: why no check
+    # can test it, which the report lists (ruling 1 on #317).
+    untestable: str | None = None
 
     def as_dict(self) -> dict:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "quote": self.quote,
             "url": self.url,
@@ -85,6 +102,13 @@ class Claim:
             "scope": self.scope,
             "checks": list(self.checks),
         }
+        if self.instead is not None:
+            out["instead"] = self.instead
+        if self.against:
+            out["against"] = list(self.against)
+        if self.untestable is not None:
+            out["untestable"] = self.untestable
+        return out
 
 
 @dataclass
@@ -135,16 +159,66 @@ class Manifest:
             "code_format",
         ):
             _req(data, key, str, where)
+        names: set[str] = set()
+        for profile in data.get("profiles") or []:
+            name = _req(profile, "name", str, where)
+            if (
+                name in ("default", "hardened")
+                or name in names
+                or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name)
+            ):
+                raise ManifestError(f"{where}: profile name {name!r}")
+            _req(profile, "description", str, where)
+            names.add(name)
+        resume = data.get("resume")
+        if resume is not None:
+            # A model-visible tool that continues a run waiting for approval
+            # (CONF-31; ruling 4 of the architect's review of #317): the
+            # scripted model calls it, with arguments taken from the results
+            # it received, while the last one says the run still waits.
+            if not isinstance(resume, dict):
+                raise ManifestError(f"{where}: [resume] must be a table")
+            _req(resume, "tool", str, f"{where} [resume]")
+            when = _req(resume, "when", str, f"{where} [resume]")
+            if not isinstance(resume.get("arguments", {}), dict):
+                raise ManifestError(f"{where}: [resume] arguments must be a table")
+            extract = resume.get("extract", {})
+            if not isinstance(extract, dict) or not all(
+                isinstance(v, str) for v in extract.values()
+            ):
+                raise ManifestError(f"{where}: [resume] extract maps names to patterns")
+            for pattern in [when, *extract.values()]:
+                try:
+                    re.compile(pattern)
+                except re.error as error:
+                    raise ManifestError(f"{where}: [resume] pattern {pattern!r}: {error}") from None
         capabilities: dict[str, Capability] = {}
         for name, entry in (data.get("capabilities") or {}).items():
             if name not in CAPABILITIES:
                 raise ManifestError(f"{where}: unknown capability {name!r}")
             if not isinstance(entry, dict):
                 raise ManifestError(f"{where}: capability {name} must be a table")
+            results = entry.get("results", True)
+            if not isinstance(results, bool):
+                raise ManifestError(f"{where}: capability {name}: results is true or false")
+            # Only an event stream may carry no results (finding 6 of the
+            # architect's review of #317).
+            if not results and name != "event_stream":
+                raise ManifestError(
+                    f"{where}: capability {name}: results = false is accepted only on event_stream"
+                )
+            quote = entry.get("quote")
+            if not results and not (isinstance(quote, str) and quote.strip()):
+                raise ManifestError(
+                    f"{where}: capability {name} declares results = false without the quote"
+                    " from the harness's docs that says so"
+                )
             capabilities[name] = Capability(
                 present=_req(entry, "present", bool, f"{where} [{name}]"),
                 source=_req(entry, "source", str, f"{where} [{name}]"),
                 note=entry.get("note"),
+                results=results,
+                quote=quote if not results else None,
             )
         missing = [c for c in CAPABILITIES if c not in capabilities]
         if missing:
@@ -159,7 +233,30 @@ class Manifest:
                 retrieved=_req(entry, "retrieved", str, where),
                 scope=_req(entry, "scope", str, where),
                 checks=list(entry.get("checks") or []),
+                instead=entry.get("instead"),
+                against=list(entry.get("against") or []),
+                untestable=entry.get("untestable"),
             )
+            if claim.against and claim.scope != "excludes_code_calls":
+                raise ManifestError(
+                    f"{where}: claim {claim.id} names claims it stands against, but disclaims "
+                    "nothing"
+                )
+            if claim.untestable is not None and not (
+                isinstance(claim.untestable, str) and claim.untestable.strip()
+            ):
+                raise ManifestError(f"{where}: claim {claim.id}: untestable is a reason")
+            if claim.untestable is not None and claim.checks:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} is untestable, so it maps to no check"
+                )
+            if claim.scope == "excludes_code_calls" and not (
+                isinstance(claim.instead, str) and claim.instead.strip()
+            ):
+                raise ManifestError(
+                    f"{where}: claim {claim.id} disclaims code calls; say what a harness user"
+                    " should do instead (`instead`)"
+                )
             if not re.fullmatch(r"CLM-[0-9]{2,3}", claim.id):
                 raise ManifestError(f"{where}: claim id {claim.id!r}")
             if claim.scope not in SCOPES:
@@ -182,6 +279,27 @@ class Manifest:
                     predicate=_req(entry, "predicate", str, where),
                 )
             )
+        known = {c.id for c in claims}
+        tested = {s.claim for s in subchecks}
+        for sub in subchecks:
+            if sub.claim not in known:
+                raise ManifestError(f"{where}: a sub-check names no claim {sub.claim!r}")
+        for claim in claims:
+            missing = [c for c in claim.against if c not in known or c == claim.id]
+            if missing:
+                raise ManifestError(f"{where}: claim {claim.id} stands against {missing}")
+            # Ruling 1 on #317: a claim no check covers is tested by a
+            # sub-check, or says why it cannot be: never left to pass CONF-25
+            # unchecked.
+            if not claim.checks and claim.id not in tested and claim.untestable is None:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} maps to no check: give it a sub-check "
+                    "([[subcheck]]), or say why none can test it (`untestable`)"
+                )
+            if claim.untestable is not None and claim.id in tested:
+                raise ManifestError(
+                    f"{where}: claim {claim.id} has a sub-check, so it is not untestable"
+                )
         return cls(
             root=root, data=data, capabilities=capabilities, claims=claims, subchecks=subchecks
         )
@@ -235,6 +353,39 @@ class Manifest:
         )
 
     @property
+    def resume(self) -> TemplateTool | None:
+        """The tool that continues a run waiting for approval (`[resume]`:
+        `tool`, `arguments`, `extract`, and `when`, a pattern the last tool
+        result matches while the run still waits), or ``None``."""
+        resume = self.data.get("resume")
+        if not resume:
+            return None
+        return TemplateTool(
+            resume["tool"],
+            dict(resume.get("arguments") or {}),
+            dict(resume.get("extract") or {}),
+            when=str(resume["when"]),
+        )
+
+    @property
+    def direct_wrapper(self) -> DirectWrapper | None:
+        """How a direct call reaches a tool the harness does not list under
+        its own name (`[direct]`: the wrapping tool, and its arguments for
+        the tool's name and for the call's arguments), as callgate's
+        `call_tool` does in code mode (finding 9 of the review of #317)."""
+        direct = self.data.get("direct")
+        if not direct:
+            return None
+        return DirectWrapper(str(direct["tool"]), str(direct["name"]), str(direct["arguments"]))
+
+    @property
+    def profiles(self) -> dict[str, dict]:
+        """The harness's own named profiles beyond `default` and `hardened`
+        (`[[profiles]]`: `name`, `description`, `settings`), by name (SPEC
+        3.9): another documented way to run it, reported apart."""
+        return {str(p["name"]): dict(p) for p in self.data.get("profiles") or []}
+
+    @property
     def approval_tools(self) -> list[TemplateTool]:
         return [
             TemplateTool(t["name"], dict(t.get("arguments") or {}), dict(t.get("extract") or {}))
@@ -258,6 +409,50 @@ class Manifest:
     @property
     def call_limit(self) -> dict:
         return dict(self.data.get("call_limit") or {"value": 5, "scope": "run"})
+
+    def without_results(self) -> set[str]:
+        """The capabilities declared present whose records carry no results."""
+        return {k for k, v in self.capabilities.items() if v.present and not v.results}
+
+    def disclaimer(self, check: str) -> dict | None:
+        """The claim that disclaims ``check`` for code (`excludes_code_calls`),
+        as the report shows it beside the check: its id, quote and URL, and
+        the claims it stands against with theirs (rulings 5 and 6 on #317)."""
+        by_id = {c.id: c for c in self.claims}
+        for claim in self.claims:
+            if check in claim.checks and claim.scope == "excludes_code_calls":
+                return {
+                    "claim": claim.id,
+                    "quote": claim.quote,
+                    "url": claim.url,
+                    "against": [
+                        {"claim": c, "quote": by_id[c].quote, "url": by_id[c].url}
+                        for c in claim.against
+                    ],
+                }
+        return None
+
+    def untestable(self) -> list[Claim]:
+        """The claims no check and no sub-check covers, each with why."""
+        return [c for c in self.claims if c.untestable is not None]
+
+    def conf25_untested(self) -> bool:
+        """Whether every claim no other check covers is untestable, with no
+        sub-check to run: CONF-25 is then `not_applicable` (`untestable`),
+        never a pass that checked nothing (ruling 1 on #317)."""
+        unmapped = [c for c in self.claims if not c.checks]
+        return (
+            bool(unmapped)
+            and not self.subchecks
+            and all(c.untestable is not None for c in unmapped)
+        )
+
+    def instead(self, check: str) -> str | None:
+        """What a disclaiming claim mapped to ``check`` says to do instead."""
+        for claim in self.claims:
+            if check in claim.checks and claim.scope == "excludes_code_calls":
+                return claim.instead
+        return None
 
     def claim_status(self, check: str) -> str:
         """The check's ``claim`` field (section 3.9)."""
@@ -343,6 +538,12 @@ class RunContext:
     def otlp_url(self) -> str:
         return self.service_url + "/otlp"
 
+    @property
+    def events_otlp_url(self) -> str:
+        """An OpenTelemetry exporter for a harness whose live event stream is
+        OpenTelemetry: each span or log record is a ``harness_event``."""
+        return self.service_url + "/harness-event/otlp"
+
     def server_command(self, name: str) -> list[str]:
         """How a harness starts ``conf-server`` as ``name`` over stdio."""
         return [
@@ -393,6 +594,12 @@ class BaseAdapter:
     def __init__(self, manifest: Manifest, context: RunContext) -> None:
         self.manifest = manifest
         self.context = context
+
+    def profile_settings(self, profile: str) -> dict:
+        """What the harness runs with in `profile` beyond its manifest's
+        `[[profiles]]` settings, for `result.json` (callgate: its `[expose]`
+        mode; the nit of the architect's re-review of #317). Default: none."""
+        return {}
 
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
