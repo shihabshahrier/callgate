@@ -1086,6 +1086,9 @@ impl Scripts {
     /// `serve` does it as it starts, and a `resume_run` of such a run does
     /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
     /// waits for a person has no deadline of its own, but its request does.
+    /// A run whose claimer stopped is swept once its claim's lease passed,
+    /// as a claim would take it (ruling 1 on the tester's H tests of #419);
+    /// a claim whose lease holds is never swept.
     pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return;

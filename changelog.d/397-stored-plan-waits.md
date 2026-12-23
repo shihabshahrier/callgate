@@ -14,3 +14,7 @@
   plan, even when the change is reverted.
 - A plan's `requestState` retried with a script other than the plan's, or with another run's
   state, gets `invalid_answer` before its answer is taken, and changes nothing.
+- `serve`'s start-up sweep of stored runs refused by their request also ends a run whose
+  claimer stopped mid-way, once its claim's lease has passed, as a `resume_run` would. Before,
+  only runs never claimed were swept, so such a run had no end until someone resumed it. This
+  changes #368's sweep for every stored run, not only plan waits (APP-006).

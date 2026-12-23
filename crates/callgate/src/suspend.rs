@@ -501,10 +501,11 @@ impl Suspensions {
         })
     }
 
-    /// The rows not claimed yet, at most `limit`: runs that wait for a
-    /// request.
+    /// The rows no claim holds now, at most `limit`: runs that wait for a
+    /// request, and runs whose claimer stopped, its lease passed (ruling 1
+    /// on the tester's H tests of #419).
     pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.store.unclaimed(limit).await
+        self.store.unclaimed(self.now_ms(), limit).await
     }
 
     /// Claims run `run_id`'s row for request `approval_id`, under a lease:
@@ -1145,11 +1146,11 @@ impl SuspendedStore for FailingPut {
         self.0.suspended(run_id).await
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         if self.1 == Fails::Unclaimed {
             return Err(StoreError::new("unclaimed fails (CALLGATE_TEST_STORE)"));
         }
-        self.0.unclaimed(limit).await
+        self.0.unclaimed(now_ms, limit).await
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {

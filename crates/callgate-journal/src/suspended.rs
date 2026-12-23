@@ -209,12 +209,17 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// Every row not claimed yet and with no answer, at most `limit`, by run
-    /// id: the runs that wait for a request, for a sweep of those whose
-    /// request expired (A8 of the review of #280). A row with an answer is
-    /// an ended run: never swept (M2 of the re-check of #368, and F1 of the
-    /// re-check of #291).
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+    /// Every row with no answer that no claim holds at `now_ms`, at most
+    /// `limit`, by run id: not claimed yet, or claimed under a lease that
+    /// passed, the condition a claim ([`take_suspended`]) finds a row free
+    /// by. These are the runs that wait for a request, or whose claimer
+    /// stopped, for a sweep of those whose request refused their call (A8
+    /// of the review of #280; ruling 1 on the tester's H tests of #419). A
+    /// row with an answer is an ended run: never swept (M2 of the re-check
+    /// of #368, and F1 of the re-check of #291).
+    ///
+    /// [`take_suspended`]: SuspendedStore::take_suspended
+    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
     /// by compare-and-set: the row as stored, `None` when it waits for
@@ -701,11 +706,11 @@ impl SuspendedStore for MemoryStore {
         Ok(joins)
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken && row.answer.is_none())
+            .filter(|row| (!row.taken || row.lease_until_ms <= now_ms) && row.answer.is_none())
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -861,13 +866,17 @@ impl SuspendedStore for SqliteStore {
         }
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        // Free as `take_suspended` finds a row free: not claimed, or past
+        // its claim's lease, and with no answer.
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                     claimer, lease_until_ms
-             FROM suspended WHERE taken = 0 AND answer IS NULL ORDER BY run_id LIMIT ?1",
+             FROM suspended WHERE answer IS NULL AND (taken = 0 OR lease_until_ms <= ?2)
+             ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
+        .bind(int(now_ms))
         .fetch_all(self.pool())
         .await
         .map_err(sql)?;
