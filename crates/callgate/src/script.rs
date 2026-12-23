@@ -1596,7 +1596,7 @@ impl Scripts {
                     match self.suspensions.as_deref() {
                         Some(suspensions) => {
                             if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
-                                calls.journal().forget(&run_id);
+                                hand_over(calls, suspensions, &row);
                                 return claimed(
                                     calls,
                                     suspensions,
@@ -2996,6 +2996,30 @@ pub(crate) async fn claimed(
         return calls.deliver_kept(&row.run_id, from, &kept).await;
     }
     still_resuming(row, now_ms)
+}
+
+/// A live run whose row a resume claimed before its stop
+/// ([`AtStop::Claimed`]) leaves the run to that claimer, a script's run and
+/// a one-call run alike (F of the architect's review of #396, #393).
+///
+/// - A claimer in this process goes on with what this process keeps for
+///   the run, by its id: the journal writer's state (its chain, and the
+///   asking call it re-admits before deciding it again) and the run's
+///   conversations. Neither is dropped: dropping the writer's would lose
+///   that re-admitted call before its decision, and dropping the
+///   conversations would decide the claimer's calls with less taint than
+///   the run has.
+/// - A claimer in another process leaves nothing here that ends the run,
+///   so both are dropped: the writer's state once the records queued
+///   before are written ([`callgate_journal::Journal::forget`]), and the conversations'
+///   entry ([`Calls::leave`]). Otherwise they would stay until `serve`
+///   stops.
+pub(crate) fn hand_over(calls: &Calls, suspensions: &Suspensions, row: &SuspendedRow) {
+    if suspensions.claimed_here(row) {
+        return;
+    }
+    calls.journal().forget(&row.run_id);
+    calls.leave(&row.run_id);
 }
 
 /// Whether the claimer of `row`, as its claim returned it, may journal its

@@ -567,6 +567,12 @@ impl Suspensions {
         }
     }
 
+    /// Whether `row`'s claim was made by this process: its claimer is this
+    /// `serve`'s own id.
+    pub(crate) fn claimed_here(&self, row: &SuspendedRow) -> bool {
+        row.claimer.as_deref() == Some(self.claimer.as_str())
+    }
+
     /// Decides the stop of script run `run_id` for a person, from its row
     /// and its journal, and journals `suspended` when it waits (point 2 of
     /// the re-check of #368): claimed, when a resume took its row; ended,

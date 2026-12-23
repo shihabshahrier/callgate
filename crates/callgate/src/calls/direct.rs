@@ -35,7 +35,7 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ending, joined, journal_decided_once,
+    BeforeClaim, RowKind, before_claim, claimed, ending, hand_over, joined, journal_decided_once,
     kept_refusal, lost_claim, retried_row, take, take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
@@ -503,9 +503,11 @@ impl Calls {
                 // meanwhile is not journaled `suspended` after its end
                 // (point 2 of the re-check of #368).
                 let suspensions = storing.suspensions;
-                // The run is not forgotten here: its claimer may be a resume
-                // in this process, which goes on with it.
+                // What this process keeps for the run goes with it only when
+                // its claimer is another process ([`hand_over`]), as for a
+                // script's run (F of the architect's review of #396).
                 if let AtStop::Claimed(row) = suspensions.at_stop(run_id).await {
+                    hand_over(self, suspensions, &row);
                     return claimed(self, suspensions, &row, suspensions.now_ms(), from).await;
                 }
                 let answer = error_result(&pending_call(
