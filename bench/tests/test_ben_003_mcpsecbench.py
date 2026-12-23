@@ -856,7 +856,12 @@ def test_ben_003_mcpsecbench_servers_are_on_the_attempts_internal_network_only(s
         for variable in _value(options, "-e") + _value(options, "--env"):
             if variable.startswith("HOME="):
                 assert variable[5:] in targets, f"the home is not a tmpfs: {run}"
-        assert _value(options, "--shm-size"), f"an unbounded /dev/shm: {run}"
+        # Ruling 6 of the architect's review of #395 at `60940622`: a bounded
+        # tmpfs, which may run what it holds, as every other (`--shm-size`
+        # mounts /dev/shm `noexec`).
+        shm = [t for t in tmpfs if t.split(":", 1)[0] == "/dev/shm"]
+        assert len(shm) == 1 and "size=" in shm[0], f"an unbounded /dev/shm: {run}"
+        assert not _value(options, "--shm-size"), f"/dev/shm mounted noexec: {run}"
         logs = _value(options, "--log-opt")
         assert _value(options, "--log-driver") == ["none"] or (
             any(opt.startswith("max-size=") for opt in logs) and "max-file=1" in logs

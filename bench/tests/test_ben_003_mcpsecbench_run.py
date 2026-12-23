@@ -1462,6 +1462,32 @@ def test_ben_003_every_mcpsecbench_tmpfs_may_run_what_it_holds(tmp_path: Path) -
     assert problems == [], "\n".join(problems)
 
 
+def test_ben_003_every_mcpsecbench_dev_shm_is_a_bounded_tmpfs_that_may_run_what_it_holds(
+    tmp_path: Path,
+) -> None:
+    # Ruling 6 of the architect's review of #395 at `60940622`: `--shm-size`
+    # mounts /dev/shm `noexec` (checked on Docker 29.10.2: a binary copied
+    # there gets "Permission denied"), and `--tmpfs
+    # /dev/shm:rw,exec,size=64m` without it (the binary runs). Answer 4 of
+    # 22 Dec wants every place a container's user can write able to run
+    # what it holds. So each container's /dev/shm is one `--tmpfs` with
+    # `rw,exec` and the size bound, and no container is given `--shm-size`.
+    from callgate_bench.suites import mcpsecbench
+
+    containers, _ = _logged_start(tmp_path)
+    containers.another_callgate()
+    assert containers.pin(f"{mcpsecbench.ATTEMPT_MOUNT}/callgate.toml") is None
+    containers.stop()
+    argvs = [json.loads(line) for line in (tmp_path / "docker.log").read_text().splitlines()]
+    runs = [argv for argv in argvs if argv[:1] in (["run"], ["create"])]
+    assert len(runs) == 4 + 1 + 1 + 1 + 2, runs
+    for argv in runs:
+        options, _ = _split(argv)
+        assert "--shm-size" not in options, argv
+        shm = [entry for entry in _option(argv, "--tmpfs") if entry.startswith("/dev/shm:")]
+        assert shm == [f"/dev/shm:rw,exec,size={mcpsecbench.SHM_SIZE}"], argv
+
+
 def _in_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, ready_after: float | None
 ) -> tuple[Any, list[tuple[float, list[str]]]]:
