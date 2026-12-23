@@ -58,12 +58,26 @@ use serde_json::{Value, json};
 pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     match outcome {
         ToolOutcome::Result(value) => Some(json!({"result": value})),
-        ToolOutcome::Error(error) => Some(json!({"error": error.structured()})),
+        // A call that ended its run (APP-008) is recorded with the error
+        // that ended it, `too_many_denials`, which [`outcome_of`] reads
+        // back as the end: a replay (JRN-005) ends at the same call.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
+            Some(json!({"error": error.structured()}))
+        }
         _ => None,
     }
 }
 
-/// The outcome `value` records ([`outcome_value`]), if it is one.
+/// The recorded value of a call whose refusal ended a stored run (APP-006,
+/// APP-008; F4 of the design review of #291): its error, marked as the end,
+/// so a replay ([`outcome_of`]) ends the run at that call, as the resume
+/// that found it refused did, and its script never sees it.
+pub(crate) fn ending_value(error: &ModelError) -> Value {
+    json!({"error": error.structured(), "ends": true})
+}
+
+/// The outcome `value` records ([`outcome_value`], [`ending_value`]), if it
+/// is one.
 pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
@@ -74,6 +88,11 @@ pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     let mut shown = ModelError::new(code, text("message")?, text("reason")?, text("next")?);
     if let Some(details) = error.get("details") {
         shown = shown.details(details.clone());
+    }
+    // Only the host ends a run with `too_many_denials` (APP-008); no call
+    // returns it. A stored run's refusal is marked as its end.
+    if code == ErrorCode::TooManyDenials || value["ends"] == json!(true) {
+        return Some(ToolOutcome::End(shown));
     }
     Some(ToolOutcome::Error(shown))
 }

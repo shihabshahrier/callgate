@@ -113,6 +113,33 @@ pub trait ToolHost: Send + Sync {
     fn paused(&self) -> Duration {
         Duration::ZERO
     }
+
+    /// How the run ends, when the host has already decided it but has not
+    /// yet sent it at its call's turn: an end (APP-008's `denials_per_run`th
+    /// denial) or a halt (APP-006: the run stored at an ask), decided while
+    /// other calls of its batch are still out. `None` by default.
+    ///
+    /// The run's outcome is decided by what the host has decided, not by
+    /// what the worker does first (I2 of the ruling on #291's race). When
+    /// the run would conclude in any other way while an end or a halt is
+    /// pending, the executor reads and answers nothing more from the
+    /// worker. It drives the host's batches, and takes their outcomes in
+    /// `seq` order, as the worker would have, until it reaches the end or
+    /// the halt, so every call the host sent before it is back first. The
+    /// run then ends there ([`RunOutcome::Ended`], [`RunOutcome::Stopped`]).
+    ///
+    /// A pending end overrides the worker's `done` or `failed`, a request
+    /// past `calls_per_run`, output past its cap, the worker exiting, a
+    /// [`ToolOutcome::Stop`] at its turn, and the wall time. At the wall
+    /// time the executor stops waiting, and the run ends with
+    /// [`LimitKind::WallTime`] as its `limit`. A pending halt overrides what
+    /// the worker does in the same way, but not a `Stop` that came first
+    /// in `seq` order, nor the wall time: those end the run as before.
+    /// Neither overrides a protocol violation, so a misbehaving worker is
+    /// never hidden.
+    fn ending(&self) -> Option<Ending> {
+        None
+    }
 }
 
 /// One tool call of a batch (EXE-006), its name mapped back to
@@ -157,7 +184,9 @@ pub struct OutputRead {
 
 impl OutputRead {
     /// The longest handle a request may carry; real ones are far shorter.
-    pub const MAX_HANDLE_BYTES: usize = 128;
+    /// The worker refuses a longer one in the script, so one here is from a
+    /// worker that is not ours.
+    pub const MAX_HANDLE_BYTES: usize = callgate_proto::python::READ_OUTPUT_HANDLE_BYTES;
 
     /// A request for `limit` bytes of `handle` from `offset`.
     pub fn new(handle: impl Into<String>, offset: u64, limit: u64) -> Self {
@@ -330,6 +359,11 @@ pub enum ToolOutcome {
     /// the run fails with kind `limit`, this message and no [`LimitKind`]:
     /// the host knows which of its own limits it was.
     Stop(String),
+    /// No result, and the run ends at this call: the worker is stopped, so
+    /// the script cannot catch it, and no further call is made. The run's
+    /// outcome is [`RunOutcome::Ended`] with this error (APP-008: a run's
+    /// `denials_per_run`th denial).
+    End(ModelError),
     /// No result; the script sees a `TypeError` with this message, and the
     /// host never got the call: two of its keywords landed on one property
     /// once mapped back (#399). The executor answers it itself, so it is no
@@ -340,6 +374,17 @@ pub enum ToolOutcome {
     /// since its interpreter waits mid-call, and the pool starts another.
     /// The host keeps why: a run suspended for approval (APP-006), or a
     /// resume that may not go on (a replay that diverged).
+    Halt,
+}
+
+/// How the host has decided a run ends, before its call's turn
+/// ([`ToolHost::ending`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Ending {
+    /// The run ends at a call ([`ToolOutcome::End`]) with this error.
+    End(ModelError),
+    /// The run halts at a call ([`ToolOutcome::Halt`]).
     Halt,
 }
 
@@ -373,6 +418,21 @@ pub enum RunOutcome {
         /// is then `internal`, and the worker killed).
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
+        limit: Option<LimitKind>,
+    },
+    /// The host ended the run at a call ([`ToolOutcome::End`]), and the
+    /// worker was stopped. Also a run that would have concluded otherwise
+    /// while its host's end was pending ([`ToolHost::ending`]).
+    Ended {
+        /// Why, as the host gave it.
+        error: ModelError,
+        /// What the script printed on stdout before the run ended.
+        partial_output: String,
+        /// What the run used.
+        stats: RunStats,
+        /// [`LimitKind::WallTime`] when the run's wall time passed while
+        /// the host's end was pending and calls were still out: those calls
+        /// were cut by the wall time, not by the end. `None` otherwise.
         limit: Option<LimitKind>,
     },
     /// The host halted the run at a call ([`ToolOutcome::Halt`]); its

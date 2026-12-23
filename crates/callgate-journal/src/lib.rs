@@ -61,7 +61,10 @@ pub use checkpoint::{
     CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
     WAL_FILE_LIMIT, WalCounts,
 };
-pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
+pub use conversations::{
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    touch_margin_ms,
+};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
@@ -4298,6 +4301,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -4425,6 +4429,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -4544,6 +4549,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),

@@ -487,6 +487,16 @@ pub struct SqliteStore {
 /// #376). It is sqlx's default, stated.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// In tests, the most a write refused for want of the write turn may take:
+/// the busy time the tests open with (250 ms), with room for a loaded
+/// runner. A test's `is_err()` and its check of what the store holds are
+/// what catch a write that does not take the turn; this bound only
+/// catches one that waits with no end (the architect on #368, the read of
+/// `f5072f43`; the tester's review of `eca1cae3` on #291). Every test of a
+/// refused write uses it, #368's of the suspended runs' writes among them.
+#[cfg(test)]
+pub(crate) const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One process's turn to write a store's database (#373): its connections,
 /// and its pending tools' too, take turns here, so a second writer waits
 /// for a wake-up instead of in SQLite's busy handler, which sleeps a
@@ -737,6 +747,10 @@ impl SqliteStore {
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
+        // A table made before a column was added gets it (APP-008).
+        crate::conversations::add_columns(&pool, "conversations", crate::conversations::ADDED)
+            .await?;
+        crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
         } else {
