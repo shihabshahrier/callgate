@@ -2671,36 +2671,6 @@ async fn standing(
     })
 }
 
-/// Ends stored run `row`, whose every request refused its call (A3 and A8
-/// of the review of #280), unreplayed, with request `approval_id`'s
-/// `refusal`: claims it, so one process ends it; expires each request of
-/// `waits` (its sealed state's, F4 of the re-check of #285) still
-/// pending past its expiry, or journals how it was decided; and journals
-/// `run_finished` with the refusal as its code and cause. `answering` (a
-/// `resume_run`): the row is removed, and every later `resume_run` gets the
-/// answer from the journal. Else (a sweep): the refusal is kept on the row
-/// for the first resubmission of its script, until its sealed end (point 3
-/// of the re-check of #368). `None` when another process claimed it first,
-/// or the row keeps an answer already: an ended run is not ended again.
-///
-/// A run that waited for its plan has its plan claimed before the plan's
-/// answer is journaled (A of the review of #419): a later `requestState`
-/// retry with the plan's state, once the row is gone, finds it claimed
-/// and gets `approval_decided`, so nothing is journaled or ended twice.
-/// A plan another process claimed first was ended there: the row goes,
-/// and nothing is journaled here. A plan claimed by this row's earlier
-/// claimer, which stopped before it ended the run (the row was taken, and
-/// its lease passed), is ended here, as `continue_plan` goes on with a run
-/// claimed again. A claim the store cannot tell leaves the row claimed,
-/// its lease running, for a later continuation.
-///
-/// On a row taken before, plan or not, each request's answer is journaled
-/// only if the run's chain does not hold it ([`journal_decided_once`], H
-/// of the architect's read of `c361954f`): its earlier claimer may have
-/// got it stored. A chain that cannot be read gets it all the same, since
-/// nothing runs here and a second record is better than none. The test
-/// stage `approval_journaled` holds once the answers are stored, before
-/// the run's end.
 /// Journals request `request`'s answer in run `run_id`, whose row is
 /// claimed again (H of the architect's read of #419's `c361954f`), once:
 /// unless `chain`, what the run's chain holds once it verifies, says the
@@ -2747,6 +2717,36 @@ async fn approval_journaled(calls: &Calls) {
     let _ = calls;
 }
 
+/// Ends stored run `row`, whose every request refused its call (A3 and A8
+/// of the review of #280), unreplayed, with request `approval_id`'s
+/// `refusal`: claims it, so one process ends it; expires each request of
+/// `waits` (its sealed state's, F4 of the re-check of #285) still
+/// pending past its expiry, or journals how it was decided; and journals
+/// `run_finished` with the refusal as its code and cause. `answering` (a
+/// `resume_run`): the row is removed, and every later `resume_run` gets the
+/// answer from the journal. Else (a sweep): the refusal is kept on the row
+/// for the first resubmission of its script, until its sealed end (point 3
+/// of the re-check of #368). `None` when another process claimed it first,
+/// or the row keeps an answer already: an ended run is not ended again.
+///
+/// A run that waited for its plan has its plan claimed before the plan's
+/// answer is journaled (A of the review of #419): a later `requestState`
+/// retry with the plan's state, once the row is gone, finds it claimed
+/// and gets `approval_decided`, so nothing is journaled or ended twice.
+/// A plan another process claimed first was ended there: the row goes,
+/// and nothing is journaled here. A plan claimed by this row's earlier
+/// claimer, which stopped before it ended the run (the row was taken, and
+/// its lease passed), is ended here, as `continue_plan` goes on with a run
+/// claimed again. A claim the store cannot tell leaves the row claimed,
+/// its lease running, for a later continuation.
+///
+/// On a row taken before, plan or not, each request's answer is journaled
+/// only if the run's chain does not hold it ([`journal_decided_once`], H
+/// of the architect's read of `c361954f`): its earlier claimer may have
+/// got it stored. A chain that cannot be read gets it all the same, since
+/// nothing runs here and a second record is better than none. The test
+/// stage `approval_journaled` holds once the answers are stored, before
+/// the run's end.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -2771,6 +2771,18 @@ async fn end_refused(
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
+        // A row claimed before: its claimer may have journaled the answers
+        // already (H). The run's chain is read once for the row, a batch's
+        // too (EXE-006), and asked for each request.
+        let recorded = match row.taken {
+            true => Some(crate::recorded::approvals_recorded(calls.journal(), run_id).await),
+            false => None,
+        };
+        let holds = |id: &str| match &recorded {
+            Some(Ok(ids)) => Ok(ids.contains(id)),
+            Some(Err(error)) => Err(error.clone()),
+            None => Ok(false),
+        };
         for Waits {
             approval_id: id, ..
         } in waits
@@ -2791,9 +2803,7 @@ async fn end_refused(
                     // before the run's end: this one ends it, with the
                     // answer journaled once (H).
                     Ok(false) if row.taken => {
-                        let chain =
-                            crate::recorded::approval_recorded(calls.journal(), run_id, id).await;
-                        journal_decided_once(engine, run_id, &request, now, chain).await;
+                        journal_decided_once(engine, run_id, &request, now, holds(id)).await;
                     }
                     Ok(false) => {
                         suspensions.remove(run_id).await;
@@ -2807,9 +2817,7 @@ async fn end_refused(
                 // A row claimed before: its claimer may have journaled the
                 // answer already (H).
                 Ok(Some(request)) if row.taken => {
-                    let chain =
-                        crate::recorded::approval_recorded(calls.journal(), run_id, id).await;
-                    journal_decided_once(engine, run_id, &request, now, chain).await;
+                    journal_decided_once(engine, run_id, &request, now, holds(id)).await;
                 }
                 Ok(Some(request)) => engine.journal_decided(&request, now).await,
                 _ => {}
