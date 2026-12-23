@@ -407,6 +407,45 @@ async fn reader(journal: &Path) -> sqlx::SqlitePool {
         .expect("open the store")
 }
 
+/// `wal_restart`'s row once a reader sees a restart write past `before`
+/// (its `restarts` then), within [`WITHIN`]. The `-wal` header shows a
+/// restart as SQLite begins the restart write, before that write commits
+/// (#430): a count read when [`restarted`] returns can be the row before
+/// it. So what a restart write counts is read from the row that shows it.
+async fn counted_restart(setup: &Setup, before: i64, what: &str) -> Counts {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let now = counts(&setup.journal()).await;
+        if now.restarts > before {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the WAL restarted, but no restart write was counted within {WITHIN:?}: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `wal_restart`'s row once it counts `n` Case 1 warnings, within
+/// [`WITHIN`]. A warning is logged as the checkpoint sees the reader, and
+/// counted after it, in a write under the turn (#430), so the row read when
+/// the log line shows can be the one before it.
+async fn counted_warnings(setup: &Setup, n: i64, what: &str) -> Counts {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let now = counts(&setup.journal()).await;
+        if now.reader_warnings >= n {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {n} Case 1 warnings were logged, but not counted within {WITHIN:?}: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// The closes `wal_restart`'s row counts (criterion 18), read through the
 /// WAL; 0 before its first count.
 async fn closes(journal: &Path) -> i64 {
@@ -440,7 +479,7 @@ async fn decisions(journal: &Path, tool: &str) -> i64 {
 async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
     let copy = tempfile::tempdir().expect("dir");
     let file = copy.path().join("copy.db");
-    std::fs::copy(setup.journal(), &file).expect("copy journal.db");
+    std::fs::write(&file, settled_copy(&setup.journal()).await).expect("write the copy");
     let pool = reader(&file).await;
     let count = sqlx::query_scalar(
         "SELECT count(*) FROM journal_entries
@@ -454,6 +493,29 @@ async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
         Ok(count) => count,
         Err(error) if error.to_string().contains("no such table") => 0,
         Err(error) => panic!("the copy of journal.db: {error}"),
+    }
+}
+
+/// `journal`'s bytes, read while no checkpoint was writing them: a copy
+/// taken while `serve` checkpoints can hold pages from before and after
+/// the checkpoint's writes, and SQLite then finds it malformed (builder
+/// 1 on #396, 2026-12-23). So the file is read until two reads in a row
+/// are the same, within `WITHIN`.
+async fn settled_copy(journal: &Path) -> Vec<u8> {
+    let read = || std::fs::read(journal).unwrap_or_else(|e| panic!("read journal.db: {e}"));
+    let deadline = Instant::now() + WITHIN;
+    let mut last = read();
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let now = read();
+        if now == last {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "journal.db changed between every two reads for {WITHIN:?}"
+        );
+        last = now;
     }
 }
 
@@ -753,7 +815,10 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
     );
 
     // The close: the reader goes, so the tail checkpoint, under the turn,
-    // copies everything; the restart write restarts the WAL.
+    // copies everything; the restart write restarts the WAL, and counts the
+    // restart and the close in that one write, read from the row that shows
+    // it (#430).
+    let before = counts(&setup.journal()).await.restarts;
     if let Some(last) = snapshot.take() {
         last.let_go().await;
     }
@@ -763,10 +828,10 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
     setup.release("checkpointed");
     gone_on(&setup, "checkpointed").await;
     restarted(&setup, Some(first), None, "the close").await;
+    let after = counted_restart(&setup, before, "the close").await;
     assert_eq!(
-        closes(&setup.journal()).await,
-        1,
-        "the WAL restarted, but not by one close"
+        after.closes, 1,
+        "the WAL restarted, but not by one close: {after:?}"
     );
     assert!(
         !held("close"),
@@ -985,13 +1050,16 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     snapshot.let_go().await;
+    let before = counts(&setup.journal()).await.restarts;
     setup.release("close");
     gone_on(&setup, "close").await;
     restarted(&setup, Some(first), None, "the second close").await;
+    // The notes go on, so the task may restart the WAL again at once:
+    // only the closes are exact.
+    let after = counted_restart(&setup, before, "the second close").await;
     assert_eq!(
-        closes(&setup.journal()).await,
-        2,
-        "the second close's restart write carries both closes"
+        after.closes, 2,
+        "the second close's restart write carries both closes: {after:?}"
     );
     assert!(
         wal_in_use(&setup.wal()) < WAL_CLOSE,
@@ -1615,7 +1683,7 @@ async fn jrn_001_doctor_warns_while_the_wal_is_past_b_and_for_a_day_after_a_read
     reader_warnings(&serve, 1, "the reader holds the WAL past B").await;
 
     // The reader still holds the WAL, past B on disk.
-    let held = counts(&setup.journal()).await;
+    let held = counted_warnings(&setup, 1, "the reader holds the WAL past B").await;
     assert_eq!(held.reader_warnings, 1, "{held:?}");
     assert!(held.last_reader_ms.is_some(), "{held:?}");
     let config = doctor_config(&setup, None);
@@ -2002,10 +2070,13 @@ async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_
     reader_warnings(&serve, 1, "the reader holds the WAL past B").await;
 
     let before = wal_checkpoint_sequence(&setup.wal());
+    let restarts = counts(&setup.journal()).await.restarts;
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
     restarted(&setup, before, Some(&serve.client), "the reader let go").await;
-    let after = counts(&setup.journal()).await;
+    // Whoever restarted the WAL counted it in that write, a writer's Case 2
+    // with it: read from the row that shows the restart (#430).
+    let after = counted_restart(&setup, restarts, "the reader let go").await;
     assert!(
         serve.warnings("writers").is_empty(),
         "Case 2 was logged while the task was alive: {:?}; {after:?}",
@@ -2039,10 +2110,12 @@ async fn jrn_001_under_fsync_the_task_checkpoints_and_restarts_off_the_call_path
         "a decision reached journal.db while the task was held before its checkpoint"
     );
     let before = wal_checkpoint_sequence(&setup.wal());
+    let restarts = counts(&setup.journal()).await.restarts;
     setup.release("checkpoint");
     restarted(&setup, before, None, "the task was let go").await;
     assert_eq!(decisions_in_journal_db(&setup, "note").await, 6);
-    assert!(counts(&setup.journal()).await.restarts >= 1);
+    // Counted in the restart write, seen once it commits (#430).
+    counted_restart(&setup, restarts, "the task was let go").await;
     serve.stop().await;
 }
 
