@@ -1,0 +1,375 @@
+//! Where workers' working directories are made (EXE-003, #422).
+//!
+//! A worker never uses its working directory (`sandbox.rs`), but the host
+//! makes one for each, under the scratch root: the system's temporary
+//! directory by default, shared with other users. A process that is killed
+//! removes nothing, so each process keeps its workers' directories in one
+//! home of its own and lets the next process clean up after it:
+//!
+//! - **A home per process and root:** `callgate-serve-*`, owner-only, made
+//!   with the first worker the process starts under the root, holding a
+//!   `lock` file the process keeps locked for as long as it lives. Its
+//!   workers' directories, `callgate-worker-*`, are made inside it and
+//!   removed when the worker stops; the home is removed with the last of
+//!   them, and made again with the next worker.
+//! - **A backstop** ([`release_scratch`]), which `callgate`'s `main` calls
+//!   when it returns, removes the process's homes when something still
+//!   holds a worker's directory then.
+//! - **A sweep** of the root runs once per process, before it first makes a
+//!   home there: a home whose lock no process holds (its process died) is
+//!   removed, with the empty workers' directories in it. It holds no lock of
+//!   this module's while it lists the root, which can take tens of
+//!   milliseconds in a root of 100,000 entries.
+//!
+//! The sweep removes only what this user owns, by a name callgate makes,
+//! never through a symbolic link, never a home whose lock a live process
+//! holds, and only empty directories: anything else is left alone, and
+//! nothing it meets makes a worker fail to start (threat-model.md). It
+//! reaches what it removes through descriptors, never by a path: the root
+//! is opened once; each home is opened from it without following a link
+//! and checked with `fstat`; the home's lock and workers' directories are
+//! opened, checked and removed from the home's descriptor; and the home
+//! itself is removed by its name in the root with `AT_REMOVEDIR`, which
+//! removes only an empty directory. So the claims hold in any root, not
+//! only in a sticky one where nobody else can rename this user's entries.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+use tempfile::TempDir;
+
+/// A process's home under a scratch root.
+const HOME_PREFIX: &str = "callgate-serve-";
+/// A worker's directory, inside a home.
+const WORKER_PREFIX: &str = "callgate-worker-";
+/// The file a home's process keeps locked.
+const LOCK: &str = "lock";
+/// How many fresh homes a start tries when another process's sweep took
+/// the one just made.
+const HOME_TRIES: usize = 8;
+
+/// A home this process made, with its lock held.
+struct Home {
+    dir: PathBuf,
+    _lock: File,
+    /// Its workers' directories that are not yet dropped.
+    workers: usize,
+}
+
+/// This process's homes, and the roots it has swept.
+#[derive(Default)]
+struct Homes {
+    /// By canonical scratch root.
+    homes: HashMap<PathBuf, Home>,
+    swept: HashSet<PathBuf>,
+}
+
+fn homes() -> MutexGuard<'static, Homes> {
+    static HOMES: OnceLock<Mutex<Homes>> = OnceLock::new();
+    HOMES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A worker's working directory, in this process's home under a root.
+/// Dropping it removes the directory, and the home with the last of them.
+pub(crate) struct WorkerDir {
+    dir: Option<TempDir>,
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl WorkerDir {
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.as_ref().map_or(&self.home, TempDir::path)
+    }
+}
+
+impl Drop for WorkerDir {
+    fn drop(&mut self) {
+        drop(self.dir.take());
+        let mut homes = homes();
+        let Some(home) = homes.homes.get_mut(&self.root) else {
+            return;
+        };
+        if home.dir != self.home {
+            return;
+        }
+        home.workers = home.workers.saturating_sub(1);
+        if home.workers == 0
+            && let Some(home) = homes.homes.remove(&self.root)
+        {
+            remove_own_home(&home.dir, euid());
+        }
+    }
+}
+
+/// A fresh working directory for a worker, owner-only, in this process's
+/// home under `root` (a canonical path), made first when there is none,
+/// after a sweep of `root` the first time.
+///
+/// The sweep runs with no lock held, so another pool's first worker, or a
+/// worker's directory being dropped, does not wait for it. A home this
+/// process makes or holds meanwhile is safe from it as from another
+/// process's sweep: `flock` locks belong to the open file, so the sweep's
+/// own `try_lock` fails on a home whose lock this process holds.
+pub(crate) fn worker_dir(root: &Path) -> io::Result<WorkerDir> {
+    if homes().swept.insert(root.to_path_buf()) {
+        sweep(root, euid());
+    }
+    let home = {
+        let mut homes = homes();
+        let Homes { homes, .. } = &mut *homes;
+        if !homes.contains_key(root) {
+            homes.insert(root.to_path_buf(), make_home(root)?);
+        }
+        let home = homes
+            .get_mut(root)
+            .ok_or_else(|| io::Error::other("no home"))?;
+        home.workers += 1;
+        home.dir.clone()
+    };
+    // Counted first: when the directory cannot be made, the drop uncounts it.
+    let mut made = WorkerDir {
+        dir: None,
+        root: root.to_path_buf(),
+        home,
+    };
+    made.dir = Some(
+        tempfile::Builder::new()
+            .prefix(WORKER_PREFIX)
+            .permissions(owner_only())
+            .tempdir_in(&made.home)?,
+    );
+    Ok(made)
+}
+
+/// Removes this process's homes, and the workers' directories left in
+/// them: what a stop in order calls once its workers are stopped. A worker
+/// still running keeps running; its directory, which it never uses, is
+/// removed when empty.
+pub fn release_scratch() {
+    let released = std::mem::take(&mut homes().homes);
+    let euid = euid();
+    for home in released.into_values() {
+        remove_own_home(&home.dir, euid);
+    }
+}
+
+/// The sweep of `root` as the user `euid` runs it, for tests that check
+/// it leaves another user's home alone (EXE-003).
+#[doc(hidden)]
+pub fn sweep_scratch_as(root: &Path, euid: u32) {
+    sweep(root, euid);
+}
+
+/// A new home under `root`, its lock held. Another process's sweep can
+/// meet the home before it is locked: it removes the home while it is empty
+/// and has no lock yet, or locks and removes it once the lock is there. In
+/// both cases that home is left to it and another is made: the lock taken
+/// counts only when it is still the home's `lock`, and once it is, no sweep
+/// can take it. The lock is made and checked from the home's descriptor.
+fn make_home(root: &Path) -> io::Result<Home> {
+    let euid = euid();
+    let root_fd = open_dir(root)?;
+    for _ in 0..HOME_TRIES {
+        let dir = tempfile::Builder::new()
+            .prefix(HOME_PREFIX)
+            .permissions(owner_only())
+            .tempdir_in(root)?
+            .keep();
+        let Some(home) = dir
+            .file_name()
+            .and_then(|name| open_owned_dir(root_fd.as_fd(), name, euid))
+        else {
+            continue;
+        };
+        let lock = match rustix::fs::openat(
+            &home,
+            LOCK,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            Ok(lock) => File::from(lock),
+            // The home was removed: creating in a removed directory fails so.
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if lock.try_lock().is_ok() && is_lock_of(&lock, home.as_fd()) {
+            return Ok(Home {
+                dir,
+                _lock: lock,
+                workers: 0,
+            });
+        }
+    }
+    Err(io::Error::other(format!(
+        "no home under {} could be locked in {HOME_TRIES} tries",
+        root.display()
+    )))
+}
+
+/// Removes the homes under `root` that `euid` owns and no process holds.
+/// This process's own homes are among those held. Errors leave a home
+/// alone.
+fn sweep(root: &Path, euid: u32) {
+    let Ok(root_fd) = open_dir(root) else {
+        return;
+    };
+    let Ok(entries) = Dir::read_from(&root_fd) else {
+        return;
+    };
+    // The homes' names first, then each home: nothing is removed from the
+    // root while it is listed.
+    let names: Vec<Vec<u8>> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_bytes().to_vec())
+        .filter(|name| name.starts_with(HOME_PREFIX.as_bytes()))
+        .collect();
+    for name in names {
+        let name = OsStr::from_bytes(&name);
+        let Some(home) = open_owned_dir(root_fd.as_fd(), name, euid) else {
+            continue;
+        };
+        match open_lock(home.as_fd(), euid) {
+            Ok(lock) => {
+                if lock.try_lock().is_ok() {
+                    remove_home(root_fd.as_fd(), name, home.as_fd(), euid);
+                }
+            }
+            // A home with no lock: one being made, whose maker makes another
+            // (`make_home`), or one whose maker died before its lock was
+            // there. Only an empty one is removed.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = rustix::fs::unlinkat(&root_fd, name, AtFlags::REMOVEDIR);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Removes this process's own home `dir` as the sweep would, through
+/// descriptors.
+fn remove_own_home(dir: &Path, euid: u32) {
+    let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return;
+    };
+    let Ok(root) = open_dir(root) else {
+        return;
+    };
+    if let Some(home) = open_owned_dir(root.as_fd(), name, euid) {
+        remove_home(root.as_fd(), name, home.as_fd(), euid);
+    }
+}
+
+/// Removes, from the home's descriptor `home`, its empty workers'
+/// directories that `euid` owns; then, when nothing but its lock is left,
+/// the lock, and the home by its `name` in `root`, which removes it only
+/// when it is empty. Anything else stays.
+fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u32) {
+    let Ok(entries) = Dir::read_from(home) else {
+        return;
+    };
+    let mut others = false;
+    let mut names = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => names.push(entry.file_name().to_bytes().to_vec()),
+            Err(_) => others = true,
+        }
+    }
+    for entry in names {
+        if entry == b"." || entry == b".." || entry == LOCK.as_bytes() {
+            continue;
+        }
+        let entry = OsStr::from_bytes(&entry);
+        // `AT_REMOVEDIR` removes only an empty directory, and a link is not
+        // a directory to `statat` with `AT_SYMLINK_NOFOLLOW`.
+        let removed = entry.as_bytes().starts_with(WORKER_PREFIX.as_bytes())
+            && rustix::fs::statat(home, entry, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| is_owned(&stat, FileType::Directory, euid))
+            && rustix::fs::unlinkat(home, entry, AtFlags::REMOVEDIR).is_ok();
+        if !removed {
+            others = true;
+        }
+    }
+    if !others {
+        let _ = rustix::fs::unlinkat(home, LOCK, AtFlags::empty());
+        let _ = rustix::fs::unlinkat(root, name, AtFlags::REMOVEDIR);
+    }
+}
+
+/// A directory, opened to be listed and to open what is in it.
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// `name` in the directory `dir`, opened without following a link, when it
+/// is a directory `euid` owns.
+fn open_owned_dir(dir: BorrowedFd<'_>, name: &OsStr, euid: u32) -> Option<OwnedFd> {
+    let home = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = rustix::fs::fstat(&home).ok()?;
+    is_owned(&stat, FileType::Directory, euid).then_some(home)
+}
+
+/// A home's lock, opened from the home's descriptor without following a
+/// link and without waiting on a FIFO planted in its place, when it is a
+/// regular file `euid` owns.
+fn open_lock(home: BorrowedFd<'_>, euid: u32) -> io::Result<File> {
+    let lock = rustix::fs::openat(
+        home,
+        LOCK,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&lock)?;
+    if !is_owned(&stat, FileType::RegularFile, euid) {
+        return Err(io::Error::other("not a lock of this user's"));
+    }
+    Ok(File::from(lock))
+}
+
+/// Whether `stat` is of a `kind` that `euid` owns.
+fn is_owned(stat: &rustix::fs::Stat, kind: FileType, euid: u32) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == kind && stat.st_uid == euid
+}
+
+/// Whether `lock` is still the file named `lock` in the home `home`.
+fn is_lock_of(lock: &File, home: BorrowedFd<'_>) -> bool {
+    match (
+        rustix::fs::fstat(lock),
+        rustix::fs::statat(home, LOCK, AtFlags::SYMLINK_NOFOLLOW),
+    ) {
+        (Ok(open), Ok(named)) => open.st_dev == named.st_dev && open.st_ino == named.st_ino,
+        _ => false,
+    }
+}
+
+/// A directory's mode: tempfile otherwise makes it with the process's umask
+/// (0775 under umask 002).
+fn owner_only() -> fs::Permissions {
+    fs::Permissions::from_mode(0o700)
+}
+
+fn euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}

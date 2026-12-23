@@ -10,6 +10,9 @@ mod redteam;
 // The schema workers (#347), on the same platforms.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod schema_pool;
+// Workers' scratch directories (EXE-003, #422).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod scratch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 // Symlinked worker paths (#144).
