@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
-    python_tool_stub_checked,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_named,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -152,11 +151,14 @@ impl CodeMode {
                 NEXT,
             ));
         };
-        match self.calls.lookup(server, tool).await {
+        match self.calls.lookup_shown(server, tool).await {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
-            // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found, _)) => {
+            // its header carries the lock's hash (CON-004). The tool comes
+            // with its name in its server's one naming, from the listing the
+            // lookup used (#404, item 2 of the review of #416): one listing
+            // per request (CON-005), named once.
+            Ok((Lookup::Offered(found, _), shown)) => {
                 // TYP-004: a tool without an `outputSchema` shows the type
                 // its results gave, marked as observed.
                 let observed = self
@@ -164,14 +166,19 @@ impl CodeMode {
                     .observed(&found, &format!("{server}.{tool}"))
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
-                match self.calls.secrets().tools(vec![found]).pop() {
-                    Some(shown) => {
-                        let stub = python_tool_stub_checked(
-                            server,
-                            &shown,
-                            note.as_ref(),
-                            self.calls.lock_hash().as_deref(),
-                        );
+                let stub = shown.and_then(|(shown, function)| {
+                    python_tool_stub_named(
+                        server,
+                        &shown,
+                        &function,
+                        note.as_ref(),
+                        self.calls.lock_hash().as_deref(),
+                    )
+                    .ok()
+                    .map(|stub| (shown, stub))
+                });
+                match stub {
+                    Some((shown, stub)) => {
                         // A tool whose schema is too large to describe
                         // (TYP-001, #349): its stub is `Any` and says to see
                         // `get_tool`, so `get_tool` shows the schemas
@@ -185,6 +192,8 @@ impl CodeMode {
                         }
                         Ok(text_result(stub.text))
                     }
+                    // Redaction left it unusable, or its name was refused:
+                    // it is never named some other way.
                     None => Err(unknown_tool(
                         name,
                         &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -192,8 +201,10 @@ impl CodeMode {
                     )),
                 }
             }
-            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
-            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok((Lookup::Quarantined(changed), _)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok((Lookup::NotListed, _)) => {
+                Err(unknown_tool(name, &not_listed(name, server, tool), NEXT))
+            }
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
