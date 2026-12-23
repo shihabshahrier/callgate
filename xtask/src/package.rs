@@ -729,6 +729,14 @@ fn find_artifact(dir: &Path, suffix: &str) -> Option<PathBuf> {
         })
 }
 
+/// The license texts `notice` points to: each `licenses/<file>` it names,
+/// once, in the order it names them. Every artifact carries each one beside
+/// `NOTICE` (the architect's answer (a) on #315; ADR-020).
+fn notice_license_texts(notice: &str) -> Vec<String> {
+    let _ = notice;
+    todo!("#315, answer (a)")
+}
+
 /// The prefix of every test hook's variable name (#32).
 const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
 
@@ -1301,6 +1309,133 @@ mod tests {
         assert_eq!(problems.len(), PUBLISHED_CRATES.len(), "{problems:?}");
         assert!(
             problems.iter().all(|p| p.contains("/LICENSE")),
+            "{problems:?}"
+        );
+    }
+
+    // --- #315, answer (a): every license text NOTICE names ships beside it -------------------
+
+    /// `NOTICE` names its license texts as `licenses/<file>`: each once, in
+    /// order, and none when it names none.
+    #[test]
+    fn exe_005_notice_names_its_license_texts() {
+        let notice = "callgate\nLicense: licenses/Python-2.0.1.txt, CPython's LICENSE file.\n\
+                      License: licenses/MPL-2.0.txt.\nAs in licenses/Python-2.0.1.txt\n";
+        assert_eq!(
+            notice_license_texts(notice),
+            ["licenses/Python-2.0.1.txt", "licenses/MPL-2.0.txt"]
+        );
+        assert_eq!(notice_license_texts("callgate\n"), Vec::<String>::new());
+    }
+
+    /// #315, answer (a): `check` asks every artifact for each license text
+    /// the root's `NOTICE` names, where its format keeps license files, after
+    /// `LICENSE` (once the root has it) and `NOTICE`. One elsewhere in the
+    /// artifact does not count.
+    #[test]
+    fn exe_005_an_artifact_without_a_license_text_notice_names_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(
+            root.path().join("NOTICE"),
+            "callgate\nLicense: licenses/A-1.0.txt, as shipped.\nLicense: licenses/B.txt\n",
+        )
+        .expect("NOTICE");
+        assert_eq!(
+            required_license_files(root.path()),
+            ["NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]
+        );
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(
+                failures(&["NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]),
+                Vec::<&str>::new(),
+                "{kind:?}, every one"
+            );
+            assert_eq!(
+                failures(&["NOTICE", "licenses/B.txt"]),
+                ["licenses/A-1.0.txt"],
+                "{kind:?}, one left out"
+            );
+            assert_eq!(
+                failures(&["NOTICE"]),
+                ["licenses/A-1.0.txt", "licenses/B.txt"],
+                "{kind:?}, none"
+            );
+        }
+        assert_eq!(
+            license_file_failures(
+                root.path(),
+                Artifact::Crate,
+                "callgate-0.0.1/NOTICE\ncallgate-0.0.1/licenses/B.txt\n\
+                 callgate-0.0.1/src/licenses/A-1.0.txt\n"
+            ),
+            ["licenses/A-1.0.txt"],
+            "under src/"
+        );
+        assert_eq!(
+            license_file_failures(
+                root.path(),
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/licenses/NOTICE\n\
+                 callgate-0.0.1.dist-info/licenses/licenses/B.txt\n\
+                 callgate-0.0.1.dist-info/licenses/A-1.0.txt\n"
+            ),
+            ["licenses/A-1.0.txt"],
+            "a wheel keeps it at .dist-info/licenses/licenses/ (PEP 639 keeps the path)"
+        );
+        fs::write(root.path().join("LICENSE"), "Apache License\n").expect("LICENSE");
+        assert_eq!(
+            required_license_files(root.path()),
+            ["LICENSE", "NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]
+        );
+    }
+
+    /// The copy check asks each published crate for a copy of each license
+    /// text the root's `NOTICE` names, equal to the root's, and says when
+    /// the root lacks one.
+    #[test]
+    fn exe_005_a_missing_or_stale_license_text_copy_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        let notice = "callgate\nLicense: licenses/A.txt\n";
+        fs::write(at("NOTICE"), notice).expect("NOTICE");
+        fs::create_dir_all(at("licenses")).expect("licenses/");
+        fs::write(at("licenses/A.txt"), "a 2\n").expect("a license text");
+        for name in PUBLISHED_CRATES {
+            fs::create_dir_all(at(&format!("crates/{name}/licenses"))).expect("a crate directory");
+            fs::write(at(&format!("crates/{name}/NOTICE")), notice).expect("a copy");
+            fs::write(at(&format!("crates/{name}/licenses/A.txt")), "a 2\n").expect("a copy");
+        }
+        assert_eq!(
+            crate_license_copy_problems(root.path()),
+            Vec::<String>::new()
+        );
+
+        fs::write(at("crates/callgate-mcp/licenses/A.txt"), "a 1\n").expect("a stale copy");
+        fs::remove_file(at("crates/callgate/licenses/A.txt")).expect("a copy removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate-mcp/licenses/A.txt")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate/licenses/A.txt")),
+            "{problems:?}"
+        );
+
+        fs::remove_file(at("licenses/A.txt")).expect("the root's text removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("licenses/A.txt") && p.contains("repository root")),
             "{problems:?}"
         );
     }
