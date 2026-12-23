@@ -26,7 +26,7 @@ def test_ben_002_the_rounds_of_12_are_committed() -> None:
     names = {p.stem for p in COMMITTED}
     for stem in ("ben-002-utility", "ben-002-livemcpbench", "ben-004-escape-model"):
         assert {stem, f"{stem}-open"} <= names, names
-    assert {"phase0-baseline", "pilot-anthropic"} <= names, names
+    assert {"phase0-baseline", "pilot-anthropic", "pilot-anthropic-opus"} <= names, names
 
 
 def test_ben_002_the_baseline_runs_only_c4_and_reads_c1_c2_from_utility() -> None:
@@ -59,6 +59,19 @@ def test_ben_002_the_pilot_tasks_are_the_seeds_choice() -> None:
     assert pilot.budget_usd == 25.0
     assert [str(m) for m in pilot.models] == ["anthropic/claude-sonnet-5-6"]
     assert all(pilot.tasks[suite] == 5 for suite in pilot.suites), pilot.tasks
+
+
+def test_ben_002_the_opus_pilot_is_the_pilot_on_opus() -> None:
+    """The owner's models (8009004697 on #12): the Opus pilot runs
+    pilot-anthropic's round on claude-opus-5-6, everything else the same, with
+    a cap of its own."""
+    sonnet = load_config(ROUNDS / "pilot-anthropic.toml")
+    opus = load_config(ROUNDS / "pilot-anthropic-opus.toml")
+    assert [str(m) for m in opus.models] == ["anthropic/claude-opus-5-6"]
+    assert opus.budget_usd == 30.0
+    for field in ("seed", "repetitions", "suites", "conditions", "task_ids", "tasks", "postgres"):
+        assert getattr(opus, field) == getattr(sonnet, field), field
+    assert opus.run == sonnet.run
 
 
 @pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)

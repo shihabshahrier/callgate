@@ -7,6 +7,11 @@
 input_usd_per_mtok = 2.0
 output_usd_per_mtok = 10.0
 
+# The latest Opus, sampled (8008786706 on #12); same source and date.
+[anthropic.claude-opus-5-6]
+input_usd_per_mtok = 4.0
+output_usd_per_mtok = 20.0
+
 # The open model (ruled on #12), through OpenRouter (provider
 # openai-compatible, base_url https://openrouter.ai/api/v1). Source:
 # OpenRouter's model list (https://openrouter.ai/api/v1/models, each model's
