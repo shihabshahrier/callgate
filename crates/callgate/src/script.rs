@@ -1999,7 +1999,10 @@ impl Scripts {
                 run_id,
                 from,
                 snapshot.conversation.as_deref(),
-                snapshot.own_conversation,
+                // Its own only when it had one and the retry that takes the
+                // plan up names it, as for a plan answered on another
+                // `serve` (`join_planned`; R8 of the re-check of #289).
+                snapshot.own_conversation && calls.names(from, snapshot.conversation.as_deref()),
                 &snapshot.floor,
             )
             .await;

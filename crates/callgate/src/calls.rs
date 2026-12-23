@@ -3190,12 +3190,20 @@ impl Calls {
             .iter()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
             .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
-        let own = from.conversation().is_some()
-            && self.conversations_of(from).0.first().map(String::as_str) == started_in.as_deref();
+        let own = self.names(from, started_in.as_deref());
         let also = started_in.as_deref().map(|key| (key, own));
         self.join_conversations(run_id, from, also, &[], false, false)
             .await;
         Ok(())
+    }
+
+    /// Whether `from` names, as its own, the conversation keyed `key`: a
+    /// plan's retry that takes the run up keys a `conversation` grant by
+    /// the conversation the run started in only then (R8 of the re-check of
+    /// #289). A retry that names no conversation, or another, makes none.
+    pub(crate) fn names(&self, from: &CallContext, key: Option<&str>) -> bool {
+        from.conversation().is_some()
+            && self.conversations_of(from).0.first().map(String::as_str) == key
     }
 
     /// The taint of run `run_id`'s conversations now, for its plan preview
