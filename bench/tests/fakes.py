@@ -610,18 +610,19 @@ def callgate_wrapper(
     )
     wrapper.write_text(text)
     wrapper.chmod(0o755)
-    link_worker(directory, real)
+    link_workers(directory, real)
     return wrapper, log
 
 
-def link_worker(directory: Path, real: Path) -> None:
-    """Links the real ``callgate-worker`` (beside ``real``) into ``directory``,
-    where a wrapper standing in for ``CALLGATE_BIN`` is: a round needs a
-    worker beside ``CALLGATE_BIN`` (the architect's ruling on F10, #395).
-    Linked, never copied or written."""
-    worker = Path(real).parent / "callgate-worker"
-    if worker.exists():
-        (directory / "callgate-worker").symlink_to(worker.resolve())
+def link_workers(directory: Path, real: Path) -> None:
+    """Links the real workers beside ``real`` (``callgate-worker`` and
+    ``callgate-schema-worker``) into ``directory``, where a wrapper standing
+    in for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
+    beside ``CALLGATE_BIN`` (#420). Linked, never copied or written."""
+    for name in ("callgate-worker", "callgate-schema-worker"):
+        worker = Path(real).parent / name
+        if worker.exists():
+            (directory / name).symlink_to(worker.resolve())
 
 
 def starts(log: Path) -> list[dict[str, Any]]:
