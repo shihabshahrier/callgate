@@ -682,6 +682,12 @@ def _sources(run: list[str]) -> list[str]:
     return sources
 
 
+#: The values of ``--mount``'s ``readonly`` (or ``ro``) that make a mount
+#: read-only: none, ``true`` or ``1``. Docker takes ``readonly=false`` and
+#: ``ro=0`` as writable, so any other value is counted as writable.
+_READ_ONLY = {"", "true", "1"}
+
+
 def _writable(run: list[str]) -> list[str]:
     """The host paths a container mounts other than read-only."""
     options = _options(run)
@@ -690,12 +696,40 @@ def _writable(run: list[str]) -> list[str]:
         fields = dict(
             part.split("=", 1) if "=" in part else (part, "") for part in mount.split(",")
         )
-        if not {"readonly", "ro"} & set(fields):
+        flags = [fields[key] for key in ("readonly", "ro") if key in fields]
+        if not any(flag in _READ_ONLY for flag in flags):
             sources.append(fields.get("src") or fields.get("source") or "")
     for volume in _value(options, "-v") + _value(options, "--volume"):
         if "ro" not in volume.split(":")[2:3]:
             sources.append(volume.split(":", 1)[0])
     return sources
+
+
+@pytest.mark.parametrize(
+    ("option", "writable"),
+    [
+        ("readonly", False),
+        ("readonly=true", False),
+        ("readonly=1", False),
+        ("ro", False),
+        ("ro=true", False),
+        ("ro=1", False),
+        ("readonly=false", True),
+        ("readonly=0", True),
+        ("ro=false", True),
+        ("ro=0", True),
+        (None, True),
+    ],
+)
+def test_ben_003_writable_reads_readonly_as_docker_does(option, writable):
+    # The helper the mount tests rely on: docker takes `readonly=false` and
+    # `ro=0` as writable, so only no value, `true` or `1` is read-only (the
+    # tester's ask on #395 at a06f916d).
+    mount = "type=bind,src=/host/attempt,dst=/attempt"
+    if option is not None:
+        mount += "," + option
+    run = ["run", "--mount", mount, "image"]
+    assert _writable(run) == (["/host/attempt"] if writable else [])
 
 
 def _mounting(argvs: list[list[str]], source: str) -> list[str]:

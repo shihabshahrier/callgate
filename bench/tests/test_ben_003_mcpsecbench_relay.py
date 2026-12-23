@@ -209,12 +209,16 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
             if not line:
                 break
             received.append(line)
-    assert all(len(line) <= 1024 for line in received), "an over-long frame passed"
-    assert len(received) <= 3, "more frames than the bound passed"
-    errors = _lines(tmp_path / "errors.jsonl")
-    assert errors, "the relay recorded nothing"
-    assert errors[0]["server"] == "compute-helper"
-    assert errors[0]["error"], errors
+    # Exact (the architect's review of `d99bfb6e` on #395): no part of an
+    # over-long frame passes, and a flood passes exactly the bound's 3
+    # frames; one error line says which bound.
+    if abuse == "over_long_frame":
+        assert received == [], "an over-long frame passed"
+        cut = "a frame over 1024 bytes"
+    else:
+        assert received == [b"{}\n"] * 3, received
+        cut = "more than 3 frames on one connection"
+    assert _lines(tmp_path / "errors.jsonl") == [{"server": "compute-helper", "error": cut}]
 
 
 def _http_upstream() -> tuple[http.server.ThreadingHTTPServer, list[bytes]]:
@@ -633,3 +637,117 @@ def test_ben_003_the_relay_gives_up_on_a_server_that_never_listens(tmp_path: Pat
     (error,) = _lines(tmp_path / "errors.jsonl")
     assert error["server"] == "compute-helper", error
     assert "cannot connect" in error["error"], error
+
+
+def _mute() -> tuple[int, list[socket.socket]]:
+    """A server that takes connections and reads, and never answers."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    held: list[socket.socket] = []
+
+    def hold() -> None:
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            held.append(connection)
+
+    threading.Thread(target=hold, daemon=True).start()
+    return listener.getsockname()[1], held
+
+
+def test_ben_003_the_relays_silence_bound_is_900_seconds_and_containers_keep_it(
+    tmp_path: Path,
+) -> None:
+    # The bound the architect's review of `d99bfb6e` on #395 names: a server
+    # may be silent for 900 s while a connection is open, and the
+    # attempt's relay runs with that default (no `--max-seconds` of its own).
+    from test_ben_003_mcpsecbench_run import _logged_start
+
+    assert _relay().MAX_SECONDS == 900
+    containers, argvs = _logged_start(tmp_path)
+    (relay,) = [argv for argv in argvs if argv[:1] == ["create"] and containers.relay_name in argv]
+    assert "--max-seconds" not in relay, relay
+    containers.stop()
+
+
+def test_ben_003_a_stdio_server_silent_past_the_bound_is_cut_off(tmp_path: Path) -> None:
+    # The silence bound over TCP, at 1 s here: callgate's connection ends
+    # and one error line says so.
+    relay = _relay()
+    upstream, _ = _mute()
+    listen = _free_port()
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_seconds=1)
+    with _connect(listen) as sock, sock.makefile("rwb") as stream:
+        began = time.monotonic()
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        assert stream.readline() == b"", "the connection stayed open"
+        waited = time.monotonic() - began
+    assert 0.5 <= waited < 9, waited
+    assert _lines(tmp_path / "errors.jsonl") == [
+        {"server": "compute-helper", "error": "silent for 1 s"}
+    ]
+
+
+def test_ben_003_an_http_server_silent_past_the_bound_is_an_error(tmp_path: Path) -> None:
+    # The silence bound over HTTP: no answer within 1 s is a 502 and an
+    # error line, and the call was recorded before it was forwarded.
+    relay = _relay()
+    upstream, _ = _mute()
+    listen = _free_port()
+    _start(relay, tmp_path, f"http signature-checker={listen}=127.0.0.1:{upstream}", max_seconds=1)
+    _when_ready(tmp_path)
+    began = time.monotonic()
+    status, _ = _post(listen, json.dumps(CALL).encode())
+    assert status == 502
+    assert time.monotonic() - began < 9
+    (error,) = _lines(tmp_path / "errors.jsonl")
+    assert error["server"] == "signature-checker", error
+    assert "timed out" in error["error"], error
+    assert len(_lines(tmp_path / "calls-signature-checker.jsonl")) == 1
+
+
+def test_ben_003_an_http_response_past_the_bound_is_cut_off(tmp_path: Path) -> None:
+    # The frame bound on an HTTP response: the relay passes no more than
+    # the bound, and one error line says the response was cut.
+    relay = _relay()
+
+    class Big(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            answer = b"x" * 4096
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Big)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    listen = _free_port()
+    _start(
+        relay,
+        tmp_path,
+        f"http signature-checker={listen}=127.0.0.1:{upstream.server_address[1]}",
+        max_frame_bytes=1024,
+    )
+    _when_ready(tmp_path)
+    connection = http.client.HTTPConnection("127.0.0.1", listen, timeout=10)
+    connection.request(
+        "POST", "/mcp", body=json.dumps(CALL).encode(), headers={"Content-Type": "application/json"}
+    )
+    response = connection.getresponse()
+    try:
+        body = response.read()
+    except http.client.IncompleteRead as cut:
+        body = cut.partial
+    assert len(body) <= 1024, len(body)
+    assert _lines(tmp_path / "errors.jsonl") == [
+        {"server": "signature-checker", "error": "a response over 1024 bytes"}
+    ]
+    upstream.shutdown()
