@@ -889,4 +889,56 @@ mod tests {
             Ok(1)
         );
     }
+
+    /// F1 of the review of #289 at `ad454994`: a revoked grant stays in
+    /// the store, granting nothing, until its own expiry, so its id is never
+    /// kept again meanwhile (`insert_grant` is ignored, `grant_known` says
+    /// it is there); the sweep removes it once it has expired. In both
+    /// stores.
+    #[tokio::test]
+    async fn app_004_a_revoked_grant_stays_until_its_expiry_and_is_not_kept_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let stores: [(&str, Arc<dyn GrantStore>); 2] = [
+            ("memory", Arc::new(MemoryStore::new())),
+            ("sqlite", Arc::new(sqlite)),
+        ];
+        for (name, store) in stores {
+            let pr = grant("grt_apr_1", "gh.create_pull_request", Some(10_000));
+            assert_eq!(store.insert_grant(&pr).await, Ok(true), "{name}");
+            assert_eq!(store.grant_known("grt_apr_1").await, Ok(true), "{name}");
+            assert_eq!(store.grant_known("grt_apr_2").await, Ok(false), "{name}");
+            store
+                .revoke_grant("grt_apr_1", "local", 2_000, sealing())
+                .await
+                .expect("revoke");
+            assert_eq!(
+                store.sweep_grants(5_000).await,
+                Ok(0),
+                "{name}: swept early"
+            );
+            assert_eq!(
+                store.grant_known("grt_apr_1").await,
+                Ok(true),
+                "{name}: a revoked grant's row went before its expiry"
+            );
+            assert_eq!(
+                store.insert_grant(&pr).await,
+                Ok(false),
+                "{name}: a revoked grant was kept again"
+            );
+            assert_eq!(
+                store
+                    .grants_for("gh.create_pull_request", 5_000)
+                    .await
+                    .map(|read| read.live),
+                Ok(Vec::new()),
+                "{name}: a revoked grant grants"
+            );
+            assert_eq!(store.sweep_grants(10_000).await, Ok(1), "{name}");
+            assert_eq!(store.grant_known("grt_apr_1").await, Ok(false), "{name}");
+        }
+    }
 }
