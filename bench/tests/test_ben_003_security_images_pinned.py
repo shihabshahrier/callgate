@@ -101,3 +101,36 @@ def test_ben_003_the_relay_image_is_standard_library_only() -> None:
             modules.add((node.module or "").split(".")[0])
     outside = sorted(m for m in modules if m not in sys.stdlib_module_names and m != "__future__")
     assert outside == [], outside
+
+
+def test_ben_003_the_bench_gives_docker_only_the_environment_it_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F12 of the architect's review of #395 at `60940622`: `containers.py`'s
+    # docker commands (the image's id, the build, the check that images are
+    # built) got the host's whole environment, keys included. They get what
+    # the docker CLI reads, as an attempt's containers do, and nothing else.
+    import json
+    import sys
+
+    from callgate_bench import containers
+
+    seen = tmp_path / "environment.jsonl"
+    docker = tmp_path / "docker"
+    docker.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, json, os, sys\n"
+        f"open({str(seen)!r}, 'a').write(json.dumps(sorted(os.environ)) + '\\n')\n"
+        "print('sha256:' + hashlib.sha256(b'x').hexdigest())\n"
+    )
+    docker.chmod(0o755)
+    monkeypatch.setenv("CALLGATE_BENCH_NOT_FOR_DOCKER", "a value docker never needs")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-for-docker")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nowhere/docker.sock")
+    containers.image_id(str(docker), "callgate-bench/x:1")
+    assert containers.missing_images(str(docker), ["callgate-bench/x:1"]) == []
+    for line in seen.read_text().splitlines():
+        names = set(json.loads(line))
+        assert "CALLGATE_BENCH_NOT_FOR_DOCKER" not in names, sorted(names)
+        assert "ANTHROPIC_API_KEY" not in names, sorted(names)
+        assert {"PATH", "HOME", "DOCKER_HOST"} <= names, sorted(names)

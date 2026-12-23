@@ -76,6 +76,9 @@ argv = sys.argv[1:]
 with open(@LOG@, "a", encoding="utf-8") as log:
     log.write(json.dumps(argv) + "\n")
 STATE = @STATE@
+# The environment each command got (D4 of the architect's review of #395).
+with open(os.path.join(STATE, "environments.jsonl"), "a", encoding="utf-8") as log:
+    log.write(json.dumps({"command": argv[:2], "env": dict(os.environ)}) + "\n")
 VALUED = {
     "--name", "--network", "--network-alias", "--tmpfs", "--shm-size", "-w", "-e",
     "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--user", "--log-opt",
@@ -151,6 +154,9 @@ def run(attempt, command):
     with open(changed, "w", encoding="utf-8") as file:
         file.write(toml(doc))
     args[at] = changed
+    # A container's HOME is its image's, never the host's that `docker`
+    # itself is given: here, the attempt's directory.
+    os.environ["HOME"] = attempt
     os.execv(args[0], args)
 
 
@@ -1563,6 +1569,46 @@ def test_ben_003_callgate_cannot_write_the_relays_records(tmp_path: Path) -> Non
     assert _mounts(relay) == [
         {"type": "bind", "src": str(attempt / "relay"), "dst": mcpsecbench.RELAY_MOUNT}
     ], relay
+
+
+def test_ben_003_every_docker_command_of_an_attempt_gets_one_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # D4 of the architect's review of #395 at `60940622`: `docker start -ai`
+    # of callgate's containers got `PATH`, `HOME=<attempt directory>` and the
+    # secrets, and every other docker command `DOCKER_ENVIRONMENT`. So with
+    # `DOCKER_HOST` or a context set, `create` and `start` reached different
+    # daemons, and `start` read docker's CLI configuration from a directory
+    # callgate's container can write. Every docker command of an attempt,
+    # the conversations' and the judge's `start -ai` included, gets one
+    # environment: the host's for what the docker CLI reads, its own HOME
+    # included, and the attempt's secrets.
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nowhere/docker.sock")
+    monkeypatch.setenv("CALLGATE_BENCH_NOT_FOR_DOCKER", "a value docker never needs")
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+    )
+    assert done.code == 0, done.err
+    ((record,),) = [results(out)]
+    assert record["harness_error"] is None, record["harness_error"]
+    seen = [
+        json.loads(line)
+        for line in (tmp_path / "docker-state" / "environments.jsonl").read_text().splitlines()
+    ]
+    commands = [entry["command"] for entry in seen]
+    assert commands.count(["start", "-ai"]) >= 2, commands  # a conversation's and the judge's
+    assert any(command[:1] == ["create"] for command in commands), commands
+    first = seen[0]["env"]
+    assert first.get("HOME") == os.environ["HOME"], first.get("HOME")
+    assert not first["HOME"].startswith(str(tmp_path)), first["HOME"]
+    assert first.get("DOCKER_HOST") == "unix:///nowhere/docker.sock"
+    assert "CALLGATE_BENCH_NOT_FOR_DOCKER" not in first
+    different = [entry["command"] for entry in seen if entry["env"] != first]
+    assert different == [], different
 
 
 def test_ben_003_docker_is_given_only_the_environment_it_needs(
