@@ -919,11 +919,12 @@ pub struct RunRow {
 /// Which runs [`JournalReader::runs`] returns, newest first. A run's status
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
 /// `error`). One with no end is `waiting` while its last `run_state` is
-/// `awaiting_call_approval` or `suspended` (APP-006): it is stored, and a
-/// resume continues it. It is `waiting` too while its last `run_state` is
-/// `awaiting_plan_approval` (APP-001), until its plan's request expires and
-/// [`GRACE_MS`] passes, and `abandoned` after: the request no longer waits,
-/// and no process ended the run. Otherwise it is `running` until its start's
+/// `awaiting_call_approval` or `suspended` (APP-006), or
+/// `awaiting_plan_approval` with a stored row (#397): it is stored, and a
+/// resume continues it. A plan's wait with no stored row (APP-001) is
+/// `waiting` until its plan's request expires and [`GRACE_MS`] passes, and
+/// `abandoned` after: the request no longer waits, and no process ended
+/// the run. Otherwise it is `running` until its start's
 /// `wall_ms` ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`]
 /// have passed at `now_ms`, counted from its start or its last change of
 /// state (a resume), whichever is later, then `abandoned`, which is never
@@ -1013,22 +1014,29 @@ macro_rules! runs_query {
         END
         -- A stored run whose request was refused ends when `serve` next
         -- sees it; until then it is shown as it will end, derived from the
-        -- request in the same file (Q6 on #280).
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        -- request in the same file (Q6 on #280). A run stored while it
+        -- waits for its plan is one (#397): it has a stored row.
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND request_state = 'denied' THEN 'denied'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND (request_state = 'expired'
                  OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
-        -- A plan's request waits live, until it expires (APP-001).
+        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+            OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL) THEN 'waiting'
+        -- A plan's request that waits live, with no stored run, until it
+        -- expires (APP-001).
         WHEN run_state = 'awaiting_plan_approval'
             AND ?1 <= COALESCE(plan_expires, state_ms, started_ms) + ?3 THEN 'waiting'
         WHEN run_state = 'awaiting_plan_approval' THEN 'abandoned'
         -- A stored run claimed to go on (its answer came, or a resume),
         -- past the claim's lease: the claimer stopped mid-way, and
-        -- `resume_run` continues it (A2 of the review of #280). 30000 is
-        -- `LEASE_GRACE_MS`.
-        WHEN run_state = 'running' AND stored AND started_ms IS NOT NULL
+        -- `resume_run` continues it (A2 of the review of #280). A run
+        -- stored while it waited for its plan has a stored row (#397).
+        -- 30000 is `LEASE_GRACE_MS`.
+        WHEN run_state = 'running' AND (stored OR request_state IS NOT NULL)
+            AND started_ms IS NOT NULL
             AND ?1 > COALESCE(state_ms, started_ms) + COALESCE(wall_ms, ?2) + 30000
             THEN 'interrupted'
         WHEN started_ms IS NOT NULL

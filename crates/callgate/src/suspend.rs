@@ -181,6 +181,10 @@ fn default_run_results_mb() -> u64 {
     crate::sizes::DEFAULT_RUN_RESULTS_MB
 }
 
+/// The sequence a plan's wait is stored at (#397): before the script's
+/// first call, which is 1.
+pub(crate) const PLAN_SEQUENCE: u64 = 0;
+
 /// What a stored run holds: its snapshot, and the calls that wait.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +199,14 @@ pub(crate) struct Stored {
     /// asked.
     #[serde(default)]
     pub(crate) also: Vec<Waits>,
+    /// Whether the run waits for its script's plan (APP-001, #397), before
+    /// any worker ran it: `approval_id` is the plan's request, and
+    /// `sequence` is 0, before the first call. Once the plan is approved
+    /// the run starts under it; denied or expired, it ends with that
+    /// refusal. Sealed with the rest, so a row cannot be turned into a
+    /// plan's wait or out of one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) plan: bool,
 }
 
 impl Stored {
@@ -489,10 +501,11 @@ impl Suspensions {
         })
     }
 
-    /// The rows not claimed yet, at most `limit`: runs that wait for a
-    /// request.
+    /// The rows no claim holds now, at most `limit`: runs that wait for a
+    /// request, and runs whose claimer stopped, its lease passed (ruling 1
+    /// on the tester's H tests of #419).
     pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.store.unclaimed(limit).await
+        self.store.unclaimed(self.now_ms(), limit).await
     }
 
     /// Claims run `run_id`'s row for request `approval_id`, under a lease:
@@ -604,6 +617,7 @@ impl Suspensions {
         snapshot: &Snapshot,
         waits: &[Waits],
         requests: &[ApprovalRow],
+        plan: bool,
     ) -> Result<(), String> {
         let Some((first, also)) = waits.split_first() else {
             return Err("a stored run waits on no call".to_owned());
@@ -620,6 +634,7 @@ impl Suspensions {
             approval_id: first.approval_id.clone(),
             sequence: first.sequence,
             also: also.to_vec(),
+            plan,
         };
         let bytes = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
         let sealed = self
@@ -768,12 +783,35 @@ impl<'a> Suspend<'a> {
         waits: &[Waits],
         requests: &[ApprovalRow],
     ) -> Result<(), ModelError> {
+        self.put(waits, requests, false).await
+    }
+
+    /// Stores the run waiting for its script's plan (APP-001, #397), with
+    /// the plan's request `request`, all or none, before the request goes
+    /// out: no worker ran it yet, and it starts once the plan is approved.
+    /// A run that cannot be stored stops with `journal_error`, and no
+    /// request exists.
+    pub(crate) async fn store_plan(&self, request: &ApprovalRow) -> Result<(), ModelError> {
+        let waits = [Waits {
+            approval_id: request.approval_id.clone(),
+            sequence: PLAN_SEQUENCE,
+        }];
+        self.put(&waits, std::slice::from_ref(request), true).await
+    }
+
+    /// [`store_all`](Self::store_all), for a plan's wait when `plan`.
+    async fn put(
+        &self,
+        waits: &[Waits],
+        requests: &[ApprovalRow],
+        plan: bool,
+    ) -> Result<(), ModelError> {
         // The run's floor at the call that asks (GAT-005, J2), stored with
         // the run.
         let mut snapshot = self.snapshot.clone();
         snapshot.floor = self.floor.to_vec();
         self.suspensions
-            .put(&snapshot, waits, requests)
+            .put(&snapshot, waits, requests, plan)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -793,21 +831,20 @@ impl<'a> Suspend<'a> {
         }
     }
 
-    /// Claims the stored run for `approval_id`: `true` once, for the live
-    /// run whose answer came within the short wait; `false` when a resume
-    /// on any replica claimed it first.
-    pub(crate) async fn claim(&self, approval_id: &str) -> bool {
-        match self
-            .suspensions
+    /// Claims the stored run for `approval_id`: `Ok(true)` once, for the
+    /// live run whose answer came within the short wait; `Ok(false)` when
+    /// a resume on any replica claimed it first. `Err` when the store
+    /// cannot tell: the run was not claimed here, and is not known to be
+    /// claimed elsewhere, so it stays stored for its next continuation (D
+    /// of the review of #419).
+    pub(crate) async fn claim(&self, approval_id: &str) -> Result<bool, StoreError> {
+        self.suspensions
             .take(&self.snapshot.run_id, approval_id)
             .await
-        {
-            Ok(taken) => taken.is_some(),
-            Err(error) => {
+            .map(|taken| taken.is_some())
+            .inspect_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a stored run could not be claimed");
-                false
-            }
-        }
+            })
     }
 
     /// How long the run keeps its worker while it waits.
@@ -919,6 +956,39 @@ pub(crate) fn waiting(run_id: &str, approval_id: &str, expires_at_ms: u64) -> Ca
     callgate_mcp::error_result(&pending(run_id, approval_id, expires_at_ms))
 }
 
+/// `approval_pending` for run `run_id`, stored while its plan waits for
+/// request `approval_id` (APP-001, #397): [`pending`]'s `details`, and a
+/// text that says the script has not run yet, so nothing of it is made
+/// again either way.
+pub(crate) fn plan_pending(run_id: &str, approval_id: &str, expires_at_ms: u64) -> ModelError {
+    let expires_at = crate::runs::rfc3339(expires_at_ms).unwrap_or_default();
+    ModelError::new(
+        ErrorCode::ApprovalPending,
+        format!(
+            "Run {run_id} is waiting for a person to approve its script's plan (approval \
+             {approval_id}), and the script has not run yet."
+        ),
+        "The policy asks a person before some of the script's calls, so the plan of all its \
+         calls was sent for approval before any of them is made; nobody has answered yet, so \
+         the run is stored until the request is answered or expires.",
+        format!(
+            "Ask the user to answer it (`callgate approvals approve {approval_id}` or \
+             `callgate approvals deny {approval_id}`), then call `resume_run` with run_id \
+             \"{run_id}\"; once approved, the script runs under the plan."
+        ),
+    )
+    .details(json!({
+        "approval_id": approval_id,
+        "run_id": run_id,
+        "expires_at": expires_at,
+    }))
+}
+
+/// [`plan_pending`] as the tool result a client gets.
+pub(crate) fn plan_waiting(run_id: &str, approval_id: &str, expires_at_ms: u64) -> CallToolResult {
+    callgate_mcp::error_result(&plan_pending(run_id, approval_id, expires_at_ms))
+}
+
 /// The most open requests [`pending_all`] lists in its `details`: with
 /// their ids and expiries, they stay well inside
 /// [`MAX_DETAILS_BYTES`](callgate_proto::errors::MAX_DETAILS_BYTES), however
@@ -935,6 +1005,10 @@ pub(crate) const MAX_LISTED_REQUESTS: usize = 16;
 pub(crate) fn pending_all(run_id: &str, open: &[Open]) -> ModelError {
     let first = match open {
         [] => return pending(run_id, "", 0),
+        // A run stored while its plan waits (#397): its one request.
+        [one] if one.sequence == PLAN_SEQUENCE => {
+            return plan_pending(run_id, &one.approval_id, one.expires_at_ms);
+        }
         [one] => return pending(run_id, &one.approval_id, one.expires_at_ms),
         [first, ..] => first,
     };
@@ -1072,11 +1146,11 @@ impl SuspendedStore for FailingPut {
         self.0.suspended(run_id).await
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         if self.1 == Fails::Unclaimed {
             return Err(StoreError::new("unclaimed fails (CALLGATE_TEST_STORE)"));
         }
-        self.0.unclaimed(limit).await
+        self.0.unclaimed(now_ms, limit).await
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
@@ -1189,6 +1263,33 @@ mod tests {
         let text = pending_all("run_01JDA8Z0J5V3Q2F6K9M4N7P1R8", &open).text();
         eprintln!("GOLDEN approval_pending\n{text}");
         assert_eq!(text, errors_md_example("approval_pending", 2));
+    }
+
+    /// #397: a run stored while its plan waits answers `approval_pending`
+    /// for the plan, as errors.md shows it: the script has not run, and
+    /// `resume_run` runs it once the plan is approved. Its `details` are a
+    /// call's, and every path that answers it (the wait, a resume, a join)
+    /// reads the plan's sequence from the sealed waits.
+    #[test]
+    fn app_001_a_stored_plan_waits_approval_pending_names_its_plan() {
+        let open = [Open {
+            approval_id: "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P".to_owned(),
+            sequence: PLAN_SEQUENCE,
+            expires_at_ms: 1_795_524_000_000,
+        }];
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let error = pending_all(run_id, &open);
+        let text = error.text();
+        eprintln!("GOLDEN approval_pending (plan)\n{text}");
+        assert_eq!(text, errors_md_example("approval_pending", 3));
+        assert_eq!(
+            error.details_value(),
+            pending(run_id, &open[0].approval_id, open[0].expires_at_ms).details_value()
+        );
+        assert_eq!(
+            plan_pending(run_id, &open[0].approval_id, open[0].expires_at_ms).text(),
+            text
+        );
     }
 
     /// F2 and F3 of the re-check of #285: however many requests a batch
@@ -1458,8 +1559,8 @@ mod tests {
             Some("svc.ping")
         );
         // Claimed once: by the live run or by one resume.
-        assert!(suspend.claim("apr_1").await);
-        assert!(!suspend.claim("apr_1").await);
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
+        assert_eq!(suspend.claim("apr_1").await, Ok(false));
         // Its answer is kept for every later resume, with the taint it
         // carries (GAT-005, J1 of the delta re-review of #281).
         let answer = Kept {
@@ -1646,7 +1747,7 @@ mod tests {
             .expect("stored");
         let run = snapshot.run_id.as_str();
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
-        assert!(suspend.claim("apr_1").await);
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
         suspensions.remove(run).await;
         journal
