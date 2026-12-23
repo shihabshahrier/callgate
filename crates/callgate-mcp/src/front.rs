@@ -242,11 +242,12 @@ pub struct Retry {
 pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
 
 /// Where a waiting call says that it gave up waiting for an approval
-/// request, its run stored waiting on it: the requests' ids (#431). The
-/// call notes them; the `requestState` retry that finds the call kept reads
-/// them once the call has ended, and goes on with the stored run rather
-/// than with the call's own answer. A call that went on with its run keeps
-/// its answer.
+/// request, its run stored waiting on it: the requests' ids (#431). A note
+/// means the call's answer is `approval_pending` for that request, its run
+/// stored and not ended. The call notes them; the `requestState` retry that
+/// finds the call kept reads them once the call has ended, and goes on with
+/// the stored run rather than with the call's own answer. A call that went
+/// on with its run, or that answers with its run's end, keeps its answer.
 #[derive(Clone, Debug, Default)]
 pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -257,6 +258,16 @@ impl StoredWaits {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(approval_id.to_owned());
+    }
+
+    /// The call answers with its run's end, after all: it takes back every
+    /// note, so its answer stands for the retry that finds it (A of the
+    /// rulings on the tester's list for #431).
+    pub fn ended(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Whether the call noted that its run was stored waiting on request
