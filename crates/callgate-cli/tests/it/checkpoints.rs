@@ -90,6 +90,11 @@ struct Serve {
 
 impl Setup {
     fn new() -> Setup {
+        Setup::with_durability("process")
+    }
+
+    /// A project whose journal has `durability = <durability>`.
+    fn with_durability(durability: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(
             &Scenario::from_json(
@@ -110,7 +115,7 @@ impl Setup {
         let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n\
-             [journal]\nstore = {journal:?}\ndurability = \"process\"\nrecord_results = true\n\n\
+             [journal]\nstore = {journal:?}\ndurability = {durability:?}\nrecord_results = true\n\n\
              [limits]\ncalls_per_run = 2000\nresult_kb = 8192\nrun_results_mb = 1024\n\n\
              [secrets]\nbackend = \"env\"\n\n\
              [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
@@ -330,6 +335,31 @@ async fn restarted(setup: &Setup, before: Option<u32>, client: Option<&Client>, 
             note(client).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Waits until `serve` has logged `n` Case 1 warnings, and no more. One
+/// comes at the task's second checkpoint at least a quiet interval after
+/// the first that found a reader holding the WAL past B (the second review
+/// of #417), not as the WAL passes B; the task checkpoints once a quiet
+/// interval while frames are left, with no call needed.
+async fn reader_warnings(serve: &Serve, n: usize, what: &str) -> Vec<Map<String, Value>> {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let warned = serve.warnings("reader");
+        if warned.len() >= n {
+            assert_eq!(
+                warned.len(),
+                n,
+                "{what}: one warning per time a reader holds the WAL past B: {warned:?}"
+            );
+            return warned;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {n} Case 1 warnings were not logged within {WITHIN:?}: {warned:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -1294,4 +1324,730 @@ async fn jrn_001_shutdown_lets_a_checkpoint_in_flight_finish_and_leaves_no_wal()
         );
     }
     assert_eq!(decisions_in_journal_db(&setup, "note").await, 1);
+}
+
+// --- criterion 18: `callgate doctor` -------------------------------------------------------
+
+/// `wal_restart`'s one row (criterion 18), read through the WAL: restarts,
+/// closes, bound checkpoints, reader warnings, and the times of the latest
+/// Case 2 and Case 1 events; all 0 and none before its first count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counts {
+    restarts: i64,
+    closes: i64,
+    short_closes: i64,
+    bound_checkpoints: i64,
+    reader_warnings: i64,
+    last_bound_ms: Option<i64>,
+    last_reader_ms: Option<i64>,
+}
+
+/// `wal_restart`'s row as [`counts`] reads it, in [`Counts`]' order.
+type CountsRow = (i64, i64, i64, i64, i64, Option<i64>, Option<i64>);
+
+async fn counts(journal: &Path) -> Counts {
+    let pool = reader(journal).await;
+    let row: Option<CountsRow> = sqlx::query_as(
+        "SELECT restarts, closes, short_closes, bound_checkpoints, reader_warnings, \
+         last_bound_ms, last_reader_ms FROM wal_restart WHERE id = 1",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("wal_restart's row");
+    pool.close().await;
+    let (
+        restarts,
+        closes,
+        short_closes,
+        bound_checkpoints,
+        reader_warnings,
+        last_bound_ms,
+        last_reader_ms,
+    ) = row.unwrap_or_default();
+    Counts {
+        restarts,
+        closes,
+        short_closes,
+        bound_checkpoints,
+        reader_warnings,
+        last_bound_ms,
+        last_reader_ms,
+    }
+}
+
+/// Runs `sql` on the store with `serve` stopped: how a test sets totals no
+/// run of it could reach (1,000 restarts; closes at R), makes a store from
+/// before the migration, or a row that does not decode.
+async fn change_counts(journal: &Path, sql: &'static str) {
+    let pool = reader(journal).await;
+    sqlx::query(sql)
+        .execute(&pool)
+        .await
+        .expect("change wal_restart's row");
+    pool.close().await;
+}
+
+/// `callgate doctor --json`'s config check, where #378 reports the WAL, run
+/// in the project as `serve` is; at `now_ms` on the test clock when given
+/// (`CALLGATE_TEST_CLOCK`), on the host's clock otherwise.
+fn doctor_config(setup: &Setup, now_ms: Option<i64>) -> Map<String, Value> {
+    let dir = setup.path();
+    let clock = dir.join("doctor-clock");
+    let clock_text = clock.display().to_string();
+    let mut env = vec![
+        ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
+        ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+    ];
+    if let Some(now_ms) = now_ms {
+        std::fs::write(&clock, callgate::clock::rfc3339_ms(now_ms)).expect("write the clock");
+        env.push(("CALLGATE_TEST_CLOCK", clock_text.as_str()));
+    }
+    let run =
+        crate::support::callgate_with_env(dir, dir, &env, &["doctor", "--json", "--timeout", "2s"]);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("doctor --json: {e}\n{}\n{}", run.stdout, run.stderr));
+    document["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|check| check["name"] == "config"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| panic!("no config check: {document:#}"))
+}
+
+/// `doctor`'s 24 hours (#417's `WAL_EVENT_RECENT_MS`): an event this old
+/// no longer warns; a minute younger still does.
+const RECENT_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What `doctor` says of the WAL: its message, its fix ("" when none) and
+/// `details.wal`, which must hold `counts` and the two bounds. With `serve`
+/// still running (`live`), its task may close or restart meanwhile, so
+/// `restarts`, `closes` and `short_closes` need only be at least
+/// `counts`'; the rest must be exact. The totals line is change 9's of the
+/// review of #417: restart writes, and closes tried with those that fell
+/// short.
+fn doctor_wal(
+    config: &Map<String, Value>,
+    counts: Counts,
+    live: bool,
+) -> (String, String, Map<String, Value>) {
+    let message = config["message"].as_str().unwrap_or_default().to_owned();
+    let fix = config
+        .get("fix")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let wal = config["details"]["wal"]
+        .as_object()
+        .cloned()
+        .unwrap_or_else(|| panic!("no details.wal: {config:#?}"));
+    let exact = json!({
+        "totals_read": true,
+        "bound_checkpoints": counts.bound_checkpoints,
+        "reader_warnings": counts.reader_warnings,
+        "last_bound_ms": counts.last_bound_ms,
+        "last_reader_ms": counts.last_reader_ms,
+        "bound_bytes": WAL_BOUND,
+        "close_at_bytes": WAL_CLOSE,
+    });
+    for (key, value) in exact.as_object().expect("an object") {
+        assert_eq!(wal.get(key), Some(value), "details.wal.{key}: {wal:#?}");
+    }
+    let shown = |key: &str| wal.get(key).and_then(Value::as_i64).unwrap_or(-1);
+    let (restarts, closes, short) = (shown("restarts"), shown("closes"), shown("short_closes"));
+    if live {
+        assert!(
+            restarts >= counts.restarts && closes >= counts.closes && short >= counts.short_closes,
+            "details.wal's restarts and closes went back: {counts:?}, {wal:#?}"
+        );
+    } else {
+        assert_eq!(
+            (restarts, closes, short),
+            (counts.restarts, counts.closes, counts.short_closes),
+            "details.wal's restarts and closes: {wal:#?}"
+        );
+    }
+    let totals = format!(
+        "{restarts} restart writes, {closes} closes at 16.0 MiB tried ({short} fell short), {} \
+         bound checkpoints, {} reader warnings",
+        counts.bound_checkpoints, counts.reader_warnings
+    );
+    assert!(message.contains(&totals), "the totals: {message}");
+    (message, fix, wal)
+}
+
+/// The fixes `doctor` names for each cause (#417's `note_wal`), in part.
+const PAST_B_NOW: &str = "the WAL is past its bound of 64.0 MiB now";
+const READER_HELD: &str = "a reader held the WAL past its bound";
+const WRITERS_CHECKPOINTED: &str = "the writers checkpointed the WAL past its bound";
+const READER_FIX: &str = "end the reader that holds the journal open";
+const PAST_B_FIX: &str = "end what holds the journal open past its bound";
+const WRITERS_FIX: &str = "`serve`'s checkpoint task was stopped or could not keep up";
+
+/// #378, criterion 18, on a quiet store: `doctor`'s config check is `ok` and
+/// shows `-wal`'s size and the store's totals from `wal_restart`'s row. The
+/// totals are the store's: a second `serve` starts from them and adds to
+/// them, and nothing resets them at a start. Closes at R never warn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_shows_the_wal_and_the_stores_totals_and_no_warning_on_a_quiet_store() {
+    let setup = Setup::new();
+    // A call, then the quiet trigger: a checkpoint of the whole WAL and
+    // its restart write, counted.
+    let one_call = async |name: &str| {
+        let serve = setup.serve(name, &[]).await;
+        let before = counts(&setup.journal()).await;
+        note(&serve.client).await;
+        let deadline = Instant::now() + WITHIN;
+        while counts(&setup.journal()).await.restarts <= before.restarts {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: no restart counted after a call and a quiet interval"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        serve.stop().await;
+        before
+    };
+    one_call("serve-1").await;
+    let first = counts(&setup.journal()).await;
+    assert!(first.restarts >= 1, "{first:?}");
+    assert_eq!(
+        (first.closes, first.bound_checkpoints, first.reader_warnings),
+        (0, 0, 0),
+        "{first:?}"
+    );
+    assert_eq!((first.last_bound_ms, first.last_reader_ms), (None, None));
+
+    // Totals no run of this test could reach: 1,000 more restarts and 3
+    // closes at R. The next `serve` starts from them and adds to them.
+    change_counts(
+        &setup.journal(),
+        "UPDATE wal_restart SET restarts = restarts + 1000, closes = 3 WHERE id = 1",
+    )
+    .await;
+    let seeded = counts(&setup.journal()).await;
+    let at_start = one_call("serve-2").await;
+    assert!(
+        at_start.restarts >= seeded.restarts && at_start.closes == 3,
+        "a start reset the store's totals: {seeded:?} then {at_start:?}"
+    );
+    let last = counts(&setup.journal()).await;
+    assert!(last.restarts > seeded.restarts, "{seeded:?} then {last:?}");
+    assert_eq!(last.closes, 3, "{last:?}");
+
+    // Closes at R never warn, however many.
+    let config = doctor_config(&setup, None);
+    assert_eq!(config["status"], "ok", "{config:#?}");
+    let (message, fix, wal) = doctor_wal(&config, last, false);
+    assert_eq!(
+        wal["file_bytes"], 0,
+        "serve's exit leaves no -wal: {wal:#?}"
+    );
+    assert!(message.contains("journal WAL 0.0 MiB"), "{message}");
+    for cause in [PAST_B_NOW, READER_HELD, WRITERS_CHECKPOINTED] {
+        assert!(!message.contains(cause), "{cause}: {message}");
+    }
+    assert!(fix.is_empty(), "a fix on a quiet store: {fix}");
+}
+
+/// #378, criterion 18, Case 1: a reader holds the WAL past B. While `-wal`
+/// is past B, `doctor` warns of that and of the reader's event, each with
+/// its fix. Once the reader has let go and `serve` has stopped, the event
+/// alone still warns, for 24 hours on doctor's clock; at 24 hours the check
+/// is `ok` again and the totals still count it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_warns_while_the_wal_is_past_b_and_for_a_day_after_a_reader_held_it() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &[]).await;
+    note(&serve.client).await;
+    let pool = reader(&setup.journal()).await;
+    let mut snapshot = pool.begin().await.expect("a read transaction");
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM journal_entries")
+        .fetch_one(&mut *snapshot)
+        .await
+        .expect("a snapshot");
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND + 4 * BLOB {
+        script(&serve.client, "blob", 2).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never passed B");
+    }
+    reader_warnings(&serve, 1, "the reader holds the WAL past B").await;
+
+    // The reader still holds the WAL, past B on disk.
+    let held = counts(&setup.journal()).await;
+    assert_eq!(held.reader_warnings, 1, "{held:?}");
+    assert!(held.last_reader_ms.is_some(), "{held:?}");
+    let config = doctor_config(&setup, None);
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let (message, fix, wal) = doctor_wal(&config, held, true);
+    assert!(
+        wal["file_bytes"].as_u64().is_some_and(|b| b > WAL_BOUND),
+        "-wal's size past B: {wal:#?}"
+    );
+    assert!(message.contains(PAST_B_NOW), "{message}");
+    assert!(message.contains(READER_HELD), "{message}");
+    assert!(!message.contains(WRITERS_CHECKPOINTED), "{message}");
+    assert!(fix.contains(PAST_B_FIX), "{fix}");
+    assert!(fix.contains(READER_FIX), "{fix}");
+
+    // The reader lets go; `serve` restarts the WAL and stops, leaving none.
+    let before = wal_checkpoint_sequence(&setup.wal());
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    restarted(&setup, before, Some(&serve.client), "the reader let go").await;
+    serve.stop().await;
+    let stopped = counts(&setup.journal()).await;
+    assert_eq!(
+        (stopped.reader_warnings, stopped.last_reader_ms),
+        (held.reader_warnings, held.last_reader_ms),
+        "{stopped:?}"
+    );
+    let config = doctor_config(&setup, None);
+    assert_eq!(
+        config["status"], "warn",
+        "the event is under 24 h old: {config:#?}"
+    );
+    let (message, fix, wal) = doctor_wal(&config, stopped, false);
+    assert_eq!(wal["file_bytes"], 0, "{wal:#?}");
+    assert!(!message.contains(PAST_B_NOW), "{message}");
+    assert!(message.contains(READER_HELD), "{message}");
+    assert!(!fix.contains(PAST_B_FIX), "{fix}");
+    assert!(fix.contains(READER_FIX), "{fix}");
+
+    // On doctor's clock, a minute short of 24 hours after the reader's
+    // event it still warns of it; at 24 hours it no longer does, and the
+    // totals still count it. Once the reader let go, the WAL was still past
+    // B on disk, so the next commit's writer may have checkpointed it (Case
+    // 2, dated a little later): the check is `ok` 24 hours after the
+    // latest event.
+    let at = stopped.last_reader_ms.expect("the event's time");
+    let config = doctor_config(&setup, Some(at + RECENT_MS - 60_000));
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let (message, fix, _) = doctor_wal(&config, stopped, false);
+    assert!(
+        message.contains(&format!("{READER_HELD} 23 h ago")),
+        "{message}"
+    );
+    assert!(fix.contains(READER_FIX), "{fix}");
+    let config = doctor_config(&setup, Some(at + RECENT_MS));
+    let (message, fix, _) = doctor_wal(&config, stopped, false);
+    assert!(!message.contains(READER_HELD), "{message}");
+    assert!(!fix.contains(READER_FIX), "{fix}");
+    let latest = at.max(stopped.last_bound_ms.unwrap_or(at));
+    let config = doctor_config(&setup, Some(latest + RECENT_MS));
+    assert_eq!(config["status"], "ok", "{config:#?}");
+    let (_, fix, _) = doctor_wal(&config, stopped, false);
+    assert!(fix.is_empty(), "{fix}");
+}
+
+/// #378, criterion 18, Case 2: with the task stopped, the writers
+/// checkpoint the WAL past B. After `serve` has stopped, `doctor` warns of
+/// that event, with the fix that names the checkpoint task, counts it, and
+/// stops warning at 24 hours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_warns_for_a_day_after_the_writers_checkpointed_past_b() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["trigger"]).await;
+    note(&serve.client).await;
+    setup.held("trigger").await;
+    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let mut scripts = 0;
+    while wal_checkpoint_sequence(&setup.wal()) == Some(first) {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never restarted");
+    }
+    let deadline = Instant::now() + WITHIN;
+    while serve.warnings("writers").is_empty() {
+        assert!(Instant::now() < deadline, "no Case 2 event was logged");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    setup.release("trigger");
+    serve.stop().await;
+
+    let stopped = counts(&setup.journal()).await;
+    assert_eq!(stopped.bound_checkpoints, 1, "{stopped:?}");
+    assert!(stopped.last_bound_ms.is_some(), "{stopped:?}");
+    assert_eq!(stopped.reader_warnings, 0, "{stopped:?}");
+    let config = doctor_config(&setup, None);
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let (message, fix, wal) = doctor_wal(&config, stopped, false);
+    assert_eq!(wal["file_bytes"], 0, "{wal:#?}");
+    assert!(message.contains(WRITERS_CHECKPOINTED), "{message}");
+    assert!(!message.contains(READER_HELD), "{message}");
+    assert!(!message.contains(PAST_B_NOW), "{message}");
+    assert!(fix.contains(WRITERS_FIX), "{fix}");
+    assert!(!fix.contains(READER_FIX), "{fix}");
+
+    // The same 24 hours as a reader's event.
+    let at = stopped.last_bound_ms.expect("the event's time");
+    let config = doctor_config(&setup, Some(at + RECENT_MS - 60_000));
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let config = doctor_config(&setup, Some(at + RECENT_MS));
+    assert_eq!(config["status"], "ok", "{config:#?}");
+    let (message, fix, _) = doctor_wal(&config, stopped, false);
+    assert!(!message.contains(WRITERS_CHECKPOINTED), "{message}");
+    assert!(fix.is_empty(), "{fix}");
+}
+
+/// #378, criterion 18, a store from before the migration (criterion 17):
+/// `doctor` opens the store read-only, so nothing creates `wal_restart`.
+/// The check is `ok`, with the size of `-wal` and totals of 0, and the
+/// store is left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_on_a_store_from_before_the_migration_shows_totals_of_0() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &[]).await;
+    note(&serve.client).await;
+    serve.stop().await;
+    change_counts(&setup.journal(), "DROP TABLE wal_restart").await;
+
+    let config = doctor_config(&setup, None);
+    assert_eq!(config["status"], "ok", "{config:#?}");
+    let (message, fix, wal) = doctor_wal(&config, Counts::default(), false);
+    assert_eq!(wal["file_bytes"], 0, "{wal:#?}");
+    assert!(message.contains("journal WAL 0.0 MiB"), "{message}");
+    assert!(fix.is_empty(), "{fix}");
+
+    let pool = reader(&setup.journal()).await;
+    let tables: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = 'wal_restart'")
+            .fetch_one(&pool)
+            .await
+            .expect("the store's tables");
+    pool.close().await;
+    assert_eq!(tables, 0, "doctor created wal_restart in the store");
+}
+
+/// #378, the review of #417, change 11: `doctor`'s warning that `-wal` is
+/// past B now needs only the file's size, not `wal_restart`'s row. A reader
+/// holds the WAL past B and `serve` is killed, so `-wal` stays past B on
+/// disk; the row's Case 1 time is then made a text that does not decode.
+/// `doctor` still warns that the WAL is past its bound now, with the fix,
+/// and `details.wal` names the size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_warns_of_a_wal_past_b_when_it_cannot_read_the_totals() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &[]).await;
+    note(&serve.client).await;
+    let pool = reader(&setup.journal()).await;
+    let mut snapshot = pool.begin().await.expect("a read transaction");
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM journal_entries")
+        .fetch_one(&mut *snapshot)
+        .await
+        .expect("a snapshot");
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND + 4 * BLOB {
+        script(&serve.client, "blob", 2).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never passed B");
+    }
+    let deadline = Instant::now() + WITHIN;
+    while counts(&setup.journal()).await.reader_warnings == 0 {
+        assert!(Instant::now() < deadline, "no Case 1 warning was counted");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    serve.kill().await;
+
+    // The row exists (the Case 1 count wrote it); its time becomes a text.
+    change_counts(
+        &setup.journal(),
+        "UPDATE wal_restart SET last_reader_ms = 'not a time' WHERE id = 1",
+    )
+    .await;
+    let file_bytes = std::fs::metadata(setup.wal()).expect("-wal").len();
+    assert!(file_bytes > WAL_BOUND, "-wal is {file_bytes} bytes");
+
+    let config = doctor_config(&setup, None);
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let message = config["message"].as_str().unwrap_or_default();
+    let fix = config
+        .get("fix")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(message.contains(PAST_B_NOW), "{message}");
+    assert!(
+        message.contains("its totals could not be read"),
+        "{message}"
+    );
+    assert!(fix.contains(PAST_B_FIX), "{fix}");
+    assert_eq!(
+        config["details"]["wal"]["totals_read"], false,
+        "{config:#?}"
+    );
+    assert!(
+        config["details"]["wal"]["file_bytes"]
+            .as_u64()
+            .is_some_and(|b| b > WAL_BOUND),
+        "details.wal names -wal's size: {config:#?}"
+    );
+
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+}
+
+// --- the review of #417 (comment of 23 Dec, 01:20): tests it found missing ---
+
+/// A read snapshot of the store on a connection of the test's own, which
+/// holds the WAL's frames from its start on until it is let go.
+async fn snapshot(journal: &Path) -> (sqlx::SqlitePool, sqlx::Transaction<'static, sqlx::Sqlite>) {
+    let pool = reader(journal).await;
+    let mut snapshot = pool.begin().await.expect("a read transaction");
+    let _: i64 = sqlx::query_scalar("SELECT count(*) FROM journal_entries")
+        .fetch_one(&mut *snapshot)
+        .await
+        .expect("a snapshot");
+    (pool, snapshot)
+}
+
+/// Waits until the store holds `runs` `run_finished` entries, read through
+/// the WAL: each call's records, which the journal's writer commits in
+/// order after its answer, are then all committed.
+async fn finished_runs(journal: &Path, runs: i64) {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let pool = reader(journal).await;
+        let finished: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM journal_entries WHERE kind = 'run_finished'")
+                .fetch_one(&pool)
+                .await
+                .expect("the runs finished");
+        pool.close().await;
+        if finished >= runs {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{finished} runs of {runs} finished within {WITHIN:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #378, the review of #417, change 1: a `PASSIVE` checkpoint that a reader
+/// kept short is tried again once the reader ends, with no further commit.
+/// A reader's snapshot starts after one call's commit and before a
+/// second's; the quiet trigger's checkpoint then cannot copy the second
+/// call's frames. The reader ends and nothing else is written: the second
+/// call's decision must still reach `journal.db`, as the quiet trigger
+/// stays armed while anything is uncopied. The `quiet` stage stands in for
+/// the quiet time, so no timer decides it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_checkpoint_a_reader_kept_short_is_tried_again_with_no_further_commit() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "checkpointed"]).await;
+    note(&serve.client).await;
+    setup.held("quiet").await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    note(&serve.client).await;
+    // Nothing of `serve`'s may be written once the reader has let go: both
+    // calls' records are committed, and `get_tool` waits for the samples
+    // of their results to be merged into the observed type (TYP-004), which
+    // its writer would otherwise store up to 150 ms later.
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 2).await;
+
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
+    setup.release("quiet");
+    checkpoints
+        .more_than(0, "the quiet time, with the reader holding")
+        .await;
+    assert!(
+        decisions_in_journal_db(&setup, "note").await < 2,
+        "the reader did not keep the second call's decision out of journal.db"
+    );
+
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    let deadline = Instant::now() + WITHIN;
+    while decisions_in_journal_db(&setup, "note").await < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the decision a reader kept from the checkpoint was not in journal.db within \
+             {WITHIN:?} of the reader ending, with no commit after it"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The shutdown's checkpoint is let go too.
+    serve.stop().await;
+    drop(checkpoints);
+}
+
+/// #378, the review of #417 (a guard): the restart write does not arm the
+/// task, so a `serve` with nothing to write does not checkpoint again. The
+/// `quiet` stage is released once and stays released, so an armed task
+/// checkpoints at once: a restart write that armed it would checkpoint and
+/// restart again and again, hundreds of times in the window. A correct
+/// task adds none: the call's records and its observed type are committed
+/// before the quiet time; two are allowed for a write of `serve`'s own. A negative window:
+/// it can only pass falsely, never fail falsely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_an_idle_serve_does_not_checkpoint_again_after_its_restart_write() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "checkpointed"]).await;
+    note(&serve.client).await;
+    setup.held("quiet").await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
+    setup.release("quiet");
+    let deadline = Instant::now() + WITHIN;
+    while counts(&setup.journal()).await.restarts == 0 {
+        assert!(Instant::now() < deadline, "no restart write after a call");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (hits, restarts) = (checkpoints.hits(), counts(&setup.journal()).await.restarts);
+    assert!(hits >= 1, "a restart write with no checkpoint before it");
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (more_hits, more_restarts) = (
+        checkpoints.hits() - hits,
+        counts(&setup.journal()).await.restarts - restarts,
+    );
+    assert!(
+        more_hits <= 2 && more_restarts <= 2,
+        "with nothing written, the task checkpointed {more_hits} and restarted \
+         {more_restarts} more times in 3 s"
+    );
+    // The shutdown's checkpoint is let go too.
+    serve.stop().await;
+    drop(checkpoints);
+}
+
+/// #378, the review of #417 (a guard): the task does not hold the write
+/// turn across its `PASSIVE` checkpoint. Held right after one (with no
+/// close: the WAL is small), calls are answered and their decisions
+/// stored; a turn held from before the checkpoint would keep each call's
+/// write waiting until it failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_calls_are_answered_while_the_task_is_held_right_after_its_passive_checkpoint() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["checkpointed"]).await;
+    note(&serve.client).await;
+    setup.held("checkpointed").await;
+    assert!(
+        wal_in_use(&setup.wal()) < WAL_CLOSE,
+        "the WAL is past R: this checkpoint could be a close's"
+    );
+    for _ in 0..5 {
+        note(&serve.client).await;
+    }
+    assert_eq!(
+        decisions(&setup.journal(), "note").await,
+        6,
+        "every answered call's decision is in the store"
+    );
+    setup.release("checkpointed");
+    serve.stop().await;
+}
+
+/// #378, the review of #417, change 3: a reader that held the WAL past B
+/// and lets go, with the task alive, is followed by the task's checkpoint,
+/// not by a writer's Case 2. The calls after the reader ends commit while
+/// `-wal` is still past B on disk; none of them checkpoints, no bound
+/// checkpoint is counted and none is logged, and the WAL restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_task() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &[]).await;
+    note(&serve.client).await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND + 4 * BLOB {
+        script(&serve.client, "blob", 2).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never passed B");
+    }
+    reader_warnings(&serve, 1, "the reader holds the WAL past B").await;
+
+    let before = wal_checkpoint_sequence(&setup.wal());
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    restarted(&setup, before, Some(&serve.client), "the reader let go").await;
+    let after = counts(&setup.journal()).await;
+    assert!(
+        serve.warnings("writers").is_empty(),
+        "Case 2 was logged while the task was alive: {:?}; {after:?}",
+        serve.warnings("writers")
+    );
+    assert_eq!(
+        (after.bound_checkpoints, after.last_bound_ms),
+        (0, None),
+        "a writer checkpointed past B while the task was alive: {after:?}"
+    );
+    serve.stop().await;
+}
+
+/// #378, the review of #417: the task under `durability = "fsync"` (every
+/// other test runs under `process`). Held before its checkpoint, calls are
+/// answered and nothing reaches `journal.db`; let go, it copies the WAL
+/// and makes its restart write, counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_under_fsync_the_task_checkpoints_and_restarts_off_the_call_path() {
+    let setup = Setup::with_durability("fsync");
+    let serve = setup.serve("serve", &["checkpoint"]).await;
+    note(&serve.client).await;
+    setup.held("checkpoint").await;
+    for _ in 0..5 {
+        note(&serve.client).await;
+    }
+    assert_eq!(decisions(&setup.journal(), "note").await, 6);
+    assert_eq!(
+        decisions_in_journal_db(&setup, "note").await,
+        0,
+        "a decision reached journal.db while the task was held before its checkpoint"
+    );
+    let before = wal_checkpoint_sequence(&setup.wal());
+    setup.release("checkpoint");
+    restarted(&setup, before, None, "the task was let go").await;
+    assert_eq!(decisions_in_journal_db(&setup, "note").await, 6);
+    assert!(counts(&setup.journal()).await.restarts >= 1);
+    serve.stop().await;
+}
+
+/// Doctor's clock in the future-dated test: 2027-01-15T08:00:00Z.
+const DOCTOR_NOW_MS: i64 = 1_800_000_000_000;
+
+/// #378, the review of #417, change 11 (the architect's answer of 23 Dec):
+/// an event dated after `doctor`'s now (a clock set back, or another
+/// host's) counts as recent, and the message says it is dated in the
+/// future. The row is written as a store would hold it: one Case 2 an hour
+/// ahead of doctor's clock and one Case 1 two hours ahead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_counts_an_event_dated_in_the_future_as_recent_and_says_so() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &[]).await;
+    note(&serve.client).await;
+    serve.stop().await;
+    change_counts(
+        &setup.journal(),
+        "INSERT OR REPLACE INTO wal_restart (id, restarts, closes, bound_checkpoints, \
+         reader_warnings, last_bound_ms, last_reader_ms) \
+         VALUES (1, 2, 0, 1, 1, 1800003600000, 1800007200000)",
+    )
+    .await;
+    let seeded = counts(&setup.journal()).await;
+    assert_eq!(
+        (seeded.last_bound_ms, seeded.last_reader_ms),
+        (
+            Some(DOCTOR_NOW_MS + 3_600_000),
+            Some(DOCTOR_NOW_MS + 7_200_000)
+        )
+    );
+
+    let config = doctor_config(&setup, Some(DOCTOR_NOW_MS));
+    assert_eq!(config["status"], "warn", "{config:#?}");
+    let (message, fix, _) = doctor_wal(&config, seeded, false);
+    assert!(message.contains(WRITERS_CHECKPOINTED), "{message}");
+    assert!(message.contains(READER_HELD), "{message}");
+    assert_eq!(
+        message.matches("in the future").count(),
+        2,
+        "each event says it is dated in the future: {message}"
+    );
+    assert!(!message.contains(" ago"), "{message}");
+    assert!(
+        fix.contains(WRITERS_FIX) && fix.contains(READER_FIX),
+        "{fix}"
+    );
 }
