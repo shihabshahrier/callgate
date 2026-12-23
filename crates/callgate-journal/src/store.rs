@@ -1473,13 +1473,18 @@ impl JournalReader {
     /// How many stored runs were claimed for a replay that stopped before
     /// it ended (A2 of the review of #280): claimed, with no answer kept,
     /// and past the claim's lease at `now_ms`. `resume_run` continues them.
+    /// A claim its claimer ended at once (a lease of 0: a script's claimer
+    /// with no worker in time, finding 1 of the architect's read of #396)
+    /// did not stop mid-way, so it is not counted: every claim sets a lease
+    /// above 0.
     pub async fn interrupted_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         if !self.has_suspended_table().await? {
             return Ok(0);
         }
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM suspended
-             WHERE taken = 1 AND answer IS NULL AND lease_until_ms <= ?1",
+             WHERE taken = 1 AND answer IS NULL AND lease_until_ms > 0
+               AND lease_until_ms <= ?1",
         )
         .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
         .fetch_one(&self.pool)

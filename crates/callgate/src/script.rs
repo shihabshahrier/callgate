@@ -1534,9 +1534,12 @@ impl Scripts {
     /// pre-run window (L of the architect's review of #396 at `721a8899`):
     /// started then, its wall-time kill ends it within its lease, so a
     /// newer claim only ever takes a run over from a claimer that stalled.
-    /// A claimer with no worker by then does not start the run: it gives
-    /// its row back, as a one-call claimer out of time does, lets go of
-    /// what it keeps here, journals nothing more, and answers
+    /// A claimer with no worker by then does not start the run: it ends its
+    /// claim at once, the row still taken ([`Suspensions::end_lease`]),
+    /// since it may have taken the plan or the request's answer already,
+    /// so the next claimer and the sweep read the row as claimed before
+    /// (finding 1 of the read at `178378a6`); it lets go of what it keeps
+    /// here, journals nothing more about the run's state, and answers
     /// `run_resuming`.
     ///
     /// The test stage `worker_waiting` holds it right before it waits for a
@@ -1561,7 +1564,7 @@ impl Scripts {
                 drop(host);
                 let claim = resumed.claim();
                 let given = match resumed.held() {
-                    Some(held) => suspensions.give_back(run_id, &held).await,
+                    Some(held) => suspensions.end_lease(run_id, &held).await,
                     None => false,
                 };
                 let_go(calls, run_id, claim);
