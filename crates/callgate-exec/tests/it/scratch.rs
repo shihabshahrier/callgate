@@ -15,6 +15,10 @@
 //! name callgate makes, never through a symbolic link, never a home a live
 //! process holds, and only empty workers' directories. Anything else it
 //! leaves alone, and nothing it meets makes a worker fail to start.
+//!
+//! These tests need a process each, as nextest runs them: `release_scratch`
+//! is the process's, so under plain `cargo test`, where they share one
+//! process, it removes another test's home and that test fails.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
