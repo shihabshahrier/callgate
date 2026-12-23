@@ -2732,3 +2732,237 @@ async fn app_002_b1_r4_a_claimer_that_lets_its_run_go_ends_its_span() {
         .await;
     assert_eq!(of_run(&spans), 1, "{spans:#?}");
 }
+
+// --- N10 and N11 of the review of `7f02e192` (stages `run_stopping` and `answer_journaling`) ---
+
+/// The `approval` records of request `approval_id` in run `run_id`'s chain,
+/// as stored.
+async fn approval_records(dir: &Path, run_id: &str, approval_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM journal_entries WHERE run_id = ?1 AND kind = 'approval' \
+         AND json_extract(data, '$.approval_id') = ?2",
+    )
+    .bind(run_id)
+    .bind(approval_id)
+    .fetch_one(&pool)
+    .await
+    .expect("count the approval records");
+    pool.close().await;
+    count
+}
+
+/// Renames table `from` of the store to `to`, as a failure to read it.
+async fn rename_table(dir: &Path, from: &str, to: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {from} RENAME TO {to}"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap_or_else(|e| panic!("rename {from} to {to}: {e}"));
+    pool.close().await;
+}
+
+/// N10 of the architect's review of #396 at `7f02e192`, on the one-call
+/// path: a live call whose run a join ended meanwhile answers how the run
+/// ended, never `approval_pending` for a run that ended. Since the merge of
+/// main, a live run's own process holds off a join while it runs (the
+/// review at `721a8899`), so the join is a second `serve` on the same
+/// store, once the test clock is past the live call's `live_until_ms`.
+/// The live call's short wait gives up and it holds at `run_stopping`,
+/// right before the store is asked how its run stopped; its request is
+/// denied; the second `serve`'s identical call answers the denial and ends
+/// the run; the live call goes on and answers the denial too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n10_a_live_call_whose_run_a_join_ended_answers_its_end() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_stopping:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (other, joiner) = setup.serve_with(&[clock_env]).await;
+    let (live, joined, run) = {
+        let call = refund(&client, Some("c1"), "o-1");
+        tokio::pin!(call);
+        until_held(&mut call, &holds, "run_stopping").await;
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("an id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+        setup.deny(&id).await;
+        // Past the live call's `live_until_ms`: its server's timeout, the
+        // short wait and the grace.
+        set_clock(&clock, 600);
+        let joined = refund(&joiner, Some("c1"), "o-1").await;
+        std::fs::write(holds.join("run_stopping-release"), b"").expect("release");
+        (call.await, joined, run)
+    };
+    stop(other, joiner).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&joined), "approval_denied", "{joined}");
+    assert_eq!(
+        code_of(&live),
+        "approval_denied",
+        "the live call did not answer its run's end: {live}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+/// N10 on the script path: a script resumed past its plan whose refund's
+/// short wait gives up holds at `run_stopping`; its request is denied; the
+/// same script again, from a second `serve` once the clock is past the
+/// run's `live_until_ms`, answers the denial and ends the run; the held
+/// script goes on and answers the denial, not `approval_pending`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_n10_a_live_script_whose_run_a_join_ended_answers_its_end() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_stopping:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (other, joiner) = setup.serve_with(&[clock_env]).await;
+    // The script waits at its plan first, with no worker: no `run_stopping`.
+    let (run, plan) = waiting(
+        &call_within(
+            PAST_THE_SHORT_WAIT,
+            &client,
+            Some("c1"),
+            "execute_code",
+            json!({"code": SCRIPT}),
+        )
+        .await,
+    );
+    setup.approve(&plan).await;
+    let (live, joined) = {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        until_held(&mut resumed, &holds, "run_stopping").await;
+        let pending = setup.wait_pending(1).await;
+        assert_eq!(pending[0]["kind"], "call", "{pending:?}");
+        setup.deny(pending[0]["id"].as_str().expect("an id")).await;
+        // Past the run's `live_until_ms`: its 30 s, the short wait and the
+        // grace.
+        set_clock(&clock, 600);
+        let joined = call_within(
+            PAST_THE_SHORT_WAIT,
+            &joiner,
+            Some("c1"),
+            "execute_code",
+            json!({"code": SCRIPT}),
+        )
+        .await;
+        std::fs::write(holds.join("run_stopping-release"), b"").expect("release");
+        (resumed.await, joined)
+    };
+    stop(other, joiner).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&joined), "approval_denied", "{joined}");
+    assert_eq!(
+        code_of(&live),
+        "approval_denied",
+        "the live script did not answer its run's end: {live}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+/// N11 of the architect's review of #396 at `7f02e192`: a claimer whose
+/// read of its request fails in `journal_answer_once` journals nothing
+/// there, and the call it then decides journals no `approval` record
+/// either: an earlier claimer got it stored. The first claimer journals
+/// the request's answer and gives its row back out of time (N4's flow).
+/// The second holds at `answer_journaling` while the `approvals` table is
+/// renamed, so its read fails; at `call_claimed` the table is put back,
+/// and it decides and sends the call. The chain holds one `approval`
+/// record of the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n11_a_failed_read_of_the_answer_journals_no_second_approval() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:answer_journaling,call_claimed:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let rearm = |stage: &str| {
+        for end in ["held", "release"] {
+            std::fs::remove_file(holds.join(format!("{stage}-{end}"))).expect("re-arm");
+        }
+    };
+    let release = |stage: &str| {
+        std::fs::write(holds.join(format!("{stage}-release")), b"").expect("release");
+    };
+    let unheld = {
+        let first = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(first);
+        until_held(&mut first, &holds, "answer_journaling").await;
+        release("answer_journaling");
+        until_held(&mut first, &holds, "call_claimed").await;
+        rearm("answer_journaling");
+        // Its time to send ends at 60 s.
+        set_clock(&clock, 61);
+        release("call_claimed");
+        first.await
+    };
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        unheld["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the row was not given back: {unheld}"
+    );
+    assert_eq!(approval_records(setup.path(), &run, &id).await, 1);
+    rearm("call_claimed");
+    let resumed = {
+        let second = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(second);
+        until_held(&mut second, &holds, "answer_journaling").await;
+        rename_table(setup.path(), "approvals", "approvals_gone").await;
+        release("answer_journaling");
+        until_held(&mut second, &holds, "call_claimed").await;
+        rename_table(setup.path(), "approvals_gone", "approvals").await;
+        release("call_claimed");
+        second.await
+    };
+    stop(child, client).await;
+    assert!(
+        refunded(&resumed),
+        "the second claimer did not send it: {resumed}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(
+        approval_records(setup.path(), &run, &id).await,
+        1,
+        "the call decided again journaled the request's answer a second time"
+    );
+}
