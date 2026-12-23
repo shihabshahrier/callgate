@@ -2114,16 +2114,20 @@ enum Holder {
     CheckpointLock,
 }
 
-/// #378, the second review of #417, change A: after a cycle that left
-/// frames it could not copy, the next cycle starts at the quiet interval's
-/// end, not at once, however many frames are uncopied. Over 1,000 frames
-/// are committed that the task cannot copy (a reader holds them, or
-/// another checkpoint holds the lock). Three times: the task, held right
-/// after a checkpoint that copied nothing it was asked to, is let go; its
-/// next stop must be the quiet wait, with no checkpoint before it and none
-/// during a second of it; the quiet interval's end (the `quiet` stage's
-/// release) then brings exactly one checkpoint. The quiet time is the
-/// stage's, so no timer decides it.
+/// #378, the second review of #417, change A, as ruled (a cycle that
+/// copies frames arms the count trigger; one that copies none turns it
+/// off): frames the task cannot copy are tried once per quiet interval.
+/// Over 1,000 frames are committed that the task cannot copy (a reader
+/// holds them, or another checkpoint holds the lock); the count trigger
+/// checkpoints as they are written. The task is let go one checkpoint at a
+/// time until it waits for the quiet interval. A reader's snapshot leaves
+/// the frames written before it to copy, so its first checkpoint may copy
+/// some, and one more may follow at once; with the lock held none copies
+/// anything, and none may follow. From there, three times: no checkpoint
+/// during a second of the wait; the quiet interval's end (the `quiet`
+/// stage's release) brings one checkpoint, which copies nothing; and its
+/// next stop is the quiet wait, with no checkpoint before it. The quiet
+/// time is the stage's, so no timer decides it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[rstest]
 #[case::a_reader_holds_them(Holder::Reader)]
@@ -2145,23 +2149,16 @@ async fn jrn_001_frames_it_cannot_copy_are_tried_once_per_quiet_interval(#[case]
     // trigger checkpoints as they are written, short of all of them.
     script(&serve.client, "blob", 2).await;
     setup.held("checkpointed").await;
+    let copies_first = match holder {
+        Holder::Reader => 1,
+        Holder::CheckpointLock => 0,
+    };
+    assert_eq!(
+        to_quiet_or_close(&setup, copies_first, &format!("{holder:?}, before step 1")).await,
+        "quiet"
+    );
 
     for step in 1..=3 {
-        setup.hold_again("quiet");
-        setup.let_one_go("checkpointed").await;
-        let deadline = Instant::now() + WITHIN;
-        while !setup.holds_at("quiet") {
-            assert!(
-                !setup.holds_at("checkpointed"),
-                "{holder:?}, step {step}: the task checkpointed again before the quiet \
-                 interval's end"
-            );
-            assert!(
-                Instant::now() < deadline,
-                "{holder:?}, step {step}: the task did not wait for the quiet interval"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(
             !setup.holds_at("checkpointed"),
@@ -2169,10 +2166,21 @@ async fn jrn_001_frames_it_cannot_copy_are_tried_once_per_quiet_interval(#[case]
         );
         setup.release("quiet");
         setup.held("checkpointed").await;
+        assert_eq!(
+            to_quiet_or_close(
+                &setup,
+                0,
+                &format!(
+                    "{holder:?}, step {step}: the task checkpointed again before the quiet \
+                     interval's end"
+                ),
+            )
+            .await,
+            "quiet"
+        );
     }
 
     let checkpoints = EveryHit::start(&setup, "checkpointed");
-    setup.let_one_go("checkpointed").await;
     drop(lock);
     if let Some((pool, snapshot)) = reader {
         snapshot.rollback().await.expect("the reader lets go");
@@ -2180,6 +2188,39 @@ async fn jrn_001_frames_it_cannot_copy_are_tried_once_per_quiet_interval(#[case]
     }
     serve.stop().await;
     drop(checkpoints);
+}
+
+/// Waits until the task holds at one of `stages`, and gives the first of
+/// them, in their order, that it holds at.
+async fn next_stop<'a>(setup: &Setup, stages: &[&'a str], what: &str) -> &'a str {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        if let Some(stage) = stages.iter().copied().find(|stage| setup.holds_at(stage)) {
+            return stage;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the task held at none of {stages:?} within {WITHIN:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// From a hold at `checkpointed`: lets the task go on, one checkpoint at a
+/// time, until its next stop is the quiet wait (a `quiet-held` made after
+/// the last release was taken back) or a close, and gives that stop. At
+/// most `more` further checkpoints may come before it.
+async fn to_quiet_or_close(setup: &Setup, more: usize, what: &str) -> &'static str {
+    for _ in 0..=more {
+        setup.hold_again("quiet");
+        setup.let_one_go("checkpointed").await;
+        match next_stop(setup, &["close", "checkpointed", "quiet"], what).await {
+            "checkpointed" => {}
+            "close" => return "close",
+            _ => return "quiet",
+        }
+    }
+    panic!("{what}: more than {more} checkpoints before the task waited for the quiet interval");
 }
 
 /// #378, the second review of #417, change B: a reader sighting older than
