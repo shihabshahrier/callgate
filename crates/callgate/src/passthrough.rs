@@ -11,6 +11,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool};
 use serde_json::Value;
 
+use crate::approvals::{Replay, Resume};
 use crate::calling::CallingMode;
 use crate::calls::{
     Calls, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
@@ -116,11 +117,19 @@ impl Surface for Passthrough {
                 let direct = self.clone();
                 approver
                     // No call here is a script: a plan's `requestState`
-                    // on it is refused (criterion 8b of #397).
-                    .respond(from, None, None, &*self.calls, move |from| async move {
-                        let answer = direct.answer(request, &from).await;
-                        Ok(direct.calls.secrets().result(answer))
-                    })
+                    // on it is refused (criterion 8b of #397), and so is a
+                    // script's. A retry resumes the call's own stored run
+                    // (A of the review of #396).
+                    .respond(
+                        from,
+                        None,
+                        Some(self),
+                        &*self.calls,
+                        move |from| async move {
+                            let answer = direct.answer(request, &from).await;
+                            Ok(direct.calls.secrets().result(answer))
+                        },
+                    )
                     .await
             }
             None => {
@@ -128,6 +137,44 @@ impl Surface for Passthrough {
                 Ok(self.calls.secrets().result(answer).into())
             }
         }
+    }
+}
+
+/// A `requestState` retry resumes the call's stored one-call run (#390; A
+/// of the review of #396), with no worker; a script's state is refused.
+/// The answer is redacted as every answer here is.
+#[async_trait]
+impl Resume for Passthrough {
+    async fn refused(&self, run_id: &str, approval_id: &str) -> Option<CallToolResult> {
+        self.calls.script_state(run_id, approval_id).await
+    }
+
+    /// A one-call run waits on one request.
+    async fn next_open(&self, _run_id: &str, _approval_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        let suspensions = Arc::clone(self.calls.suspensions()?);
+        let claimed = self
+            .calls
+            .claim_call(&suspensions, run_id, approval_id)
+            .await?;
+        let direct = self.clone();
+        Some(Box::new(move |from: CallContext| {
+            Box::pin(async move {
+                let answer = match claimed {
+                    Ok(row) => {
+                        direct
+                            .calls
+                            .send_claimed(&suspensions, row, &from, None, &direct)
+                            .await
+                    }
+                    Err(answer) => answer,
+                };
+                direct.calls.secrets().result(answer)
+            })
+        }))
     }
 }
 

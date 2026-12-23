@@ -36,7 +36,10 @@ use super::{
 };
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
-use crate::script::{BeforeClaim, before_claim, claimed, joined, kept_refusal, take, waiting_run};
+use crate::script::{
+    BeforeClaim, RowKind, before_claim, claimed, joined, kept_refusal, retried_row, take,
+    take_retried, waiting_run,
+};
 use crate::sizes::Shaped;
 use crate::suspend::{
     AtStop, Kept, Snapshot, StoredCall, Suspend, Suspensions, pending_call, state_unreadable,
@@ -81,6 +84,67 @@ impl Calls {
     pub(crate) fn storing(mut self, suspensions: std::sync::Arc<Suspensions>) -> Self {
         self.suspensions = Some(suspensions);
         self
+    }
+
+    /// The store of runs that wait for a person, when runs are kept.
+    pub(crate) fn suspensions(&self) -> Option<&std::sync::Arc<Suspensions>> {
+        self.suspensions.as_ref()
+    }
+
+    /// Claims one-call run `run_id`, stored waiting for request
+    /// `approval_id`, for a `requestState` retry on a surface whose calls
+    /// are one-call runs (A of the review of #396): as a script's run is
+    /// claimed for one ([`retried_row`]), with no worker. A script's run is
+    /// not claimed here ([`Calls::script_state`] refused its retry first);
+    /// a row that does not open is, and [`send_claimed`](Self::send_claimed)
+    /// ends it with `journal_error`.
+    pub(crate) async fn claim_call(
+        &self,
+        suspensions: &Suspensions,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Option<Result<SuspendedRow, CallToolResult>> {
+        let (row, kind) = match retried_row(self, suspensions, run_id, approval_id).await? {
+            Ok(found) => found,
+            Err(answer) => return Some(Err(answer)),
+        };
+        if kind == RowKind::Script {
+            return None;
+        }
+        take_retried(suspensions, &row).await
+    }
+
+    /// The refusal of a `requestState` retry on a direct tool whose state
+    /// names run `run_id`, a script's (A of the review of #396): its
+    /// request is answered by the script's own retry, so this one is
+    /// refused before its answer is taken, as a plan's state is on a call
+    /// that is not its script (criterion 8b of #397). The request stays as
+    /// it was, nothing is journaled, and a stored run stays stored. A store
+    /// that cannot be read refuses it with `journal_error`, nothing taken.
+    /// `None` for a one-call run's state, a run that is not stored or not
+    /// the caller's, and a row that does not open.
+    pub(crate) async fn script_state(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Option<CallToolResult> {
+        let suspensions = self.suspensions.as_deref()?;
+        let row = match suspensions.peek(run_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                return Some(error_result(&crate::suspend::store_unavailable(run_id)));
+            }
+        };
+        if row.user != LOCAL_USER {
+            return None;
+        }
+        let stored = suspensions.open(&row).ok()?;
+        stored
+            .snapshot
+            .call
+            .is_none()
+            .then(|| error_result(&not_a_call(run_id, approval_id)))
     }
 
     /// One call to `server`'s `tool`, as a run of its own (`mode` is
@@ -469,6 +533,20 @@ impl Calls {
             .await;
         ended.answer
     }
+}
+
+/// `invalid_answer`: a `requestState` of script run `run_id`'s request
+/// `approval_id`, retried on a direct tool (A of the review of #396). Its
+/// answer was not taken.
+fn not_a_call(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InvalidAnswer,
+        "The requestState is for a request of a script's run, not of this call, so its answer \
+         was not taken.",
+        "A script's request is answered by retrying the `execute_code` call it came with.",
+        "Retry that `execute_code` call with the requestState, or make this call without it.",
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
 
 /// `unknown_outcome`: one-call run `run_id`'s call, to the tool the model

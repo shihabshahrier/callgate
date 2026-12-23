@@ -333,9 +333,19 @@ pub(crate) trait Joins: Send + Sync {
 }
 
 /// Claims runs stored while they asked, for the retries that resume them
-/// (Q3 on #280): code mode, whose scripts are stored.
+/// (Q3 on #280): code mode, whose scripts and `call_tool` calls are
+/// stored, and the direct tools of passthrough and hybrid, whose calls are
+/// one-call runs (#390; A of the review of #396).
 #[async_trait::async_trait]
 pub(crate) trait Resume: Send + Sync {
+    /// The refusal of a retry whose state names run `run_id`, which this
+    /// surface does not resume, before the answer to `approval_id` is
+    /// taken: a script's run, on a surface whose calls are one-call runs
+    /// (A of the review of #396). `None` when the retry goes on.
+    async fn refused(&self, _run_id: &str, _approval_id: &str) -> Option<CallToolResult> {
+        None
+    }
+
     /// Claims run `run_id`, stored waiting for request `approval_id`: what
     /// replays it, or `None` when the run is not the caller's, waits for
     /// another request, was claimed already or cannot run here.
@@ -450,6 +460,14 @@ impl Approver {
         // A plan's state on a call that is not the plan's script changes
         // nothing, in every mode (criterion 8b of #397).
         if let Some(refused) = self.not_the_plans_script(&state, script).await {
+            return Ok(refused.into());
+        }
+        // A state of a run this surface does not resume (a script's, on a
+        // direct tool) is refused the same way, before its answer is taken
+        // (A of the review of #396).
+        if let (Some(resume), Some(run_id)) = (resume, state.run_id.as_deref())
+            && let Some(refused) = resume.refused(run_id, &state.approval_id).await
+        {
             return Ok(refused.into());
         }
         let id = state.approval_id.clone();

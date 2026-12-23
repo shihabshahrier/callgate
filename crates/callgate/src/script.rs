@@ -869,7 +869,7 @@ impl Scripts {
             Ok(row) => row,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed { row, pool, again }, from, shaper)
+        self.replay(calls, Claimed::Script { row, pool, again }, from, shaper)
             .await
     }
 
@@ -884,12 +884,13 @@ impl Scripts {
     }
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
-    /// a `requestState` retry that resumes it (Q3 on #280): `None` when it
-    /// is not the caller's, waits for another request, or was claimed and
-    /// its answer kept (the retry is told how the request was decided); an
-    /// error, and no claim, when it cannot run here. A run another claimer
-    /// holds under a lease, with no answer yet, answers `run_resuming`, as
-    /// `resume_run` does (E1 of the re-review of #280).
+    /// a `requestState` retry that resumes it (Q3 on #280), as
+    /// [`retried_row`] reads it: `None` when it is not the caller's, waits
+    /// for another request, or was claimed and its answer kept (the retry
+    /// is told how the request was decided); an error, and no claim, when
+    /// it cannot run here. A one-call run (#390) is claimed with no worker
+    /// (H of the review of #396); a script's only where a worker can run
+    /// it.
     pub(crate) async fn claim(
         &self,
         calls: &Calls,
@@ -897,95 +898,24 @@ impl Scripts {
         approval_id: &str,
     ) -> Option<Result<Claimed, CallToolResult>> {
         let suspensions = self.suspensions.as_deref()?;
-        if !is_run_id(run_id) {
-            return None;
-        }
-        let row = match suspensions.peek(run_id).await {
-            Ok(row) => row?,
-            Err(error) => {
-                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
-                return Some(Err(error_result(&store_unavailable(run_id))));
-            }
+        let (row, kind) = match retried_row(calls, suspensions, run_id, approval_id).await? {
+            Ok(found) => found,
+            Err(answer) => return Some(Err(answer)),
         };
-        if row.user != LOCAL_USER {
-            return None;
+        if kind == RowKind::Call {
+            return Some(take_retried(suspensions, &row).await?.map(Claimed::Call));
         }
-        // From the sealed state (F4 of the re-check of #285). One that does
-        // not open is claimed by the retry that names its own request, and
-        // its replay ends it with `journal_error`.
-        let waits = sealed_waits(suspensions, &row);
-        let names = match &waits {
-            Some(waits) => waits.iter().any(|w| w.approval_id == approval_id),
-            None => row.approval_id == approval_id,
-        };
-        if !names {
-            return None;
-        }
-        if !row.taken
-            && let Some(approver) = calls.approver()
-            && let Some(waits) = &waits
-        {
-            match standing(approver, waits, suspensions.now_ms()).await {
-                // Another request of its batch is still open: the run waits
-                // (K4 of the review of #285).
-                Ok(Standing::Open(open)) => return Some(Err(waiting_all(run_id, &open))),
-                // Every request refused its call: the run ends, unreplayed
-                // (A3 and A8).
-                Ok(Standing::Refused(refused_id, refusal)) => {
-                    return end_refused(
-                        calls,
-                        suspensions,
-                        &row,
-                        waits,
-                        &refused_id,
-                        refusal,
-                        true,
-                    )
-                    .await
-                    .map(Err);
-                }
-                Ok(Standing::Answered) => {}
-                // A request that cannot be read is no go-ahead (F7 of the
-                // re-check of #285).
-                Err(error) => {
-                    tracing::warn!(run_id, error = %error, "an approval request cannot be read");
-                    return Some(Err(error_result(&store_unavailable(run_id))));
-                }
-            }
-        }
-        // Claimed and answered: not here. Under a lease that holds, it is
-        // being resumed: retry later. Past the lease with no answer, it is
-        // claimed again (A2 of the review of #280).
-        if row.taken {
-            if row.answer.is_some() {
-                return None;
-            }
-            let now = suspensions.now_ms();
-            if now < row.lease_until_ms {
-                return Some(Err(still_resuming(&row, now)));
-            }
-        }
-        // A run is claimed only where it can run.
+        // A script's run is claimed only where it can run.
         let pool = match self.pool().await {
             Ok(pool) => pool,
             Err(error) => return Some(Err(error_result(&error))),
         };
         let again = row.taken;
-        match suspensions.take(run_id, &row.approval_id).await {
-            Ok(Some(row)) => Some(Ok(Claimed { row, pool, again })),
-            // Another claimer took it between the peek and the take: it is
-            // being resumed there.
-            Ok(None) => match suspensions.peek(run_id).await {
-                Ok(Some(row)) if row.taken && row.answer.is_none() => {
-                    Some(Err(still_resuming(&row, suspensions.now_ms())))
-                }
-                _ => None,
-            },
-            Err(error) => {
-                tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
-                Some(Err(error_result(&store_unavailable(run_id))))
-            }
-        }
+        Some(
+            take_retried(suspensions, &row)
+                .await?
+                .map(|row| Claimed::Script { row, pool, again }),
+        )
     }
 
     /// Whether run `run_id` of the caller is stored ([`Resume::stores`]).
@@ -1048,7 +978,8 @@ impl Scripts {
 
     /// Replays `claimed`, a run claimed from the store, in a fresh worker
     /// for `from` (rulings 5 to 8 on #218): its recorded calls served, the
-    /// call that asked decided again with its request.
+    /// call that asked decided again with its request. A one-call run's
+    /// call is sent with no worker ([`Calls::send_claimed`]).
     pub(crate) async fn replay(
         &self,
         calls: &Calls,
@@ -1056,12 +987,21 @@ impl Scripts {
         from: &CallContext,
         shaper: &dyn Shaper,
     ) -> CallToolResult {
-        let Claimed { row, pool, again } = claimed;
-        let run_id = row.run_id.clone();
-        let run_id = run_id.as_str();
         let Some(suspensions) = self.suspensions.as_deref() else {
             return error_result(&unknown_run());
         };
+        let (row, pool, again) = match claimed {
+            // A one-call run (#390), claimed by a `requestState` retry: its
+            // call is decided again and sent, with no worker.
+            Claimed::Call(row) => {
+                return calls
+                    .send_claimed(suspensions, row, from, None, shaper)
+                    .await;
+            }
+            Claimed::Script { row, pool, again } => (row, pool, again),
+        };
+        let run_id = row.run_id.clone();
+        let run_id = run_id.as_str();
         let stored = match suspensions.open(&row) {
             Ok(stored) => stored,
             Err(error) => {
@@ -1076,13 +1016,6 @@ impl Scripts {
                 return ended.answer;
             }
         };
-        // A one-call run (#390), claimed by a `requestState` retry: its call
-        // is decided again and sent, with no worker.
-        if stored.snapshot.call.is_some() {
-            return calls
-                .send_claimed(suspensions, row, from, None, shaper)
-                .await;
-        }
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
         if stored.plan {
@@ -2096,6 +2029,130 @@ pub(crate) async fn end_refused_runs(calls: &Calls, suspensions: &Suspensions) {
     suspensions.sweep_kept_refusals(EXPIRY_SWEEP).await;
 }
 
+/// What a stored run's row holds, as far as its claim must know (A and H
+/// of the review of #396).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    /// A one-call run's (#390): resumed with no worker.
+    Call,
+    /// A script's run, a plan's wait included.
+    Script,
+    /// A state that does not open: whoever claims it ends it with
+    /// `journal_error`.
+    Unreadable,
+}
+
+/// The row of run `run_id` that a `requestState` retry answering request
+/// `approval_id` claims, read and checked, and what it holds: `None` when
+/// the run is not the caller's, waits for another request, or was claimed
+/// and its answer kept (the retry is told how the request was decided);
+/// an error, and no claim, when another request of its batch is open
+/// (K4), when every request refused its call (it ends here, unreplayed:
+/// A3 and A8), when the store cannot be read, or while another claim's
+/// lease holds (`run_resuming`, as `resume_run` answers: E1 of the
+/// re-review of #280).
+pub(crate) async fn retried_row(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    approval_id: &str,
+) -> Option<Result<(SuspendedRow, RowKind), CallToolResult>> {
+    if !is_run_id(run_id) {
+        return None;
+    }
+    let row = match suspensions.peek(run_id).await {
+        Ok(row) => row?,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+            return Some(Err(error_result(&store_unavailable(run_id))));
+        }
+    };
+    if row.user != LOCAL_USER {
+        return None;
+    }
+    // From the sealed state (F4 of the re-check of #285). One that does
+    // not open is claimed by the retry that names its own request, and
+    // its claimer ends it with `journal_error`.
+    let opened = suspensions.open(&row).map_err(|error| {
+        tracing::warn!(run_id, error = %error, "a stored run does not open; its requests are not read");
+    });
+    let kind = match &opened {
+        Ok(stored) if stored.snapshot.call.is_some() => RowKind::Call,
+        Ok(_) => RowKind::Script,
+        Err(()) => RowKind::Unreadable,
+    };
+    let waits = opened.ok().map(|stored| stored.waits());
+    let names = match &waits {
+        Some(waits) => waits.iter().any(|w| w.approval_id == approval_id),
+        None => row.approval_id == approval_id,
+    };
+    if !names {
+        return None;
+    }
+    if !row.taken
+        && let Some(approver) = calls.approver()
+        && let Some(waits) = &waits
+    {
+        match standing(approver, waits, suspensions.now_ms()).await {
+            // Another request of its batch is still open: the run waits
+            // (K4 of the review of #285).
+            Ok(Standing::Open(open)) => return Some(Err(waiting_all(run_id, &open))),
+            // Every request refused its call: the run ends, unreplayed
+            // (A3 and A8).
+            Ok(Standing::Refused(refused_id, refusal)) => {
+                return end_refused(calls, suspensions, &row, waits, &refused_id, refusal, true)
+                    .await
+                    .map(Err);
+            }
+            Ok(Standing::Answered) => {}
+            // A request that cannot be read is no go-ahead (F7 of the
+            // re-check of #285).
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "an approval request cannot be read");
+                return Some(Err(error_result(&store_unavailable(run_id))));
+            }
+        }
+    }
+    // Claimed and answered: not here. Under a lease that holds, it is
+    // being resumed: retry later. Past the lease with no answer, it is
+    // claimed again (A2 of the review of #280).
+    if row.taken {
+        if row.answer.is_some() {
+            return None;
+        }
+        let now = suspensions.now_ms();
+        if now < row.lease_until_ms {
+            return Some(Err(still_resuming(&row, now)));
+        }
+    }
+    Some(Ok((row, kind)))
+}
+
+/// Claims `row`, read by [`retried_row`], for a `requestState` retry: the
+/// row as claimed; `None` when it ended meanwhile; `run_resuming` when
+/// another claimer took it between the read and the claim.
+pub(crate) async fn take_retried(
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+) -> Option<Result<SuspendedRow, CallToolResult>> {
+    let run_id = row.run_id.as_str();
+    match suspensions.take(run_id, &row.approval_id).await {
+        Ok(Some(row)) => Some(Ok(row)),
+        // Another claimer took it between the peek and the take: it is
+        // being resumed there.
+        Ok(None) => match suspensions.peek(run_id).await {
+            Ok(Some(row)) if row.taken && row.answer.is_none() => {
+                Some(Err(still_resuming(&row, suspensions.now_ms())))
+            }
+            _ => None,
+        },
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
+            Some(Err(error_result(&store_unavailable(run_id))))
+        }
+    }
+}
+
 /// What a resume of a stored run finds before it claims the run.
 pub(crate) enum BeforeClaim {
     /// The resume's answer, and no claim: the run's kept answer,
@@ -2836,13 +2893,20 @@ fn plan_wait_refused(run_id: &str, approval_id: &str, refusal: Refusal) -> Model
     plan_refused(run_id, &answer)
 }
 
-/// A run claimed from the store, and the pool it replays in.
-pub(crate) struct Claimed {
-    row: SuspendedRow,
-    pool: WorkerPool,
-    /// Whether it was claimed before, and that claim's lease passed with
-    /// no answer: its claimer stopped mid-way (A2 of the review of #280).
-    again: bool,
+/// A run claimed from the store: a one-call run's row, or a script's run
+/// and the pool it replays in.
+pub(crate) enum Claimed {
+    /// A one-call run's row (#390): its call is sent with no worker.
+    Call(SuspendedRow),
+    /// A script's run, with the pool its replay runs in.
+    Script {
+        row: SuspendedRow,
+        pool: WorkerPool,
+        /// Whether it was claimed before, and that claim's lease passed
+        /// with no answer: its claimer stopped mid-way (A2 of the review of
+        /// #280).
+        again: bool,
+    },
 }
 
 /// The answer to a resume of run `row` from `from`, claimed by its live run
