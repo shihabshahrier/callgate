@@ -2691,8 +2691,11 @@ async fn app_004_a_run_grant_expires_with_its_runs_longest_life() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_serve_removes_ended_grants_as_it_starts() {
-    // A revoked grant's row, and an expired one's, stay in the store until
-    // a `serve` starts, which removes them; a live one stays.
+    // An expired grant's row stays in the store until a `serve` starts,
+    // which removes it; a live one stays. A revoked one stays, granting
+    // nothing, until its own expiry, so its id is never made again (F1 of
+    // the review of #289 at `ad454994`); the start after it expired removes
+    // it.
     let setup = Setup::new("passthrough", "");
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
@@ -2729,7 +2732,17 @@ async fn app_004_serve_removes_ended_grants_as_it_starts() {
     set_clock(&clock, 11 * 60);
     let (child, client) = setup.serve(&env).await;
     stop(child, client).await;
-    assert_eq!(all_rows(&setup).await, 1, "the ended rows stayed");
+    assert_eq!(
+        all_rows(&setup).await,
+        2,
+        "the expired row stayed, or the revoked one went before its expiry"
+    );
+    assert_eq!(setup.grants().len(), 1, "the revoked grant grants");
+    // Past the hour both remaining grants have expired.
+    set_clock(&clock, 61 * 60);
+    let (child, client) = setup.serve(&env).await;
+    stop(child, client).await;
+    assert_eq!(all_rows(&setup).await, 0, "the ended rows stayed");
 }
 
 // R7 of the re-check of #289: a row that fails its seal is said, never
