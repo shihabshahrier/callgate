@@ -1607,8 +1607,8 @@ def _link(path: Path, to: Path) -> None:
 
 def _named_binary(tmp_path: Path) -> Path:
     """The file ``CALLGATE_BIN`` names: ``bin/callgate-under-test``, the
-    real callgate, beside a ``callgate`` that is another program and the
-    real worker."""
+    real callgate, beside a ``callgate`` that is another program, the real
+    worker and the real schema worker."""
     real = real_callgate()
     directory = tmp_path / "bin"
     directory.mkdir()
@@ -1618,6 +1618,8 @@ def _named_binary(tmp_path: Path) -> Path:
     other.write_text("#!/bin/sh\necho 'not the binary CALLGATE_BIN names' >&2\nexit 99\n")
     other.chmod(0o755)
     _link(directory / "callgate-worker", real.parent / "callgate-worker")
+    # `serve` needs its schema worker beside it since #372 (#420).
+    _link(directory / "callgate-schema-worker", real.parent / "callgate-schema-worker")
     return named
 
 
