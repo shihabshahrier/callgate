@@ -378,7 +378,8 @@ fn warn_interrupted(check: &mut Check, count: u64) {
 const WAL_EVENT_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The journal's WAL as `doctor` reads it: the size of `-wal` on disk and
-/// `wal_restart`'s row (#378); `None` when the row could not be read.
+/// `wal_restart`'s row (#378), each with why it could not be read when it
+/// could not.
 struct WalState {
     /// The bytes of `-wal` (0 when there is none), or why its size could
     /// not be read.

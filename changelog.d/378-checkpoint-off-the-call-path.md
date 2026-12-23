@@ -15,9 +15,11 @@
   reader kept short; it makes the small write that restarts the WAL, and past 16 MiB of
   WAL closes the cycle under the write turn. A supervisor starts the task again if it
   ends. Past 64 MiB, if the task has ended or falls behind for 2 s, a writer checkpoints
-  the WAL itself under the next write turn, and `serve` warns once when a reader has held
-  the WAL for a second. After a restart that `serve` makes, `-wal` returns to at most
-  32 MiB. Other commands keep SQLite's own checkpoints.
+  the WAL itself under the next write turn. `serve` warns once when readers kept two
+  checkpoints a second apart from copying the WAL past 64 MiB, and once a minute when
+  `-wal` has stayed past 64 MiB for 10 s, whatever the cause. After a restart that
+  `serve` makes, `-wal` returns to at most 32 MiB. Other commands keep SQLite's own
+  checkpoints.
 
 ### Fixed
 

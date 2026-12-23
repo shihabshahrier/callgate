@@ -58,8 +58,8 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use checkpoint::{
-    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT, WAL_FILE_LIMIT,
-    WalCounts,
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
+    WAL_FILE_LIMIT, WalCounts,
 };
 pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};

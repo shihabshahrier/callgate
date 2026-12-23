@@ -71,6 +71,11 @@ pub enum CheckpointStage {
     /// A Case 2 job that holds the write turn and the bound's connection,
     /// before its checkpoint: the store's close waits for it here.
     BoundCheckpoint,
+    /// [`PAST_B_WARN`](crate::PAST_B_WARN), the time `-wal` stays past B
+    /// at the writers' reads before `serve` warns: while this stage is
+    /// named, that time is over once `past_b_warn-release` exists, and not
+    /// before (at most two minutes). Never held: a writer reads it.
+    PastBWarn,
 }
 
 impl CheckpointStage {
@@ -89,6 +94,7 @@ impl CheckpointStage {
             Self::TaskRestart => "task_restart",
             Self::BoundJob => "bound_job",
             Self::BoundCheckpoint => "bound_checkpoint",
+            Self::PastBWarn => "past_b_warn",
         }
     }
 }
