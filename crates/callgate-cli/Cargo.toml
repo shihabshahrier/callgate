@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["mcp", "agents", "policy", "sandbox", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 # The tests read ../../docs and fixtures; the published crate ships the tool only.
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
 
 [[bin]]
 name = "callgate"

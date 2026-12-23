@@ -292,6 +292,17 @@ pub fn check(root: &Path) -> ExitCode {
              added before publishing (owner item O1)"
         );
     }
+    // #315, criterion 4: every artifact holds NOTICE, and LICENSE once the
+    // root has it (the architect's ruling (b) on #315).
+    let held = required_license_files(root).join(" and ");
+    let copies = crate_license_copy_problems(root);
+    for problem in &copies {
+        eprintln!("  {problem}");
+    }
+    step(
+        &format!("each published crate holds a copy of {held}"),
+        copies.is_empty(),
+    );
 
     let scratch = root.join("target/package-check");
     let _ = fs::remove_dir_all(&scratch);
@@ -305,9 +316,23 @@ pub fn check(root: &Path) -> ExitCode {
     // crates, which Cargo never rebuilds at the same version, so a shared
     // target/ would verify against an old build of them.
     package.arg("--target-dir").arg(scratch.join("cargo"));
+    let packaged = run(package.args(["--locked", "--allow-dirty"]));
+    step("cargo package (the published crates)", packaged);
+    let crates = scratch.join("cargo/package");
+    let crates_hold = PUBLISHED_CRATES
+        .iter()
+        .filter(|name| {
+            !artifact_holds_license_files(
+                root,
+                Artifact::Crate,
+                &crates.join(format!("{name}-{VERSION}.crate")),
+            )
+        })
+        .count()
+        == 0;
     step(
-        "cargo package (the published crates)",
-        run(package.args(["--locked", "--allow-dirty"])),
+        &format!("the crate packages hold {held}"),
+        packaged && crates_hold,
     );
     let manifest = root.join("crates/callgate-cli/Cargo.toml");
     let wheels = scratch.join("wheels");
@@ -328,12 +353,22 @@ pub fn check(root: &Path) -> ExitCode {
         wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
-        "maturin sdist",
-        run(maturin(root)
-            .args(["sdist", "-m"])
-            .arg(&manifest)
-            .arg("-o")
-            .arg(&wheels)),
+        &format!("the wheel holds {held}"),
+        wheel_built
+            && find_artifact(&wheels, ".whl")
+                .is_some_and(|wheel| artifact_holds_license_files(root, Artifact::Wheel, &wheel)),
+    );
+    let sdist_built = run(maturin(root)
+        .args(["sdist", "-m"])
+        .arg(&manifest)
+        .arg("-o")
+        .arg(&wheels));
+    step("maturin sdist", sdist_built);
+    step(
+        &format!("the sdist holds {held}"),
+        sdist_built
+            && find_artifact(&wheels, ".tar.gz")
+                .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
     );
     step(
         "npm pack --dry-run (callgate)",
@@ -428,29 +463,13 @@ fn stage_schema_worker(root: &Path) -> bool {
 /// Whether the wheel maturin wrote into `wheels` holds every binary of
 /// [`BINARIES`] among its scripts.
 fn wheel_holds_binaries(wheels: &Path) -> bool {
-    let Some(wheel) = fs::read_dir(wheels).ok().and_then(|entries| {
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|e| e == "whl"))
-    }) else {
+    let Some(wheel) = find_artifact(wheels, ".whl") else {
         eprintln!("  no wheel in {}", wheels.display());
         return false;
     };
-    // A wheel is a zip; Python reads it without another dependency here.
-    let listing = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            "import sys, zipfile; print(\"\\n\".join(zipfile.ZipFile(sys.argv[1]).namelist()))",
-        ])
-        .arg(&wheel)
-        .output();
-    let Some(listing) = listing.ok().filter(|output| output.status.success()) else {
-        eprintln!("  cannot list {}", wheel.display());
+    let Some(names) = list_archive(&wheel) else {
         return false;
     };
-    let names = String::from_utf8_lossy(&listing.stdout);
     let missing: Vec<&&str> = BINARIES
         .iter()
         .filter(|binary| !scripts_hold(&names, binary))
@@ -567,10 +586,6 @@ fn run(command: &mut Command) -> bool {
 
 /// A shipped artifact, as [`missing_license_files`] reads its file listing
 /// (#315, criterion 4).
-#[allow(
-    dead_code,
-    reason = "#315, criterion 4: builder 3 calls it from `check` for each artifact"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Artifact {
     /// A `.crate` from `cargo package`: its files under its one top
@@ -589,50 +604,129 @@ enum Artifact {
 /// `names` (one path per line, as `tar tzf` or a wheel's `namelist` gives
 /// it). A file of either name anywhere else in the artifact does not count
 /// (#315, criterion 4: every artifact we ship holds both).
-#[allow(
-    dead_code,
-    reason = "#315, criterion 4: builder 3 calls it from `check` for each artifact"
-)]
 fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
-    let _ = (kind, names);
-    todo!("#315, criterion 4")
+    let paths: Vec<&str> = names
+        .lines()
+        .map(str::trim_end)
+        .filter(|path| !path.is_empty())
+        .collect();
+    // The artifact's one top directory: `<name>-<version>/` or the like.
+    let top = |dir: &str| !dir.is_empty() && !dir.contains('/');
+    let keeps = |dir: &str| match kind {
+        Artifact::Crate => top(dir),
+        Artifact::Wheel => dir.split_once('/').is_some_and(|(info, rest)| {
+            top(info) && info.ends_with(".dist-info") && rest == "licenses"
+        }),
+        Artifact::Sdist => {
+            top(dir)
+                || paths
+                    .iter()
+                    .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
+        }
+    };
+    ["LICENSE", "NOTICE"]
+        .into_iter()
+        .filter(|file| {
+            !paths.iter().any(|path| {
+                path.rsplit_once('/')
+                    .is_some_and(|(dir, name)| name == *file && keeps(dir))
+            })
+        })
+        .collect()
 }
 
 /// The license files `check` requires in every artifact: `NOTICE` always,
 /// and `LICENSE` once the repository root has that file (O1). Until then a
 /// missing `LICENSE` is the warning `check` prints, so the check hardens in
 /// the commit that adds the file (the architect's ruling (b) on #315).
-#[allow(
-    dead_code,
-    reason = "#315, criterion 4: `check` calls it once it is wired"
-)]
 fn required_license_files(root: &Path) -> &'static [&'static str] {
-    let _ = root;
-    todo!("#315, criterion 4")
+    if root.join("LICENSE").is_file() {
+        &["LICENSE", "NOTICE"]
+    } else {
+        &["NOTICE"]
+    }
 }
 
 /// The files of [`required_license_files`] that an artifact of `kind` lacks
 /// where its format keeps license files, from its file listing `names`.
-#[allow(
-    dead_code,
-    reason = "#315, criterion 4: `check` calls it once it is wired"
-)]
 fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<&'static str> {
-    let _ = (root, kind, names);
-    todo!("#315, criterion 4")
+    let required = required_license_files(root);
+    missing_license_files(kind, names)
+        .into_iter()
+        .filter(|file| required.contains(file))
+        .collect()
 }
 
 /// Each published crate's directory must hold a copy of every file of
 /// [`required_license_files`], byte for byte, because `cargo package` takes
 /// only the crate's own directory and a Windows checkout does not keep a
 /// symlink. One line per copy that is missing or differs from the root's.
-#[allow(
-    dead_code,
-    reason = "#315, criterion 4: `check` calls it once it is wired"
-)]
 fn crate_license_copy_problems(root: &Path) -> Vec<String> {
-    let _ = root;
-    todo!("#315, criterion 4")
+    let mut problems = Vec::new();
+    for file in required_license_files(root) {
+        let Ok(original) = fs::read(root.join(file)) else {
+            problems.push(format!("cannot read {file} at the repository root"));
+            continue;
+        };
+        for name in PUBLISHED_CRATES {
+            let copy = format!("crates/{name}/{file}");
+            match fs::read(root.join(&copy)) {
+                Ok(bytes) if bytes == original => {}
+                Ok(_) => problems.push(format!(
+                    "{copy} differs from {file}: copy {file} there again"
+                )),
+                Err(_) => problems.push(format!("{copy} is missing: copy {file} there")),
+            }
+        }
+    }
+    problems
+}
+
+/// Whether the artifact at `path` holds every file of
+/// [`required_license_files`] where its format keeps license files; names
+/// each one it lacks.
+fn artifact_holds_license_files(root: &Path, kind: Artifact, path: &Path) -> bool {
+    let Some(names) = list_archive(path) else {
+        return false;
+    };
+    let failures = license_file_failures(root, kind, &names);
+    for file in &failures {
+        eprintln!("  {} has no {file}", path.display());
+    }
+    failures.is_empty()
+}
+
+/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`, an sdist),
+/// one path per line. Python reads both without another dependency here.
+fn list_archive(path: &Path) -> Option<String> {
+    let listing = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys, tarfile, zipfile\n\
+             p = sys.argv[1]\n\
+             names = zipfile.ZipFile(p).namelist() if zipfile.is_zipfile(p) else tarfile.open(p).getnames()\n\
+             print(\"\\n\".join(names))",
+        ])
+        .arg(path)
+        .output();
+    let Some(listing) = listing.ok().filter(|output| output.status.success()) else {
+        eprintln!("  cannot list {}", path.display());
+        return None;
+    };
+    Some(String::from_utf8_lossy(&listing.stdout).into_owned())
+}
+
+/// The first file in `dir` whose name ends with `suffix`.
+fn find_artifact(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
+        })
 }
 
 /// The prefix of every test hook's variable name (#32).
