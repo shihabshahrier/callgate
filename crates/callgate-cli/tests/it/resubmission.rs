@@ -3169,7 +3169,9 @@ async fn app_001_a_plan_state_on_a_hybrid_direct_call_changes_nothing() {
 /// `resume_run` that finds the row after the lease ends the run itself,
 /// as `continue_plan` does for a run claimed again: the denial, one
 /// `run_finished`, nothing run. A later `resume_run` reads the same
-/// denial from the journal.
+/// denial from the journal. The stopped claimer's `approval` record never
+/// reached the store, so the run's chain gets the person's denial once,
+/// before the run's end (H of the architect's read of `c361954f`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_plan_denial_whose_claimer_stopped_is_ended_by_the_next_resume() {
     let setup = Setup::new("0s");
@@ -3205,4 +3207,31 @@ async fn app_001_a_plan_denial_whose_claimer_stopped_is_ended_by_the_next_resume
     assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
     assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+    let chain: Vec<_> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run)
+        .collect();
+    let approvals: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.kind == callgate_journal::EntryKind::Approval
+                && entry.data["approval_id"] == json!(request)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let finished = chain
+        .iter()
+        .position(|entry| entry.kind == callgate_journal::EntryKind::RunFinished);
+    assert_eq!(
+        approvals.len(),
+        1,
+        "the person's answer, not once: {chain:?}"
+    );
+    assert_eq!(chain[approvals[0]].data["response"], "denied", "{chain:?}");
+    assert!(
+        finished.is_some_and(|end| approvals[0] < end),
+        "the answer after the run's end: {chain:?}"
+    );
 }
