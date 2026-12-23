@@ -9,9 +9,15 @@
 //! xtask binary itself. Each step stops at its job's `timeout-minutes`, and
 //! runs without the environment variables that would make it differ from CI
 //! ([`changes_results`]).
+//!
+//! The steps that can start a worker (the tests, the bench harness and the
+//! conformance suite) run with a fresh `TMPDIR` of the run's own. After
+//! them, a workers' scratch directory left in it fails a check of its own
+//! (EXE-003, #422); nothing is counted in the system's temporary directory.
 
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,6 +39,13 @@ struct Step {
     /// The job's `timeout-minutes`.
     timeout: Duration,
     run: Run,
+    /// Reported apart from the checks (the advisories, #343): what an
+    /// upstream event may turn red is not counted with what a change is
+    /// responsible for. It still fails the run when it fails.
+    apart: bool,
+    /// It can start a worker, so it runs with the run's own `TMPDIR`, where
+    /// nothing of callgate's may be left after the steps (EXE-003, #422).
+    own_tmpdir: bool,
 }
 
 enum Run {
@@ -81,6 +94,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                     dir,
                     env: env.to_vec(),
                 },
+                apart: false,
+                own_tmpdir: false,
             }
         };
     // The changelog checks run this binary, shown as `cargo xtask`.
@@ -95,6 +110,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             display: "git ls-files '*.snap.new' '*.pending-snap'".into(),
             timeout: minutes(30),
             run: Run::NoPendingSnapshots,
+            apart: false,
+            own_tmpdir: false,
         },
         command(
             "fmt",
@@ -146,32 +163,38 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
-        // `RUST_BACKTRACE` is set as `ci.yml` sets it.
-        command(
-            "test: tests, doctests and snapshots",
-            minutes(30),
-            "cargo",
-            &[
-                "insta",
-                "test",
-                "--workspace",
-                "--test-runner",
-                "nextest",
-                "--check",
-                "--unreferenced=reject",
-            ],
-            None,
-            &[
-                ("NEXTEST_PROFILE", "ci"),
-                ("CI", "true"),
-                ("RUST_BACKTRACE", "1"),
-            ],
-        ),
+        // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
+        // among them, start workers (EXE-003, #422).
+        {
+            let mut step = command(
+                "test: tests, doctests and snapshots",
+                minutes(30),
+                "cargo",
+                &[
+                    "insta",
+                    "test",
+                    "--workspace",
+                    "--test-runner",
+                    "nextest",
+                    "--check",
+                    "--unreferenced=reject",
+                ],
+                None,
+                &[
+                    ("NEXTEST_PROFILE", "ci"),
+                    ("CI", "true"),
+                    ("RUST_BACKTRACE", "1"),
+                ],
+            );
+            step.own_tmpdir = true;
+            step
+        },
+        // Advisories are their own job (#343).
         command(
             "cargo-deny",
             minutes(10),
             "cargo",
-            &["deny", "--locked", "check"],
+            &["deny", "--locked", "check", "bans", "licenses", "sources"],
             None,
             &[],
         ),
@@ -183,52 +206,92 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "cargo-deny: no jsonschema outside the schema worker",
+            minutes(10),
+            "cargo",
+            &["xtask", "schema-deps"],
+            None,
+            &[],
+        ),
     ];
+    // #343: a finding fails only when the change from `base` touches
+    // dependencies; reported apart from the checks.
+    let mut advisories = command(
+        "advisories",
+        minutes(10),
+        xtask,
+        &["advisories", "--base", base],
+        None,
+        &[],
+    );
+    advisories.display = format!("cargo xtask advisories --base {base}");
+    advisories.apart = true;
+    steps.push(advisories);
     if bench {
+        // The bench job's `timeout-minutes` in ci.yml (#364).
         steps.push(command(
             "bench: build callgate for the real-run tests",
-            minutes(30),
+            minutes(60),
             "cargo",
             &[
                 "build",
                 "--locked",
                 "-p",
                 "callgate-cli",
+                "-p",
+                "callgate-schema",
                 "--bin",
                 "callgate",
                 "--bin",
                 "callgate-worker",
+                "--bin",
+                "callgate-schema-worker",
             ],
             None,
             &[],
         ));
-        steps.push(command(
+        // The real-run tests start `callgate serve` (EXE-003, #422).
+        let mut harness = command(
             "bench: harness tests",
-            minutes(30),
+            minutes(60),
             "uv",
             &["run", "--locked", "pytest", "-q"],
             Some("bench"),
             // The callgate the real-run tests drive (#142).
             &[("CALLGATE_BIN", "<target>/debug/callgate")],
-        ));
+        );
+        harness.own_tmpdir = true;
+        steps.push(harness);
         steps.push(command(
             "bench: lint the harness",
-            minutes(30),
+            minutes(60),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
             &[],
         ));
+        // The protected-path differential (GAT-002, the ruling on #309).
+        // The cases and seed are written out, as ci.yml writes them.
+        let mut differential = xtask_step(
+            "bench: protected-path differential",
+            &["protected-diff", "--cases", "100000", "--seed", "309"],
+        );
+        differential.timeout = minutes(60);
+        steps.push(differential);
     }
-    // The harness conformance suite (BEN-005, #236).
-    steps.push(command(
+    // The harness conformance suite (BEN-005, #236). Its self-tests can
+    // start callgate (EXE-003, #422).
+    let mut conformance = command(
         "conformance: suite self-tests",
         minutes(30),
         "uv",
         &["run", "--locked", "pytest", "-q"],
         Some("conformance"),
         &[],
-    ));
+    );
+    conformance.own_tmpdir = true;
+    steps.push(conformance);
     steps.push(command(
         "conformance: lint the suite",
         minutes(30),
@@ -365,6 +428,13 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         eprintln!("error: cannot create {}: {error}", logs.display());
         return ExitCode::FAILURE;
     }
+    let tmpdir = match fresh_tmpdir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("error: cannot create the steps' TMPDIR: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     println!(
         "cargo xtask ci at {head}{}",
@@ -388,10 +458,12 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
     }
     let started = Instant::now();
     let mut failed = Vec::new();
+    // The advisories' own verdict, reported apart (#343).
+    let mut apart = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let began = Instant::now();
         let log = logs.join(format!("{:02}.log", index + 1));
-        let (outcome, output) = execute(root, step, &removed, &log);
+        let (outcome, output) = execute(root, step, &removed, &log, &tmpdir);
         let seconds = began.elapsed().as_secs_f64();
         let verdict = match outcome {
             Outcome::Passed => "ok  ".to_owned(),
@@ -408,6 +480,15 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         {
             println!("       {}", line.trim());
         }
+        if step.apart {
+            // Its findings, and whether the change touches dependencies.
+            for line in output
+                .lines()
+                .filter(|l| l.starts_with("advisories: ") || l.starts_with("warning: "))
+            {
+                apart.push(format!("{} {line}", step.name));
+            }
+        }
         if outcome != Outcome::Passed {
             for line in tail(&output, TAIL_LINES) {
                 println!("       {line}");
@@ -415,10 +496,28 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
             failed.push(step.name);
         }
     }
+    // Counted once the steps that start workers have all run.
+    let (outcome, left) = check_scratch(&tmpdir);
+    if outcome == Outcome::Passed {
+        println!("ok   {SCRATCH_CHECK}: {}", tmpdir.display());
+    } else {
+        println!("FAIL {SCRATCH_CHECK}: {left}");
+        failed.push(SCRATCH_CHECK);
+    }
     let total = started.elapsed().as_secs_f64();
     println!("full output of each step: {}", logs.display());
+    let counted = steps.iter().filter(|step| !step.apart).count() + 1;
+    let failed_counted = steps
+        .iter()
+        .filter(|step| !step.apart && failed.contains(&step.name))
+        .count()
+        + usize::from(failed.contains(&SCRATCH_CHECK));
+    let failed_apart = failed.len() - failed_counted;
+    for line in &apart {
+        println!("apart from the checks: {line}");
+    }
     if failed.is_empty() {
-        println!("all {} checks passed in {total:.0} s", steps.len());
+        println!("all {counted} checks passed in {total:.0} s");
         if dirty {
             println!("but the tree has uncommitted changes: commit them and run again");
             return ExitCode::FAILURE;
@@ -426,9 +525,12 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         println!(
-            "{} of {} checks failed in {total:.0} s: {}",
-            failed.len(),
-            steps.len(),
+            "{failed_counted} of {counted} checks failed{} in {total:.0} s: {}",
+            if failed_apart > 0 {
+                ", and the advisories,"
+            } else {
+                ""
+            },
             failed.join(", ")
         );
         ExitCode::FAILURE
@@ -467,7 +569,13 @@ fn describe(age: Duration) -> String {
 /// Runs `step` for at most its timeout, without the `removed` variables, its
 /// output going to `log`; how it ended, and the output (stdout and stderr, as
 /// they were written).
-fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome, String) {
+fn execute(
+    root: &Path,
+    step: &Step,
+    removed: &[String],
+    log: &Path,
+    tmpdir: &Path,
+) -> (Outcome, String) {
     let (program, args, dir, env) = match &step.run {
         Run::NoPendingSnapshots => {
             return match git(root, &["ls-files", "*.snap.new", "*.pending-snap"]) {
@@ -504,10 +612,95 @@ fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome
             value.replace("<target>", &target.display().to_string()),
         )
     }));
+    if step.own_tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
     match run_bounded(&mut command, step.timeout, log) {
         Ok((outcome, output)) => (outcome, output),
         Err(error) => (Outcome::Failed, format!("cannot run `{program}`: {error}")),
     }
+}
+
+/// The check after the steps that start workers (EXE-003, #422).
+const SCRATCH_CHECK: &str = "test: no workers' scratch directory left in the steps' TMPDIR";
+
+/// The names callgate gives what it makes under a scratch root: a process's
+/// home and, before EXE-003's homes, a worker's directory (#422).
+const SCRATCH_PREFIXES: [&str; 2] = ["callgate-serve-", "callgate-worker-"];
+
+/// The run's own `TMPDIR` for the steps that can start a worker: a fresh,
+/// owner-only directory under the system's temporary directory, so that
+/// what is counted in it is the run's alone, whatever other processes do
+/// in the system's.
+fn fresh_tmpdir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    for attempt in 0..16 {
+        let dir = base.join(format!(
+            "xtask-ci-{}-{nanos:09}-{attempt}",
+            std::process::id()
+        ));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "every name tried under {} is taken",
+        base.display()
+    )))
+}
+
+/// The entries directly under `dir` named as callgate's scratch directories.
+fn scratch_entries(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            SCRATCH_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+/// The check on the steps' `TMPDIR` once they have run: nothing of
+/// callgate's may be left directly in it. When nothing is, the directory
+/// is removed; when something is, it fails naming them, and the directory
+/// is kept to look at.
+fn check_scratch(dir: &Path) -> (Outcome, String) {
+    let left = scratch_entries(dir);
+    if left.is_empty() {
+        let _ = std::fs::remove_dir_all(dir);
+        return (Outcome::Passed, String::new());
+    }
+    let shown: Vec<&str> = left.iter().map(String::as_str).take(20).collect();
+    let more = left.len() - shown.len();
+    (
+        Outcome::Failed,
+        format!(
+            "{} left in {} (kept): {}{}",
+            left.len(),
+            dir.display(),
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ),
+    )
 }
 
 /// Runs `command` with its output in `log`, stopping it and every process
@@ -784,18 +977,27 @@ jobs:
         let steps = steps("<base>", "<head>", "xtask", true, true);
         let commands = ci_yml_commands();
         assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
+        // A command two jobs run (`uv run --locked pytest -q`, in bench and
+        // in conformance) is paired in order: the nth in ci.yml with the nth
+        // step that runs it, so each is held to its own job's timeout.
+        let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str()) {
                 continue;
             }
             let local = local_equivalent(&ci.command);
-            let Some(step) = steps.iter().find(|s| s.display == local) else {
+            let found = steps
+                .iter()
+                .enumerate()
+                .find(|(i, s)| s.display == local && !paired.contains(i));
+            let Some((index, step)) = found else {
                 panic!(
                     "ci.yml job `{}` runs `{}`, which `cargo xtask ci` does not run. Add a step \
                      for it, or add it to RUNNER_SETUP if it only sets up a GitHub runner.",
                     ci.job, ci.command
                 );
             };
+            paired.insert(index);
             assert_eq!(
                 step.timeout, ci.timeout,
                 "`{}` times out after its job `{}`'s timeout-minutes",
@@ -894,6 +1096,78 @@ jobs:
             "{expanded:?}"
         );
         assert_eq!(expanded.last().map(String::as_str), Some("-x"));
+    }
+
+    /// EXE-003, #422 as ruled: the steps that can start a worker run with
+    /// the run's own `TMPDIR`, and the other steps do not.
+    #[test]
+    fn exe_003_every_step_that_can_start_a_worker_runs_with_the_runs_tmpdir() {
+        let steps = steps("<base>", "<head>", "xtask", true, true);
+        let own: Vec<&str> = steps
+            .iter()
+            .filter(|step| step.own_tmpdir)
+            .map(|step| step.name)
+            .collect();
+        assert_eq!(
+            own,
+            [
+                "test: tests, doctests and snapshots",
+                "bench: harness tests",
+                "conformance: suite self-tests",
+            ]
+        );
+        let tmpdir = fresh_tmpdir().expect("a TMPDIR");
+        let log = tmpdir.join("step.log");
+        let printing = |own_tmpdir| Step {
+            name: "prints TMPDIR",
+            display: String::new(),
+            timeout: Duration::from_secs(30),
+            run: Run::Command {
+                program: "sh".into(),
+                args: vec!["-c".into(), "printf %s \"$TMPDIR\"".into()],
+                dir: None,
+                env: Vec::new(),
+            },
+            apart: false,
+            own_tmpdir,
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (_, output) = execute(root, &printing(true), &[], &log, &tmpdir);
+        assert_eq!(output, tmpdir.display().to_string());
+        let (_, output) = execute(root, &printing(false), &[], &log, &tmpdir);
+        assert_ne!(output, tmpdir.display().to_string());
+        let _ = std::fs::remove_dir_all(tmpdir);
+    }
+
+    /// EXE-003, #422 as ruled: after the steps, any `callgate-serve-*` or
+    /// `callgate-worker-*` directly in the run's `TMPDIR` fails the check,
+    /// which names them and keeps the directory; none, and it is removed.
+    #[test]
+    fn exe_003_a_scratch_directory_left_in_the_runs_tmpdir_fails_the_check() {
+        let clean = fresh_tmpdir().expect("a TMPDIR");
+        assert!(
+            clean.starts_with(std::env::temp_dir()),
+            "{}",
+            clean.display()
+        );
+        std::fs::create_dir(clean.join("unrelated")).expect("not callgate's");
+        let (outcome, message) = check_scratch(&clean);
+        assert_eq!(outcome, Outcome::Passed, "{message}");
+        assert!(!clean.exists(), "a TMPDIR with nothing left is removed");
+
+        let left = fresh_tmpdir().expect("a TMPDIR");
+        // Planted as a killed serve and a worker of main's code leave them.
+        std::fs::create_dir(left.join("callgate-serve-planted")).expect("plant");
+        std::fs::create_dir(left.join("callgate-worker-planted")).expect("plant");
+        let (outcome, message) = check_scratch(&left);
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(message.contains(&left.display().to_string()), "{message}");
+        assert!(
+            message.contains("callgate-serve-planted, callgate-worker-planted"),
+            "{message}"
+        );
+        assert!(left.exists(), "a TMPDIR with something left is kept");
+        let _ = std::fs::remove_dir_all(left);
     }
 
     #[test]

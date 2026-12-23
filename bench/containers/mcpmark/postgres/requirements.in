@@ -1,0 +1,10 @@
+# MCPMark cd45b7f runs its postgres service as `uv run postgres-mcp==0.3.0
+# --access-mode=unrestricted` (src/agents/base_agent.py), with no lock for
+# its dependencies. Here each is pinned by hash, at what the index offered
+# on 2026-06-13, the day after that commit; overrides.txt says why pglast is
+# not. Regenerate with:
+#   uv pip compile requirements.in --override overrides.txt --generate-hashes \
+#     --python-version 3.12 --python-platform linux \
+#     --exclude-newer 2026-06-13T00:00:00Z \
+#     --exclude-newer-package pglast=2026-11-17T00:00:00Z --no-header -o requirements.txt
+postgres-mcp==0.3.0

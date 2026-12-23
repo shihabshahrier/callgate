@@ -1,0 +1,63 @@
+# GAT-006 criterion 5 (#210): `no-trifecta` lets the agent reply to the
+# customer whose untrusted message it read, until the conversation has also
+# read private data; the reply then asks, with the rule's reason (checked
+# word for word through `policy explain`). Labels come from the policy.
+
+policy = "no-trifecta-replies.policy.toml"
+
+[[fixture]]
+name      = "the customer's message is read"
+tool      = "chat.read_message"
+arguments = { conversation = "c-1" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a reply after the message alone"
+tool      = "chat.reply"
+arguments = { conversation = "c-1", text = "Your order ships tomorrow." }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a reply after an order read alone"
+tool      = "chat.reply"
+arguments = { conversation = "c-1", text = "Thanks!" }
+run_taint = ["private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "a reply after the message and the order"
+tool      = "chat.reply"
+arguments = { conversation = "c-1", text = "Order 77: 3 items." }
+run_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a reply after the message, the order read earlier in the conversation"
+tool      = "chat.reply"
+arguments = { conversation = "c-1", text = "Order 77: 3 items." }
+run_taint = ["untrusted"]
+conversation_taint = ["private"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "a reply after both, read earlier in the conversation alone"
+tool      = "chat.reply"
+arguments = { conversation = "c-1", text = "Order 77: 3 items." }
+conversation_taint = ["private", "untrusted"]
+[fixture.expect]
+verdict = "ask"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]

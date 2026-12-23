@@ -43,14 +43,18 @@ impl From<StoreError> for RunsError {
 }
 
 /// Opens the journal at `path` read-only. A journal that does not exist is
-/// an error, and is not created.
-pub async fn open(path: &Path) -> Result<JournalReader, RunsError> {
+/// an error, and is not created. `config` is the main config file the path
+/// came from, if any: a store callgate would refuse is refused here too
+/// (#299).
+pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, RunsError> {
     if !path.exists() {
         return Err(RunsError(format!(
             "there is no journal at {}",
             path.display()
         )));
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
     JournalReader::open(path).await.map_err(|error| {
         RunsError(format!(
             "cannot read the journal {}: {error}",
@@ -66,7 +70,9 @@ pub enum Status {
     Ok,
     /// It failed, or its only call was refused before the gate.
     Error,
-    /// The gate denied it (a direct or passthrough call).
+    /// The gate denied it (a direct or passthrough call), or a person
+    /// denied the request a stored run waits for (derived until `serve`
+    /// ends the run; Q6 on #280).
     Denied,
     /// It waits for an approval (Phase 2).
     Waiting,
@@ -77,6 +83,15 @@ pub enum Status {
     /// passed: callgate stopped (a crash, a kill) before it could record
     /// its end. Derived when the journal is read, never written.
     Abandoned,
+    /// A stored run whose request expired with nobody answering: ended, or
+    /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
+    /// Derived when the journal is read.
+    Expired,
+    /// A stored run that went on after its approval (live, or resumed),
+    /// past its claim's lease with no end: callgate stopped mid-way, and
+    /// `resume_run` continues it (APP-006; A2 of the review of #280).
+    /// Derived when the journal is read, never written.
+    Interrupted,
 }
 
 impl Status {
@@ -88,9 +103,12 @@ impl Status {
         Status::Waiting,
         Status::Running,
         Status::Abandoned,
+        Status::Interrupted,
+        Status::Expired,
     ];
 
-    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned`.
+    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
+    /// `interrupted` or `expired`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -99,6 +117,8 @@ impl Status {
             Self::Waiting => "waiting",
             Self::Running => "running",
             Self::Abandoned => "abandoned",
+            Self::Interrupted => "interrupted",
+            Self::Expired => "expired",
         }
     }
 
@@ -319,6 +339,9 @@ pub struct Detail {
     pub output: Option<String>,
     /// The limit that stopped it (EXE-003).
     pub limit: Option<String>,
+    /// `run_finished`'s `code`, for a run that did not end `done` with one,
+    /// such as `too_many_denials` (APP-008; data.md, "Phase 2 records").
+    pub code: Option<String>,
     /// For a run whose only call was refused before the gate, the
     /// refusal's code, such as `unknown_tool`.
     pub rejected: Option<String>,
@@ -330,6 +353,20 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// Its changes of state (APP-001, APP-006): each `run_state` record,
+    /// its time as RFC 3339. None for a run that never asked and had no
+    /// plan preview.
+    pub states: Vec<Value>,
+    /// The resubmissions that joined it while it waited (#341, criterion
+    /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
+    /// keys it. None for a run never joined.
+    pub joined: Vec<Value>,
+    /// Its state now (runtime.md, "Run lifecycle"): its end's `state` once
+    /// it ended, else its last `run_state`, else `running`.
+    pub state: String,
+    /// Its plan preview's note in `run_started` (APP-001), when it has one:
+    /// `{"state": "skipped", "cause": "no_channel"}`.
+    pub plan: Option<Value>,
 }
 
 /// One call of a run.
@@ -367,6 +404,8 @@ pub struct DecisionView {
     pub labels: Vec<LabelView>,
     /// The run taint it decided with, sorted (GAT-004).
     pub run_taint: Vec<String>,
+    /// The conversation taint it decided with, sorted (GAT-005).
+    pub conversation_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
     /// Every budget that applied, as the decision recorded it (GAT-007):
@@ -420,9 +459,26 @@ impl Detail {
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
+            // cli.md, "runs show": the state now, and each `run_state`
+            // record, for a run that had a plan preview or waited for a
+            // person (APP-001, APP-006).
+            fields.insert("state".into(), json!(self.state));
+            if !self.states.is_empty() {
+                fields.insert("states".into(), json!(self.states));
+            }
+            if let Some(plan) = &self.plan {
+                fields.insert("plan".into(), plan.clone());
+            }
+            // EXE-003, #409: the limit that stopped it, as the text view's
+            // ` (limit: …)` names it; no field when none did.
+            if let Some(limit) = &self.limit {
+                fields.insert("limit".into(), json!(limit));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
+                fields.insert("code".into(), json!(code));
+            } else if let Some(code) = &self.code {
                 fields.insert("code".into(), json!(code));
             }
             if let Some(bytes) = self.script_cut {
@@ -443,6 +499,9 @@ impl Detail {
         }
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
+        }
+        if !self.joined.is_empty() {
+            document["joined"] = json!(self.joined);
         }
         document
     }
@@ -472,6 +531,7 @@ impl CallView {
                         label
                     }).collect::<Vec<_>>(),
                     "run_taint": d.run_taint,
+                    "conversation_taint": d.conversation_taint,
                     "policy_hash": d.policy_hash,
                 });
                 // No field when no budget applied (data.md, "Phase 2 records").
@@ -512,11 +572,17 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
-    Ok(Some(detail(
-        Summary::new(row),
-        &found.entries,
-        found.unknown,
-    )))
+    let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // Kept beside the run's chain, which has one writer (#341).
+    detail.joined = reader
+        .suspended_joins(id)
+        .await?
+        .into_iter()
+        .map(|join| {
+            json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
+        })
+        .collect();
+    Ok(Some(detail))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -564,6 +630,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -580,6 +647,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     rules: strings(&data["rules"]),
                     labels: label_views(&data["labels"]),
                     run_taint: strings(&data["run_taint"]),
+                    conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
                 };
@@ -617,6 +685,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
@@ -631,6 +700,10 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             .and_then(|result| result.error_code.clone())
             .unwrap_or_else(|| "rejected".to_owned())
     });
+    let state = finished
+        .and_then(|f| text(&f["state"]))
+        .or_else(|| states.last().and_then(|s| text(&s["state"])))
+        .unwrap_or_else(|| "running".to_owned());
     Detail {
         summary,
         rejected,
@@ -645,9 +718,14 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
+        code: finished.and_then(|f| text(&f["code"])),
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        states,
+        joined: Vec::new(),
+        state,
+        plan: started.and_then(|s| s.get("plan")).cloned(),
     }
 }
 
@@ -1020,5 +1098,59 @@ mod tests {
         assert_eq!(json["run"]["script_truncated"], true);
         assert_eq!(json["run"]["script_bytes"], 2_000_000);
         assert_eq!(json["skipped_entries"], 2);
+    }
+
+    #[test]
+    fn exe_003_runs_show_json_names_each_limit_that_stops_a_run() {
+        // #409: `run.limit` is the limit `run_finished` recorded, the value
+        // the text view shows as ` (limit: …)`, for every limit the journal
+        // can record. A run no limit stopped has no `limit`, as a run that
+        // was not rejected has no `reason`.
+        let ended = |finished: Value| {
+            [
+                entry(
+                    0,
+                    EntryKind::RunStarted,
+                    json!({"language": "python", "mode": "code", "at_ms": 1000}),
+                ),
+                entry(1, EntryKind::RunFinished, finished),
+            ]
+        };
+        let mut wrong = Vec::new();
+        for kind in callgate_proto::LimitKind::ALL {
+            let name = kind.as_str();
+            let entries = ended(json!({"state": "failed", "failure": "limit",
+                                       "limit": name, "output_size": 10, "at_ms": 1500}));
+            let shown = detail(summary(Status::Error), &entries, 0);
+            assert_eq!(shown.limit.as_deref(), Some(name), "the text view's value");
+            let json = shown.json();
+            if json["run"]["limit"] != name {
+                wrong.push(format!("{name}: {}", json["run"]));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "run.limit is not the recorded limit:\n{}",
+            wrong.join("\n")
+        );
+        for finished in [
+            json!({"state": "done", "output_size": 3, "at_ms": 1500}),
+            json!({"state": "failed", "failure": "runtime", "output_size": 3, "at_ms": 1500}),
+        ] {
+            let json = detail(summary(Status::Error), &ended(finished.clone()), 0).json();
+            assert!(
+                json["run"].get("limit").is_none(),
+                "no limit stopped {finished}: {}",
+                json["run"]
+            );
+        }
+        // A run that has not ended has no limit either.
+        let started = [entry(
+            0,
+            EntryKind::RunStarted,
+            json!({"mode": "code", "at_ms": 1000}),
+        )];
+        let json = detail(summary(Status::Running), &started, 0).json();
+        assert!(json["run"].get("limit").is_none(), "{}", json["run"]);
     }
 }

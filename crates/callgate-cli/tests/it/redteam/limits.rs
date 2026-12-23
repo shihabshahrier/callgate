@@ -100,6 +100,7 @@ verdict = "allow"
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -901,4 +902,143 @@ async fn exe_003_pool_survives_1000_violations() {
         "serve leaked descriptors"
     );
     session.stop().await;
+}
+
+/// A script that makes its 3 tool calls (`calls_per_run = 3`), then only
+/// reads, past the `suspensions` bound.
+const PAST_SUSPENSIONS: &str = "import callgate\n\
+     for i in range(3):\n    svc.ping()\n\
+     while True:\n    try:\n        callgate.read_output('out_nope')\n    \
+     except Exception:\n        pass\n";
+
+/// `callgate runs show <run_id>` in `setup`'s project: its `--json`
+/// document, then its text view.
+fn shown(setup: &Setup, run_id: &str) -> (Value, String) {
+    let dir = setup.dir.path();
+    let json = crate::support::callgate(dir, &["runs", "show", run_id, "--json"]);
+    assert_eq!(json.code, Some(0), "runs show --json: {}", json.stderr);
+    let text = crate::support::callgate(dir, &["runs", "show", run_id]);
+    assert_eq!(text.code, Some(0), "runs show: {}", text.stderr);
+    let document = serde_json::from_str(&json.stdout)
+        .unwrap_or_else(|error| panic!("runs show --json is not JSON ({error}): {}", json.stdout));
+    (document, text.stdout)
+}
+
+/// Runs a good script, then `code`, which must exceed `limit`, and checks
+/// that `runs show --json` names the limit as `run.limit`, as the text view
+/// does, and has no `limit` for the good run (#409).
+async fn shows_the_limit(limits: &str, calls_per_run: u32, code: &str, limit: &str) {
+    let setup = Setup::new(limits, calls_per_run);
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let ran = session.execute(code).await;
+    assert_eq!(
+        ran.answer.error_code().as_deref(),
+        Some("limit_exceeded"),
+        "{code:?}: {}",
+        ran.answer.text()
+    );
+    session.stop().await;
+    let ended: Vec<(String, Option<String>)> = journal_entries(setup.dir.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+        .map(|e| {
+            let recorded = e
+                .data
+                .get("limit")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (e.run_id, recorded)
+        })
+        .collect();
+    let stopped: Vec<&(String, Option<String>)> = ended
+        .iter()
+        .filter(|(_, recorded)| recorded.is_some())
+        .collect();
+    let free: Vec<&(String, Option<String>)> = ended
+        .iter()
+        .filter(|(_, recorded)| recorded.is_none())
+        .collect();
+    assert!(
+        stopped.len() == 1 && free.len() == 1,
+        "one run ended on a limit and one on none: {ended:?}"
+    );
+    let (stopped, recorded) = stopped[0];
+    assert_eq!(recorded.as_deref(), Some(limit), "the journal's limit");
+
+    let (json, text) = shown(&setup, stopped);
+    assert_eq!(json["run"]["limit"], limit, "{}", json["run"]);
+    assert!(
+        text.contains(&format!("(limit: {limit})")),
+        "the text view names another limit, or none:\n{text}"
+    );
+
+    let (json, text) = shown(&setup, &free[0].0);
+    assert!(
+        json["run"].get("limit").is_none(),
+        "the good run: {}",
+        json["run"]
+    );
+    assert!(!text.contains("(limit:"), "{text}");
+}
+
+#[rstest::rstest]
+#[case::wall_time(
+    "wall_ms = 3000, cpu_ms = 60000",
+    100,
+    "while True:\n    pass\n",
+    "wall_time"
+)]
+#[case::memory("memory_mb = 64", 100, "x = 'a' * (512 * 1024 * 1024)\n", "memory")]
+#[case::tool_calls(
+    "wall_ms = 60000",
+    100,
+    "for i in range(101):\n    svc.ping()\n",
+    "tool_calls"
+)]
+#[case::output(
+    "output_kb = 64",
+    100,
+    "s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n",
+    "output"
+)]
+#[case::recursion(
+    "recursion = 100",
+    100,
+    "def f(n):\n    return f(n + 1)\n\nf(0)\n",
+    "recursion"
+)]
+#[case::message_size(
+    "memory_mb = 256",
+    100,
+    "svc.store(blob='x' * (10 * 1024 * 1024))\n",
+    "message_size"
+)]
+#[case::suspensions("wall_ms = 20000", 3, PAST_SUSPENSIONS, "suspensions")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_runs_show_json_names_the_limit_that_stopped_the_run(
+    #[case] limits: &str,
+    #[case] calls_per_run: u32,
+    #[case] code: &str,
+    #[case] limit: &str,
+) {
+    // #409: a program reading `runs show --json` can tell a run stopped at
+    // `calls_per_run` (or any other limit) from any other failed run.
+    shows_the_limit(limits, calls_per_run, code, limit).await;
+}
+
+/// The CPU-time case of
+/// [`exe_003_runs_show_json_names_the_limit_that_stopped_the_run`]: CPU
+/// time is limited on Linux only.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_runs_show_json_names_the_cpu_time_limit() {
+    shows_the_limit(
+        "cpu_ms = 1000, wall_ms = 60000",
+        100,
+        "while True:\n    pass\n",
+        "cpu_time",
+    )
+    .await;
 }

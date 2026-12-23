@@ -1,0 +1,3 @@
+Data science combines statistics and programming.
+Python libraries like pandas are essential.
+Visualization tools help communicate insights.

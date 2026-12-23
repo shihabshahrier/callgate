@@ -23,18 +23,28 @@
 //!   unknown, and it is never sent again. The run stops with
 //!   `unknown_outcome`, naming the call, and a `result` record with status
 //!   `unknown` marks it for `callgate runs show`.
+//! - **Not recorded, not sent, and journaled** (the call that asked before
+//!   the run was suspended): it is decided again only as that same call;
+//!   another call there stops the run with `replay_diverged`, and nothing
+//!   is sent (A1 of the review of #280).
 //! - **Neither.** The call is made as any call is.
 //!
-//! The lookup is complete but not called yet: APP-006 (#218) resumes runs
-//! through it (ruling 1 on #221's builder questions).
-#![allow(
-    dead_code,
-    reason = "APP-006 (#218) resumes runs through the lookup (ruling 1 on #221)"
-)]
+//! `resume_run` (APP-006) serves a resumed run's calls through it.
+//!
+//! **Taint.** A run's taint (GAT-004) is kept in memory while the run runs,
+//! and a served call is not decided, so a replay would start clean. The
+//! journal holds what each result and read added (`labels_added`), so
+//! [`Recorded::taint`] gives the run's taint back, from the chain that
+//! [`Recorded::read`] verified, and the replay starts with it: the pending
+//! call and every later one are decided with the taint the run had. A
+//! pending call of a batch (EXE-006) was decided before the batch's
+//! results came back (ruling 1 on #229), so what they added is held back
+//! until its batch is decided again ([`Recorded::added_after_decision`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use callgate_exec::ToolOutcome;
+use callgate_gate::approvals::Taint;
 use callgate_journal::{
     Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, verify_chain,
 };
@@ -48,13 +58,27 @@ use serde_json::{Value, json};
 pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     match outcome {
         ToolOutcome::Result(value) => Some(json!({"result": value})),
-        ToolOutcome::Error(error) => Some(json!({"error": error.structured()})),
+        // A call that ended its run (APP-008) is recorded with the error
+        // that ended it, `too_many_denials`, which [`outcome_of`] reads
+        // back as the end: a replay (JRN-005) ends at the same call.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
+            Some(json!({"error": error.structured()}))
+        }
         _ => None,
     }
 }
 
-/// The outcome `value` records ([`outcome_value`]), if it is one.
-fn outcome_of(value: &Value) -> Option<ToolOutcome> {
+/// The recorded value of a call whose refusal ended a stored run (APP-006,
+/// APP-008; F4 of the design review of #291): its error, marked as the end,
+/// so a replay ([`outcome_of`]) ends the run at that call, as the resume
+/// that found it refused did, and its script never sees it.
+pub(crate) fn ending_value(error: &ModelError) -> Value {
+    json!({"error": error.structured(), "ends": true})
+}
+
+/// The outcome `value` records ([`outcome_value`], [`ending_value`]), if it
+/// is one.
+pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
     }
@@ -64,6 +88,11 @@ fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     let mut shown = ModelError::new(code, text("message")?, text("reason")?, text("next")?);
     if let Some(details) = error.get("details") {
         shown = shown.details(details.clone());
+    }
+    // Only the host ends a run with `too_many_denials` (APP-008); no call
+    // returns it. A stored run's refusal is marked as its end.
+    if code == ErrorCode::TooManyDenials || value["ends"] == json!(true) {
+        return Some(ToolOutcome::End(shown));
     }
     Some(ToolOutcome::Error(shown))
 }
@@ -75,7 +104,56 @@ fn outcome_of(value: &Value) -> Option<ToolOutcome> {
 pub(crate) struct Recorded {
     run_id: String,
     calls: BTreeMap<u64, Entry>,
+    /// Per sequence, its `read_output` entry (A5 of the review of #280).
+    reads: BTreeMap<u64, Entry>,
     sent: BTreeSet<u64>,
+    /// Per sequence, the size of a result the run's script got (`ok` or
+    /// `tool_error`), as its record holds it: what a replay counts toward
+    /// `run_results_mb` again (#311).
+    sizes: BTreeMap<u64, u64>,
+    /// What the run's results and reads added to its taint, in the order
+    /// they added it: each label once, a result's with its call's tool, a
+    /// read's with its source run (GAT-004). Each with the position in the
+    /// journal of the entry that added it.
+    taint: Vec<(usize, Taint)>,
+    /// Per sequence, the position in the journal of its first decision.
+    decided_at: BTreeMap<u64, usize>,
+    /// The requests whose `approval` record the chain holds (H of the
+    /// architect's read of #419's `c361954f`).
+    approvals: BTreeSet<String>,
+}
+
+/// The function a script reads its kept outputs with.
+const READ_OUTPUT: &str = "callgate.read_output";
+
+/// Run `run_id`'s entries, once its chain verifies; else the reason.
+async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
+    journal
+        .entries(run_id)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|entries| {
+            verify_chain(&entries)
+                .map(|()| entries)
+                .map_err(|error| error.to_string())
+        })
+}
+
+/// The requests whose `approval` record run `run_id`'s chain holds, once
+/// the chain verifies (H of the architect's read of #419's `c361954f`): a
+/// claimer that stopped after it claimed a run may or may not have got its
+/// records stored. `Err` with the reason when the journal cannot be read or
+/// does not verify; nothing is journaled here.
+pub(crate) async fn approvals_recorded(
+    journal: &Journal,
+    run_id: &str,
+) -> Result<BTreeSet<String>, String> {
+    Ok(verified(journal, run_id)
+        .await?
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Approval)
+        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+        .collect())
 }
 
 /// How [`Recorded::serve`] answers a call.
@@ -99,16 +177,7 @@ impl Recorded {
     /// that code. (A chain cut at its end still verifies; threat-model B5
     /// records it, and APP-007's receipts close it.)
     pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let checked = journal
-            .entries(run_id)
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|entries| {
-                verify_chain(&entries)
-                    .map(|()| entries)
-                    .map_err(|error| error.to_string())
-            });
-        let entries = match checked {
+        let entries = match verified(journal, run_id).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
@@ -118,18 +187,68 @@ impl Recorded {
                 return Err(unresumable(run_id));
             }
         };
-        let mut calls = BTreeMap::new();
+        let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
+        let mut reads = BTreeMap::new();
         let mut sent = BTreeSet::new();
-        for entry in entries {
+        let mut sizes = BTreeMap::new();
+        let mut decided_at = BTreeMap::new();
+        let mut taint: Vec<(usize, Taint)> = Vec::new();
+        let mut approvals = BTreeSet::new();
+        let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
+            if !taint.iter().any(|(_, had)| had.label == label) {
+                taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
+            }
+        };
+        for (at, entry) in entries.into_iter().enumerate() {
+            if entry.kind == EntryKind::Approval
+                && let Some(approval_id) = entry.data["approval_id"].as_str()
+            {
+                approvals.insert(approval_id.to_owned());
+            }
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
+            let added: Vec<String> = entry.data["labels_added"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             match entry.kind {
                 EntryKind::Call => {
                     calls.entry(seq).or_insert(entry);
                 }
-                EntryKind::Decision if entry.data["verdict"] == "allow" => {
-                    sent.insert(seq);
+                EntryKind::ReadOutput => {
+                    let source = entry.data["source_run_id"].as_str().map(str::to_owned);
+                    for label in &added {
+                        add(at, label, READ_OUTPUT, source.as_deref());
+                    }
+                    reads.entry(seq).or_insert(entry);
+                }
+                EntryKind::Decision => {
+                    decided_at.entry(seq).or_insert(at);
+                    if entry.data["verdict"] == "allow" {
+                        sent.insert(seq);
+                    }
+                }
+                EntryKind::Result => {
+                    // A result the script got counts toward the run's
+                    // results (DAT-002); a failure, an abandoned or unknown
+                    // call does not, as in the live run.
+                    if matches!(entry.data["status"].as_str(), Some("ok" | "tool_error"))
+                        && let Some(size) = entry.data["size"].as_u64()
+                    {
+                        sizes.entry(seq).or_insert(size);
+                    }
+                    let tool = calls
+                        .get(&seq)
+                        .and_then(|call| call.data["tool"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    for label in &added {
+                        add(at, label, &tool, None);
+                    }
                 }
                 _ => {}
             }
@@ -137,8 +256,101 @@ impl Recorded {
         Ok(Self {
             run_id: run_id.to_owned(),
             calls,
+            reads,
             sent,
+            sizes,
+            taint,
+            decided_at,
+            approvals,
         })
+    }
+
+    /// Whether the run's chain holds an `approval` record of request
+    /// `approval_id` (H of the architect's read of #419's `c361954f`).
+    pub(crate) fn holds_approval(&self, approval_id: &str) -> bool {
+        self.approvals.contains(approval_id)
+    }
+
+    /// The size of call `seq`'s result as its record holds it, when the
+    /// run's script got one (#311): a replay counts it toward
+    /// `run_results_mb` as the live run did, in the same order.
+    pub(crate) fn result_size(&self, seq: u64) -> Option<u64> {
+        self.sizes.get(&seq).copied()
+    }
+
+    /// The run's taint as its journal holds it, each label attributed as
+    /// `why` (the request the run waits on, sealed with it) names it when it
+    /// does: a read's label then names the call in the source run that
+    /// added it. A label the journal holds is never dropped, whatever `why`
+    /// says.
+    pub(crate) fn taint(&self, why: &[Taint]) -> Vec<Taint> {
+        self.taint
+            .iter()
+            .map(|(_, taint)| {
+                why.iter()
+                    .find(|named| named.label == taint.label)
+                    .cloned()
+                    .unwrap_or_else(|| taint.clone())
+            })
+            .collect()
+    }
+
+    /// The labels of [`taint`](Self::taint) first added after call `seq`
+    /// was first decided: by the other calls of its batch (EXE-006), whose
+    /// results came back while it asked. The run decided it without them
+    /// (ruling 1 on #229), so a replay decides it again without them, and
+    /// adds them once its batch is decided; none is dropped. None for a
+    /// call the journal holds no decision of.
+    pub(crate) fn added_after_decision(&self, seq: u64) -> Vec<String> {
+        let Some(&decided) = self.decided_at.get(&seq) else {
+            return Vec::new();
+        };
+        self.taint
+            .iter()
+            .filter(|(at, _)| *at > decided)
+            .map(|(_, taint)| taint.label.clone())
+            .collect()
+    }
+
+    /// The answer to read `seq` of the run, of `read`, from what the run
+    /// recorded (A5 of the review of #280): a replay never reads the output
+    /// store, which another `serve`, a restart or the 30-minute idle would
+    /// answer differently. A read the run made is served as it was the
+    /// first time; one whose outcome was not recorded, or that is not the
+    /// same read, stops the run, and a sequence that was a call is a
+    /// divergence. `Send` for a read the run had not made yet.
+    pub(crate) async fn serve_read(
+        &self,
+        journal: &Journal,
+        seq: u64,
+        read: &callgate_exec::OutputRead,
+    ) -> Served {
+        let run_id = &self.run_id;
+        let Some(entry) = self.reads.get(&seq) else {
+            if self.calls.contains_key(&seq) {
+                return Served::Stop(diverged(run_id, seq, READ_OUTPUT));
+            }
+            return Served::Send;
+        };
+        if !journal.records_read(entry, run_id, seq, &read.handle, read.offset, read.limit) {
+            return Served::Stop(diverged(run_id, seq, READ_OUTPUT));
+        }
+        let recorded = match journal.recorded_outcome(run_id, seq).await {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => return Served::Stop(unreadable(run_id, seq)),
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, seq, error = %error, "a recorded read does not open");
+                return Served::Stop(unreadable(run_id, seq));
+            }
+        };
+        let Some(answer) = outcome_of(&recorded) else {
+            return Served::Stop(unreadable(run_id, seq));
+        };
+        let arguments = json!({"handle": read.handle, "offset": read.offset, "limit": read.limit});
+        journal
+            .replayed(Replayed::new(run_id, seq, READ_OUTPUT, arguments, recorded))
+            .await;
+        Served::Answer(answer)
     }
 
     /// The answer to call `seq` of the run, to `tool` (`server.tool`) with
@@ -164,6 +376,19 @@ impl Recorded {
                     .result(ResultRecord::unknown_outcome(run_id, seq))
                     .await;
                 return Served::Stop(unknown_outcome(run_id, seq, tool));
+            }
+            // A call the journal holds with no outcome (the call that asked)
+            // is decided again only as that same call: a script that now
+            // calls something else there has diverged, and nothing is sent
+            // (A1 of the review of #280).
+            if let Some(entry) = self.calls.get(&seq)
+                && !journal.records_call(entry, run_id, seq, tool, arguments)
+            {
+                return Served::Stop(diverged(run_id, seq, tool));
+            }
+            // The run read an output there; now it calls a tool.
+            if self.reads.contains_key(&seq) {
+                return Served::Stop(diverged(run_id, seq, tool));
             }
             return Served::Send;
         };
@@ -229,6 +454,32 @@ fn unresumable(run_id: &str) -> ModelError {
         "Tell the user the journal of this run is damaged.",
     )
     .details(json!({"run_id": run_id}))
+}
+
+impl Recorded {
+    /// The run stopped at call `seq`, the call that asked, which the
+    /// replay ended before it reached (E2 of the re-review of #280): a
+    /// divergence, never a success, since the approved call was never made.
+    pub(crate) fn ended_before(&self, seq: u64) -> ModelError {
+        let tool = self
+            .calls
+            .get(&seq)
+            .and_then(|entry| entry.data["tool"].as_str())
+            .unwrap_or("the call that asked");
+        ended_early(&self.run_id, seq, tool)
+    }
+}
+
+/// `internal_error`, cause `replay_diverged`, at call `seq`, which the
+/// resumed run ended without making.
+fn ended_early(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!("The resumed run ended before its call #{seq} (`{tool}`), which it made the first time, so the run stopped."),
+        "A resumed script must make the same calls, with the same arguments, in the same order.",
+        "Tell the user; submitting the script again starts a new run.",
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "cause": "replay_diverged"}))
 }
 
 /// `internal_error`, cause `replay_diverged`: call `seq` is not the call
@@ -714,5 +965,249 @@ mod tests {
         ] {
             assert_eq!(outcome_of(&broken), None, "{broken}");
         }
+    }
+
+    /// A1 of the review of #280: the call that asked before the run was
+    /// suspended has a call record and no outcome. A replay decides it
+    /// again only as that same call; another tool, or other arguments,
+    /// there is a divergence, and nothing is sent.
+    #[tokio::test]
+    async fn app_006_the_call_that_asked_is_decided_again_only_as_itself() {
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(
+            &journal,
+            &gate,
+            1,
+            TOOL,
+            &args,
+            Some(&ToolOutcome::Result(json!("ok"))),
+        )
+        .await;
+        // Seq 2 asked: its call record, and no decision past the ask.
+        journal
+            .call(CallRecord::new(
+                RUN,
+                2,
+                "repo.refund",
+                json!({"order": "o-1"}),
+            ))
+            .await;
+        let recorded = recorded(&journal).await;
+        assert!(matches!(
+            recorded
+                .serve(&journal, 2, "repo.refund", &json!({"order": "o-1"}))
+                .await,
+            Served::Send
+        ));
+        for (tool, other) in [
+            ("repo.refund", json!({"order": "o-2"})),
+            ("repo.fetch", json!({"order": "o-1"})),
+        ] {
+            let error = stopped(
+                recorded.serve(&journal, 2, tool, &other).await,
+                ErrorCode::InternalError,
+            );
+            assert_eq!(
+                error.details_value().expect("details")["cause"],
+                "replay_diverged"
+            );
+        }
+        // Past what the run journaled, a call is made as any call is.
+        assert!(matches!(
+            recorded.serve(&journal, 3, "repo.fetch", &json!({})).await,
+            Served::Send
+        ));
+    }
+
+    /// A5 of the review of #280: a replayed read is served from what the
+    /// run recorded, never from the output store. Another handle, offset or
+    /// limit (E3 of its re-review) at that sequence, a read where the run
+    /// called a tool, a call where it read, and a read whose outcome was not
+    /// recorded all stop the run.
+    #[tokio::test]
+    async fn app_006_a_replayed_read_is_served_from_its_record() {
+        use callgate_exec::OutputRead as Read;
+        use callgate_journal::OutputRead;
+
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(
+            &journal,
+            &gate,
+            1,
+            TOOL,
+            &args,
+            Some(&ToolOutcome::Result(json!("ok"))),
+        )
+        .await;
+        journal
+            .read_output(OutputRead::read(RUN, 2, "out_1", "run_source", 0, 5).limit(5))
+            .await;
+        journal
+            .record_outcome(RUN, 2, json!({"result": "hello"}))
+            .await;
+        journal
+            .read_output(OutputRead::read(RUN, 3, "out_1", "run_source", 5, 5).limit(5))
+            .await;
+        let recorded = recorded(&journal).await;
+        let read = |handle: &str, offset: u64| Read::new(handle, offset, 5);
+
+        let Served::Answer(answer) = recorded.serve_read(&journal, 2, &read("out_1", 0)).await
+        else {
+            panic!("not served");
+        };
+        assert_eq!(answer, ToolOutcome::Result(json!("hello")));
+        let replayed = entries_of(&journal, EntryKind::Replayed).await;
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["sequence"], 2);
+
+        for (seq, handle, offset, code) in [
+            (2, "out_2", 0, ErrorCode::InternalError),
+            (2, "out_1", 1, ErrorCode::InternalError),
+            (1, "out_1", 0, ErrorCode::InternalError),
+            (3, "out_1", 5, ErrorCode::JournalError),
+        ] {
+            stopped(
+                recorded
+                    .serve_read(&journal, seq, &read(handle, offset))
+                    .await,
+                code,
+            );
+        }
+        // The same handle and offset, with another limit.
+        stopped(
+            recorded
+                .serve_read(&journal, 2, &Read::new("out_1", 0, 100))
+                .await,
+            ErrorCode::InternalError,
+        );
+        // A tool call where the run read an output.
+        stopped(
+            recorded.serve(&journal, 2, "repo.fetch", &json!({})).await,
+            ErrorCode::InternalError,
+        );
+        // A read past what the run journaled reads the store.
+        assert!(matches!(
+            recorded.serve_read(&journal, 4, &read("out_1", 0)).await,
+            Served::Send
+        ));
+    }
+
+    /// GAT-004 with APP-006 (#280): the taint a replay starts from is what
+    /// the run's results and reads added, in the journal's order, each
+    /// label once. The request's `why` names a label's call where it names
+    /// the label; a label it leaves out is kept all the same.
+    #[tokio::test]
+    async fn app_006_a_resumed_runs_taint_is_its_journals() {
+        use callgate_journal::OutputRead;
+
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(&journal, &gate, 1, "repo.get_issue", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})).labels_added(["untrusted"]),
+            )
+            .await;
+        journal
+            .read_output(
+                OutputRead::read(RUN, 2, "out_1", "run_source", 0, 10)
+                    .limit(10)
+                    .labels_added(["private", "untrusted"]),
+            )
+            .await;
+        sent(&journal, &gate, 3, "repo.get_file", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 3, CallStatus::Ok, json!({}))
+                    .labels_added(["private", "finance"]),
+            )
+            .await;
+        let recorded = recorded(&journal).await;
+
+        let taint = |label: &str, tool: &str, run_id: Option<&str>| {
+            Taint::call(label.to_owned(), tool.to_owned(), run_id.map(str::to_owned))
+        };
+        // No `why`: a read's label names the function and its source run.
+        assert_eq!(
+            recorded.taint(&[]),
+            [
+                taint("untrusted", "repo.get_issue", None),
+                taint("private", READ_OUTPUT, Some("run_source")),
+                taint("finance", "repo.get_file", None),
+            ]
+        );
+        // The request names the call in the source run that added `private`,
+        // and leaves `finance` out: it is kept.
+        let why = [
+            taint("untrusted", "repo.get_issue", None),
+            taint("private", "repo.read_file", Some("run_source")),
+        ];
+        assert_eq!(
+            recorded.taint(&why),
+            [
+                taint("untrusted", "repo.get_issue", None),
+                taint("private", "repo.read_file", Some("run_source")),
+                taint("finance", "repo.get_file", None),
+            ]
+        );
+    }
+
+    /// EXE-006 with APP-006: a gather's calls are decided before any of
+    /// their results comes back (ruling 1 on #229), so the labels its other
+    /// calls added after the asking call was decided are the ones a replay
+    /// holds back from it, in the journal's order; a label the run had
+    /// before is not among them, nor one added again.
+    #[tokio::test]
+    async fn exe_006_the_labels_a_gather_added_after_its_ask_was_decided() {
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(&journal, &gate, 1, "repo.get_issue", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})).labels_added(["untrusted"]),
+            )
+            .await;
+        // The gather: 2 and 4 allowed, 3 asked about, each decided in turn
+        // before any goes out.
+        sent(&journal, &gate, 2, "repo.get_file", &args, None).await;
+        journal
+            .call(CallRecord::new(RUN, 3, "repo.refund", args.clone()))
+            .await;
+        let asking = Gate::new(
+            Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy"),
+            journal.clone(),
+        )
+        .approvals(true);
+        let decided = asking
+            .check(
+                &Call::new("repo.refund", args.clone()).sequence(3),
+                &RunState::new(RUN).calls(2),
+            )
+            .await;
+        assert!(matches!(decided, Outcome::NeedsApproval(_)));
+        sent(&journal, &gate, 4, "repo.fetch", &args, None).await;
+        // Their results, back while 3 waits.
+        journal
+            .result(
+                ResultRecord::new(RUN, 4, CallStatus::Ok, json!({}))
+                    .labels_added(["finance", "untrusted"]),
+            )
+            .await;
+        journal
+            .result(ResultRecord::new(RUN, 2, CallStatus::Ok, json!({})).labels_added(["private"]))
+            .await;
+        let recorded = recorded(&journal).await;
+
+        assert_eq!(recorded.added_after_decision(3), ["finance", "private"]);
+        // 4 was decided after 3, and before any result of the gather.
+        assert_eq!(recorded.added_after_decision(4), ["finance", "private"]);
+        assert_eq!(
+            recorded.added_after_decision(1),
+            ["untrusted", "finance", "private"]
+        );
+        // A sequence with no decision holds nothing back.
+        assert!(recorded.added_after_decision(9).is_empty());
     }
 }

@@ -1,0 +1,1 @@
+{"name": "a call", "tool": "github.get_file", "arguments": {"owner": "acme", "repo": "internal", "n": 12345678901234567890, "x": 1.5e300, "deep": [[{"a": null}]]}, "caller": "adapter", "annotations": {"readOnlyHint": true}, "trust_annotations": true, "run_taint": ["untrusted"], "run_calls": 3, "conversation_taint": [], "over_budget": ["rate"], "approved": false}

@@ -10,11 +10,13 @@ use serde_json::{Value, json};
 /// The workspace version, which every package carries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The crates published to crates.io: `callgate`, `callgate-cli` and the
-/// workspace crates they depend on (decisions.md). Every other workspace
-/// crate has `publish = false`.
+/// The crates published to crates.io: `callgate`, `callgate-cli`,
+/// `callgate-schema` (the schema worker's, #347) and the workspace crates
+/// they depend on (decisions.md), each after what it depends on. Every other
+/// workspace crate has `publish = false`.
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
+    "callgate-confine",
     "callgate-policy",
     "callgate-gate",
     "callgate-journal",
@@ -23,13 +25,16 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-mcp",
     "callgate-secrets",
     "callgate-worker",
+    "callgate-schema",
     "callgate",
     "callgate-cli",
 ];
 
-/// The binaries `callgate-cli` ships, side by side (decision on #112): every
-/// package holds both, and `callgate serve` finds the worker next to itself.
-pub const BINARIES: &[&str] = &["callgate", "callgate-worker"];
+/// The binaries every package holds, side by side (decision on #112; #347):
+/// `callgate-cli`'s `callgate` and `callgate-worker`, and `callgate-schema`'s
+/// `callgate-schema-worker`. `callgate serve` finds both workers next to
+/// itself.
+pub const BINARIES: &[&str] = &["callgate", "callgate-worker", "callgate-schema-worker"];
 
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
@@ -48,6 +53,8 @@ pub struct NpmPlatform {
     pub exe: &'static str,
     /// The worker binary's file name, beside `exe`.
     pub worker: &'static str,
+    /// The schema worker binary's file name, beside `exe` (#347).
+    pub schema_worker: &'static str,
     pub label: &'static str,
 }
 
@@ -61,6 +68,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         label: "macOS arm64",
     },
     NpmPlatform {
@@ -70,6 +78,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         label: "macOS x64",
     },
     NpmPlatform {
@@ -79,6 +88,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         label: "Linux arm64, static",
     },
     NpmPlatform {
@@ -88,6 +98,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         label: "Linux x64, static",
     },
     NpmPlatform {
@@ -97,6 +108,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate.exe",
         worker: "callgate-worker.exe",
+        schema_worker: "callgate-schema-worker.exe",
         label: "Windows x64",
     },
 ];
@@ -112,8 +124,8 @@ impl NpmPlatform {
             "name": self.package(),
             "version": VERSION,
             "description": format!(
-                "The callgate binaries (callgate and callgate-worker) for {}. Installed by the \
-                 `callgate` package.",
+                "The callgate binaries (callgate, callgate-worker and callgate-schema-worker) \
+                 for {}. Installed by the `callgate` package.",
                 self.label
             ),
             "license": "Apache-2.0",
@@ -208,26 +220,36 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
 }
 
 /// Writes `platform`'s package into `out`: `binary` as its `callgate`, and
-/// the `callgate-worker` beside `binary` as its worker, both in `bin/`.
+/// the `callgate-worker` and `callgate-schema-worker` beside `binary` as its
+/// workers, all in `bin/`.
 fn write_platform_package(
     platform: &NpmPlatform,
     binary: &Path,
     out: &Path,
 ) -> std::io::Result<()> {
     let worker = binary.with_file_name(platform.worker);
-    if !worker.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "{} is not beside {}: build callgate-cli, which builds both",
-                platform.worker,
-                binary.display()
-            ),
-        ));
+    let schema_worker = binary.with_file_name(platform.schema_worker);
+    for (path, name, build) in [
+        (&worker, platform.worker, "callgate-cli"),
+        (&schema_worker, platform.schema_worker, "callgate-schema"),
+    ] {
+        if !path.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{name} is not beside {}: build {build} for the same target",
+                    binary.display()
+                ),
+            ));
+        }
     }
     let bin = out.join("bin");
     fs::create_dir_all(&bin)?;
-    for (source, name) in [(binary, platform.exe), (worker.as_path(), platform.worker)] {
+    for (source, name) in [
+        (binary, platform.exe),
+        (worker.as_path(), platform.worker),
+        (schema_worker.as_path(), platform.schema_worker),
+    ] {
         let target = bin.join(name);
         fs::copy(source, &target)?;
         #[cfg(unix)]
@@ -289,6 +311,12 @@ pub fn check(root: &Path) -> ExitCode {
     );
     let manifest = root.join("crates/callgate-cli/Cargo.toml");
     let wheels = scratch.join("wheels");
+    // The schema worker goes into the wheel through maturin's `data`
+    // directory (#347): built here, staged in `wheel-data/scripts/`.
+    step(
+        "schema worker staged for the wheel",
+        stage_schema_worker(root),
+    );
     let wheel_built = run(maturin(root)
         .args(["build", "--release", "--locked", "-m"])
         .arg(&manifest)
@@ -296,7 +324,7 @@ pub fn check(root: &Path) -> ExitCode {
         .arg(&wheels));
     step("maturin build (wheel)", wheel_built);
     step(
-        "the wheel holds callgate and callgate-worker",
+        "the wheel holds callgate, callgate-worker and callgate-schema-worker",
         wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
@@ -321,12 +349,14 @@ pub fn check(root: &Path) -> ExitCode {
                 "--locked",
                 "-p",
                 "callgate-cli",
+                "-p",
+                "callgate-schema",
             ]));
             let binary = root.join("target/release").join(platform.exe);
             // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
             // in builds with the `test-hooks` feature, which a release never has.
             let mut clean = built;
-            for name in [platform.exe, platform.worker] {
+            for name in [platform.exe, platform.worker, platform.schema_worker] {
                 let path = root.join("target/release").join(name);
                 match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
                     Ok(true) => {
@@ -372,6 +402,27 @@ pub fn check(root: &Path) -> ExitCode {
         );
         ExitCode::FAILURE
     }
+}
+
+/// Builds `callgate-schema-worker` in release and copies it into
+/// `crates/callgate-cli/wheel-data/scripts/`, where maturin's `data`
+/// directory puts it in the wheel (#347), as
+/// `.github/scripts/stage-schema-worker.sh` does on the release runners.
+fn stage_schema_worker(root: &Path) -> bool {
+    let built = run(Command::new("cargo").current_dir(root).args([
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "callgate-schema",
+        "--bin",
+        "callgate-schema-worker",
+    ]));
+    let name = format!("callgate-schema-worker{}", std::env::consts::EXE_SUFFIX);
+    let scripts = root.join("crates/callgate-cli/wheel-data/scripts");
+    built
+        && fs::create_dir_all(&scripts).is_ok()
+        && fs::copy(root.join("target/release").join(&name), scripts.join(&name)).is_ok()
 }
 
 /// Whether the wheel maturin wrote into `wheels` holds every binary of
@@ -638,10 +689,14 @@ mod tests {
 
     #[test]
     fn exe_002_a_wheel_holds_both_binaries_as_scripts() {
-        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-schema-worker\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(both, b)));
-        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\n";
+        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-schema-worker.exe\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(windows, b)));
+        // #347: a wheel without the schema worker is missing a binary.
+        let two =
+            "callgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        assert!(!BINARIES.iter().all(|b| scripts_hold(two, b)));
         let one = "callgate-0.0.1.data/scripts/callgate\n";
         assert!(!scripts_hold(one, "callgate-worker"));
         assert!(
@@ -652,6 +707,10 @@ mod tests {
             assert_eq!(
                 platform.worker,
                 platform.exe.replace("callgate", "callgate-worker")
+            );
+            assert_eq!(
+                platform.schema_worker,
+                platform.exe.replace("callgate", "callgate-schema-worker")
             );
         }
     }
@@ -664,13 +723,18 @@ mod tests {
         let binary = dir.join("callgate-binary");
         fs::write(&binary, b"binary").expect("write");
         let platform = &NPM_PLATFORMS[0];
-        // Without the worker beside it, there is no package.
+        // Without both workers beside it, there is no package (#347).
         assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.worker), b"worker").expect("write");
+        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        fs::write(dir.join(platform.schema_worker), b"schema worker").expect("write");
 
         write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
         let worker = fs::read(dir.join("out/bin").join(platform.worker)).expect("the worker");
         assert_eq!(worker, b"worker");
+        let schema_worker =
+            fs::read(dir.join("out/bin").join(platform.schema_worker)).expect("the schema worker");
+        assert_eq!(schema_worker, b"schema worker");
 
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(dir.join("out/package.json")).expect("read package.json"),

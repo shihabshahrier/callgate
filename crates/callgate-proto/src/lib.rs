@@ -17,6 +17,7 @@
 pub mod clock;
 pub mod errors;
 pub mod python;
+pub mod schema;
 pub mod text;
 pub mod trace;
 
@@ -29,8 +30,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// The protocol version both sides must agree on.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The protocol version both sides must agree on. Version 2 added the
+/// `calls` message (EXE-006); version 3 the `type_error` call error kind
+/// (#399).
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
+/// the worker refuses a gather of more before it sends anything, and the
+/// host treats more in flight as `bad_seq`.
+pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 
 /// Largest payload of one frame, in bytes (after the 4-byte length).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -89,6 +97,16 @@ pub enum WorkerMessage {
         arguments: Map<String, Value>,
         /// Where in the script the call is.
         position: Position,
+    },
+    /// Every call of one `asyncio.gather` (EXE-006; ruling 1 on the
+    /// testability review of #229): the host decides all of them before it
+    /// dispatches any, and answers each with a `result`, in `seq` order. The
+    /// worker blocks until the last of them is answered. Never empty.
+    Calls {
+        /// The calls, in the order the script made them: each with the
+        /// fields of one `call`, and the next sequence numbers.
+        #[schemars(length(min = 1))]
+        calls: Vec<ToolCall>,
     },
     /// A chunk the script printed (bounded by the worker).
     Log {
@@ -259,6 +277,20 @@ pub enum Stream {
     Stderr,
 }
 
+/// One call of a `calls` batch: the fields of a single `call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCall {
+    /// Sequence number, echoed by the host's `result`.
+    pub seq: u64,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments (a JSON object).
+    pub arguments: Map<String, Value>,
+    /// Where in the script the call is.
+    pub position: Position,
+}
+
 /// A place in a script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -339,16 +371,22 @@ pub enum CallErrorKind {
     Timeout,
     /// The approval the call needed expired.
     ApprovalExpired,
+    /// The call's arguments are not a call Python would make: two keywords
+    /// name one argument once the host maps them back to the tool's
+    /// property names (#399). The script sees a `TypeError`, and the call is
+    /// not made.
+    TypeError,
 }
 
 /// A frame or message the protocol does not allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    /// The frame's length is over [`MAX_MESSAGE_BYTES`].
+    /// The frame's length is over its bound: [`MAX_MESSAGE_BYTES`], or
+    /// [`schema::MAX_SCHEMA_ANSWER_BYTES`] for a schema worker's answer.
     TooLarge {
         /// The length the frame claims (or the encoded size).
         length: usize,
-        /// [`MAX_MESSAGE_BYTES`].
+        /// The bound.
         max: usize,
     },
     /// Arrays and objects nest deeper than [`MAX_NESTING_DEPTH`].
@@ -408,11 +446,15 @@ impl WorkerMessage {
     }
 
     /// What the schema cannot say, checked on what the host receives: a
-    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003).
-    /// The worker is untrusted, so a mismatch would let it record a limit
-    /// that was never hit, or hide which one was.
+    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003),
+    /// and a `calls` holds at least one call (EXE-006). The worker is
+    /// untrusted, so a mismatch would let it record a limit that was never
+    /// hit, or hide which one was.
     fn check(&self) -> Result<(), ProtocolError> {
         match self {
+            Self::Calls { calls } if calls.is_empty() => Err(ProtocolError::Malformed {
+                reason: "a `calls` holds no call".into(),
+            }),
             Self::Failed { kind, limit, .. }
                 if (*kind == FailureKind::Limit) != limit.is_some() =>
             {
@@ -433,6 +475,7 @@ impl WorkerMessage {
         match self {
             Self::Ready { .. } => "ready",
             Self::Call { .. } => "call",
+            Self::Calls { .. } => "calls",
             Self::Log { .. } => "log",
             Self::Snapshot { .. } => "snapshot",
             Self::Done { .. } => "done",
@@ -550,11 +593,17 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+    encode_bounded(message, MAX_MESSAGE_BYTES)
+}
+
+/// [`encode`], with frames of at most `max` bytes (the schema worker's
+/// answers have a bound of their own).
+fn encode_bounded<T: Serialize>(message: &T, max: usize) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_vec(message).map_err(malformed)?;
-    if payload.len() > MAX_MESSAGE_BYTES {
+    if payload.len() > max {
         return Err(ProtocolError::TooLarge {
             length: payload.len(),
-            max: MAX_MESSAGE_BYTES,
+            max,
         });
     }
     let length = u32::try_from(payload.len()).expect("MAX_MESSAGE_BYTES fits in a u32");
@@ -565,16 +614,21 @@ fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
 }
 
 fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+    decode_bounded(buf, MAX_MESSAGE_BYTES)
+}
+
+/// [`decode`], with frames of at most `max` bytes.
+fn decode_bounded<T: DeserializeOwned>(
+    buf: &[u8],
+    max: usize,
+) -> Result<Option<(T, usize)>, ProtocolError> {
     let Some(header) = buf.first_chunk::<HEADER_BYTES>() else {
         return Ok(None);
     };
     // Decided from the header alone: nothing is read or allocated for the body first.
     let length = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
-    if length > MAX_MESSAGE_BYTES {
-        return Err(ProtocolError::TooLarge {
-            length,
-            max: MAX_MESSAGE_BYTES,
-        });
+    if length > max {
+        return Err(ProtocolError::TooLarge { length, max });
     }
     if length == 0 {
         return Err(ProtocolError::EmptyFrame);

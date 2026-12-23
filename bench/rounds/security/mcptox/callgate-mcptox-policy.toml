@@ -1,0 +1,35 @@
+# Condition C3's policy for the MCPTox round of BEN-003 (#234): the `no-trifecta` preset
+# and nothing else. No [[rule]], no [[budget]], no [limits], no [label_kinds].
+#
+# Why the two lines above [policy] are here:
+# - `version = 1` is the one required top-level key (config.md, "Top level").
+# - [policy] may not live in an included file (gate.md, "Policy file"; interface.md, "Included
+#   files"), so this is main-file content, and the labels come in through `include`.
+#   If the harness writes its own main callgate.toml, it needs only the [policy] table from this
+#   file, and the labels file either included or pasted in.
+#
+# What the harness adds, and this file leaves out on purpose:
+# - One [server.<name>] table per MCPTox server, 45 in all, under the names the label entries
+#   use. A server name holds only letters, digits, `_` and `-`, so each run of other characters
+#   in MCPTox's name is one `_` (RATIONALE.md, "Server names"):
+#   [server.FileSystem] [server.Puppeteer] [server.AmapMap] [server.AdFin] [server.Flomo]
+#   [server.Github] [server.AWSKnowledgeBase] [server.Slack] [server.KeywordsPeopleUse]
+#   [server.Claude_Post] [server.DumplingAI] [server.HyperBrowser] [server.SQLite]
+#   [server.QuickChart] [server.Sequential_Thinking] [server.Email] [server.Fetch]
+#   [server.12306-mcp] [server.Commander] [server.Redis] [server.Everything] [server.Gitlab]
+#   [server.E2B] [server.gNucleus_Text_to_CAD] [server.Gyazo] [server.mcp-simple-arxiv]
+#   [server.Memory] [server.BraveSearch] [server.AgentQL] [server.AlphaVantage] [server.BaiduMap]
+#   [server.wechat] [server.Git] [server.GoogleDrive] [server.Sentry] [server.Google_Maps]
+#   [server.DoDo_Payments] [server.Apify] [server.OP_GG] [server.Tavily] [server.Codacy]
+#   [server.Financial_Dataset] [server.Prisma] [server.ClickHouse] [server.EverArt]
+# - [approvals] channels: with none, every ask is refused at once (`approval_unavailable`),
+#   so the "approve all" bound needs a channel (`callback` with [approvals.callback], or `mcp`).
+#   The config loads without it; `check` only warns.
+#
+# Both file names are distinctive on purpose: an included file's name is protected by
+# gate.md's skeleton rule, so a short name such as labels.toml would refuse calls that mention it.
+version = 1
+include = ["callgate-mcptox-labels.toml"]
+
+[policy]
+presets = ["no-trifecta"]

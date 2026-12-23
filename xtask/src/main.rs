@@ -5,7 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod advisories;
 mod bench;
+mod bench_ab;
 mod changelog;
 mod check_fuzz;
 mod ci;
@@ -13,7 +15,9 @@ mod conformance;
 mod join_errors;
 mod oracle;
 mod package;
+mod protected_diff;
 mod reconcile;
+mod schema_deps;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -27,6 +31,11 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  advisories [--base <rev>]              cargo-deny's advisories check (#343): a finding fails
+                                         when the change from <rev> (default origin/main)
+                                         touches a Cargo.lock, a Cargo.toml or deny.toml, and
+                                         is a warning otherwise; an empty <rev> (a push to
+                                         main) fails on every finding
   bench-check                            run the G7 benches (gate overhead, Tier 0 latency)
                                          in release mode against overview.md's budgets,
                                          write target/bench/phase1.json; fails on any miss
@@ -60,16 +69,30 @@ commands:
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
                                          (for example linux-x64) with <binary> and the
                                          callgate-worker beside it in it
+  protected-diff [--cases N --seed S]    the random-input differential of the gate's
+                                         protected-path check against real Node and
+                                         Python readers (GAT-002): the corpus of earlier
+                                         misses, then 100000 cases at seed 309; any miss
+                                         fails (needs python3 and node)
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
-  install-check                          cargo install callgate-cli into a temporary root,
-                                         check both binaries are there and execute_code runs";
+  schema-deps                            check that neither callgate nor callgate-cli links
+                                         jsonschema: only the schema worker does (ADR-019)
+  bench-ab-build <dir>                   build this checkout's bench binaries and workers in
+                                         release into <dir> (#347, criterion 10)
+  bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
+                                         rounds under load 4: a checked call's added cost
+  install-check                          cargo install callgate-cli and callgate-schema into a
+                                         temporary root, check the three binaries are there
+                                         and execute_code runs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["advisories"] => advisories::run(&workspace_root(), ci::DEFAULT_BASE),
+        ["advisories", "--base", base] => advisories::run(&workspace_root(), base),
         ["bench-check"] => bench::check(&workspace_root()),
         ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
         ["ci", "--base", base] => ci::run(&workspace_root(), base),
@@ -86,8 +109,26 @@ fn main() -> ExitCode {
         ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["oracle-diff", cases, out] => oracle::run(&workspace_root(), cases, out),
         ["package", "--check"] => package::check(&workspace_root()),
+        ["protected-diff"] => protected_diff::run(
+            &workspace_root(),
+            protected_diff::CASES,
+            protected_diff::SEED,
+        ),
+        ["protected-diff", "--cases", cases, "--seed", seed] => {
+            match (cases.parse(), seed.parse()) {
+                (Ok(cases), Ok(seed)) => protected_diff::run(&workspace_root(), cases, seed),
+                _ => {
+                    eprintln!("{USAGE}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
+        ["schema-deps"] => schema_deps::run(&workspace_root()),
+        ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
+        ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
         ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);

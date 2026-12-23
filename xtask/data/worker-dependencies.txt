@@ -19,6 +19,7 @@ bstr
 bumpalo
 bytecount
 bytemuck
+callgate-confine
 callgate-proto
 castaway
 cfg-if

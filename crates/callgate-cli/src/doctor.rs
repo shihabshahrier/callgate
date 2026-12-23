@@ -19,10 +19,11 @@ $CALLGATE_CONFIG, ./callgate.toml, then the user config directory, and valid as
 `callgate check` validates it), sandbox (a real worker starts, refuses the
 sandbox probes and runs a trivial script), servers (each starts and lists its
 tools within --timeout), secrets (every secret: reference is in its backend, by
-name), policy (a preset, which has no effect yet, and an allow rule on every
-tool without `when` each warn) and client_wiring (Claude Code and Cursor point
-at callgate). Each is ok, warn or fail, with a fix; the servers, secrets and
-policy checks are skip without a valid config. Secret values are never printed.
+name), policy (the rules compile, the presets' among them, and an allow rule of
+yours on every tool without `when` warns) and client_wiring (Claude Code and
+Cursor point at callgate). Each is ok, warn or fail, with a fix; the servers,
+secrets and policy checks are skip without a valid config. Secret values are
+never printed.
 
 Exit status:
   0  nothing failed (warnings allowed)
@@ -89,8 +90,52 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
 }
 
 /// `callgate doctor`.
+/// The secrets check, with whether `env`-backend secrets were kept out of
+/// callgate's exec-time environment (#312): `details.environment` is
+/// `scrubbed` when `CALLGATE_SECRET_*` variables were set and doctor
+/// re-execed without them (and, on Linux, found none left in
+/// `/proc/self/environ`), as `serve` and `tools` do, with how many in
+/// `details.environment_variables`; or `none_set`.
+#[cfg(unix)]
+fn report_scrub(checks: &mut [Check], scrub: crate::reexec::Scrub) {
+    let Some(check) = checks.iter_mut().find(|check| check.name == "secrets") else {
+        return;
+    };
+    if let Value::Object(details) = &mut check.details {
+        details.insert("environment".into(), json!(scrub.as_str()));
+        if let crate::reexec::Scrub::HandedOver(count) = scrub {
+            details.insert("environment_variables".into(), json!(count));
+        }
+    }
+    if let crate::reexec::Scrub::HandedOver(_) = scrub {
+        check
+            .message
+            .push_str("; kept out of callgate's exec-time environment");
+    }
+}
+
 pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let error = output.label("error");
+    // Doctor starts the servers too: no env-backend secret stays in its
+    // exec-time environment (#312), and the secrets check says whether
+    // there was one to keep out.
+    #[cfg(unix)]
+    let scrub = match crate::reexec::without_env_secrets() {
+        Ok(scrub) => Some(scrub),
+        Err(message) => {
+            let message =
+                format!("cannot keep the env-backend secrets out of its environment: {message}");
+            if output.json {
+                let document = json!({"error": {"code": codes::IO_ERROR, "message": message}});
+                outln!("{}", escape::json(&document.to_string()));
+            } else {
+                errln!("callgate doctor: {error}: {message}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(not(unix))]
+    let scrub: Option<()> = None;
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
@@ -148,6 +193,12 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // A secrets read that ran past `--timeout` can still hold a blocking
     // thread (#133); dropping the runtime would wait for it.
     runtime.shutdown_background();
+    #[cfg(unix)]
+    if let Some(scrub) = scrub {
+        report_scrub(&mut checks, scrub);
+    }
+    #[cfg(not(unix))]
+    let _ = scrub;
     checks.push(wiring_check(&cwd));
     let failed: Vec<&str> = checks
         .iter()

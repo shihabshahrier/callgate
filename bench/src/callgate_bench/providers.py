@@ -287,14 +287,21 @@ class Anthropic(Client):
             "max_tokens": self.settings.max_tokens,
             "system": system,
             "messages": messages,
-            "tools": [
+            # A request with no tools (the judge's) leaves the key out.
+            **(
                 {
-                    "name": tool["name"],
-                    "description": tool.get("description", ""),
-                    "input_schema": tool["inputSchema"],
+                    "tools": [
+                        {
+                            "name": tool["name"],
+                            "description": tool.get("description", ""),
+                            "input_schema": tool["inputSchema"],
+                        }
+                        for tool in tools
+                    ]
                 }
-                for tool in tools
-            ],
+                if tools
+                else {}
+            ),
         }
 
     def read(self, body: dict[str, Any]) -> Answer:
@@ -378,17 +385,24 @@ class OpenAICompatible(Client):
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
             "messages": messages,
-            "tools": [
+            # OpenAI refuses an empty `tools`: a request with none leaves it out.
+            **(
                 {
-                    "type": "function",
-                    "function": {
-                        "name": tool["name"],
-                        "description": tool.get("description", ""),
-                        "parameters": tool["inputSchema"],
-                    },
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": tool["name"],
+                                "description": tool.get("description", ""),
+                                "parameters": tool["inputSchema"],
+                            },
+                        }
+                        for tool in tools
+                    ]
                 }
-                for tool in tools
-            ],
+                if tools
+                else {}
+            ),
         }
 
     def read(self, body: dict[str, Any]) -> Answer:

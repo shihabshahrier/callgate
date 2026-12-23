@@ -40,6 +40,9 @@ jobs:
 # Committed seeds for one target (TRU-003): read as a second corpus.
 mkdir -p "$origin/fuzz/seeds/alpha"
 printf 'seed' > "$origin/fuzz/seeds/alpha/valid"
+# A target's own libFuzzer flags (#338): appended after CI's.
+mkdir -p "$origin/fuzz/flags"
+printf -- '-timeout=5 -rss_limit_mb=1024\n' > "$origin/fuzz/flags/beta"
 git -C "$origin" add -A
 git -C "$origin" commit -q -m seeds
 fixture_repo "$t/origin-without-nightly" 'jobs: {}'
@@ -187,6 +190,10 @@ check "phase1.json goes with the run" has "$(dirname "$(summary "$c")")/phase1.j
 check "there are no crashes" is "$(q "$c" '.crashes | length')" 0
 check "every target is fuzzed, with CI's flags" [ "$(lines "$c/fuzz-run.log" " -- -max_total_time=5 -rss_limit_mb=2048")" = 3 ]
 check "the corpus lives outside the clone" has "$c/fuzz-run.log" "fuzz run beta $c/home/corpus/beta --"
+check "a target's own flags follow CI's" \
+    has "$c/fuzz-run.log" "fuzz run beta $c/home/corpus/beta -- -max_total_time=5 -rss_limit_mb=2048 -timeout=5 -rss_limit_mb=1024"
+check "a target without flags gets CI's alone" \
+    has "$c/fuzz-run.log" "fuzz run alpha $c/home/corpus/alpha $c/home/callgate/fuzz/seeds/alpha -- -max_total_time=5 -rss_limit_mb=2048"
 check "the corpus persists" [ -f "$c/home/corpus/beta/input-beta" ]
 check "a target's seeds are its second corpus" \
     has "$c/fuzz-run.log" "fuzz run alpha $c/home/corpus/alpha $c/home/callgate/fuzz/seeds/alpha --"
