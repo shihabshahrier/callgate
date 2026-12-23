@@ -194,6 +194,10 @@ async fn exe_003_what_a_killed_serve_left_is_removed_by_the_next_serve() {
     ended(first).await;
     drop(client);
     let killed = left(&scratch);
+    assert!(
+        !killed.is_empty(),
+        "the killed serve left no home under the root, so the sweep has nothing to show"
+    );
 
     let (second, client) = serve(dir.path(), &scratch).await;
     script(&client, "print(svc.echo(text='two'))\n").await;
@@ -221,11 +225,27 @@ fn exe_003_doctor_leaves_no_worker_directory() {
     std::fs::create_dir(&scratch).expect("a scratch root");
     let _svc = setup(dir.path());
     let scratch_text = scratch.display().to_string();
-    let _ = callgate_with_env(
+    let run = callgate_with_env(
         dir.path(),
         dir.path(),
         &[("TMPDIR", &scratch_text)],
-        &["doctor"],
+        &["doctor", "--json"],
+    );
+    // The sandbox check started a worker and ran a script in it, so an
+    // empty root after it shows that its directory was removed.
+    let report: Value = serde_json::from_str(&run.stdout).expect("doctor's --json report");
+    let sandbox = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "sandbox")
+        .expect("a sandbox check");
+    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    assert!(
+        sandbox["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("a worker started in")),
+        "{sandbox}"
     );
     assert_eq!(left(&scratch), Vec::<String>::new(), "doctor left these");
 }
