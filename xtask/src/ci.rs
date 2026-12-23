@@ -970,6 +970,26 @@ jobs:
     }
 
     #[test]
+    fn exe_003_a_scratch_directory_left_in_the_temporary_directory_fails_the_step() {
+        let dir =
+            std::env::temp_dir().join(format!("xtask-ci-test-{}-scratch", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::create_dir(dir.join("callgate-worker-old")).expect("one there before");
+        std::fs::create_dir(dir.join("unrelated")).expect("not callgate's");
+        let before = scratch_entries(&dir);
+        assert_eq!(scratch_left(&dir, &before), None, "nothing was left");
+        // A directory named as callgate's, planted as a killed serve leaves one.
+        std::fs::create_dir(dir.join("callgate-serve-planted")).expect("plant");
+        let left = scratch_left(&dir, &before).expect("the step fails");
+        assert!(left.contains("1 before, 2 after"), "{left}");
+        assert!(left.contains("new: callgate-serve-planted"), "{left}");
+        // Another process removed one while this one left one: no growth.
+        std::fs::remove_dir(dir.join("callgate-worker-old")).expect("remove");
+        assert_eq!(scratch_left(&dir, &before), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_step_reports_its_output_and_exit_status() {
         let dir = std::env::temp_dir().join(format!("xtask-ci-test-{}-ok", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
