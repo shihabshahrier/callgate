@@ -2571,8 +2571,11 @@ async fn standing(
 /// retry with the plan's state, once the row is gone, finds it claimed
 /// and gets `approval_decided`, so nothing is journaled or ended twice.
 /// A plan another process claimed first was ended there: the row goes,
-/// and nothing is journaled here. A claim the store cannot tell leaves
-/// the row claimed, its lease running, for a later continuation.
+/// and nothing is journaled here. A plan claimed by this row's earlier
+/// claimer, which stopped before it ended the run (the row was taken, and
+/// its lease passed), is ended here, as `continue_plan` goes on with a run
+/// claimed again. A claim the store cannot tell leaves the row claimed,
+/// its lease running, for a later continuation.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -2612,6 +2615,10 @@ async fn end_refused(
                 }
                 Ok(Some(request)) if plan => match engine.claim_plan(id).await {
                     Ok(true) => engine.journal_decided(&request, now).await,
+                    // Its earlier claimer claimed the plan, journaled its
+                    // answer if it got that far, and stopped before the
+                    // run's end: this one ends it.
+                    Ok(false) if row.taken => {}
                     Ok(false) => {
                         suspensions.remove(run_id).await;
                         return Some(error_result(&plan_claimed(run_id, id)));

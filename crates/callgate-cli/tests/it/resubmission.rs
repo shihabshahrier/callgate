@@ -3162,3 +3162,47 @@ async fn app_001_a_plan_state_on_a_hybrid_direct_call_changes_nothing() {
     stored(&setup, &run).await;
     assert_eq!(made(&setup), (0, 0), "a worker ran the script");
 }
+
+/// The architect's read of #419's delta: a stored plan wait whose claimer
+/// stopped after it claimed the plan and before it ended the run leaves
+/// the row claimed, its lease passing, and the plan spent. The
+/// `resume_run` that finds the row after the lease ends the run itself,
+/// as `continue_plan` does for a run claimed again: the denial, one
+/// `run_finished`, nothing run. A later `resume_run` reads the same
+/// denial from the journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_denial_whose_claimer_stopped_is_ended_by_the_next_resume() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let waited = send(&client, Some("c1"), PLANNED).await;
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    deny(&setup, &request).await;
+    stop(child, client).await;
+    // A claimer took the row and claimed the plan, then stopped.
+    let taken = edit_store(
+        setup.path(),
+        "UPDATE suspended SET taken = 1, claimer = 'stopped', lease_until_ms = 1 \
+         WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let spent = edit_store(
+        setup.path(),
+        "INSERT INTO approval_spends (approval_id, item) VALUES (?1, 0)",
+        &[&request],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let again = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&waited), "approval_pending", "{waited}");
+    assert_eq!((taken, spent), (1, 1), "the stopped claimer's marks");
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
