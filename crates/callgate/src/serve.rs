@@ -337,11 +337,16 @@ impl Service {
     /// only end. `stop` says so too.
     pub fn begin_stop(&self) {
         if let Some(parts) = &self.parts {
-            parts
+            let before = parts
                 .stopping
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(tasks) = &parts.run_tasks {
                 tasks.close();
+            }
+            // Once, when the stop begins: the tests of #383's criterion 7
+            // wait for this line before a call goes on.
+            if !before {
+                tracing::info!("serve is stopping: from now on no run starts or resumes");
             }
         }
     }
