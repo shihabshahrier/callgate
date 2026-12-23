@@ -165,6 +165,10 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             if let Some(interrupted) = interrupted_runs(&loaded, now).await {
                 warn_interrupted(&mut checks[0], interrupted);
             }
+            // The journal's WAL: its size, and what kept it bounded (#378).
+            if let Some(wal) = wal_state(&loaded).await {
+                note_wal(&mut checks[0], &wal, now);
+            }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -365,6 +369,177 @@ fn warn_interrupted(check: &mut Check, count: u64) {
     });
     if let Value::Object(details) = &mut check.details {
         details.insert("interrupted_runs".into(), json!(count));
+    }
+}
+
+/// How long after a Case 1 or Case 2 event of the journal's WAL `doctor`
+/// still warns about it (#378): long enough to be seen on the next day's
+/// run, short enough that one old event does not warn for ever.
+const WAL_EVENT_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The journal's WAL as `doctor` reads it: the size of `-wal` on disk and
+/// `wal_restart`'s row (#378), each with why it could not be read when it
+/// could not.
+struct WalState {
+    /// The bytes of `-wal` (0 when there is none), or why its size could
+    /// not be read.
+    file_bytes: Result<u64, String>,
+    /// `wal_restart`'s row, or why it could not be read.
+    counts: Result<callgate_journal::WalCounts, String>,
+}
+
+/// The journal's WAL, read without changing it; `None` when the journal
+/// does not exist yet. A size or a row that cannot be read is kept with its
+/// reason, so the check says so.
+async fn wal_state(loaded: &Loaded) -> Option<WalState> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    // The size alone says whether `-wal` is past its bound now, so it does
+    // not depend on the row being readable.
+    let file_bytes = match std::fs::metadata(callgate_journal::wal_path(path)) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.to_string()),
+    };
+    let counts = match callgate_journal::JournalReader::open(path).await {
+        Ok(reader) => reader.wal_counts().await.map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    Some(WalState { file_bytes, counts })
+}
+
+/// Bytes in MiB, to one place.
+fn mib(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    format!("{mib:.1} MiB")
+}
+
+/// How long before `now_ms` the time `at_ms` was, in whole minutes or hours;
+/// an event dated after `now_ms` (the clock was set back) says so, with its
+/// time.
+fn ago(now_ms: u64, at_ms: u64) -> String {
+    if at_ms > now_ms {
+        let at = crate::runs::rfc3339(at_ms).unwrap_or_else(|| format!("{at_ms} ms"));
+        return format!("at {at}, an event dated in the future of this host's clock");
+    }
+    let minutes = now_ms.saturating_sub(at_ms) / 60_000;
+    if minutes < 60 {
+        format!("{minutes} min ago")
+    } else {
+        format!("{} h ago", minutes / 60)
+    }
+}
+
+/// `check`, the config check, with the journal's WAL at `now_ms`: its size
+/// and totals in the message and in `details.wal`, and a warning (a failure
+/// stays one) with the cause's fix when `-wal` is past the bound now, or
+/// when a Case 1 or Case 2 event is under [`WAL_EVENT_RECENT_MS`] old or
+/// dated in the future. A close at R is never a warning. The size alone
+/// decides "past its bound now": a row that cannot be read leaves out the
+/// totals, not that warning.
+fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
+    let size = match &wal.file_bytes {
+        Ok(bytes) => mib(*bytes),
+        Err(reason) => format!("of a size that could not be read ({reason})"),
+    };
+    match &wal.counts {
+        Ok(counts) => {
+            let _ = write!(
+                check.message,
+                "; journal WAL {size}: {} restart writes, {} closes at {} tried ({} fell \
+                 short), {} bound checkpoints, {} reader warnings",
+                counts.restarts,
+                counts.closes,
+                mib(callgate_journal::WAL_CLOSE_AT),
+                counts.short_closes,
+                counts.bound_checkpoints,
+                counts.reader_warnings,
+            );
+        }
+        Err(reason) => {
+            let _ = write!(
+                check.message,
+                "; journal WAL {size}: its totals could not be read ({reason})",
+            );
+        }
+    }
+    let counts = wal.counts.clone().unwrap_or_default();
+    let recent = |at: Option<u64>| at.filter(|&at| now_ms.saturating_sub(at) < WAL_EVENT_RECENT_MS);
+    let mut causes: Vec<(String, &str)> = Vec::new();
+    if wal.file_bytes.is_err() {
+        causes.push((
+            "whether the WAL is past its bound cannot be told".to_owned(),
+            "make the journal's `-wal` file readable by this user: `serve` reads its size to \
+             keep the WAL's bound",
+        ));
+    }
+    if wal
+        .file_bytes
+        .as_ref()
+        .is_ok_and(|&bytes| bytes > callgate_journal::WAL_BOUND)
+    {
+        causes.push((
+            format!(
+                "the WAL is past its bound of {} now",
+                mib(callgate_journal::WAL_BOUND)
+            ),
+            "end what holds the journal open past its bound: a reader (`callgate runs` left \
+             running, or another SQLite client of the journal), or a `serve` whose checkpoint \
+             task is stopped",
+        ));
+    }
+    if let Some(at) = recent(counts.last_reader_ms) {
+        causes.push((
+            format!(
+                "readers kept the WAL's checkpoints from copying it past its bound {}",
+                ago(now_ms, at)
+            ),
+            "end the reader that holds the journal open: `callgate runs` left running, or \
+             another SQLite client of the journal",
+        ));
+    }
+    if let Some(at) = recent(counts.last_bound_ms) {
+        causes.push((
+            format!(
+                "the writers checkpointed the WAL past its bound {}",
+                ago(now_ms, at)
+            ),
+            "`serve`'s checkpoint task was stopped or could not keep up with the writes; its \
+             log says which",
+        ));
+    }
+    for (what, fix) in &causes {
+        let _ = write!(check.message, "; {what}");
+        check.fix = Some(match check.fix.take() {
+            Some(earlier) => format!("{earlier}; {fix}"),
+            None => (*fix).to_owned(),
+        });
+    }
+    if !causes.is_empty() && check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    if let Value::Object(details) = &mut check.details {
+        details.insert(
+            "wal".into(),
+            json!({
+                "file_bytes": wal.file_bytes.as_ref().ok(),
+                "file_error": wal.file_bytes.as_ref().err(),
+                "bound_bytes": callgate_journal::WAL_BOUND,
+                "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
+                "totals_read": wal.counts.is_ok(),
+                "totals_error": wal.counts.as_ref().err(),
+                "restarts": wal.counts.as_ref().ok().map(|c| c.restarts),
+                "closes": wal.counts.as_ref().ok().map(|c| c.closes),
+                "short_closes": wal.counts.as_ref().ok().map(|c| c.short_closes),
+                "bound_checkpoints": wal.counts.as_ref().ok().map(|c| c.bound_checkpoints),
+                "reader_warnings": wal.counts.as_ref().ok().map(|c| c.reader_warnings),
+                "last_bound_ms": counts.last_bound_ms,
+                "last_reader_ms": counts.last_reader_ms,
+            }),
+        );
     }
 }
 

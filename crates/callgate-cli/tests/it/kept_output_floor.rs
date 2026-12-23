@@ -238,12 +238,49 @@ async fn planned_in(setup: &Setup, client: &Client, conversation: &str, code: &s
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let answer = run
-        .await
-        .expect("task")
-        .expect("execute_code: an answer in time")
-        .expect("execute_code");
-    serde_json::to_value(answer).expect("json")
+    let mut answer = serde_json::to_value(
+        run.await
+            .expect("task")
+            .expect("execute_code: an answer in time")
+            .expect("execute_code"),
+    )
+    .expect("json");
+    // #397: under `"0s"` a plan not answered at once is stored with its
+    // run, and the call answers `approval_pending` for it before any worker
+    // ran the script. That plan approved (here, when it is still pending),
+    // `resume_run` in the same conversation starts the script under it, and
+    // its answer is the one the call gave when the plan waited live.
+    while answer["structuredContent"]["code"] == "approval_pending" {
+        let details = &answer["structuredContent"]["details"];
+        let (Some(id), Some(run_id)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        let listed = approvals(setup, &["list", "--json"]).await;
+        let pending: Value = serde_json::from_slice(&listed.stdout).unwrap_or(Value::Null);
+        if pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|one| one["kind"] == "plan" && one["id"] == json!(id))
+        {
+            assert!(approvals(setup, &["approve", &id]).await.status.success());
+            answered.insert(id.clone());
+        }
+        if !answered.remove(&id) {
+            break;
+        }
+        answer = call_in(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await;
+    }
+    answer
 }
 
 /// Taints conversation A: a direct read of untrusted content.

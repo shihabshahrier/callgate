@@ -291,12 +291,17 @@ fn unknown(id: &str) -> Refusal {
 /// only; the ruling on the review of #414): each named stage holds when it
 /// is reached, so a test can place a race. A stage creates
 /// `<dir>/<stage>-held`, then waits until `<dir>/<stage>-release` exists,
-/// at most two minutes. The stage:
+/// at most two minutes. The stages:
 ///
 /// - `new_requests`: `approvals watch`, right after a read of the store has
 ///   found the requests it has not shown yet, before it decides whether to
 ///   print them. So a test can end `watch --json`'s stdin while a request
 ///   that read found is in hand (criterion 3 of #412).
+/// - `approval_journaled`: a continuation of a stored run (a resume, a
+///   `requestState` retry, the same script, or the start-up sweep) that
+///   journaled a request's `approval` record, once the record is in the
+///   store and before the run goes on or ends. So a test can stop a
+///   claimer after its record was stored (H of the review of #419).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in

@@ -387,7 +387,55 @@ async fn planned(
         .expect("task")
         .expect("an answer in time")
         .expect("execute_code");
-    serde_json::to_value(answer).expect("json")
+    let answer = serde_json::to_value(answer).expect("json");
+    past_stored_plans(setup, client, conversation, answer, answered).await
+}
+
+/// `answer`, once its run went past a plan whose wait was stored (#397).
+/// Under `"0s"` a plan not answered at once is stored with its run, and
+/// the call answers `approval_pending` for it before any worker ran the
+/// script. That plan approved (here, when it is still pending),
+/// `resume_run` in the same conversation starts the script under it, and
+/// its answer is the one the call gave when the plan waited live. Each
+/// plan of `approved` is gone past once.
+async fn past_stored_plans(
+    setup: &Setup,
+    client: &Client,
+    conversation: Option<&str>,
+    mut answer: Value,
+    mut approved: std::collections::BTreeSet<String>,
+) -> Value {
+    while waits(&answer) {
+        let details = &answer["structuredContent"]["details"];
+        let (Some(id), Some(run_id)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        let listed = approvals(setup, &["list", "--json"]);
+        let pending: Value = serde_json::from_str(&listed.stdout).unwrap_or(Value::Null);
+        if pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|one| one["kind"] == "plan" && one["id"] == json!(id))
+        {
+            approve(setup, &id);
+            approved.insert(id.clone());
+        }
+        if !approved.remove(&id) {
+            break;
+        }
+        answer = call(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await;
+    }
+    answer
 }
 
 /// [`planned`]'s script output.

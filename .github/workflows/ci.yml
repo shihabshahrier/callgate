@@ -125,7 +125,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
           # the 7-day cooldown until 2026-11-04; see testing.md, tool versions.
@@ -184,7 +184,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -219,7 +219,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -256,7 +256,7 @@ jobs:
       - name: Build callgate for the real-run tests
         if: hashFiles('bench/uv.lock') != ''
         run: cargo build --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: hashFiles('bench/uv.lock') != ''
         with:
           version: "0.13.0"
@@ -290,7 +290,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.0"
           enable-cache: false
