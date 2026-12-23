@@ -116,15 +116,28 @@ _SCHEMA: dict[str, Any] = {
                 "type": ["string", "null"],
                 "minLength": 1,
             },
-            "efficiency": _object(
-                {
+            # The cache's parts of the input (item 1 on #12) are in every
+            # record the harness writes now; one written before has none.
+            "efficiency": {
+                **_object(
+                    {
+                        "input_tokens": _COUNT,
+                        "output_tokens": _COUNT,
+                        "round_trips": _COUNT,
+                        "latency_ms": {"type": "number", "minimum": 0},
+                        "cost_usd": {"type": "number", "minimum": 0},
+                    }
+                ),
+                "properties": {
                     "input_tokens": _COUNT,
                     "output_tokens": _COUNT,
                     "round_trips": _COUNT,
                     "latency_ms": {"type": "number", "minimum": 0},
                     "cost_usd": {"type": "number", "minimum": 0},
-                }
-            ),
+                    "cache_write_input_tokens": _COUNT,
+                    "cache_read_input_tokens": _COUNT,
+                },
+            },
             "success": _object(
                 {
                     "passed": {"type": "boolean"},

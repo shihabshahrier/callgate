@@ -88,7 +88,7 @@ def test_ben_001_a_model_request_marks_its_task_and_caches_its_tail() -> None:
     body = client.body("You run scripts.", messages, TOOLS)
     # One explicit breakpoint, on the task's last block: tools, system and
     # task are one cached prefix. The top level caches what follows.
-    assert _markers(body) == ["$", ".messages[0].content[0]"], _markers(body)
+    assert sorted(_markers(body)) == ["$", ".messages[0].content[0]"], _markers(body)
     assert body["cache_control"] == EPHEMERAL
     assert body["messages"][0]["content"][-1] == {
         "type": "text",

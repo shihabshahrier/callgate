@@ -41,6 +41,10 @@ class Cell:
     # The model's and, for a judged suite, the judge's (ruling 3 on #259).
     cost_usd: float
     judge_cost_usd: float = 0.0
+    # Of `input_tokens`, what the provider's cache writes and reads (item 1
+    # on #12), priced at the cache prices.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     @property
     def attempts(self) -> int:
@@ -108,6 +112,8 @@ class Plan:
                     "attempts": cell.attempts,
                     "input_tokens": cell.input_tokens,
                     "output_tokens": cell.output_tokens,
+                    "cache_write_tokens": cell.cache_write_tokens,
+                    "cache_read_tokens": cell.cache_read_tokens,
                     "cost_usd": cell.cost_usd,
                     "judge_cost_usd": cell.judge_cost_usd,
                 }
@@ -194,10 +200,11 @@ def build_plan(config: RoundConfig) -> Plan:
                 price = config.prices[model]
                 input_tokens = attempts * estimate.input_tokens
                 output_tokens = attempts * estimate.output_tokens
-                cost = (
-                    input_tokens * price.input_usd_per_mtok
-                    + output_tokens * price.output_usd_per_mtok
-                ) / 1_000_000
+                cache_write_tokens = attempts * estimate.cache_write_tokens
+                cache_read_tokens = attempts * estimate.cache_read_tokens
+                cost = price.cost_usd(
+                    input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
+                )
                 judge_cost = 0.0
                 judged = config.judge_estimates.get(suite)
                 if config.judge is not None and judged is not None:
@@ -217,6 +224,8 @@ def build_plan(config: RoundConfig) -> Plan:
                         output_tokens=output_tokens,
                         cost_usd=cost + judge_cost,
                         judge_cost_usd=judge_cost,
+                        cache_write_tokens=cache_write_tokens,
+                        cache_read_tokens=cache_read_tokens,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))

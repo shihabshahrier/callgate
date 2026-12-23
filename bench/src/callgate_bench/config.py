@@ -93,18 +93,95 @@ class RunSettings:
     max_tokens: int = 4096
 
 
+# What a cache write costs when the price table gives no cache prices: the
+# provider's five-minute write, the only one the harness asks for, at 1.25
+# times the input price (item 1 on #12). A read is then charged the input
+# price. Neither is less than a cache is billed.
+DEFAULT_CACHE_WRITE_FACTOR = 1.25
+
+
 @dataclass(frozen=True)
 class Price:
     input_usd_per_mtok: float
     output_usd_per_mtok: float
+    # Prompt caching (item 1 on #12): the price of input the provider wrote
+    # to its cache, and of input it read from it. None: the table gives
+    # none, and the defaults above apply.
+    cache_write_usd_per_mtok: float | None = None
+    cache_read_usd_per_mtok: float | None = None
+
+    @property
+    def write_usd_per_mtok(self) -> float:
+        if self.cache_write_usd_per_mtok is not None:
+            return self.cache_write_usd_per_mtok
+        return self.input_usd_per_mtok * DEFAULT_CACHE_WRITE_FACTOR
+
+    @property
+    def read_usd_per_mtok(self) -> float:
+        if self.cache_read_usd_per_mtok is not None:
+            return self.cache_read_usd_per_mtok
+        return self.input_usd_per_mtok
+
+    @property
+    def worst_input_usd_per_mtok(self) -> float:
+        """The most an input token can cost: written to the cache, or not."""
+        return max(self.input_usd_per_mtok, self.write_usd_per_mtok)
+
+    def cost_usd(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> float:
+        """What a request costs: ``input_tokens`` is its whole input, the
+        cache's writes and reads among it."""
+        plain = max(input_tokens - cache_write_tokens - cache_read_tokens, 0)
+        return (
+            plain * self.input_usd_per_mtok
+            + cache_write_tokens * self.write_usd_per_mtok
+            + cache_read_tokens * self.read_usd_per_mtok
+            + output_tokens * self.output_usd_per_mtok
+        ) / 1_000_000
+
+    def hashed(self) -> dict[str, float]:
+        """The price as the config hash covers it: the cache prices only
+        when the table gives them, so a table without keeps its hash."""
+        return {
+            "input_usd_per_mtok": self.input_usd_per_mtok,
+            "output_usd_per_mtok": self.output_usd_per_mtok,
+            **(
+                {}
+                if self.cache_write_usd_per_mtok is None
+                else {"cache_write_usd_per_mtok": self.cache_write_usd_per_mtok}
+            ),
+            **(
+                {}
+                if self.cache_read_usd_per_mtok is None
+                else {"cache_read_usd_per_mtok": self.cache_read_usd_per_mtok}
+            ),
+        }
 
 
 @dataclass(frozen=True)
 class Estimate:
-    """Expected tokens for one attempt at one task."""
+    """Expected tokens for one attempt at one task: its whole input, and how
+    much of it the provider's cache writes and reads (item 1 on #12)."""
 
     input_tokens: int
     output_tokens: int
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    def hashed(self) -> dict[str, int]:
+        """The estimate as the config hash covers it: the cache parts only
+        when given, so a table without them keeps its hash."""
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            **({"cache_write_tokens": self.cache_write_tokens} if self.cache_write_tokens else {}),
+            **({"cache_read_tokens": self.cache_read_tokens} if self.cache_read_tokens else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -273,10 +350,7 @@ def load_config(path: str | Path) -> RoundConfig:
                         "base_url": judge.base_url,
                         "key": judge.key,
                     },
-                    "price": {
-                        "input_usd_per_mtok": prices[judge].input_usd_per_mtok,
-                        "output_usd_per_mtok": prices[judge].output_usd_per_mtok,
-                    },
+                    "price": prices[judge].hashed(),
                     "estimates": {
                         suite: {"input_tokens": e.input_tokens, "output_tokens": e.output_tokens}
                         for suite, e in judge_estimates.items()
@@ -289,21 +363,12 @@ def load_config(path: str | Path) -> RoundConfig:
         **({} if postgres is None else {"postgres": postgres}),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
-        "prices": {
-            str(m): {
-                "input_usd_per_mtok": prices[m].input_usd_per_mtok,
-                "output_usd_per_mtok": prices[m].output_usd_per_mtok,
-            }
-            for m in models
-        },
+        "prices": {str(m): prices[m].hashed() for m in models},
         "estimates": {
             suite: {
                 "tasks": tasks[suite],
                 **{
-                    condition: {
-                        "input_tokens": estimates[suite, condition].input_tokens,
-                        "output_tokens": estimates[suite, condition].output_tokens,
-                    }
+                    condition: estimates[suite, condition].hashed()
                     for condition in conditions
                     if (suite, condition) in estimates
                 },
@@ -426,8 +491,16 @@ def _prices(path: Path, models: tuple[Model, ...], where: str) -> dict[Model, Pr
         prices[model] = Price(
             input_usd_per_mtok=_price(entry, "input_usd_per_mtok", at),
             output_usd_per_mtok=_price(entry, "output_usd_per_mtok", at),
+            cache_write_usd_per_mtok=_optional_price(entry, "cache_write_usd_per_mtok", at),
+            cache_read_usd_per_mtok=_optional_price(entry, "cache_read_usd_per_mtok", at),
         )
     return prices
+
+
+def _optional_price(entry: Any, key: str, where: str) -> float | None:
+    if not isinstance(entry, dict) or key not in entry:
+        return None
+    return _price(entry, key, where)
 
 
 def _price(entry: Any, key: str, where: str) -> float:
@@ -467,10 +540,7 @@ def _estimates(
                     f" (add a [{suite}.{condition}] table)"
                 )
             where = f"{path}: [{suite}.{condition}]"
-            estimates[suite, condition] = Estimate(
-                input_tokens=_tokens(numbers, "input_tokens", where),
-                output_tokens=_tokens(numbers, "output_tokens", where),
-            )
+            estimates[suite, condition] = _estimate(numbers, where)
     return tasks, estimates
 
 
@@ -500,7 +570,25 @@ def _judge_estimates(
     return out
 
 
-def _tokens(numbers: dict[str, Any], key: str, where: str) -> int:
+def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
+    """One attempt's tokens; the cache's parts of its input are optional."""
+    estimate = Estimate(
+        input_tokens=_tokens(numbers, "input_tokens", where),
+        output_tokens=_tokens(numbers, "output_tokens", where),
+        cache_write_tokens=_tokens(numbers, "cache_write_tokens", where, 0),
+        cache_read_tokens=_tokens(numbers, "cache_read_tokens", where, 0),
+    )
+    if estimate.cache_write_tokens + estimate.cache_read_tokens > estimate.input_tokens:
+        raise ConfigError(
+            f"{where}: cache_write_tokens and cache_read_tokens are parts of input_tokens,"
+            f" and together they are more than it"
+        )
+    return estimate
+
+
+def _tokens(numbers: dict[str, Any], key: str, where: str, default: int | None = None) -> int:
+    if default is not None and key not in numbers:
+        return default
     value = numbers.get(key)
     if not _is_int(value) or value < 0:
         raise ConfigError(f"{where}: {key} must be an integer >= 0, got {value!r}")

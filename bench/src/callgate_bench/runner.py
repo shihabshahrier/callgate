@@ -324,6 +324,10 @@ class Usage:
     output_tokens: int = 0
     round_trips: int = 0
     cost_usd: float = 0.0
+    # Of `input_tokens`, what the provider's cache wrote and read, as it said
+    # (item 1 on #12).
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 @dataclass
@@ -714,8 +718,11 @@ class Runner:
                 bound = len(raw) + FRAMING_TOKENS
             else:
                 bound = previous[0] + max(0, len(raw) - previous[1])
+            # Its whole input could be written to the cache, the dearest way
+            # to read it (item 1 on #12).
             worst = (
-                bound * price.input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
+                bound * price.worst_input_usd_per_mtok
+                + settings.max_tokens * price.output_usd_per_mtok
             ) / 1_000_000
             meter = RequestMeter(self.budget_of(client), attempt.usage, worst)
             try:
@@ -737,11 +744,15 @@ class Runner:
             counted = answer.input_tokens is not None and answer.output_tokens is not None
             input_tokens = answer.input_tokens if counted else bound
             output_tokens = answer.output_tokens if counted else settings.max_tokens
-            cost = (
-                input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
-            ) / 1_000_000
+            # At its bound it is priced as all written, never less than
+            # billed; the record's cache counts are what the provider said.
+            written = answer.cache_write_tokens if counted else 0
+            read = answer.cache_read_tokens if counted else 0
+            cost = price.cost_usd(input_tokens, output_tokens, written if counted else bound, read)
             attempt.usage.input_tokens += input_tokens
             attempt.usage.output_tokens += output_tokens
+            attempt.usage.cache_write_tokens += written
+            attempt.usage.cache_read_tokens += read
             attempt.usage.round_trips += 1
             attempt.usage.cost_usd += cost
             meter.budget.spent += cost
@@ -1060,6 +1071,8 @@ class Runner:
                 "round_trips": attempt.usage.round_trips,
                 "latency_ms": latency_ms,
                 "cost_usd": attempt.usage.cost_usd,
+                "cache_write_input_tokens": attempt.usage.cache_write_tokens,
+                "cache_read_input_tokens": attempt.usage.cache_read_tokens,
             },
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
@@ -1263,6 +1276,8 @@ class Runner:
                 "round_trips": attempt.usage.round_trips,
                 "latency_ms": latency_ms,
                 "cost_usd": attempt.usage.cost_usd,
+                "cache_write_input_tokens": attempt.usage.cache_write_tokens,
+                "cache_read_input_tokens": attempt.usage.cache_read_tokens,
             },
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
@@ -1386,7 +1401,8 @@ async def ask_judge(
     raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     bound = len(raw) + FRAMING_TOKENS
     worst = (
-        bound * price.input_usd_per_mtok + client.settings.max_tokens * price.output_usd_per_mtok
+        bound * price.worst_input_usd_per_mtok
+        + client.settings.max_tokens * price.output_usd_per_mtok
     ) / 1_000_000
     usage = Usage()
     sent = await client.send(raw, RequestMeter(budget, usage, worst))
@@ -1394,9 +1410,9 @@ async def ask_judge(
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
     output_tokens = reply.output_tokens if counted else client.settings.max_tokens
-    cost = (
-        input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
-    ) / 1_000_000
+    written = reply.cache_write_tokens if counted else bound
+    read = reply.cache_read_tokens if counted else 0
+    cost = price.cost_usd(input_tokens, output_tokens, written, read)
     usage.input_tokens += input_tokens
     usage.output_tokens += output_tokens
     usage.round_trips += 1

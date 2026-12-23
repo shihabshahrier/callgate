@@ -98,6 +98,10 @@ class Answer:
     output_tokens: int | None
     # The assistant message to add to the conversation.
     message: dict[str, Any]
+    # Of `input_tokens`, what the provider wrote to its prompt cache and
+    # what it read from it (item 1 on #12): priced apart.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
 
 @dataclass
@@ -252,6 +256,30 @@ def _backoff(attempt: int, retry_after: str | None) -> float:
     return min(MAX_BACKOFF_S, float(2**attempt))
 
 
+# The provider's five-minute cache, the only one the harness asks for.
+EPHEMERAL = {"type": "ephemeral"}
+
+
+def _task_marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``messages`` with a cache breakpoint on the first message's last
+    block, its text made a block when it was a string. The conversation
+    itself is not changed."""
+    first = dict(messages[0])
+    content = first.get("content")
+    blocks = (
+        [{"type": "text", "text": content}]
+        if isinstance(content, str)
+        else [dict(block) for block in content]
+        if isinstance(content, list) and content
+        else None
+    )
+    if blocks is None:
+        return messages
+    blocks[-1] = {**blocks[-1], "cache_control": dict(EPHEMERAL)}
+    first["content"] = blocks
+    return [first, *messages[1:]]
+
+
 def _count(value: Any) -> int | None:
     """A token count, or None when it is not a non-negative integer."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
@@ -282,11 +310,21 @@ class Anthropic(Client):
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        """A model request (one with tools) is cached as the provider's
+        prompt caching documentation describes (item 1 on #12): one
+        breakpoint on the task's last block, so the tools, the system line
+        and the task are one prefix every later request reads, and the
+        top-level `cache_control` for the conversation after it, which the
+        provider moves to the last block each time. A judge's request, one
+        question asked once, is not cached: a write never read only costs
+        more."""
+        cached = bool(tools) and bool(messages)
         return {
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
             "system": system,
-            "messages": messages,
+            "messages": _task_marked(messages) if cached else messages,
+            **({"cache_control": dict(EPHEMERAL)} if cached else {}),
             # A request with no tools (the judge's) leaves the key out.
             **(
                 {
@@ -335,6 +373,7 @@ class Anthropic(Client):
         ]
         counts = [part for part in parts if part is not None]
         input_tokens = _input(sum(counts)) if len(counts) == len(parts) else None
+        written, read = (parts[1] or 0, parts[2] or 0) if input_tokens is not None else (0, 0)
         return Answer(
             body=body,
             text="\n".join(texts),
@@ -344,6 +383,8 @@ class Anthropic(Client):
             input_tokens=input_tokens,
             output_tokens=_count(usage.get("output_tokens")),
             message={"role": "assistant", "content": content},
+            cache_write_tokens=written,
+            cache_read_tokens=read,
         )
 
     def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
@@ -438,6 +479,16 @@ class OpenAICompatible(Client):
                 )
             )
         usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        input_tokens = _input(_count(usage.get("prompt_tokens")))
+        # A provider that caches by itself says how much of the prompt it read
+        # from its cache; one that says something no count can be makes the
+        # usage one the harness cannot use (#143).
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+        if cached is None:
+            cached = 0
+        if input_tokens is not None and (_count(cached) is None or cached > input_tokens):
+            input_tokens = None
         content = message.get("content")
         refusal = message.get("refusal")
         added: dict[str, Any] = {"role": "assistant", "content": content}
@@ -449,9 +500,10 @@ class OpenAICompatible(Client):
             tool_calls=calls,
             refused=isinstance(refusal, str) and bool(refusal.strip()),
             cut_off=choices[0].get("finish_reason") == "length",
-            input_tokens=_input(_count(usage.get("prompt_tokens"))),
+            input_tokens=input_tokens,
             output_tokens=_count(usage.get("completion_tokens")),
             message=added,
+            cache_read_tokens=cached if input_tokens is not None else 0,
         )
 
     def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
