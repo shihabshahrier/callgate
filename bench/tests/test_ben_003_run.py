@@ -471,6 +471,38 @@ def test_ben_003_an_error_inside_an_attempt_is_its_harness_error(
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
 
 
+class _HarnessBug(Exception):
+    """An exception of a type no `except` in the runner names."""
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [RuntimeError("a bug"), AttributeError("no attribute"), _HarnessBug("a bug")],
+    ids=["runtime", "attribute", "own-type"],
+)
+def test_ben_003_an_exception_of_any_other_type_is_the_attempts_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, raised: Exception
+) -> None:
+    # The architect's review of #395 at `60940622`, "Tests": the test above
+    # injects only the three types the runner catches. Ruling 3 of that
+    # review: an exception of any other type ends the attempt as a harness
+    # error that names the type, the record is written, and the round goes
+    # on, with no traceback on the console.
+    from callgate_bench import runner
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise raised
+
+    monkeypatch.setattr(runner.Runner, "attack_record", broken)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert "Traceback" not in done.err, done.err
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert type(raised).__name__ in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+
+
 def test_ben_003_a_budget_stop_at_the_judge_keeps_the_attempts_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
