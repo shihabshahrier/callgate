@@ -871,7 +871,11 @@ impl Scripts {
                     // A retry or a resume claimed the plan, or the stored
                     // run, and the run goes on there: nothing more is
                     // written here.
+                    // It lets go of what this process keeps for the run,
+                    // as every claimer that stops does (P of the
+                    // architect's review of #396 at `721a8899`).
                     PlanAnswer::Elsewhere { approval_id } => {
+                        let_go(calls, run_id, stored.claim());
                         return Err(error_result(&plan_claimed(run_id, &approval_id)));
                     }
                     PlanAnswer::Stored {
@@ -1317,9 +1321,65 @@ impl Scripts {
         // it over and this one is refused (C of the architect's review of
         // #396 at `d3c445c1`). Stored again, its row is cleared of
         // `live_until_ms` once it stops.
-        let outcome = pool.run(request, &host).await;
+        let duration_ms = snapshot.limits.duration_ms;
+        self.run_claimed(
+            calls,
+            suspensions,
+            (&row, &resumed),
+            (&pool, request, duration_ms),
+            host,
+        )
+        .await
+    }
+
+    /// Runs `request` for `host` on `pool`: a claimer's run of the stored
+    /// run it claimed as `row` and holds as `resumed`, whose wall time is
+    /// `duration_ms`. Only if a worker is free by the end of the claimer's
+    /// pre-run window (L of the architect's review of #396 at `721a8899`):
+    /// started then, its wall-time kill ends it within its lease, so a
+    /// newer claim only ever takes a run over from a claimer that stalled.
+    /// A claimer with no worker by then does not start the run: it gives
+    /// its row back, as a one-call claimer out of time does, lets go of
+    /// what it keeps here, journals nothing more, and answers
+    /// `run_resuming`.
+    ///
+    /// The test stage `worker_waiting` holds it right before it waits for a
+    /// worker.
+    async fn run_claimed(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        (row, resumed): (&SuspendedRow, &RowHold),
+        (pool, request, duration_ms): (&WorkerPool, RunRequest, u64),
+        host: Host<'_>,
+    ) -> CallToolResult {
+        let run_id = row.run_id.as_str();
+        let start_by = crate::suspend::start_by_ms(row, duration_ms);
+        crate::approvals::terminal::hold_if_asked("worker_waiting").await;
+        let outcome = pool
+            .run_started_by(request, &host, past_ms(suspensions, start_by))
+            .await;
+        let outcome = match outcome {
+            Ok(Some(outcome)) => Ok(outcome),
+            Ok(None) => {
+                drop(host);
+                let claim = resumed.claim();
+                let given = match resumed.held() {
+                    Some(held) => suspensions.give_back(run_id, &held).await,
+                    None => false,
+                };
+                let_go(calls, run_id, claim);
+                let left = if given {
+                    0
+                } else {
+                    row.lease_until_ms.saturating_sub(suspensions.now_ms())
+                };
+                return error_result(&crate::suspend::not_started(run_id, left));
+            }
+            Err(error) => Err(error),
+        };
         let answer = self.conclude(calls, run_id, host, outcome).await;
-        self.stopped_running(calls, run_id, &resumed, None).await;
+        self.stopped_running(calls, run_id, resumed, None).await;
         answer
     }
 
@@ -1548,11 +1608,17 @@ impl Scripts {
             results: Results::new(snapshot.run_results_mb),
         };
         // Run under its claim, as a replay is: not marked as running here
-        // (C of the architect's review of #396 at `d3c445c1`).
-        let outcome = pool.run(request, &host).await;
-        let answer = self.conclude(calls, run_id, host, outcome).await;
-        self.stopped_running(calls, run_id, &resumed, None).await;
-        answer
+        // (C of the architect's review of #396 at `d3c445c1`), and started
+        // only within its pre-run window (L of the review at `721a8899`).
+        let duration_ms = snapshot.limits.duration_ms;
+        self.run_claimed(
+            calls,
+            suspensions,
+            (row, &resumed),
+            (&pool, request, duration_ms),
+            host,
+        )
+        .await
     }
 
     /// What the model gets for a run that ended with `outcome`, journaled:
@@ -1876,6 +1942,14 @@ impl Scripts {
                 partial_output,
                 ..
             }) => {
+                // Only under a claim that still holds the row, as every
+                // other end (E of the architect's review of #396 at
+                // `721a8899`).
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
                 let redacted_text = calls.secrets().text(&partial_output);
                 let redacted = redacted_text != partial_output;
                 drop(partial_output);
@@ -3824,6 +3898,20 @@ pub(crate) fn let_go(calls: &Calls, run_id: &str, claim: Option<ClaimToken>) {
     calls.release(run_id, claim);
 }
 
+/// Ends once `serve`'s clock is past `at_ms`. The clock is read again at
+/// least every quarter of a second, so a clock moved meanwhile (the test
+/// clock) is seen: the wait is bounded by that instant, with no timer of
+/// its own (L of the architect's review of #396 at `721a8899`).
+async fn past_ms(suspensions: &Suspensions, at_ms: u64) {
+    loop {
+        let now = suspensions.now_ms();
+        if now > at_ms {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis((at_ms - now).clamp(1, 250))).await;
+    }
+}
+
 /// Whether the claimer of `row`, as its claim returned it, may journal its
 /// run's end now (rule 3 of B of the architect's review of #396):
 /// [`Suspensions::still_holds`], after the test stage `run_ending`.
@@ -4634,6 +4722,10 @@ impl ToolHost for Host<'_> {
         let Some(first) = calls.first().map(|call| call.seq) else {
             return;
         };
+        // The test stage `script_call`: a script's calls, a live run's or a
+        // resumed one's, as they reach the host, while the run holds its
+        // worker (L of the architect's review of #396 at `721a8899`).
+        crate::approvals::terminal::hold_if_asked("script_call").await;
         let pending_here = self.replay.as_ref().is_some_and(|replay| {
             calls
                 .iter()

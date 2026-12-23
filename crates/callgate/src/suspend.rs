@@ -1011,7 +1011,18 @@ impl Suspensions {
             approval_id: first.approval_id.clone(),
             sequence: first.sequence,
             taken: false,
-            wall_ms: snapshot.limits.duration_ms,
+            // What a claim's lease is measured by: a one-call run's call's
+            // wall time holds its time before the send already; a script's
+            // run starts within the pre-run window of its claim (L of the
+            // architect's review of #396 at `721a8899`).
+            wall_ms: if snapshot.call.is_some() {
+                snapshot.limits.duration_ms
+            } else {
+                snapshot
+                    .limits
+                    .duration_ms
+                    .saturating_add(RESUME_PRE_RUN_MS)
+            },
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: if plan {
@@ -1099,6 +1110,19 @@ pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
 /// wall-time kill within its lease. One that has no worker by the end of
 /// it does not start its run, and gives its row back.
 pub(crate) const RESUME_PRE_RUN_MS: u64 = 60_000;
+
+/// The latest instant, on `serve`'s clock, at which a claimer that runs a
+/// worker may still start its run, from its claim's row `row` and its
+/// run's wall time `duration_ms` (L of the architect's review of #396 at
+/// `721a8899`): its lease, less the run's wall time and the grace, so a
+/// run started by then is ended by its wall-time kill within the lease.
+/// For a row stored with the pre-run window, its claim's time plus
+/// [`RESUME_PRE_RUN_MS`].
+pub(crate) fn start_by_ms(row: &SuspendedRow, duration_ms: u64) -> u64 {
+    row.lease_until_ms
+        .saturating_sub(duration_ms)
+        .saturating_sub(LEASE_GRACE_MS)
+}
 
 /// A run's hold on its row (B of the architect's review of #396): whether
 /// it has one, and the claim it took the row under once it took it. The

@@ -740,6 +740,10 @@ impl Calls {
             return Err(());
         }
         if caller != Caller::Code {
+            let claims = lock(&self.claims);
+            if !current(&claims, run_id, claim) {
+                return Err(());
+            }
             let mut runs = lock(&self.run_conversations);
             if let Some(conversation) = runs.get_mut(run_id)
                 && std::mem::take(&mut conversation.joined_read)
@@ -748,9 +752,21 @@ impl Calls {
             }
         }
         // A direct call whose start read failed reads again here, and its
-        // check of the count takes the denials from this read too.
-        self.read_conversation_taint(run_id, caller != Caller::Code)
-            .await
+        // check of the count takes the denials from this read too. Under
+        // `claim` from its lookup of the run's entry to its answer (T of the
+        // architect's review of #396 at `721a8899`): a claim that took the
+        // run meanwhile refuses this claimer's call.
+        let read = self
+            .read_conversation_taint(run_id, caller != Caller::Code, claim)
+            .await;
+        if read.is_ok() && !self.holds(run_id, claim) {
+            tracing::warn!(
+                run_id = %run_id,
+                "a newer claim took this run while its taint was read; this claimer's call is refused",
+            );
+            return Err(());
+        }
+        read
     }
 
     /// The taint of run `run_id`'s conversations now (GAT-005): read again,
@@ -762,22 +778,37 @@ impl Calls {
     /// #396 at `34b9457c`). A run that joined no conversation here, and was
     /// not resumed here, has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
-        self.read_conversation_taint(run_id, false).await
+        let claim = self.claim_of(run_id);
+        self.read_conversation_taint(run_id, false, claim).await
     }
 
     /// [`conversation_taint`](Self::conversation_taint), and, when
     /// `keep_denials`, the run's own conversation's denials from the same
     /// read, kept for the request's check of its count
     /// ([`RunConversation::read_denials`]).
+    ///
+    /// For `claim`, the run's claim here when the read began: `Err` when
+    /// another claim holds the run at the lookup of its entry, which is
+    /// one step with that check under the claims' lock, or once the store
+    /// answered; the entry (its floor, its denials) is written only while
+    /// `claim` is the current one (T of the architect's review of #396 at
+    /// `721a8899`).
     async fn read_conversation_taint(
         &self,
         run_id: &str,
         keep_denials: bool,
+        claim: Option<ClaimToken>,
     ) -> Result<Vec<String>, ()> {
-        let Some((keys, own)) = lock(&self.run_conversations)
-            .get(run_id)
-            .map(|conversation| (conversation.keys.clone(), conversation.own.clone()))
-        else {
+        let entry = {
+            let claims = lock(&self.claims);
+            if !current(&claims, run_id, claim) {
+                return Err(());
+            }
+            lock(&self.run_conversations)
+                .get(run_id)
+                .map(|conversation| (conversation.keys.clone(), conversation.own.clone()))
+        };
+        let Some((keys, own)) = entry else {
             if lock(&self.resumed).contains(run_id) {
                 tracing::error!(
                     run_id = %run_id,
@@ -795,6 +826,10 @@ impl Calls {
             );
         })?;
         let read = labels_of(&rows);
+        let claims = lock(&self.claims);
+        if !current(&claims, run_id, claim) {
+            return Err(());
+        }
         let mut runs = lock(&self.run_conversations);
         let Some(conversation) = runs.get_mut(run_id) else {
             return Ok(read);
@@ -4333,6 +4368,13 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether `claim` is run `run_id`'s current claim in `claims`, this
+/// process's claims, locked by the caller: `None` is current for a run
+/// that has none.
+fn current(claims: &HashMap<String, u64>, run_id: &str, claim: Option<ClaimToken>) -> bool {
+    claims.get(run_id).copied() == claim.map(|claim| claim.0)
 }
 
 #[cfg(test)]

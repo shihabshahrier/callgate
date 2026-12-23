@@ -343,6 +343,13 @@ fn unknown(id: &str) -> Refusal {
 ///   journaling the request's answer once, before the request is read. So
 ///   a test can change the request or the chain before that read (N11 of
 ///   the tester's list on #396).
+/// - `script_call`: a script's calls, a live run's or a resumed one's, as
+///   they reach the host, before anything is decided, while the run holds
+///   its worker. So a test can keep the pool's one worker busy (L of the
+///   architect's review of #396 at `721a8899`).
+/// - `worker_waiting`: a claimer that runs a worker (a script's replay, a
+///   plan's continuation), right before it waits for one. So a test can
+///   place its claim's time, and its wait, in its pre-run window (L).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in

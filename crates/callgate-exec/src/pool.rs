@@ -345,7 +345,43 @@ impl Executor for WorkerPool {
         request: RunRequest,
         host: &H,
     ) -> Result<RunOutcome, ExecError> {
-        let mut pooled = self.checkout_clean(host).await?;
+        let pooled = self.checkout_clean(host).await?;
+        Ok(self.run_on(pooled, request, host).await)
+    }
+}
+
+impl WorkerPool {
+    /// [`Executor::run`], only if a worker is checked out before `give_up`
+    /// ends: `Ok(None)` when it ends first, and the run never started. So a
+    /// resumed run that must start by an instant, to end within its claim's
+    /// lease, waits for a worker no longer than that (L of the architect's
+    /// review of #396 at `721a8899`). Once `give_up` has ended no worker is
+    /// taken, even a free one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Executor::run`].
+    pub async fn run_started_by<H: ToolHost>(
+        &self,
+        request: RunRequest,
+        host: &H,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<Option<RunOutcome>, ExecError> {
+        let pooled = tokio::select! {
+            biased;
+            () = give_up => return Ok(None),
+            pooled = self.checkout_clean(host) => pooled?,
+        };
+        Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// Runs `request` for `host` on `pooled`, a worker checked out for it.
+    async fn run_on<H: ToolHost>(
+        &self,
+        mut pooled: PooledWorker,
+        request: RunRequest,
+        host: &H,
+    ) -> RunOutcome {
         let mut run = Run {
             request: &request,
             calls: 0,
@@ -375,11 +411,9 @@ impl Executor for WorkerPool {
             let seq = u64::from(run.calls) + 1;
             host.stray(seq, stray(&found, Outside::AfterEnd)).await;
         }
-        Ok(outcome)
+        outcome
     }
-}
 
-impl WorkerPool {
     /// [`checkout`](Self::checkout), for a run of `host`: a worker that
     /// sent anything while idle, before its `start` (#135), is killed and
     /// reported, and another one taken.
