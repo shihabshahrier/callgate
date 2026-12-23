@@ -164,8 +164,10 @@ pub const LEASE_GRACE_MS: u64 = 30_000;
 const KEEP_UNDER_CLAIM: &str = "UPDATE suspended SET answer = ?1
      WHERE run_id = ?2 AND taken = 1 AND claimer = ?3 AND lease_until_ms = ?4";
 
-/// A claim given back by its claimer, by compare-and-set on it, while the
-/// row keeps no answer (N4 of the architect's review of #396).
+/// A one-call run's claim given back by its claimer, by compare-and-set on
+/// it, while the row keeps no answer (N4 of the architect's review of
+/// #396): the row untaken, as if never claimed. A script's claimer gives
+/// its row back with [`END_LEASE`] instead.
 const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_until_ms = 0
      WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
        AND answer IS NULL";
@@ -173,7 +175,10 @@ const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_u
 /// A script's claim ended at once by its claimer, by compare-and-set on
 /// it, while the row keeps no answer: the row stays taken, so the next
 /// claimer and the sweep read it as claimed before (finding 1 of the
-/// architect's read of #396 at `178378a6`).
+/// architect's read of #396 at `178378a6`). `taken = 1` with
+/// `lease_until_ms = 0` means "given back by its claimer" and nothing
+/// else: no other statement writes that pair, since every claim sets a
+/// lease above 0. `doctor` does not count such a row as interrupted.
 const END_LEASE: &str = "UPDATE suspended SET lease_until_ms = 0
      WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
        AND answer IS NULL";
