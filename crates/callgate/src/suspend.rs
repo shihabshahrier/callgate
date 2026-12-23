@@ -2584,4 +2584,56 @@ mod tests {
         suspensions.sweep_kept_refusals(1_000).await;
         assert!(suspensions.peek("run_a").await.expect("read").is_none());
     }
+
+    /// N3 of the architect's review of #396 at `7f02e192`: a script's
+    /// first request answered live under one claim, its run stored again
+    /// for its second request, holds no claim the store no longer has.
+    /// Storing resets the row (`taken = 0`, no claimer). In the review's
+    /// case the second wait ends `Unavailable`, so the run goes on past it
+    /// and ends. Its end must be kept on its row: else the row is left
+    /// untaken with no answer, and the second request's approval lets
+    /// `resume_run` claim it and replay a run that ended, sending the call
+    /// that run did not get to send and journaling a second end.
+    #[tokio::test]
+    async fn app_002_n3_a_run_stored_again_after_its_claim_keeps_its_end() {
+        let (_, suspensions) = keyed([3; 32]);
+        let snapshot = snapshot();
+        let run = snapshot.run_id.as_str();
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        suspend
+            .store("apr_1", 1, &request("apr_1", run))
+            .await
+            .expect("stored");
+        // The first request is answered within the short wait: the live
+        // run claims its row and goes on.
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
+        // Its second call asks: the run is stored again, waiting on it.
+        suspend
+            .store("apr_2", 2, &request("apr_2", run))
+            .await
+            .expect("stored again");
+        // That wait ends `Unavailable`: the call is refused, and the run
+        // goes on to its end, under no claim of anyone else's.
+        assert!(suspend.ending().await, "no other claim holds the row");
+        suspend.answered(&done()).await;
+        let row = suspensions
+            .peek(run)
+            .await
+            .expect("peek")
+            .expect("the run's row");
+        assert!(row.answer.is_some(), "the run's end is not kept: {row:?}");
+        assert_eq!(
+            suspensions.take(run, "apr_2").await.expect("take"),
+            None,
+            "a run that ended is claimed again, to be replayed"
+        );
+    }
 }
