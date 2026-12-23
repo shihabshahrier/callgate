@@ -429,14 +429,8 @@ unknown_run: The run this call waited in is gone, so it was not resumed. It ende
 
 `resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of the run's wall-time limit plus 30 seconds (A2 of the review of #280). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
 
-It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner.
-
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
-```
-
-```text
-run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is still running in a callgate process. A run that still runs is not resumed or ended from here; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 5 seconds to get its result.
 ```
 
 A one-call run (#390, a direct or passthrough call that waited) says to make the same call again, which resumes it on every surface, passthrough included, where there is no `resume_run`. A client that names no conversation (a passthrough client with no conversation id, say) cannot join that way, since a call with no conversation of its own joins nothing: its way back is its `requestState` retry, the same call with the same state. A one-call run gets this code also when its own resume ran out of time: a resume takes the request's answer only within 60 seconds of its claim, and a call decided after them is not sent (`server_unavailable`, cause `not_sent_in_time`), so no call is sent after its claim's lease could pass (data.md, "Suspended runs"). A resume that ran out of time before it took the answer journals nothing more for the call and gives the run back at once (N4 of the architect's review of #396): `retry_after_ms` is 0, and the next resume sends the call.
@@ -447,6 +441,18 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: 
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again to get its result.
+```
+
+It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner.
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is still running in a callgate process. A run that still runs is not resumed or ended from here; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 5 seconds to get its result.
+```
+
+A one-call run that some process may still run says to make the same call again, for the same reason (D of the architect's review of #396):
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call is still running in a callgate process. A call that still runs is not resumed or ended from here; nothing more was sent from here. Make the same call again in 5 seconds to get its result.
 ```
 
 ## Downstream servers

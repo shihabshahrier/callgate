@@ -6331,6 +6331,78 @@ mod tests {
         }
     }
 
+    /// D of the architect's review of #396, on the merge of #291: a
+    /// one-call run that some process may still run answers `run_resuming`
+    /// with errors.md's fifth example, to the byte. It names the same call
+    /// again, never `resume_run`, which passthrough does not offer.
+    #[tokio::test]
+    async fn app_002_d_a_one_call_run_still_running_is_errors_md_golden() {
+        use std::sync::Arc;
+
+        use callgate_journal::{Journal, JournalConfig, MemoryStore, ResultKey};
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::from_secs(30),
+        );
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let approval_id = "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P";
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+        };
+        let one_call = Snapshot::of_call(run_id, LOCAL_USER, Some("conv-1"), call, 120_000);
+        let stored = RowHold::new();
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &one_call,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: false,
+        }
+        .store(
+            approval_id,
+            1,
+            &callgate_journal::ApprovalRow {
+                approval_id: approval_id.to_owned(),
+                run_id: run_id.to_owned(),
+                user: LOCAL_USER.to_owned(),
+                kind: "call".to_owned(),
+                text: "a request".to_owned(),
+                created_ms: 0,
+                expires_at_ms: u64::MAX,
+                items: Vec::new(),
+                state: callgate_journal::ApprovalState::Pending,
+                tokens: std::collections::BTreeMap::new(),
+                approver: None,
+                channel: None,
+                decided_ms: None,
+            },
+        )
+        .await
+        .expect("stored");
+        let row = suspensions.peek(run_id).await.expect("peek").expect("row");
+        // 4.5 s before the row's wall-time deadline: retryable in 5 s.
+        let now = row.live_until_ms - 4_500;
+        assert!(suspensions.may_run(&row, now), "the run may still run");
+        let answer = still_running(&suspensions, &row, now);
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|content| content.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        assert_eq!(text, crate::suspend::errors_md_example("run_resuming", 5));
+        assert!(!text.contains("resume_run"), "{text}");
+    }
+
     /// A clock the test sets, in ms since 1970.
     #[derive(Debug, Default)]
     struct SetClock(std::sync::atomic::AtomicU64);
