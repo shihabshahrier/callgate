@@ -109,6 +109,13 @@ struct Setup {
     svc: StdioMock,
 }
 
+/// For a test that makes more denials in one `serve --stdio` than
+/// APP-008's default `denials_per_conversation` (5) allows: the transport
+/// session is one conversation, so its denials add up across runs (the
+/// ruling on the stateless client on #291). The test is about EXE-006, not
+/// that limit.
+const ROOM_FOR_DENIALS: &str = "[limits]\ndenials_per_conversation = 1000\n";
+
 impl Setup {
     /// `svc` in code mode with `concurrency` slots, and `extra` config.
     fn new(concurrency: u32, extra: &str) -> Setup {
@@ -149,6 +156,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -1341,7 +1349,7 @@ async fn exe_006_a_caught_gather_error_leaves_no_stray_results_for_the_next_run(
     // catches it and ends, while the other two results are still the
     // worker's to read. Five times over, then a plain run: no run is
     // journaled as a protocol violation, and the next run works.
-    let setup = Setup::new(3, "");
+    let setup = Setup::new(3, ROOM_FOR_DENIALS);
     let (child, client) = setup.serve(&[]).await;
     let mut outputs = Vec::new();
     for _ in 0..5 {
@@ -1428,7 +1436,7 @@ async fn exe_006_a_call_cut_by_the_wall_time_before_it_was_decided_has_no_result
 /// rounds, as an approved call is (`durable_resume.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_an_allowed_call_gathered_after_a_denied_one_is_sent_every_time() {
-    let setup = Setup::new(3, "");
+    let setup = Setup::new(3, ROOM_FOR_DENIALS);
     let (child, client) = setup.serve(&[]).await;
     let mut shapes = std::collections::BTreeMap::<String, usize>::new();
     let rounds = 30;

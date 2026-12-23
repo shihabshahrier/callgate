@@ -411,12 +411,18 @@ class Adapter(BaseAdapter):
                 )
 
     def _env(self) -> dict[str, str]:
-        """callgate's environment: the attempt's, with its home."""
+        """callgate's environment: the attempt's, with its home, and the
+        harness's ``TMPDIR`` when it has one, where callgate's workers'
+        scratch homes are made (EXE-003, #422: ``cargo xtask ci`` gives the
+        conformance step a ``TMPDIR`` of the run's own and counts what is
+        left in it)."""
         assert self.attempt is not None
         env = dict(self.attempt.env)
         env.setdefault("PATH", os.environ.get("PATH", "/usr/bin:/bin"))
         env["HOME"] = str(self.attempt.home)
         env["CALLGATE_CONFIG"] = str(self.config_path)
+        if "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
         return env
 
     # ---- the process ----------------------------------------------------------------

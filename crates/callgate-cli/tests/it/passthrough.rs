@@ -101,6 +101,7 @@ async fn serve_stdio(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())

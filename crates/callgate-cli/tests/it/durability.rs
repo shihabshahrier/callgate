@@ -63,6 +63,7 @@ async fn jrn_001_a_decision_survives_sigkill_right_after_dispatch(#[case] durabi
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
         .stdin(Stdio::piped())

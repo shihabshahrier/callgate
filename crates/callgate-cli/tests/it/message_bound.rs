@@ -368,7 +368,8 @@ impl Project {
             .current_dir(self.dir.path())
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", self.home.path());
+            .env("HOME", self.home.path())
+            .env("TMPDIR", self.home.path());
         command
     }
 
@@ -796,6 +797,7 @@ async fn con_001_a_1_gib_json_body_keeps_memory_bounded() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

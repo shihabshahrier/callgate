@@ -134,6 +134,63 @@ pub(crate) fn approve() -> Value {
     serde_json::from_str(APPROVE).expect("json")
 }
 
+/// Waits until stored run `run_id` in the store at `store` is free: its
+/// row is there with `live_until_ms = 0`, so no process may still run it,
+/// and a retry, a `resume_run`, the identical script or a kill acts on the
+/// stored run. The MCP channel answers `input_required` on its timer,
+/// before the run's task has marked the row, so a test that acts at once
+/// can meet the teardown (#291's 200-pass stress run; the architect's
+/// ruling 7953257466 there). #405 makes the answer wait for the row, and
+/// its criterion 6 removes every use of this helper. `last` is the answer the client last had: on
+/// the time limit, the panic says it and what the row held.
+pub(crate) async fn wait_until_stored_and_free(
+    store: &std::path::Path,
+    run_id: &str,
+    last: &impl std::fmt::Debug,
+) {
+    const FREE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(store)
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let deadline = std::time::Instant::now() + FREE_LIMIT;
+    let held = loop {
+        let row: Option<(i64, i64, i64, String, bool)> = sqlx::query_as(
+            "SELECT taken, live_until_ms, lease_until_ms, approval_id, answer IS NOT NULL
+             FROM suspended WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the stored run");
+        if matches!(row, Some((_, 0, _, _, _))) {
+            pool.close().await;
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break row;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    pool.close().await;
+    let held = match held {
+        None => "no row".to_owned(),
+        Some((taken, live_until_ms, lease_until_ms, approval_id, answered)) => format!(
+            "taken {taken}, live_until_ms {live_until_ms}, lease_until_ms {lease_until_ms}, \
+             approval_id {approval_id}, answered {answered}"
+        ),
+    };
+    panic!(
+        "run {run_id} was not stored and free within {FREE_LIMIT:?}: its row held {held}; \
+         the last answer was {last:?}"
+    );
+}
+
 // --- 2026-07-28: input_required ------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -25,7 +25,9 @@
 
 mod approvals;
 mod chain;
+pub mod checkpoint;
 mod conversations;
+pub mod hold;
 mod observed;
 mod pending;
 mod results;
@@ -55,7 +57,14 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
+pub use checkpoint::{
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
+    WAL_FILE_LIMIT, WalCounts,
+};
+pub use conversations::{
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    touch_margin_ms,
+};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
@@ -64,6 +73,7 @@ pub use results::{
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
+    wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -4309,6 +4319,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -4436,6 +4447,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -4505,6 +4517,107 @@ mod tests {
         // Each run reads its row's request alone: run_UP's is the unused
         // approval, so only run_A is one a resume could continue.
         assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 1);
+    }
+
+    /// #397: a run stored while it waits for its plan has a stored row, so
+    /// it lists as a stored run does, from its plan's request: `waiting`,
+    /// then `denied` or `expired`, never `abandoned`; continued past its
+    /// claim's lease with no end, `interrupted`. A plan's wait with no
+    /// stored row (no store of suspended runs) lists as before: `waiting`,
+    /// then `abandoned`.
+    #[tokio::test]
+    async fn app_001_a_stored_plan_wait_lists_as_a_stored_run() {
+        use crate::{SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // Each run: its plan's request, as (state, expiry), when stored.
+        let runs: [(&str, Option<(&str, u64)>); 5] = [
+            ("run_PW", Some(("pending", later))),
+            ("run_PD", Some(("denied", later))),
+            ("run_PE", Some(("pending", past))),
+            ("run_PR", Some(("approved", later))),
+            ("run_PL", None),
+        ];
+        for (run_id, request) in runs {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal
+                .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                .await;
+            let Some((state, expires)) = request else {
+                continue;
+            };
+            let approval_id = format!("apr_{run_id}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: approval_id.clone(),
+                    sequence: 0,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: Vec::new(),
+                })
+                .await
+                .expect("stored");
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                 VALUES (?1, ?2, ?3, '{}')",
+            )
+            .bind(&approval_id)
+            .bind(state)
+            .bind(i64::try_from(expires).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+        }
+        // run_PR's plan was approved and it went on: its claimer stopped.
+        journal.run_state("run_PR", RunStateKind::Running).await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str, now_ms: u64| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_PW", NOW_MS).await, "waiting");
+        assert_eq!(status("run_PD", NOW_MS).await, "denied");
+        assert_eq!(status("run_PE", NOW_MS).await, "expired");
+        assert_eq!(status("run_PL", NOW_MS).await, "waiting");
+        let far = NOW_MS + 30 * 24 * 60 * 60 * 1000;
+        assert_eq!(
+            status("run_PW", far).await,
+            "expired",
+            "a stored plan wait is never abandoned"
+        );
+        assert_eq!(status("run_PL", far).await, "abandoned");
+        assert_eq!(status("run_PR", NOW_MS).await, "running");
+        assert_eq!(
+            status("run_PR", NOW_MS + 1000 + LEASE_GRACE_MS + 1).await,
+            "interrupted"
+        );
     }
 
     /// APP-006 criterion 9: a run whose last state waits for a person lists

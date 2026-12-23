@@ -44,13 +44,15 @@ pub mod tools;
 #[doc(hidden)]
 pub mod bench;
 
+pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
     AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
-    MAX_ANSWER_BYTES, MAX_REQUEST_STATE_CHARS, RequestState, terminal,
+    MAX_ANSWER_BYTES, MAX_ARGUMENTS_JSON_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_STATE_CHARS,
+    RequestBody, RequestState, terminal,
 };
 pub use code::MetaToolCall;
 
