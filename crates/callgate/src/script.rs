@@ -57,7 +57,7 @@ use crate::calls::{
     dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::{Lookup, RunListing};
+use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
@@ -71,11 +71,6 @@ use crate::suspend::{
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
-
-/// What a script run is given of the tools: their stubs, their names
-/// with the names the stubs call them by, and the listing they came from
-/// ([`Calls::script_tools`]).
-type ScriptTools = (String, Vec<(String, String)>, RunListing);
 
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
@@ -272,13 +267,13 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let tools = calls.script_tools().await;
+        let tools = calls.script_tools_named().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
         // What a replay needs beside the script (JRN-005): `run_started`
         // holds it, the stubs are recorded with the run's results, and the
         // request is built from the same facts.
-        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.stubs);
         // APP-001: with an approval channel, the script's plan is decided
         // before any worker runs it; with none, nobody could be shown it,
         // and each call is decided when it runs (ruling on #213).
@@ -287,9 +282,10 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
-        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
-        let (stubs, names, listing) = tools;
-        let request = self.request(&run_id, code, stubs, names, facts);
+        calls
+            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .await;
+        let (request, listing) = self.request(&run_id, code, tools, facts);
         let mut snapshot = self.snapshot(calls, &request, code, from);
         // A run stored while it waited for its plan (#397) keeps its row,
         // and its answer is kept on it.
@@ -318,22 +314,31 @@ impl Scripts {
             .await
     }
 
-    /// The request that runs script `code` as run `run_id`, with `stubs`
-    /// and `names` and the replay facts `facts`, within the limits.
+    /// The request that runs script `code` as run `run_id` with `tools`
+    /// (its stubs, their functions' tools and their parameters' renaming,
+    /// #399) and the replay facts `facts`, within the limits; and the
+    /// listing the run looks its tools up in.
     fn request(
         &self,
         run_id: &str,
         code: &str,
-        stubs: String,
-        names: Vec<(String, String)>,
+        tools: ScriptTools,
         facts: ReplayFacts,
-    ) -> RunRequest {
-        self.limits.apply(
+    ) -> (RunRequest, RunListing) {
+        let ScriptTools {
+            stubs,
+            names,
+            parameters,
+            listing,
+        } = tools;
+        let request = self.limits.apply(
             RunRequest::new(run_id, Language::Python, code)
                 .tools(stubs, names)
+                .parameters(parameters)
                 .seed(facts.seed)
                 .clock_ms(facts.clock_ms),
-        )
+        );
+        (request, listing)
     }
 
     /// What a resume needs to start the run of `request` again, when runs
@@ -366,11 +371,11 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
+        (tools, facts): (ScriptTools, ReplayFacts),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
-        let request = self.request(run_id, code, stubs, names, facts);
+        let (request, listing) = self.request(run_id, code, tools, facts);
         let snapshot = self
             .snapshot(calls, &request, code, from)
             .map(|snapshot| snapshot.planned(plan.as_deref()));
@@ -778,8 +783,8 @@ impl Scripts {
             .await;
         // The run started, and its stubs were recorded, on the `serve` that
         // asked; this one runs it with the tools and clock it has now.
-        let tools = calls.script_tools().await;
-        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
+        let tools = calls.script_tools_named().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
         self.execute(
             calls,
             pool,
@@ -1461,14 +1466,16 @@ impl Scripts {
         if let Some(plan) = &snapshot.plan {
             calls.planned(run_id, plan);
         }
-        let request = snapshot.request();
-        let resumed = AtomicBool::new(true);
-        let scope = Scope::of(from);
         // The listing the resumed run looks its tools up in (Q2 on #275): the
         // one a run starting now would get, since the listing it started
-        // with went with the process that suspended it. Its stubs are the
-        // snapshot's own.
-        let (_, _, listing) = calls.script_tools().await;
+        // with went with the process that suspended it. Its stubs, names and
+        // parameters' renaming are the snapshot's own (#399), or for a run
+        // stored before snapshots kept the renaming, a run starting now's.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
         let host = Host {
             calls,
             run_id,
@@ -1632,12 +1639,14 @@ impl Scripts {
         // recorded calls read for one claimed again (GAT-004).
         calls.taint(run_id, recorded.taint(&[]));
         let snapshot = snapshot.planned(Some(approval_id.as_str()));
-        let request = snapshot.request();
+        // The listing its tools are looked up in: the one a run starting
+        // now would get (Q2 on #275). Its stubs, names and parameters'
+        // renaming are the snapshot's own (#399), as a resumed run's are.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
         let resumed = AtomicBool::new(true);
         let scope = Scope::of(from);
-        // The listing its tools are looked up in: the one a run starting
-        // now would get (Q2 on #275); its stubs are the snapshot's own.
-        let (_, _, listing) = calls.script_tools().await;
         let host = Host {
             calls,
             run_id,
@@ -1886,7 +1895,20 @@ impl Scripts {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
-                    // run for its result (A2 of the review of #280).
+                    // run for its result (A2 of the review of #280). The
+                    // journal drops what it keeps for the run here, since no
+                    // record of this process ends or suspends it (#393).
+                    // Nothing more is queued for the run here after it:
+                    // - each of its calls was settled, or journaled as
+                    //   abandoned above, before this arm;
+                    // - every request it waited for was decided before the
+                    //   claim was tried, and the claimer journals the
+                    //   `approval` records;
+                    // - a channel counts a delivery failure only while its
+                    //   request is pending, and refuses a late answer to a
+                    //   decided one before it journals anything;
+                    // - the callback's delivery was aborted, and the
+                    //   elicitation told to stop, when the wait returned.
                     // The decision is the store's and the journal's
                     // (`Suspensions::at_stop`, point 2 of the re-check of
                     // #368): a run a join ended meanwhile is not journaled
@@ -1894,6 +1916,7 @@ impl Scripts {
                     match self.suspensions.as_deref() {
                         Some(suspensions) => {
                             if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
+                                calls.journal().forget(&run_id);
                                 return claimed(
                                     calls,
                                     suspensions,
@@ -2891,6 +2914,13 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// A call the executor refused itself (#399): settled, so the calls
+    /// after it are decided; it has no decision and no record, and a resume
+    /// or a replay refuses it again at the same `seq`.
+    fn refused(&self, seq: u64) {
+        self.settle(seq);
+    }
+
     /// #135: what the run's worker sent outside the run is journaled in the
     /// run, as any protocol violation is (#102); the worker is already
     /// killed, and the run keeps its outcome.

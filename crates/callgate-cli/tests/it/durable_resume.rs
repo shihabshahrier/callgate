@@ -615,6 +615,74 @@ async fn app_006_a_second_serve_resumes_the_run_and_a_second_resume_replays_noth
     assert_eq!(setup.received("ping"), 1, "a second replay sent ping again");
 }
 
+/// Two calls that each need an approval, one after the other, with a call
+/// before, between and after them (#393). Each refund's order is built when
+/// it runs, so the plan approves neither and each asks then (APP-001,
+/// ruling on #288).
+const TWO_APPROVALS: &str = "print(svc.ping())\n\
+                             print(svc.refund(order='o-' + '1'))\n\
+                             print(svc.fetch())\n\
+                             print(svc.refund(order='o-' + '2'))\n\
+                             print('done')\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_resumed_by_a_then_b_then_a_ends_as_an_uninterrupted_run() {
+    // #393, criterion 1: two `serve` processes on one store. A stores the
+    // run at its first request, so A has written the run's chain. B
+    // resumes it once that request is approved, and appends to the chain
+    // until the run suspends at its second request. Once that is approved,
+    // A resumes it again, after B appended to the chain. The run ends with
+    // the output of an uninterrupted run, each call is sent once, and the
+    // run's chain verifies.
+    let (expected, expected_calls) = uninterrupted(TWO_APPROVALS, false).await;
+    let setup = Setup::new("0s", false, "");
+    let (child_a, client_a) = setup.serve(&[]).await;
+    // The plan's request comes first (APP-001, ruling on #288).
+    let waiting = planned(&setup, &client_a, TWO_APPROVALS).await;
+    assert!(awaits_approval(&waiting), "A: {waiting}");
+    let (first, run_id) = setup.one_pending().await;
+    setup.approve(&first);
+
+    let (child_b, client_b) = setup.serve(&[]).await;
+    let from_b = resume(&client_b, &run_id).await;
+    stop(child_b, client_b).await;
+    assert!(
+        awaits_approval(&from_b),
+        "B did not run the run to its second request: {from_b}"
+    );
+    let (second, again) = setup.one_pending().await;
+    assert_eq!(again, run_id, "the second request is another run's");
+    assert_ne!(second, first, "the second request is the first");
+    setup.approve(&second);
+
+    let from_a = resume(&client_a, &run_id).await;
+    stop(child_a, client_a).await;
+    assert_ne!(
+        from_a["isError"],
+        json!(true),
+        "A's second resume: {from_a}"
+    );
+    assert_eq!(output(&from_a), expected, "A's second resume: {from_a}");
+    // The mock's log lists each process's requests together (A's, then
+    // B's), not in time order across the two: compared as a set here. The
+    // run's order is pinned by its output above.
+    let mut calls = setup.calls();
+    calls.sort();
+    let mut expected_calls = expected_calls;
+    expected_calls.sort();
+    assert_eq!(calls, expected_calls, "the downstream log");
+    for (tool, sent) in [("ping", 1), ("refund", 2), ("fetch", 1)] {
+        assert_eq!(setup.received(tool), sent, "{tool} sent");
+    }
+    let entries: Vec<callgate_journal::Entry> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .collect();
+    callgate_journal::verify_chain(&entries)
+        .unwrap_or_else(|error| panic!("the run's chain does not verify: {error:?}"));
+}
+
 // --- criterion 3, ruling 7: the worker goes back to the pool ------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
