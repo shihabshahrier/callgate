@@ -830,11 +830,13 @@ mod tests {
         let sqlite = SqliteStore::open(dir.path().join("journal.db"))
             .await
             .expect("store");
+        // A revoked grant stays until its own expiry (F1 of the review of
+        // #289 at `ad454994`), so the revoked rows expire after the sweep.
         let rows = [
             grant("grt_live", "gh.a", Some(10_000)),
             grant("grt_expired", "gh.a", Some(1_000)),
-            grant("grt_revoked", "gh.a", None),
-            grant("grt_row_revoked", "gh.a", None),
+            grant("grt_revoked", "gh.a", Some(10_000)),
+            grant("grt_row_revoked", "gh.a", Some(10_000)),
             grant("grt_unreadable", "gh.a", None),
         ];
         for row in &rows {
@@ -855,12 +857,18 @@ mod tests {
                 .await
                 .expect(statement);
         }
-        assert_eq!(sqlite.sweep_grants(5_000).await, Ok(4));
-        let left: Vec<String> = sqlx::query_scalar("SELECT grant_id FROM grants")
+        // The expired row and the unreadable one go; the revoked ones stay,
+        // granting nothing, until they expire.
+        assert_eq!(sqlite.sweep_grants(5_000).await, Ok(2));
+        let left: Vec<String> = sqlx::query_scalar("SELECT grant_id FROM grants ORDER BY grant_id")
             .fetch_all(sqlite.pool())
             .await
             .expect("rows");
-        assert_eq!(left, ["grt_live"]);
+        assert_eq!(left, ["grt_live", "grt_revoked", "grt_row_revoked"]);
+        assert_eq!(
+            sqlite.live_grants(5_000).await.map(|read| read.live.len()),
+            Ok(1)
+        );
         let indexes: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_index_list('grants')")
                 .fetch_all(sqlite.pool())
@@ -879,7 +887,7 @@ mod tests {
             .revoke_grant("grt_revoked", "local", 2_000, sealing())
             .await
             .expect("revoke");
-        assert_eq!(memory.sweep_grants(5_000).await, Ok(2));
+        assert_eq!(memory.sweep_grants(5_000).await, Ok(1));
         assert_eq!(
             memory
                 .live_grants(5_000)
