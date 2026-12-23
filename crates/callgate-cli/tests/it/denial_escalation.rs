@@ -4532,6 +4532,112 @@ async fn app_008_a_retry_of_a_request_its_run_went_past_does_not_take_the_next_r
     assert_eq!(setup.received("refund"), 1, "Y's refund was sent");
 }
 
+#[rstest::rstest]
+#[case::its_row_taken_by_a_resume(true)]
+#[case::its_refusal_kept_by_a_sweep(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_another_process_ended_between_its_store_and_its_stop_answers_that_end(
+    #[case] resumed: bool,
+) {
+    // Item 4 of the review of #291's merge of #417 (the architect on #291,
+    // 23 Dec): the live run's guard. With `short_wait = "0s"` a runtime
+    // refund's ask stores the run at once and its worker stops. Process A
+    // is held at `stopped_stored`, after the stop and before the guard
+    // reads the row. The shared test clock moves an hour on, past the
+    // request's 60 s and the row's `live_until_ms`, and a second `serve`,
+    // B, on the same store ends the run `approval_expired` meanwhile:
+    //
+    // - with `resumed`, a `resume_run` B is sent gets that end and takes
+    //   the row, so A's guard finds no row;
+    // - without, B's sweep at start ends the run and keeps its refusal,
+    //   so A's guard finds a row with an answer.
+    //
+    // Released, A's call is answered with the run's refusal, not
+    // `approval_pending`; the run has one `run_finished`, the last record
+    // of its chain; the row is gone (a kept refusal taken by A, once); and
+    // no refund was sent.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:stopped_stored:{}", hold.display());
+    let (a, client_a) = setup
+        .serve(&[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ])
+        .await;
+    let pending = send(
+        &client_a,
+        "c-1",
+        "execute_code",
+        json!({"code": aliased!("print(refund(n=1))\n")}),
+    );
+    reached(
+        &hold.join("stopped_stored-held"),
+        "A's run, stored and stopped",
+    )
+    .await;
+    let run_id = the_script_run(&setup).await;
+    let approval_id = waits_on(&setup, &run_id).await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        Some((false, false)),
+        "the run's row, stored without an answer"
+    );
+
+    set_clock(&clock, 3_600);
+    let (b, client_b) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", clock_env.as_str())])
+        .await;
+    if resumed {
+        let resumed = send(&client_b, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        assert_runs_refusal(
+            code_of(&resumed).as_str(),
+            &text_of(&resumed),
+            (&run_id, &approval_id),
+            "approval_expired",
+            "B's resume_run",
+        );
+        assert_eq!(
+            kept(&setup, &run_id).await,
+            None,
+            "B's resume_run answered with the end did not take the row"
+        );
+    } else {
+        refusal_kept(&setup, &run_id, "B's sweep at start").await;
+    }
+    stop(b, client_b).await;
+
+    std::fs::write(hold.join("stopped_stored-release"), b"").expect("release A");
+    let answer = pending.await.expect("task");
+    stop(a, client_a).await;
+    let what = if resumed {
+        "A's call, its row taken"
+    } else {
+        "A's call, its refusal kept"
+    };
+    assert_runs_refusal(
+        code_of(&answer).as_str(),
+        &text_of(&answer),
+        (&run_id, &approval_id),
+        "approval_expired",
+        what,
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "{what}: the row is still stored"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], what).await;
+    assert_eq!(setup.received("refund"), 0, "{what}: a refund was sent");
+}
+
 // --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
 
 /// A script with two literal asking sites: its plan (APP-001) is one request
