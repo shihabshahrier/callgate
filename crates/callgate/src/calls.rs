@@ -190,6 +190,10 @@ pub(crate) struct Calls {
     /// Where a direct call that waits for a person past the short wait is
     /// stored as a one-call run (#390); `None` where runs are not kept.
     suspensions: Option<Arc<crate::suspend::Suspensions>>,
+    /// This process's run tasks, which `serve`'s stop waits for (#383,
+    /// criterion 7): its scripts' runs share them, and a one-call run that
+    /// may be stored is one too (criterion 8 of #390).
+    run_tasks: Arc<crate::script::RunTasks>,
 }
 
 /// How many conversations' stored activity a process keeps before it drops
@@ -362,6 +366,7 @@ impl Calls {
             stored_activity: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
             suspensions: None,
+            run_tasks: Arc::default(),
         }
     }
 

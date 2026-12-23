@@ -296,8 +296,9 @@ impl Service {
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts =
-                    Scripts::new(worker, size, limits, outputs).redacting(calls.shared_secrets());
+                let mut scripts = Scripts::new(worker, size, limits, outputs)
+                    .redacting(calls.shared_secrets())
+                    .sharing_tasks(calls.run_tasks());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
@@ -312,7 +313,6 @@ impl Service {
                 // denied, and soon after one expires (R6 of the re-check of
                 // #291).
                 parts.sweeper = scripts.sweep_refused(calls.clone());
-                parts.run_tasks = Some(scripts.run_tasks());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -710,6 +710,9 @@ pub(crate) async fn open(
         Some(suspensions) => calls.storing(suspensions.clone()),
         None => calls,
     };
+    // Every mode's: a one-call run is a run task too (criterion 8 of #390),
+    // passthrough's included.
+    let run_tasks = Some(calls.run_tasks());
     Ok((
         Arc::new(calls),
         Parts {
@@ -721,7 +724,7 @@ pub(crate) async fn open(
             pending,
             suspensions,
             sweeper: None,
-            run_tasks: None,
+            run_tasks,
             stopping,
         },
     ))

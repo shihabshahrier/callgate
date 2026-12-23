@@ -296,8 +296,19 @@ impl Scripts {
     }
 
     /// This process's run tasks, for `serve`'s stop (#383, criterion 7).
+    /// `serve` gives it the ones its one-call runs use
+    /// ([`sharing_tasks`](Self::sharing_tasks)), so only tests read them.
+    #[cfg(test)]
     pub(crate) fn run_tasks(&self) -> Arc<RunTasks> {
         self.tasks.clone()
+    }
+
+    /// Runs whose tasks are `tasks`, shared with the process's one-call
+    /// runs, so `serve`'s stop waits for both (criterion 8 of #390).
+    #[must_use]
+    pub(crate) fn sharing_tasks(mut self, tasks: Arc<RunTasks>) -> Self {
+        self.tasks = tasks;
+        self
     }
 
     /// A run task for run `run_id` (a resume's), or `None` once `serve`'s

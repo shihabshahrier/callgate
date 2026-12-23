@@ -91,6 +91,12 @@ impl Calls {
         self.suspensions.as_ref()
     }
 
+    /// This process's run tasks, which `serve`'s stop waits for (#383,
+    /// criterion 7): a script's run shares them with the one-call runs.
+    pub(crate) fn run_tasks(&self) -> std::sync::Arc<crate::script::RunTasks> {
+        self.run_tasks.clone()
+    }
+
     /// Claims one-call run `run_id`, stored waiting for request
     /// `approval_id`, for a `requestState` retry on a surface whose calls
     /// are one-call runs (A of the review of #396): as a script's run is
@@ -213,12 +219,27 @@ impl Calls {
             tool: tool.name.to_string(),
             arguments,
         };
+        // Where runs are kept, a call is a run task until it ends, as a
+        // script's call is (#383, criterion 7): `serve`'s stop ends its live
+        // wait and waits for it to release the row it stored, so the next
+        // `serve` resumes it at once (criterion 8 of #390). Begun before it
+        // joins a stored run, which it may resume. A call that begins once
+        // the stop has begun goes on as before, untracked: the dispatcher
+        // refuses its send with cause `stopping`.
+        let task = self
+            .suspensions
+            .is_some()
+            .then(|| self.run_tasks.begin(None))
+            .flatten();
         if let Some(answer) = self.join_call(&call, from, progress, shaper).await {
             return answer;
         }
         let wall = self.dispatcher.timeout(server);
         let run_id = self.start(mode, from, wall).await;
         let run_id = run_id.as_str();
+        if let Some(task) = &task {
+            task.named(run_id);
+        }
         // What a resume needs to send the same call (#390), when runs that
         // ask can be stored: the call itself, sealed, and its key.
         let snapshot = self.suspensions.as_deref().map(|suspensions| {
@@ -298,11 +319,13 @@ impl Calls {
 
     /// One-call run `run_id` stopped running here, suspended or ended, as a
     /// script's run does (N2 of the re-check of #291): a row it stored here,
-    /// for the first time or again, is marked as run by no process, then
+    /// for the first time or again, is marked as run by no process once
+    /// every record of the run is stored (#383, criterion 3), then
     /// `running` is dropped, so a sweep or a resume may take it at once; and
     /// the sweep is woken, since its request may have been refused while
     /// the call still waited. A row it only resumed is left as it is: its
-    /// claim may have passed to another claimer.
+    /// claim may have passed to another claimer. A run whose records were
+    /// not all stored is left to its deadline.
     async fn stopped_running(
         &self,
         suspensions: Option<&Suspensions>,
@@ -316,7 +339,14 @@ impl Calls {
         if !stored.stored_here() {
             return;
         }
-        suspensions.not_running(run_id).await;
+        match self.journal().flush_run(run_id).await {
+            Ok(()) => suspensions.not_running(run_id).await,
+            Err(error) => tracing::warn!(
+                run_id,
+                error = %error,
+                "a stored call was not released, as its records were not all stored: it is free at its deadline",
+            ),
+        }
         drop(running);
         if let Some(approver) = self.approver() {
             approver.engine().refused().notify_one();

@@ -23,6 +23,9 @@
   only within 60 seconds of its claim. With no worker free by then it runs nothing, gives the
   run back and answers `run_resuming`, and the next resume may start it at once. A script's
   run stored by an earlier callgate gets those 60 seconds at its first claim.
+- When `serve` stops in order, a direct or passthrough call that waits live for a person is
+  stored and released as `serve` stops, as a script's run is, so the next `serve` resumes it
+  at once.
 - A one-call run's `unknown_outcome`, its divergence (`internal_error`, cause
   `replay_diverged`), and the `journal_error` of a join the store cannot read are worded for
   a call, not a script, and name no `resume_run`.
@@ -46,6 +49,10 @@
   `serve` with telemetry no longer keeps one open span per stored call.
 - A call whose time to answer is zero is not sent: it fails with `server_unavailable`, cause
   `not_sent_in_time`. Before, it could be sent and then reported as `timeout`.
+- A worker that fails to start, or a script call that gives up while a worker starts for it,
+  wakes the next script waiting for a worker. Before, that script waited until another worker
+  came back, and a call that gave up mid-start left the pool counting a worker that never
+  came, so a pool of one ran no more scripts.
 
 ### Security
 
