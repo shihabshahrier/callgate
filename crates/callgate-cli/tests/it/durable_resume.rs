@@ -880,7 +880,9 @@ async fn app_006_a_store_failure_while_suspending_fails_closed() {
     let (child, client) = setup
         .serve(&[("CALLGATE_TEST_STORE", "fail:put_suspended")])
         .await;
-    let answer = planned(&setup, &client, SCRIPT).await;
+    // #397: the plan's wait is stored as the run, with its request, so the
+    // failure comes at the plan, and no plan request is raised to approve.
+    let answer = past_plans(&setup, &client, SCRIPT).await;
     stop(child, client).await;
     assert_eq!(answer["isError"], json!(true), "{answer}");
     assert_eq!(
@@ -3054,6 +3056,7 @@ async fn app_001_an_approved_plan_whose_items_have_no_answer_time_answers_nothin
             .expect("execute_code"),
     )
     .expect("json");
+    let waiting = on_past_plans(&setup, &client, waiting, BTreeSet::from([plan_id.clone()])).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, _) = setup.one_pending().await;
     stop(child, client).await;

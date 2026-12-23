@@ -503,11 +503,44 @@ async fn app_006_a_script_escaped_another_way_on_the_wire_is_the_same_script() {
             }
         }
     }
-    let _ = child.start_kill();
     let run_of =
         |answer: &Value| answer["result"]["structuredContent"]["details"]["run_id"].clone();
+    // #397: under `"0s"` the plan's wait is stored, so neither submission
+    // ran the script yet. The plan approved, `resume_run` runs it once,
+    // under the plan.
+    setup.approve_plans().await;
+    let resume = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "resume_run",
+            "arguments": {"run_id": run_of(&answers[1])},
+            "_meta": {"io.callgate/conversation": "c1"},
+        },
+    });
+    stdin
+        .write_all(format!("{resume}\n").as_bytes())
+        .await
+        .expect("write");
+    stdin.flush().await.expect("flush");
+    let deadline = Instant::now() + LIMIT;
+    let resumed = loop {
+        assert!(Instant::now() < deadline, "no answer to {resume}");
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(1), lines.next_line()).await
+        else {
+            continue;
+        };
+        let answer: Value = serde_json::from_str(&line).expect("JSON");
+        if answer["id"] == json!(4) && answer.get("method").is_none() {
+            break answer;
+        }
+    };
+    let _ = child.start_kill();
     assert!(run_of(&answers[1]).is_string(), "{}", answers[1]);
     assert_eq!(run_of(&answers[2]), run_of(&answers[1]), "{}", answers[2]);
+    assert_eq!(run_of(&resumed), run_of(&answers[1]), "{resumed}");
     assert_eq!(setup.called("ping"), 1, "a second run made its call");
 }
 
@@ -2231,9 +2264,12 @@ async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
     // #397, criterion 2: while the plan is pending, the identical script
     // in the same conversation and `resume_run` get the same request and
     // run: no second request, no second run, nothing run. Another
-    // conversation neither joins nor learns that the run exists (#368's
-    // scope rule): its identical script is its own, with its own plan
-    // request, and its `resume_run` of the run is `unknown_run`.
+    // conversation does not join (#368's scope rule, which keys the join
+    // and the listing by conversation): its identical script is its own,
+    // with its own plan request. Its `resume_run` names the run, which
+    // #368 does not scope, so it gets what a stored call's run gives
+    // there today: the run's open request (the architect's rule on #397,
+    // no second rule for the plan path).
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let first = send(&client, Some("c1"), PLANNED).await;
@@ -2257,7 +2293,11 @@ async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
     );
     assert_eq!(plans.len(), 1, "a second request: {plans:?}");
     assert_eq!(runs, 1, "a second run started");
-    assert_eq!(code_of(&elsewhere), "unknown_run", "{elsewhere}");
+    assert_eq!(
+        pending_run(&elsewhere),
+        (run.clone(), requests.clone()),
+        "{elsewhere}"
+    );
     let (theirs, their_requests) = pending_run(&other);
     assert_ne!(theirs, run, "another conversation joined: {other}");
     assert_ne!(their_requests, requests, "{other}");
@@ -2899,7 +2939,9 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
 
     assert_eq!(code_of(&ended), "invalid_answer", "{ended}");
     assert!(
-        ended.to_string().contains("plan changed since it was approved"),
+        ended
+            .to_string()
+            .contains("plan changed since it was approved"),
         "{ended}"
     );
     assert_eq!(
