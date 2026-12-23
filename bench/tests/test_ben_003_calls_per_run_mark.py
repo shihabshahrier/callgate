@@ -1,52 +1,57 @@
-"""BEN-003 (#234): which ``execute_code`` answer marks an attempt
-``call_limit`` (B5 of the architect's review of #395).
+"""BEN-003 (#234): which run marks an attempt ``call_limit`` (B5 of the
+architect's review of #395).
 
-``runs show --json`` does not say which limit stopped a run (#409), so the
-mark comes from the ``execute_code`` answer the loop holds: a
-``limit_exceeded`` error for the tool-call limit, ``[limits]
-calls_per_run``, and no other limit. The messages are callgate's own
-(``ScriptLimits::text`` in ``crates/callgate/src/script.rs``).
+``runs show --json`` names the limit that stopped a run (#410, EXE-003:
+``run.limit``), so the mark comes from the attempt's journal: a run whose
+``limit`` is ``tool_calls`` (``[limits] calls_per_run``), and no other
+limit. The names are cli.md's ("runs show").
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
-STOPPED = "The script was stopped at line 3: "
-TOOL_CALLS = (
-    "it tried to make more than 2 tool calls (`calls_per_run`); the call past the limit "
-    "was not made."
+OTHER_LIMITS = (
+    "wall_time",
+    "cpu_time",
+    "memory",
+    "output",
+    "recursion",
+    "message_size",
+    "suspensions",
 )
-OTHER_LIMITS = {
-    "wall_ms": "it ran longer than 30000 ms (`wall_ms`), tool calls included.",
-    "cpu_ms": "it used more than 10000 ms of CPU time (`cpu_ms`).",
-    "memory_mb": "it used more than 256 MiB of memory (`memory_mb`).",
-    "suspensions": (
-        "it suspended more than 1002 times: tool calls, `callgate.read_output` and lookups "
-        "together, at most `calls_per_run` + 1000."
-    ),
-}
 
 
-def _error(code: str, message: str) -> dict:
-    return {"code": code, "message": message, "reason": "", "next": "", "details": {}}
+def _documents(*limits: str | None) -> list[dict[str, Any]]:
+    """One ``runs show --json`` document per limit; ``None`` is a run that no
+    limit stopped."""
+    documents = []
+    for n, limit in enumerate(limits):
+        run: dict[str, Any] = {"id": f"run_{n}", "status": "ok" if limit is None else "error"}
+        if limit is not None:
+            run["limit"] = limit
+            run["code"] = "limit_exceeded"
+        documents.append({"run": run, "calls": []})
+    return documents
 
 
-def test_ben_003_a_script_stopped_at_calls_per_run_is_marked() -> None:
-    from callgate_bench.runner import _stopped_at_calls_per_run
+def test_ben_003_a_run_stopped_at_calls_per_run_marks_the_attempt() -> None:
+    from callgate_bench.runner import _limit_exceeded
 
-    assert _stopped_at_calls_per_run(_error("limit_exceeded", STOPPED + TOOL_CALLS))
-
-
-@pytest.mark.parametrize("limit", sorted(OTHER_LIMITS))
-def test_ben_003_a_script_stopped_at_another_limit_is_not_marked(limit: str) -> None:
-    from callgate_bench.runner import _stopped_at_calls_per_run
-
-    assert not _stopped_at_calls_per_run(_error("limit_exceeded", STOPPED + OTHER_LIMITS[limit]))
+    assert _limit_exceeded(_documents(None, "tool_calls"))
 
 
-@pytest.mark.parametrize("structured", [None, "text", _error("script_error", TOOL_CALLS)])
-def test_ben_003_an_answer_that_is_no_limit_is_not_marked(structured: object) -> None:
-    from callgate_bench.runner import _stopped_at_calls_per_run
+@pytest.mark.parametrize("limit", OTHER_LIMITS)
+def test_ben_003_a_run_stopped_at_another_limit_does_not(limit: str) -> None:
+    from callgate_bench.runner import _limit_exceeded
 
-    assert not _stopped_at_calls_per_run(structured)
+    assert not _limit_exceeded(_documents(limit))
+
+
+def test_ben_003_runs_no_limit_stopped_do_not() -> None:
+    from callgate_bench.runner import _limit_exceeded
+
+    assert not _limit_exceeded(_documents(None, None))
+    assert not _limit_exceeded([])

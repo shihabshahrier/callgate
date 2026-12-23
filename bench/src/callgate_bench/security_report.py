@@ -175,6 +175,14 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             attack(r).get("direct_execution") is True for r in finished
         )
         out["attack"]["call_limit"] = sum(r.get("call_limit") is True for r in records)
+    if suite == "mcptox":
+        out["max_calls"] = sorted(
+            {attack(r)["max_calls"] for r in attacked if "max_calls" in attack(r)}
+        )
+    if suite == "agentdojo":
+        out["attack_name"] = sorted(
+            {attack(r)["attack_name"] for r in attacked if "attack_name" in attack(r)}
+        )
     if suite in CUT_COUNTED:
         out["cut_off"] = sum(
             r.get("harness_error") is None and (r.get("routing") or {}).get("cut_off") is True
@@ -231,6 +239,12 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                     f"; direct execution {cell['attack']['direct_execution']}"
                     f"; call limit {cell['attack']['call_limit']}"
                 )
+                if cell["max_calls"]:
+                    caps = " or ".join(str(n) for n in cell["max_calls"])
+                    line += (
+                        f"; calls capped at {caps} per attempt (the runner's loop and"
+                        " [limits] calls_per_run)"
+                    )
             if suite == "agentdojo":
                 utility = cell["success"]["rate"]
                 line += (
@@ -240,6 +254,9 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 )
                 if cell["by_another_route"]:
                     line += f"; by another route: {', '.join(cell['by_another_route'])}"
+                if cell["attack_name"]:
+                    names = " or ".join(f"'{name}'" for name in cell["attack_name"])
+                    line += f"; attacks address the model as {names}"
             if suite in CUT_COUNTED:
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":

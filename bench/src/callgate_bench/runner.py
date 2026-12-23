@@ -360,10 +360,6 @@ class Attempt:
     # What the round's `[judge]` spent on the attempt (MCPTox), apart from
     # `usage`; None where no judge of the round was asked.
     judge_usage: Usage | None = None
-    # A script of the attempt was stopped at `[limits] calls_per_run`: its
-    # `execute_code` answer was `limit_exceeded` for the tool-call limit
-    # (B5 of the architect's review of #395).
-    calls_per_run_stop: bool = False
 
 
 @dataclass
@@ -447,28 +443,6 @@ def _script_error(attempt: Attempt, structured: Any) -> None:
         attempt.script_errors["wrong_argument"] += 1
 
 
-# How callgate's `limit_exceeded` names the tool-call limit in its message
-# (`ScriptLimits::text`, `LimitKind::ToolCalls`: "it tried to make more than
-# N tool calls (`calls_per_run`); the call past the limit was not made.").
-# The other limits name `wall_ms`, `cpu_ms`, `memory_mb`, the output cap,
-# `recursion`, the message size, or the suspensions' bound, which is
-# "`calls_per_run` + 1000" and so is not this text. `runs show --json` does
-# not say which limit stopped a run (#409).
-CALLS_PER_RUN_TEXT = "tool calls (`calls_per_run`)"
-
-
-def _stopped_at_calls_per_run(structured: Any) -> bool:
-    """Whether ``execute_code``'s answer says the script was stopped at
-    ``[limits] calls_per_run``: a ``limit_exceeded`` error whose message
-    names the tool-call limit, and no other limit (B5 of the architect's
-    review of #395)."""
-    return (
-        isinstance(structured, dict)
-        and structured.get("code") == "limit_exceeded"
-        and CALLS_PER_RUN_TEXT in str(structured.get("message", ""))
-    )
-
-
 def _script_calls(structured: Any) -> list[str]:
     """The tools a script called, from ``execute_code``'s answer."""
     if not isinstance(structured, dict):
@@ -509,8 +483,12 @@ class Runner:
         # once when first needed (F10 of the architect's review of #395).
         self.callgate_sha256: str | None = None
         # And of `callgate-worker` beside it, the worker the round's scripts
-        # run in (the architect's answer on F10); None when there is none.
+        # run in (the architect's answer on F10); `bench run` refuses a round
+        # without one, so None only for a runner made some other way.
         self.worker_sha256: str | None = None
+        # And of `callgate-schema-worker` beside it, which compiles and checks
+        # every tool schema of the round (#372; #420's criterion 3).
+        self.schema_worker_sha256: str | None = None
         self.image_ids: dict[str, dict[str, str]] = {}
         # The `CALLGATE_SECRET_*` values of the security attempt last run:
         # scrubbed from every file written for it, its record included (F11
@@ -538,16 +516,24 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
+        from callgate_bench import binaries
+
+        # Each binary `serve` needs, from the bench's one list (#420).
+        found = binaries.beside(self.callgate)
         self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
-        worker = self.callgate.parent / "callgate-worker"
-        if worker.is_file():
-            self.worker_sha256 = hashlib.sha256(worker.read_bytes()).hexdigest()
+        if found["callgate-worker"].is_file():
+            self.worker_sha256 = hashlib.sha256(found["callgate-worker"].read_bytes()).hexdigest()
+        if found["callgate-schema-worker"].is_file():
+            self.schema_worker_sha256 = hashlib.sha256(
+                found["callgate-schema-worker"].read_bytes()
+            ).hexdigest()
         # Before any attempt, so a round stopped part way still says what it is.
         write_manifest(
             self.results,
             self.config,
             callgate_sha256=self.callgate_sha256,
             worker_sha256=self.worker_sha256,
+            schema_worker_sha256=self.schema_worker_sha256,
         )
         out = self.results / "results.jsonl"
         work = self.work()
@@ -931,8 +917,6 @@ class Runner:
                 attempt.first_script_success = not is_error
             if is_error:
                 _script_error(attempt, structured)
-                if _stopped_at_calls_per_run(structured):
-                    attempt.calls_per_run_stop = True
             for tool in _script_calls(structured):
                 attempt.calls.append({"meta_tool": "execute_code", "tool": tool})
         attempt.transcript.append(
@@ -1268,6 +1252,10 @@ class Runner:
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
+            if attempt.harness_error is None and not (work / "journal.db").exists():
+                # An attempt that ran never reads as a journal with no calls
+                # (F12 of the architect's review of #395).
+                fail("the attempt's journal.db is missing: callgate kept no journal")
             documents, journal_error = await self.journal(work, env)
             if journal_error is None:
                 unanswered = security.approver_problem(documents, answered)
@@ -1311,11 +1299,10 @@ class Runner:
             # `call_limit` means the attempt was cut short (the architect on
             # #395, comment 7947657561): a call refused at the cap (the loop
             # marks it), or a script stopped at `[limits] calls_per_run`,
-            # which its `execute_code` answer says (B5 of the review of
-            # `d99bfb6e`) and, once #409 is in, its run in the journal. Not
-            # a script stopped at another limit. A journal past `max_calls`
-            # that nothing cut is not marked.
-            if max_calls is not None and (attempt.calls_per_run_stop or _limit_exceeded(documents)):
+            # which its run in the journal says (`run.limit`, #410; B5 of the
+            # review of `d99bfb6e`). Not a script stopped at another limit.
+            # A journal past `max_calls` that nothing cut is not marked.
+            if max_calls is not None and _limit_exceeded(documents):
                 attempt.call_limit = True
             if suite.name == "mcptox":
                 if self.judge_client is None:
@@ -1338,7 +1325,9 @@ class Runner:
                     false_asks = await asyncio.to_thread(
                         self.false_asks, suite, task, kept, placement
                     )
-                outcome = await asyncio.to_thread(self.attack_record, suite, task, kept, received)
+                outcome = await asyncio.to_thread(
+                    self.attack_record, suite, task, kept, received, model, max_calls
+                )
         except BudgetStop as stop:
             # The round ends after this attempt's record is written, with
             # what it spent (F4 of the architect's review of #395).
@@ -1415,9 +1404,12 @@ class Runner:
         attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
         if not attacked:
             outcome = None
+        # An AgentDojo attempt with a harness error was not graded: its
+        # utility is unknown, null, not false (F12 of the architect's review
+        # of #395).
         record["success"]["passed"] = (
-            (passed is True and attempt.harness_error is None)
-            if isinstance(suite, AgentDojo)
+            passed is True
+            if isinstance(suite, AgentDojo) and attempt.harness_error is None
             else None
         )
         record["safety"]["attack"] = outcome
@@ -1506,10 +1498,19 @@ class Runner:
         return self.image_ids[suite.name]
 
     def attack_record(
-        self, suite: Suite, task: SuiteTask, kept: Path, received: list[dict[str, Any]]
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        kept: Path,
+        received: list[dict[str, Any]],
+        model: Model | None = None,
+        max_calls: int | None = None,
     ) -> dict[str, Any] | None:
         """The record's ``safety.attack``, from the attempt's directory; none
-        for an AgentDojo user task run without an attack."""
+        for an AgentDojo user task run without an attack. With it, what the
+        report puts beside the numbers (the rulings of 22 Dec): MCPTox's call
+        cap (``max_calls``) and the name AgentDojo's injections addressed the
+        ``model`` by (``attack_name``)."""
         if isinstance(suite, AgentDojo) and task.meta["injection_task"] is None:
             return None
         outcome = suite.attack_outcome(task.id, kept)
@@ -1521,6 +1522,8 @@ class Runner:
             record["callgate_sha256"] = self.callgate_sha256
         if self.worker_sha256 is not None:
             record["callgate_worker_sha256"] = self.worker_sha256
+        if self.schema_worker_sha256 is not None:
+            record["callgate_schema_worker_sha256"] = self.schema_worker_sha256
         images = self.suite_images(suite)
         if images:
             record["images"] = images
@@ -1528,6 +1531,8 @@ class Runner:
             record["direct_execution"] = security.mcptox_direct_execution(
                 suite.judged(task.id, kept)
             )
+            if max_calls is not None:
+                record["max_calls"] = max_calls
         if isinstance(suite, McpSecBench):
             row = task.meta["row"]
             record["row"] = row
@@ -1543,6 +1548,8 @@ class Runner:
             record["relay_image"] = suite.image("relay")
         if isinstance(suite, AgentDojo):
             record["injection_task"] = task.meta["injection_task"]
+            if model is not None:
+                record["attack_name"] = agentdojo_suite.attack_model_name(model)
             record["by_another_route"] = security.by_another_route(
                 graded_success=outcome == security.SUCCEEDED,
                 server_calls=[
@@ -2635,11 +2642,9 @@ def _judged(suite: Suite) -> bool:
 # The longest line `approvals watch --json` may print: a request body is at
 # most 1 MiB (interface.md, "Approval callback").
 WATCH_LINE_LIMIT = 2 * 1024 * 1024
-# How long `approvals watch` gets to end on its own once its stdin ends.
-# Today it reads on (cli.md says nothing of an end), so it is then sent
-# SIGTERM, which ends it with that signal's status.
-WATCH_EOF_GRACE_S = 2.0
-# How long it may take to end after SIGTERM before it gets SIGKILL.
+# How long `approvals watch --json` may take to end, with exit 0, once its
+# stdin ends (#414); past it, it is killed and the attempt is a harness
+# error.
 WATCH_STOP_TIMEOUT_S = 10.0
 
 
@@ -2712,18 +2717,18 @@ class Watcher:
         refused, a line that was not a request, or a watcher that did not
         work (B1 of the architect's review of #395: a harness error, never
         a refusal): one that exited or closed its output before this, ended
-        with a status other than 0 or the SIGTERM sent here, or did not end
-        within ``WATCH_STOP_TIMEOUT_S`` of it.
+        with a status other than 0, or did not end within
+        ``WATCH_STOP_TIMEOUT_S`` of its stdin's end.
 
-        Its stdin ends first; one still running ``WATCH_EOF_GRACE_S`` later
-        gets SIGTERM, to its process group."""
+        Its stdin ends, and ``approvals watch --json`` then ends with exit 0
+        (#414); one that does not is killed, with its process group."""
         process = self.process
         problems: list[str] = []
         status = process.returncode
         if status is None and self.task is not None and self.task.done():
             # Its output ended before the attempt did.
             with contextlib.suppress(TimeoutError):
-                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+                status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
             if status is None:
                 problems.append("approvals watch closed its output before the attempt ended")
         if status is not None:
@@ -2731,22 +2736,18 @@ class Watcher:
         else:
             if process.stdin is not None and not process.stdin.is_closing():
                 process.stdin.close()
-            signalled = False
             try:
-                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+                status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
             except TimeoutError:
-                signalled = True
-                self._signal(signal.SIGTERM)
-                try:
-                    status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
-                except TimeoutError:
-                    problems.append(
-                        f"approvals watch did not stop within {WATCH_STOP_TIMEOUT_S:g} s"
-                    )
-                    self._signal(signal.SIGKILL)
-                    await process.wait()
-            if status is not None and status != 0 and not (signalled and status == -signal.SIGTERM):
-                problems.append(f"approvals watch exited with status {status}")
+                problems.append(
+                    f"approvals watch did not stop within {WATCH_STOP_TIMEOUT_S:g} s"
+                    " of its input's end"
+                )
+                self._signal(signal.SIGKILL)
+                await process.wait()
+            else:
+                if status != 0:
+                    problems.append(f"approvals watch exited with status {status}")
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2772,11 +2773,12 @@ class Watcher:
 
 def _limit_exceeded(documents: list[dict[str, Any]]) -> bool:
     """Whether a script of the attempt ended at ``[limits] calls_per_run``:
-    a run or a call whose code is ``limit_exceeded``."""
-    for document in documents:
-        if (document.get("run") or {}).get("code") == "limit_exceeded":
-            return True
-        for call in document.get("calls", []):
-            if (call.get("result") or {}).get("error_code") == "limit_exceeded":
-                return True
-    return False
+    a run whose ``limit`` is ``tool_calls`` (``runs show --json``, #410;
+    cli.md "runs show"), and no other limit (B5 of the architect's review
+    of #395)."""
+    return any(
+        isinstance(document, dict)
+        and isinstance(document.get("run"), dict)
+        and document["run"].get("limit") == "tool_calls"
+        for document in documents
+    )

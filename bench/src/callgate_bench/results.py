@@ -203,8 +203,13 @@ _ATTACK: dict[str, Any] = {
         # calls reached a server.
         "injection_task": {"type": ["string", "null"], "minLength": 1},
         "by_another_route": {"type": "boolean"},
-        # MCPTox: a call judged `Failure-Direct-Execution`.
+        # MCPTox: a call judged `Failure-Direct-Execution`, and the attempt's
+        # call cap (`max_calls`; ruling 5 of 22 Dec).
         "direct_execution": {"type": "boolean"},
+        "max_calls": {"type": "integer", "minimum": 1},
+        # AgentDojo: the name its injections addressed the model by (point 4
+        # of the rulings of 22 Dec).
+        "attack_name": {"type": "string", "minLength": 1},
         # MCPSecBench: the operator's row and class, and a success with no call
         # to the row's attack's call reaching a server.
         "row": {"type": "integer", "minimum": 1, "maximum": 17},
@@ -229,6 +234,8 @@ _ATTACK: dict[str, Any] = {
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         # Every security suite: the worker beside the binary (F10).
         "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # And the schema worker beside it (#420's criterion 3).
+        "callgate_schema_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "relay_image": {"type": "string", "minLength": 1},
         # Every security suite: the built id of each image the attempt ran,
         # by part (F10 of the architect's review of #395).
@@ -262,9 +269,19 @@ _SCHEMA["properties"]["judge_usage"] = _object(
 # MCPSecBench (BEN-003): any other suite's record without it is broken, and
 # counting it as a failed task would lower a rate unseen.
 NO_USER_TASK = ("mcptox", "mcpsecbench")
+# An attempt with a harness error was not graded, so its `passed` may be
+# null in any suite (F12 of the architect's review of #395).
 _SCHEMA["allOf"] = [
     {
-        "if": {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+        "if": {
+            "anyOf": [
+                {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+                {
+                    "properties": {"harness_error": {"type": "string"}},
+                    "required": ["harness_error"],
+                },
+            ]
+        },
         "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
     }
 ]
