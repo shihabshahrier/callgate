@@ -2460,8 +2460,9 @@ async fn jrn_001_with_the_task_ended_a_writer_keeps_b_at_once_and_says_the_task_
 /// `wal_restart` does not change: the short closes' counts are kept. Once
 /// the reader ends, the WAL restarts, by the next cycle's restart write
 /// (its `PASSIVE` copies everything) or by a close whose `FULL` was
-/// waiting when the reader let go. That write carries every close: as
-/// many as went to close, all short but that one close if it finished.
+/// waiting when the reader let go. The counts are read after `serve`
+/// stops, whose flush writes what is kept: every close, all short but at
+/// most one that finished as the reader let go, and at most one restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until_it_restarts() {
     let setup = Setup::new();
@@ -2507,28 +2508,29 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
         "a close that fell short wrote its count"
     );
 
-    let held = i64::try_from(closes_seen.hits()).expect("a count");
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
     restarted(&setup, Some(first), None, "the reader ended").await;
-    let closes = i64::try_from(closes_seen.hits()).expect("a count");
-    let after = counts(&setup.journal()).await;
-    assert_eq!(
-        after.closes, closes,
-        "the restart write carries every close: {after:?}"
-    );
-    assert!(
-        after.short_closes == closes
-            || (after.short_closes == closes - 1 && after.short_closes >= held - 1),
-        "every close short but one that finished as the reader let go ({held} closes while \
-         it held): {after:?}"
-    );
     assert!(
         wal_in_use(&setup.wal()) < WAL_CLOSE,
         "the WAL is past R after the restart"
     );
+    // The architect on #417: the restart write may come before or after
+    // the counts it would carry are kept, so they are read once `serve`
+    // has stopped; its flush writes every count kept.
     serve.stop().await;
+    let closes = i64::try_from(closes_seen.hits()).expect("a count");
     drop(closes_seen);
+    let after = counts(&setup.journal()).await;
+    assert_eq!(after.closes, closes, "every close is counted: {after:?}");
+    assert!(
+        after.short_closes == closes || after.short_closes == closes - 1,
+        "every close short but at most one that finished as the reader let go: {after:?}"
+    );
+    assert!(
+        (0..=1).contains(&after.restarts),
+        "the WAL restarted once at most: {after:?}"
+    );
 }
 
 /// #378, the third read of #417, E1: past B for `PAST_B_WARN` without a
