@@ -4144,14 +4144,16 @@ async fn app_004_a_listed_sites_offer_names_the_labels_its_grant_is_made_with() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_004_a_retry_naming_no_conversation_makes_no_conversation_grant_and_its_site_asks() {
-    // The fail-safe side of `join_planned`'s rule (the architect's comment
-    // on #289 at `5a981195`): a retried run's start conversation is its own
-    // only when the retry names it too. Serve A asks THIRD_ASKS's plan in
-    // `c-1` and is killed; serve B takes a retry that names no
-    // conversation and grants site 3 for the `conversation`. No grant is
-    // made, so site 3, a listed site decided when it runs, asks; and a
-    // later run in `c-1` is not covered.
+async fn app_004_a_retry_naming_no_conversation_of_a_stored_run_grants_for_its_start_conversation()
+{
+    // F2 of the architect's review of #289 at `ad454994` (8006910010): a
+    // stored run's own conversation is the one it started in, under its
+    // seal, whatever the continuing request names. Serve A asks
+    // THIRD_ASKS's plan in `c-1`, which stores the run, and is killed;
+    // serve B takes a retry that names no conversation and grants site 3
+    // for the `conversation`. The grant is made for `c-1`: site 3, a
+    // listed site decided when it runs, is allowed by it and the run
+    // finishes; a later run in `c-1` is covered, and one in `c-2` asks.
     use crate::approval_mcp::{input_required, object, once, retry, the_request};
     const LATER: &str = "pr = gh.create_pull_request\npr(owner='acme', title='later')\n";
     let setup = Setup::new("code", "");
@@ -4177,36 +4179,60 @@ async fn app_004_a_retry_naming_no_conversation_makes_no_conversation_grant_and_
         retry(unnamed, &state, form_grant("conversation", "3")),
     )
     .await;
-    let site = match retried {
-        rmcp::model::CallToolResponse::InputRequired(result) => the_request(&result).0,
-        other => panic!("site 3 did not ask: {other:?}"),
-    };
     let granted_rows = rows(&setup).await;
     let later = once(&client_b, execute_in("c-1", LATER)).await;
-    let later_asked = matches!(later, rmcp::model::CallToolResponse::InputRequired(_));
+    let elsewhere = once(&client_b, execute_in("c-2", LATER)).await;
     drop(client_b);
     if tokio::time::timeout(LIMIT, child_b.wait()).await.is_err() {
         let _ = child_b.start_kill();
     }
 
-    assert!(
-        site.contains("gh.create_pull_request"),
-        "the request is not site 3's call: {site}"
-    );
-    assert!(
-        granted_rows.is_empty(),
-        "a grant was made: {granted_rows:?}"
+    match &retried {
+        rmcp::model::CallToolResponse::Complete(result) => {
+            assert_ne!(result.is_error, Some(true), "the run failed: {result:?}");
+        }
+        other => panic!("the retry did not finish the run: {other:?}"),
+    }
+    assert_eq!(granted_rows.len(), 1, "{granted_rows:?}");
+    assert_eq!(granted_rows[0].scope, "conversation", "{granted_rows:?}");
+    assert_eq!(
+        granted_rows[0].tool, "gh.create_pull_request",
+        "{granted_rows:?}"
     );
     let entries = journal_entries(setup.path()).await;
-    assert!(
-        grant_records(&entries).is_empty(),
-        "a grant was journaled: {:?}",
+    assert_eq!(
+        grant_records(&entries).len(),
+        1,
+        "{:?}",
         grant_records(&entries)
     );
-    assert!(later_asked, "a later run in c-1 was covered");
-    assert_eq!(setup.received("list_repos").len(), 2);
+    let by_grant = |title: &str| {
+        decisions(&entries, "gh.create_pull_request", "title", &json!(title))
+            .into_iter()
+            .filter(|d| d["allowed_by"] == "grant")
+            .count()
+    };
+    assert_eq!(by_grant("xy"), 1, "site 3 was not allowed by the grant");
+    match &later {
+        rmcp::model::CallToolResponse::Complete(result) => {
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+        }
+        other => panic!("a later run in c-1 was not covered: {other:?}"),
+    }
+    assert_eq!(by_grant("later"), 1, "the later run in c-1, by the grant");
     assert!(
-        setup.received("create_pull_request").is_empty(),
-        "a pull request was sent"
+        matches!(elsewhere, rmcp::model::CallToolResponse::InputRequired(_)),
+        "a run in c-2 was covered: {elsewhere:?}"
+    );
+    assert_eq!(setup.received("list_repos").len(), 2);
+    let titles: Vec<Value> = setup
+        .received("create_pull_request")
+        .iter()
+        .map(|args| args["title"].clone())
+        .collect();
+    assert_eq!(
+        titles,
+        [json!("xy"), json!("later")],
+        "the pull requests sent"
     );
 }
