@@ -596,6 +596,8 @@ fn show_text(detail: &Detail) -> String {
     }
     if let Some(code) = &detail.rejected {
         let _ = write!(status, " (rejected: {})", escape::line(code));
+    } else if let Some(code) = &detail.code {
+        let _ = write!(status, " ({})", escape::line(code));
     }
     if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
         let _ = writeln!(out, "\napprovals:");

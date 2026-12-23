@@ -72,6 +72,12 @@ pub(crate) struct Snapshot {
     /// review of #323). A row stored before it was kept has the default.
     #[serde(default = "default_run_results_mb")]
     pub(crate) run_results_mb: u64,
+    /// `[limits] denials_per_run` when the run started (APP-008): kept as
+    /// `run_results_mb` is, so a resumed run ends at the same denial as it
+    /// would have without the wait (A8 on #291). A row stored before it was
+    /// kept has none, as no run had one then.
+    #[serde(default)]
+    pub(crate) denials_per_run: Option<u32>,
     /// The conversation it belongs to, as the journal keeps it.
     pub(crate) conversation: Option<String>,
     /// The request of the plan a person approved before the script ran
@@ -152,6 +158,7 @@ impl Snapshot {
             max_calls: request.max_calls,
             cpu_ms: request.cpu_ms,
             run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
+            denials_per_run: None,
             conversation: conversation.map(str::to_owned),
             plan: None,
             floor: Vec::new(),
@@ -191,6 +198,9 @@ impl Snapshot {
             max_calls: 1,
             cpu_ms: 0,
             run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
+            // One call, which a run's denial limit does not cover: a direct
+            // call counts in its conversation (APP-008).
+            denials_per_run: None,
             conversation: conversation.map(str::to_owned),
             plan: None,
             floor: Vec::new(),
@@ -219,6 +229,13 @@ impl Snapshot {
     /// (`run_results_mb`).
     pub(crate) fn run_results_mb(mut self, mb: u64) -> Self {
         self.run_results_mb = mb;
+        self
+    }
+
+    /// This snapshot, for a run that ends at its `limit`th denial
+    /// (`denials_per_run`).
+    pub(crate) fn denials_per_run(mut self, limit: Option<u32>) -> Self {
+        self.denials_per_run = limit;
         self
     }
 
@@ -323,8 +340,10 @@ pub(crate) struct Kept {
     pub(crate) answer: CallToolResult,
     pub(crate) taint: Vec<String>,
     /// For a refusal a sweep kept, when no caller was answered: until when
-    /// the first resubmission of its script gets it (point 3 of the
-    /// re-check of #368), under the seal. `None` for a run's own answer.
+    /// the first caller answered with it takes it, a resubmission of its
+    /// script, a `resume_run`, a join or a `requestState` retry (point 3 of
+    /// the re-check of #368; ruling 2 on #291's merge of #417), under the
+    /// seal. `None` for a run's own answer, which stays.
     #[serde(default)]
     pub(crate) refused_until_ms: Option<u64>,
 }
@@ -334,7 +353,7 @@ pub(crate) struct Kept {
 #[derive(Debug)]
 pub(crate) enum AtStop {
     /// A resume elsewhere claimed its row: the run goes on there.
-    Claimed(SuspendedRow),
+    Claimed(Box<SuspendedRow>),
     /// A join ended it meanwhile: its row is gone and its `run_finished`
     /// journaled. Nothing more is journaled.
     Ended,
@@ -352,12 +371,82 @@ pub(crate) struct Suspensions {
     clock: Arc<dyn Clock>,
     /// This process, as its claims name it (A2 of the review of #280).
     claimer: String,
+    /// The runs this process runs now, each counted once per run of it:
+    /// no sweep here ends one (N2 of the re-check of #291).
+    running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// The runs this process is ending now on their request's refusal
+    /// ([`Suspensions::ending_here`]), each with how many such ends are
+    /// under way and what closes when the last is done: a resume of one
+    /// waits for that end (the stress run of #291 at `8f871d14`).
+    ending: std::sync::Mutex<Ends>,
+    /// The rows that did not open, already warned of (N3 of the re-check
+    /// of #291), at most [`UNOPENED_KEPT`].
+    unopened: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The rows found not to open, and not remembered, since a sweep pass
+    /// last logged them ([`Unopened::Unremembered`]).
+    unremembered: std::sync::atomic::AtomicU64,
     /// The key a stored run's script MAC is made with ([`script_key`],
     /// #341). Without it, no run is found by its script.
     script_key: Option<[u8; 32]>,
     /// Whether `serve` has said once that a run was stored for a
     /// conversation it minted (#341, criterion 9).
     minted_said: AtomicBool,
+}
+
+/// How many rows that do not open a process remembers it warned of: past
+/// that it remembers no more, and each sweep pass logs one line with how
+/// many others it found (F4 of the re-check of #291 at `fc0021d5`).
+const UNOPENED_KEPT: usize = 1_024;
+
+/// A row found not to open, as the process that found it remembers it
+/// ([`Suspensions::found_unopened`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unopened {
+    /// The first time: warned of, and remembered.
+    First,
+    /// Warned of before.
+    Again,
+    /// Not remembered, since [`UNOPENED_KEPT`] rows are: counted, and each
+    /// sweep pass logs the count once ([`Suspensions::unremembered`]).
+    Unremembered,
+}
+
+/// The runs being ended in this process, by run id: how many ends of each
+/// are under way, and the sender whose drop wakes the resumes that wait.
+type Ends = std::collections::HashMap<String, (usize, tokio::sync::watch::Sender<()>)>;
+
+/// An end of run `.1` on its request's refusal is under way in this
+/// process while this lives ([`Suspensions::ending_here`]).
+pub(crate) struct EndingHere<'a>(&'a Suspensions, String);
+
+impl Drop for EndingHere<'_> {
+    fn drop(&mut self) {
+        let mut ending = self.0.ending();
+        if let Some((count, _)) = ending.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                // Its sender goes with it, which wakes every resume that
+                // waits for the end.
+                ending.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Run `.1` runs in this process while this lives
+/// ([`Suspensions::running_here`]).
+pub(crate) struct Running<'a>(&'a Suspensions, String);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut running = self.0.running();
+        if let Some(count) = running.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.1);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Suspensions {
@@ -385,8 +474,105 @@ impl Suspensions {
             short_wait,
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
+            running: std::sync::Mutex::default(),
+            ending: std::sync::Mutex::default(),
+            unopened: std::sync::Mutex::default(),
+            unremembered: std::sync::atomic::AtomicU64::new(0),
             script_key: None,
             minted_said: AtomicBool::new(false),
+        }
+    }
+
+    /// Run `run_id`'s row does not open: whether this process found that
+    /// before, and remembers it.
+    pub(crate) fn found_unopened(&self, run_id: &str) -> Unopened {
+        let mut unopened = self
+            .unopened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unopened.contains(run_id) {
+            return Unopened::Again;
+        }
+        if unopened.len() >= UNOPENED_KEPT {
+            self.unremembered
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Unopened::Unremembered;
+        }
+        unopened.insert(run_id.to_owned());
+        Unopened::First
+    }
+
+    /// How many rows were found not to open, and not remembered, since the
+    /// last call.
+    pub(crate) fn unremembered(&self) -> u64 {
+        self.unremembered
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks run `run_id` as running in this process until the returned
+    /// value is dropped: from its start, so from before it is stored, to
+    /// its end or suspension.
+    pub(crate) fn running_here(&self, run_id: &str) -> Running<'_> {
+        *self.running().entry(run_id.to_owned()).or_default() += 1;
+        Running(self, run_id.to_owned())
+    }
+
+    fn ending(&self) -> std::sync::MutexGuard<'_, Ends> {
+        self.ending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks run `run_id` as being ended here, on its request's refusal,
+    /// until the returned value is dropped. It is marked before its claim,
+    /// so a resume that finds the claim also finds the mark.
+    pub(crate) fn ending_here(&self, run_id: &str) -> EndingHere<'_> {
+        self.ending()
+            .entry(run_id.to_owned())
+            .or_insert_with(|| (0, tokio::sync::watch::channel(()).0))
+            .0 += 1;
+        EndingHere(self, run_id.to_owned())
+    }
+
+    /// Waits until no end of run `run_id` is under way here
+    /// ([`ending_here`](Self::ending_here)), or until `until_ms` on
+    /// `serve`'s clock if that comes first. Returns whether an end was
+    /// under way.
+    pub(crate) async fn ended_here(&self, run_id: &str, until_ms: u64) -> bool {
+        let done = self
+            .ending()
+            .get(run_id)
+            .map(|(_, sender)| sender.subscribe());
+        let Some(mut done) = done else {
+            return false;
+        };
+        let left = Duration::from_millis(until_ms.saturating_sub(self.now_ms()));
+        // Nothing is ever sent: `changed` returns once the sender is
+        // dropped, when the last end is done.
+        let _ = tokio::time::timeout(left, done.changed()).await;
+        true
+    }
+
+    /// Whether some process may still run stored run `row` at `now_ms`, so
+    /// no sweep may end it (N2 of the re-check of #291): this one runs it,
+    /// or the row says its run may run until later (another process's, or
+    /// one that died running it, until its wall-time deadline).
+    pub(crate) fn may_run(&self, row: &SuspendedRow, now_ms: u64) -> bool {
+        now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
+    }
+
+    /// Run `run_id` no longer runs: it suspended or ended, so a sweep on any
+    /// process may end its row at once. A failure leaves the row to its
+    /// wall-time deadline.
+    pub(crate) async fn not_running(&self, run_id: &str) {
+        if let Err(error) = self.store.not_running(run_id).await {
+            tracing::warn!(run_id, error = %error, "a stored run could not be marked as no longer running");
         }
     }
 
@@ -577,7 +763,7 @@ impl Suspensions {
     /// is taken as waiting, as before.
     pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
         match self.peek(run_id).await {
-            Ok(Some(row)) if row.taken => return AtStop::Claimed(row),
+            Ok(Some(row)) if row.taken => return AtStop::Claimed(Box::new(row)),
             Ok(None) if self.finished(run_id).await => return AtStop::Ended,
             _ => {}
         }
@@ -596,11 +782,16 @@ impl Suspensions {
         })
     }
 
-    /// The rows no claim holds now, at most `limit`: runs that wait for a
-    /// request, and runs whose claimer stopped, its lease passed (ruling 1
-    /// on the tester's H tests of #419).
-    pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
-        self.store.unclaimed(self.now_ms(), limit).await
+    /// The rows no claim holds now whose run id sorts after `after`, at
+    /// most `limit`, by run id: runs that wait for a request, and runs
+    /// whose claimer stopped, its lease passed (ruling 1 on the tester's H
+    /// tests of #419), a page at a time.
+    pub(crate) async fn unclaimed(
+        &self,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.store.unclaimed(self.now_ms(), after, limit).await
     }
 
     /// Claims run `run_id`'s row for request `approval_id`, under a lease:
@@ -806,6 +997,14 @@ impl Suspensions {
             .key
             .seal_state(&snapshot.run_id, &snapshot.user, &bytes)
             .map_err(|error| error.to_string())?;
+        // Its run may run until its wall-time deadline at the latest: what
+        // is left of its wall time, plus the short wait, which does not
+        // count against it (N2 of the re-check of #291), plus a claim's
+        // grace for the run's own end, its last records (F3 of the re-check
+        // at `fc0021d5`). A script waiting for its plan runs in no worker:
+        // its row is stored free, as #419 stores it, until a plan wait is
+        // held to `live_until_ms` too (what is left of #397's criterion 7).
+        let wait_ms = u64::try_from(self.short_wait.as_millis()).unwrap_or(u64::MAX);
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
             user: snapshot.user.clone(),
@@ -815,6 +1014,14 @@ impl Suspensions {
             wall_ms: snapshot.limits.duration_ms,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: if plan {
+                0
+            } else {
+                self.now_ms()
+                    .saturating_add(snapshot.limits.duration_ms)
+                    .saturating_add(wait_ms)
+                    .saturating_add(callgate_journal::LEASE_GRACE_MS)
+            },
             sealed,
             answer: None,
             also: also
@@ -1373,6 +1580,24 @@ pub(crate) fn resuming_call(run_id: &str, retry_after_ms: u64) -> ModelError {
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
 
+/// `run_resuming` for stored run `run_id`, which some callgate process may
+/// still run ([`Suspensions::may_run`]; F2 of the re-check of #291 at
+/// `fc0021d5`): it is neither resumed nor ended from here until that run
+/// suspends or ends, at the latest in `retry_after_ms`.
+pub(crate) fn still_runs(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!("Run {run_id} is still running in a callgate process."),
+        "A run that still runs is not resumed or ended from here; nothing more was sent from \
+         here.",
+        format!(
+            "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
+            retry_after_ms.div_ceil(1000)
+        ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
 /// `approval_pending`: the answer to a run that waits for a person past the
 /// short wait (APP-006). It is an error in the standard shape on every
 /// path (#214's ruling, confirmed for `execute_code` on #280): `details`
@@ -1647,15 +1872,24 @@ impl SuspendedStore for FailingPut {
         self.0.suspended(run_id).await
     }
 
-    async fn unclaimed(&self, now_ms: u64, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
         if self.1 == Fails::Unclaimed {
             return Err(StoreError::new("unclaimed fails (CALLGATE_TEST_STORE)"));
         }
-        self.0.unclaimed(now_ms, limit).await
+        self.0.unclaimed(now_ms, after, limit).await
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
         self.0.delete_suspended(run_id).await
+    }
+
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        self.0.not_running(run_id).await
     }
 
     async fn take_suspended(
@@ -1903,6 +2137,61 @@ mod tests {
             .max_calls(9)
             .cpu_ms(500);
         Snapshot::of(&request, "local", Some("conv-1"))
+    }
+
+    /// The stress run of #291 at `8f871d14`: a resume that finds its run
+    /// being ended here waits until every end of it under way is done, and
+    /// no longer than its bound. A run with no end under way, or another
+    /// run, is not waited for.
+    #[tokio::test]
+    async fn app_008_a_resume_waits_for_each_end_of_its_run_under_way_here() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        let far = suspensions.now_ms() + 60_000;
+        assert!(
+            !suspensions.ended_here("run_01", far).await,
+            "none under way"
+        );
+
+        let first = suspensions.ending_here("run_01");
+        let second = suspensions.ending_here("run_01");
+        assert!(!suspensions.ended_here("run_02", far).await, "another run");
+        let waited = async {
+            let started = std::time::Instant::now();
+            assert!(suspensions.ended_here("run_01", far).await);
+            started.elapsed()
+        };
+        let ends = async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(first);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(second);
+        };
+        let (elapsed, ()) = tokio::join!(waited, ends);
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "it did not wait for both ends: {elapsed:?}"
+        );
+        assert!(!suspensions.ended_here("run_01", far).await, "both done");
+
+        let _stuck = suspensions.ending_here("run_03");
+        let started = std::time::Instant::now();
+        assert!(
+            suspensions
+                .ended_here("run_03", suspensions.now_ms() + 100)
+                .await
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it waited past its bound: {:?}",
+            started.elapsed()
+        );
     }
 
     /// Runs stored in memory, their scripts keyed under the result key
@@ -2525,6 +2814,7 @@ mod tests {
             wall_ms: 0,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: 0,
             sealed: b"state".to_vec(),
             answer: None,
             also: Vec::new(),

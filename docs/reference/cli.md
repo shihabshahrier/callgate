@@ -310,7 +310,7 @@ Denies the pending request `ID`, and prints the id. For a call's request, the ca
 
 Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. Until grants take effect (APP-004), a grant is accepted and approves only the call it answers. It reads its answers from stdin. When stdin ends it watches on: at the next request it shows, it finds no answer, exits `0` and leaves that request pending. Ctrl-C ends it as it ends any program in a terminal.
 
-With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"), key for key: each item's `arguments` as a person is shown them, and its `arguments_json`, the arguments as JSON values for a program to decide from (#428). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
 
 How `watch --json` ends (#412):
 

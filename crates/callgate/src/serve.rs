@@ -197,6 +197,9 @@ pub(crate) struct Parts {
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
+    /// The sweep that ends refused stored runs while `serve` runs (R6 of
+    /// the re-check of #291), stopped first.
+    pub(crate) sweeper: Option<crate::script::Sweeper>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -264,7 +267,7 @@ impl Service {
         // of #372).
         let schema_worker = schema_worker_path().map_err(ServeError)?;
         let worker = worker_path().map_err(ServeError)?;
-        let (calls, parts) = open(loaded, redaction, schema_worker).await?;
+        let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => {
                 // Stored one-call runs whose request was refused meanwhile
@@ -272,6 +275,10 @@ impl Service {
                 // run does below.
                 if let Some(suspensions) = &parts.suspensions {
                     crate::script::end_refused_runs(&calls, suspensions).await;
+                    // And while it runs, as in the other modes (R6 of the
+                    // re-check of #291).
+                    parts.sweeper =
+                        crate::script::sweep_refused(calls.clone(), suspensions.clone());
                 }
                 Arc::new(Passthrough::new(calls))
             }
@@ -290,6 +297,10 @@ impl Service {
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
                 scripts.end_refused_runs(&calls).await;
+                // And while it runs, without a resume: when a request is
+                // denied, and soon after one expires (R6 of the re-check of
+                // #291).
+                parts.sweeper = scripts.sweep_refused(calls.clone());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -332,9 +343,12 @@ impl Service {
     /// stored every record, and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         self.begin_stop();
-        let Some(parts) = self.parts else {
+        let Some(mut parts) = self.parts else {
             return Ok(());
         };
+        if let Some(sweeper) = parts.sweeper.take() {
+            sweeper.stop().await;
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
@@ -637,6 +651,7 @@ pub(crate) async fn open(
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .denials_per_conversation(loaded.denials_per_conversation)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());
@@ -660,6 +675,7 @@ pub(crate) async fn open(
             observations,
             pending,
             suspensions,
+            sweeper: None,
             stopping,
         },
     ))

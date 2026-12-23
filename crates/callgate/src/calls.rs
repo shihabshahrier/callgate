@@ -25,8 +25,9 @@ use callgate_gate::{
     Answered, Call, Decision, Gate, Outcome, Permit, PlanUnanswered, Previewed, RunState, args_hash,
 };
 use callgate_journal::{
-    CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
-    ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
+    CallRecord, CallStatus, ConversationDenials, Conversations, Journal, MemoryStore, OutputRead,
+    RejectedCall, ReplayFacts, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
+    idempotency_key,
 };
 use callgate_mcp::{
     CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
@@ -60,6 +61,12 @@ pub(crate) use direct::{Retried, Shaper};
 /// one local principal, a constant, never the operating system's user
 /// name (ruling 4 on #215). Runs and approval bindings name it.
 pub(crate) const LOCAL_USER: &str = "local";
+
+/// The reason of a call's `abandoned` result when callgate decided it and
+/// never sent it (R5 of the re-check of #291): no server ever saw it, so a
+/// replay serves it as never answered. `run_ended` and `run_wall_time` are
+/// for a call out when its run ended, which may have reached its server.
+pub(crate) const NOT_SENT: &str = "not_sent";
 
 /// Most milliseconds between two lines about results dropped for one tool's
 /// refused output schema (item 4 of the architect's re-check on #372).
@@ -132,6 +139,10 @@ pub(crate) struct Calls {
     conversations: Arc<dyn Conversations>,
     /// `[taint] conversation_ttl`, in milliseconds.
     conversation_ttl_ms: i64,
+    /// `[limits] denials_per_conversation` (APP-008): the count of a
+    /// conversation's denials past which it refuses every direct call and
+    /// new script.
+    denials_per_conversation: u32,
     /// The key a client's conversation id that holds a loaded secret is
     /// stored under, as its MAC (ruling 3 on the testability review of
     /// #209): the journal MAC key.
@@ -194,6 +205,10 @@ struct RunConversation {
     /// principal's too (F2 of the review of #281). Each call reads them
     /// all, and the run's taint joins each.
     keys: Vec<String>,
+    /// The conversation the run started in, for its whole life, whoever
+    /// resumes it (F2 of the design review of #291): what counts its
+    /// denials, reads its limit and resets it (APP-008).
+    own: String,
     /// The id minted for the stateless request that started the run, which
     /// the run's answer returns in its `_meta`; `None` otherwise.
     returned: Option<String>,
@@ -210,6 +225,14 @@ struct RunConversation {
     /// it again ([`Calls::joined_already`]). Empty for a script, whose
     /// delivery reads.
     start_rows: Vec<ReadRow>,
+    /// The denials of the run's own conversation (APP-008) as the read made
+    /// for the request now being decided found them: the read at a new
+    /// run's start, or a direct call's read again when that one failed. The
+    /// request's first check of its count takes them, so it decides on its
+    /// conversation as it was when it began, and no other request uses
+    /// them (the ruling on the merge of main into #291). `None` when no
+    /// such read went through: the check then reads the count alone.
+    read_denials: Option<ConversationDenials>,
 }
 
 /// A conversation's row as one read found it (#373).
@@ -223,6 +246,17 @@ struct ReadRow {
     active_ms: i64,
     /// Its labels then, sorted, one of each.
     taint: Vec<String>,
+    /// Its denials then (APP-008), from the same statement.
+    denials: ConversationDenials,
+}
+
+/// The denials of conversation `own` as `rows` found them: none when the
+/// read found no row for it (APP-008).
+fn own_denials(rows: &[ReadRow], own: &str) -> ConversationDenials {
+    rows.iter()
+        .find(|row| row.key == own)
+        .map(|row| row.denials.clone())
+        .unwrap_or_default()
 }
 
 /// The labels of `rows`, sorted, one of each.
@@ -266,6 +300,13 @@ fn union(a: &[String], b: &[String]) -> Vec<String> {
 /// name it.
 fn principal_conversation(user: &str) -> String {
     format!("principal/{user}")
+}
+
+/// Whether `key` is a principal's conversation ([`principal_conversation`]),
+/// which never holds a denial count (APP-008; the ruling on the stateless
+/// client on #291).
+fn is_principal_conversation(key: &str) -> bool {
+    key.starts_with("principal/")
 }
 
 impl fmt::Debug for Calls {
@@ -312,6 +353,7 @@ impl Calls {
             conversations: Arc::new(MemoryStore::new()),
             conversation_ttl_ms: i64::try_from(crate::config::DEFAULT_CONVERSATION_TTL.as_millis())
                 .unwrap_or(i64::MAX),
+            denials_per_conversation: crate::config::DEFAULT_DENIALS_PER_CONVERSATION,
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
             resumed: Mutex::default(),
@@ -339,6 +381,14 @@ impl Calls {
         if let Some(key) = mac_key {
             self.conversation_mac_key = key;
         }
+        self
+    }
+
+    /// Calls whose conversations refuse every direct call and new script
+    /// once they counted `limit` denials (`[limits]
+    /// denials_per_conversation`, APP-008).
+    pub(crate) fn denials_per_conversation(mut self, limit: u32) -> Self {
+        self.denials_per_conversation = limit.max(1);
         self
     }
 
@@ -452,14 +502,6 @@ impl Calls {
         }
     }
 
-    /// The taint of `keys` now, one read each, sorted and one of each.
-    async fn read_taint(
-        &self,
-        keys: &[String],
-    ) -> Result<Vec<String>, callgate_journal::StoreError> {
-        Ok(labels_of(&self.read_rows(keys).await?))
-    }
-
     /// The alive rows of `keys` now, one read each. A read is a call in
     /// the conversation (F1 of the review of #281), so a conversation whose
     /// stored activity is stale is touched.
@@ -481,6 +523,7 @@ impl Calls {
                     read_ms: now,
                     active_ms: read.active_ms,
                     taint: read.taint,
+                    denials: read.denials,
                 });
             }
         }
@@ -506,8 +549,8 @@ impl Calls {
     }
 
     /// `[taint] conversation_ttl`, in milliseconds: how long a refusal a
-    /// sweep kept is given to the first resubmission (point 3 of the
-    /// re-check of #368).
+    /// sweep kept waits for the first caller answered with it (point 3 of
+    /// the re-check of #368; ruling 2 on #291's merge of #417).
     pub(crate) fn conversation_ttl_ms(&self) -> u64 {
         u64::try_from(self.conversation_ttl_ms).unwrap_or(0)
     }
@@ -538,7 +581,7 @@ impl Calls {
         from: &CallContext,
         direct: bool,
     ) -> String {
-        self.join_conversations(run_id, claim, from, None, &[], direct)
+        self.join_conversations(run_id, claim, from, None, &[], direct, true)
             .await
     }
 
@@ -547,6 +590,9 @@ impl Calls {
     /// names it): the run decides with the union of their taint and its
     /// answer taints each of them. Its floor starts from `floor` as well,
     /// the one its stored run kept (J2 of the delta re-review of #281).
+    /// A `fresh` run, one started by this request, keeps its own
+    /// conversation's denials from the read for that request's check
+    /// ([`RunConversation::read_denials`]); a resumed one reads them then.
     ///
     /// Its entry is `claim`'s, and is put in only while that is the claim
     /// that holds the run here (C of the architect's review of #396 at
@@ -559,6 +605,7 @@ impl Calls {
         also: Option<&str>,
         floor: &[String],
         direct: bool,
+        fresh: bool,
     ) -> String {
         let (mut keys, returned) = self.conversations_of(from);
         if let Some(also) = also
@@ -581,10 +628,15 @@ impl Calls {
         if claims.get(run_id) != Some(&claim.0) {
             return key;
         }
+        // A resumed run's own is the one its stored run names; a fresh
+        // run's, the one its request belongs to.
+        let own = also.map_or_else(|| key.clone(), str::to_owned);
+        let read_denials = (fresh && joined_read).then(|| own_denials(&rows, &own));
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
             RunConversation {
                 keys,
+                own,
                 returned,
                 floor,
                 // Only a direct run's own start read is its call's decision
@@ -595,6 +647,7 @@ impl Calls {
                 // the architect's review of #396 at `7f02e192`).
                 joined_read: direct && joined_read,
                 start_rows: if direct { rows } else { Vec::new() },
+                read_denials,
             },
         );
         key
@@ -614,7 +667,9 @@ impl Calls {
                         "a stateless client sent no conversation id: its requests share the \
                          conversation taint of every request of this principal that names none, \
                          until it sends back the id callgate returns in \
-                         `_meta[\"io.callgate/conversation\"]`",
+                         `_meta[\"io.callgate/conversation\"]`. This client has no conversation \
+                         denial limit (`denials_per_conversation`) until it sends a conversation \
+                         id.",
                     );
                 }
                 (
@@ -691,7 +746,10 @@ impl Calls {
                 return Ok(conversation.floor.clone());
             }
         }
-        self.conversation_taint(run_id).await
+        // A direct call whose start read failed reads again here, and its
+        // check of the count takes the denials from this read too.
+        self.read_conversation_taint(run_id, caller != Caller::Code)
+            .await
     }
 
     /// The taint of run `run_id`'s conversations now (GAT-005): read again,
@@ -703,9 +761,21 @@ impl Calls {
     /// #396 at `34b9457c`). A run that joined no conversation here, and was
     /// not resumed here, has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
-        let Some(keys) = lock(&self.run_conversations)
+        self.read_conversation_taint(run_id, false).await
+    }
+
+    /// [`conversation_taint`](Self::conversation_taint), and, when
+    /// `keep_denials`, the run's own conversation's denials from the same
+    /// read, kept for the request's check of its count
+    /// ([`RunConversation::read_denials`]).
+    async fn read_conversation_taint(
+        &self,
+        run_id: &str,
+        keep_denials: bool,
+    ) -> Result<Vec<String>, ()> {
+        let Some((keys, own)) = lock(&self.run_conversations)
             .get(run_id)
-            .map(|conversation| conversation.keys.clone())
+            .map(|conversation| (conversation.keys.clone(), conversation.own.clone()))
         else {
             if lock(&self.resumed).contains(run_id) {
                 tracing::error!(
@@ -716,21 +786,221 @@ impl Calls {
             }
             return Ok(Vec::new());
         };
-        let read = self.read_taint(&keys).await.map_err(|error| {
+        let rows = self.read_rows(&keys).await.map_err(|error| {
             tracing::warn!(
                 run_id = %run_id,
                 error = %error,
                 "a conversation's taint could not be read; the call is refused",
             );
         })?;
+        let read = labels_of(&rows);
         let mut runs = lock(&self.run_conversations);
         let Some(conversation) = runs.get_mut(run_id) else {
             return Ok(read);
         };
+        if keep_denials {
+            conversation.read_denials = Some(own_denials(&rows, &own));
+        }
         let mut floor: std::collections::BTreeSet<String> = conversation.floor.drain(..).collect();
         floor.extend(read);
         conversation.floor = floor.into_iter().collect();
         Ok(conversation.floor.clone())
+    }
+
+    /// The denials of run `run_id`'s own conversation now (APP-008): how
+    /// many it counted, and the tools it refused, in order, one of each, at
+    /// most [`KEPT_REFUSED`](callgate_journal::KEPT_REFUSED). `Err` when the
+    /// store cannot return them. A run with no conversation of its own here
+    /// has none.
+    async fn conversation_denials(&self, run_id: &str) -> Result<ConversationDenials, ()> {
+        // The request decides on its conversation as it was when it began:
+        // the denials its own read found, taken once (the ruling on the
+        // merge of main into #291). Without them, the count is read alone.
+        let read = lock(&self.run_conversations)
+            .get_mut(run_id)
+            .and_then(|conversation| conversation.read_denials.take());
+        let Some(key) = self.denial_key(run_id) else {
+            return Ok(ConversationDenials::default());
+        };
+        if let Some(read) = read {
+            return Ok(read);
+        }
+        self.conversations
+            .conversation_denials(&key, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "a conversation's denials could not be read",
+                );
+            })
+    }
+
+    /// Why run `run_id`'s conversation refuses a direct call or a new
+    /// script (APP-008), once its denials reached
+    /// `denials_per_conversation`: the reason the model gets. `Ok(None)`
+    /// while they have not, `Err` when the store cannot say.
+    async fn conversation_spent(&self, run_id: &str) -> Result<Option<String>, ()> {
+        let denials = self.conversation_denials(run_id).await?;
+        Ok((denials.count >= self.denials_per_conversation)
+            .then(|| spent_reason(&denials, self.denials_per_conversation)))
+    }
+
+    /// The one conversation that counts run `run_id`'s denials, reads its
+    /// limit and resets it (APP-008; the ruling on the stateless client on
+    /// #291), while the run is live here: the run's own, the one it started
+    /// in (the one its first request named, or the id minted for it), for
+    /// its whole life, whoever resumes it (F2 of the design review of
+    /// #291). Never a principal's: the taint a stateless request shares
+    /// with its principal's other requests (F2 of the review of #281) is
+    /// not shared for denials, so such a request that names none has no
+    /// conversation denial limit until it sends the minted id back.
+    fn denial_key(&self, run_id: &str) -> Option<String> {
+        lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.own.clone())
+            .filter(|key| !is_principal_conversation(key))
+    }
+
+    /// A call of run `run_id` to `tool` (`server.tool`) ended `end`: a
+    /// denial counts in the run's own conversation
+    /// ([`denial_key`](Self::denial_key); APP-008), whether a script or a
+    /// direct call made it. A store that fails is logged; a later read that fails refuses
+    /// the conversation's direct calls (`taint_unavailable`).
+    async fn count_denial(&self, run_id: &str, tool: &str, end: &CallEnd) {
+        let CallEnd::Denied(error) = end else {
+            return;
+        };
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        self.add_denial(run_id, &key, tool).await;
+    }
+
+    /// One denial of `tool` in the conversation keyed `key`. A store that
+    /// cannot write it loses it: the call keeps its outcome, and the loss is
+    /// logged at error level (F8 of the design review of #291; gate.md).
+    async fn add_denial(&self, run_id: &str, key: &str, tool: &str) {
+        if let Err(error) = self
+            .conversations
+            .add_conversation_denial(key, tool, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+        {
+            tracing::error!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's denial could not be counted, so it is lost",
+            );
+        }
+    }
+
+    /// Script run `run_id`, which the plan preview rejected with `error`
+    /// before any worker ran it (APP-001): one denial in the run's own
+    /// conversation, however many sites were certain denies, when `error`
+    /// is one a call's refusal counts with (`denied`; gate.md: "a script
+    /// that a certain deny rejects counts once"; ruling 2 on the merge of
+    /// #288 into #291). Called before the run ends, while its conversation
+    /// is known. It does not touch `denials_per_run`: no call was made.
+    pub(crate) async fn count_rejected_script(&self, run_id: &str, error: &ModelError) {
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        let tool = error
+            .details_value()
+            .and_then(|details| details["tool"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        self.add_denial(run_id, &key, &tool).await;
+    }
+
+    /// Run `run_id`'s plan request, refused with `error`, which ends the
+    /// run before any worker ran it (APP-001 with APP-008; ruling 3 on the
+    /// merge of #288 into #291): a person's deny, its expiry, or no request
+    /// that could be made (`approval_denied`, `approval_expired`,
+    /// `approval_unavailable`). A plan is one request, so it is one denial
+    /// in the run's own conversation, of `tool`, the plan's first asking
+    /// site, however many sites it lists. The caller counts it where the
+    /// refusal ends the run, which happens once: a `requestState` retry
+    /// that does not end it counts nothing. It does not touch
+    /// `denials_per_run`: no call was made.
+    pub(crate) async fn count_refused_plan(&self, run_id: &str, error: &ModelError, tool: &str) {
+        if !counts_as_denial(error.code()) {
+            return;
+        }
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        self.add_denial(run_id, &key, tool).await;
+    }
+
+    /// A refused request of a stored run that ended unreplayed (F1 of the
+    /// design review of #291): one denial of `tool` in `key`, the
+    /// conversation the run started in. Never in a principal's.
+    pub(crate) async fn count_stored_denial(&self, run_id: &str, key: Option<&str>, tool: &str) {
+        let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
+            return;
+        };
+        self.add_denial(run_id, key, tool).await;
+    }
+
+    /// A person approved a request of run `run_id` (APP-008; ruling 2 on
+    /// #219), its plan's included (ruling 3 on the merge of #288 into
+    /// #291): the run's own conversation ([`denial_key`](Self::denial_key))
+    /// counts its denials from none again, and no other.
+    pub(crate) async fn reset_denials(&self, run_id: &str) {
+        let Some(key) = self.denial_key(run_id) else {
+            return;
+        };
+        if let Err(error) = self
+            .conversations
+            .reset_conversation_denials(&key, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's denials could not be reset",
+            );
+        }
+    }
+
+    /// The answer to a new script, run `run_id`, in a conversation whose
+    /// denials reached `denials_per_conversation` (APP-008): refused with
+    /// `too_many_denials` before any worker is used, and the run ends
+    /// `denied`. When the store cannot say, refused with `taint_unavailable`
+    /// the same way (F3 of the design review of #291): a script's calls do
+    /// not read the count, so it fails closed here. `None` for a script to
+    /// run.
+    pub(crate) async fn refused_script(&self, run_id: &str) -> Option<CallToolResult> {
+        let (error, code) = match self.conversation_spent(run_id).await {
+            Ok(None) => return None,
+            Ok(Some(reason)) => (
+                conversation_spent_error(None, reason),
+                ErrorCode::TooManyDenials,
+            ),
+            Err(()) => (script_taint_unavailable(), ErrorCode::TaintUnavailable),
+        };
+        let error = error.details(json!({"run_id": run_id}));
+        let answer = error_result(&error);
+        let ended = self
+            .finish_script(
+                run_id,
+                self.claim_of(run_id),
+                RunEnd::Denied,
+                &answer,
+                None,
+                None,
+                Some(code.as_str()),
+            )
+            .await;
+        Some(ended.answer)
     }
 
     /// How run `run_id` ends with `answer` (GAT-005): what the model
@@ -1184,6 +1454,18 @@ impl Calls {
             return;
         };
         self.journal.record_outcome(run_id, seq, recorded).await;
+    }
+
+    /// Records call `seq` of stored run `run_id` as the one whose refusal,
+    /// `error`, ended the run ([`crate::recorded::ending_value`]): a replay
+    /// ends there (F4 of the design review of #291).
+    pub(crate) async fn record_refused_end(&self, run_id: &str, seq: u64, error: &ModelError) {
+        if !self.recording {
+            return;
+        }
+        self.journal
+            .record_outcome(run_id, seq, crate::recorded::ending_value(error))
+            .await;
     }
 
     /// Tool listings kept until they expire by `clock`, each at most `cap`
@@ -1895,6 +2177,22 @@ impl Calls {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
+        // APP-008: a direct call in a conversation whose denials reached
+        // `denials_per_conversation` is refused, whatever the policy says;
+        // one whose count the store cannot return fails closed, as for its
+        // taint, which the same row holds. A script's calls are not: only
+        // a new script is refused (`refused_script`).
+        // Every call but a script's: one kind added later does not pass the
+        // check (F6 of the design review of #291).
+        let state = if caller != Caller::Code {
+            match self.conversation_spent(run_id).await {
+                Ok(None) => state,
+                Ok(Some(reason)) => state.conversation_spent(reason),
+                Err(()) => state.conversation_taint_unavailable(),
+            }
+        } else {
+            state
+        };
         // APP-001: a site of the run's approved plan that binds this call
         // answers its ask, and is spent; a resumed call asked already, so
         // no plan covers it. Decided before the check, so the ask's one
@@ -2020,14 +2318,9 @@ impl Calls {
         let permit = match outcome {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
-                return ended(denied_end(
-                    run_id,
-                    &namespaced,
-                    name,
-                    &decision,
-                    begun,
-                    span,
-                ));
+                let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
+                self.count_denial(run_id, &namespaced, &end).await;
+                return ended(end);
             }
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
@@ -2084,7 +2377,32 @@ impl Calls {
                     (None, None, None) => Waited::Answered(Answered::Unavailable),
                 };
                 let answered = match waited {
+                    // A person's approval resets the denials of the run's
+                    // conversations (APP-008).
+                    Waited::Answered(answered @ Answered::Approved(_)) => {
+                        self.reset_denials(run_id).await;
+                        answered
+                    }
                     Waited::Answered(answered) => answered,
+                    // A batch's approval is spent now, at the call's turn
+                    // (R3 of the re-check of #291).
+                    Waited::Approved { approval_id } => {
+                        let answered = match &self.approver {
+                            Some(approver) => {
+                                let called = Called {
+                                    run_id,
+                                    tool: &namespaced,
+                                    arguments: call.args(),
+                                };
+                                approver.spend(&approval_id, &called).await
+                            }
+                            None => Answered::Unavailable,
+                        };
+                        if matches!(answered, Answered::Approved(_)) {
+                            self.reset_denials(run_id).await;
+                        }
+                        answered
+                    }
                     // APP-006: the run is stored and stops here; the call
                     // is decided again when it resumes.
                     Waited::Suspended {
@@ -2137,14 +2455,9 @@ impl Calls {
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
-                        return ended(denied_end(
-                            run_id,
-                            &namespaced,
-                            name,
-                            &decision,
-                            begun,
-                            span,
-                        ));
+                        let end = denied_end(run_id, &namespaced, name, &decision, begun, span);
+                        self.count_denial(run_id, &namespaced, &end).await;
+                        return ended(end);
                     }
                     // `answer` decides once: it never asks again.
                     Outcome::NeedsApproval(ticket) => {
@@ -2156,7 +2469,9 @@ impl Calls {
                             error_code: Some(error.code().as_str()),
                             ..SpanEnd::default()
                         });
-                        return ended(CallEnd::Denied(error));
+                        let end = CallEnd::Denied(error);
+                        self.count_denial(run_id, &namespaced, &end).await;
+                        return ended(end);
                     }
                 }
             }
@@ -2489,7 +2804,8 @@ impl Calls {
     }
 
     /// Call `seq` of run `run_id` was in flight when the run ended for
-    /// `reason`: its end, with no result (decision on #107).
+    /// `reason`: its end, with no result (decision on #107). [`NOT_SENT`]
+    /// for a call decided and never sent.
     pub(crate) async fn abandoned(&self, run_id: &str, seq: u64, reason: &str) {
         self.journal
             .result(ResultRecord::abandoned(run_id, seq, reason))
@@ -2608,8 +2924,16 @@ impl Calls {
             claims.insert(run_id.to_owned(), claim);
             ClaimToken(claim)
         };
-        self.join_conversations(run_id, claim, from, started_in.as_deref(), &[], false)
-            .await;
+        self.join_conversations(
+            run_id,
+            claim,
+            from,
+            started_in.as_deref(),
+            &[],
+            false,
+            false,
+        )
+        .await;
         self.mark_resumed(run_id, claim);
         Ok(Some(claim))
     }
@@ -2688,7 +3012,7 @@ impl Calls {
         // A resumed run, a one-call run's too, reads its conversations
         // again at delivery: only a direct run's own start read spares it
         // that (#373), so it keeps no start rows here.
-        self.join_conversations(run_id, claim, from, started_in, floor, false)
+        self.join_conversations(run_id, claim, from, started_in, floor, false, false)
             .await;
         self.mark_resumed(run_id, claim);
     }
@@ -2935,9 +3259,10 @@ impl Calls {
     }
 
     /// Ends a script's run: its answer, what the script printed as the
-    /// client was shown it (`None` when the worker failed), and how the
+    /// client was shown it (`None` when the worker failed), how the
     /// script failed in its worker, with the limit that stopped it
-    /// (EXE-003). What the model receives, and what a suspended run keeps
+    /// (EXE-003), and the code a run the host ended was ended with
+    /// (APP-008's `too_many_denials`). What the model receives, and what a suspended run keeps
     /// for a later delivery (J1, L2).
     pub(crate) async fn finish_script(
         &self,
@@ -2947,6 +3272,7 @@ impl Calls {
         answer: &CallToolResult,
         printed: Option<Printed<'_>>,
         failing: Option<Failing<'_>>,
+        code: Option<&str>,
     ) -> Ended {
         let ended = match self.conclude(run_id, claim, answer).await {
             Ok(ended) => ended,
@@ -2967,6 +3293,9 @@ impl Calls {
             if let Some(limit) = failing.limit {
                 record = record.limit(limit);
             }
+        }
+        if let Some(code) = code {
+            record = record.code(code);
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
@@ -3023,6 +3352,18 @@ pub(crate) fn taint_unavailable_answer() -> ModelError {
         "Everything that reaches the model is added to its conversation first, and the store \
          could not take it. The calls were made.",
         "Do not repeat the calls; tell the user the store is unavailable.",
+    )
+}
+
+/// A new script refused because its conversation's denials could not be
+/// read (APP-008; F3 of the design review of #291).
+fn script_taint_unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        "callgate could not read what this conversation has seen, so it did not run the script.",
+        "A script runs only once callgate knows its conversation may still make calls, and the \
+         store could not say.",
+        "Try again later; if it keeps failing, tell the user the store is unavailable.",
     )
 }
 
@@ -3136,13 +3477,29 @@ impl Begun<'_> {
         &self.floor
     }
 
-    /// The approval request item this call needs, when the gate asked.
     /// Whether it is a resumed run's call that asked before the run was
     /// suspended: it answers from the request it asked (APP-006).
     pub(crate) fn resumes(&self) -> bool {
         self.resume.is_some()
     }
 
+    /// The request a resumed run's call asked before the run was
+    /// suspended, if it is one.
+    pub(crate) fn resumed_from(&self) -> Option<&str> {
+        self.resume
+    }
+
+    /// The code the caller gets when the gate denied the call at once;
+    /// `None` for a call it allowed or asked about. A batch counts its
+    /// denials from these before any call goes out (APP-008).
+    pub(crate) fn refused(&self) -> Option<ErrorCode> {
+        match &self.outcome {
+            Outcome::Denied(decision) => Some(denial(self.name, decision).code()),
+            _ => None,
+        }
+    }
+
+    /// The approval request item this call needs, when the gate asked.
     pub(crate) fn ask(&self) -> Option<Ask<'_>> {
         match &self.outcome {
             Outcome::NeedsApproval(_) if self.planned.is_some() => None,
@@ -3433,6 +3790,14 @@ pub(crate) fn not_listed(name: &str, server: &str, tool: &str) -> String {
 fn denial(name: &str, decision: &Decision) -> ModelError {
     let rule = decision.rule.as_deref();
     let error = match decision.code.as_deref() {
+        // APP-008: the host gave the reason, with the conversation's
+        // refused tools.
+        Some("too_many_denials") => {
+            return conversation_spent_error(
+                Some(name),
+                decision.reason.clone().unwrap_or_default(),
+            );
+        }
         Some("taint_unavailable") => {
             return ModelError::new(
                 ErrorCode::TaintUnavailable,
@@ -3545,6 +3910,102 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
         Some(rule) => error.details(json!({"rule": rule})),
         None => error,
     }
+}
+
+/// Whether a call the gate did not allow counts as a denial toward
+/// APP-008's limits (ruling 3 on #219; ruling 1 on #291): a deny by rule
+/// or by no matching rule, a spent budget, an approval denied or expired,
+/// or an ask no approval channel could take (`approval_unavailable`).
+/// Nothing else is: a call refused before the gate (an unknown tool,
+/// arguments its schema refuses, a quarantined tool, a protected path), a
+/// failure of the server or its transport, a gate input the host could not
+/// read (`taint_unavailable`, `decision_log_unavailable`), an ask still
+/// pending, or `too_many_denials` itself.
+pub(crate) fn counts_as_denial(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Denied
+            | ErrorCode::BudgetExceeded
+            | ErrorCode::ApprovalDenied
+            | ErrorCode::ApprovalExpired
+            | ErrorCode::ApprovalUnavailable
+    )
+}
+
+/// The most refused tools `too_many_denials` names; the rest are counted.
+const NAMED_REFUSALS: usize = 10;
+
+/// `too_many_denials` for a run (APP-008): its `limit`th denial ended it.
+/// `refused` are the tools the gate refused, in order, each a listed tool's
+/// name; they are named once each, never with their arguments.
+pub(crate) fn too_many_denials(refused: &[String], limit: u32) -> ModelError {
+    let mut names: Vec<&str> = Vec::new();
+    for tool in refused {
+        if !names.contains(&tool.as_str()) {
+            names.push(tool);
+        }
+    }
+    let mut listed: Vec<String> = names
+        .iter()
+        .take(NAMED_REFUSALS)
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if names.len() > NAMED_REFUSALS {
+        listed.push(format!("{} other tools", names.len() - NAMED_REFUSALS));
+    }
+    ModelError::new(
+        ErrorCode::TooManyDenials,
+        format!(
+            "The run was stopped: callgate refused {limit} of its calls (`denials_per_run` in \
+             [limits])."
+        ),
+        format!(
+            "Refused: {}. A run ends at that many denials, and catching the error does not \
+             save it.",
+            listed.join(", ")
+        ),
+        "Do not retry these calls or work around them; stop and ask the user how to go on.",
+    )
+    .details(json!({"denials_per_run": limit}))
+}
+
+/// Why a conversation whose `denials` reached `limit` refuses a call
+/// (APP-008), for the gate's decision and the model: the tools refused,
+/// each once, at most [`NAMED_REFUSALS`] named, never their arguments.
+fn spent_reason(denials: &ConversationDenials, limit: u32) -> String {
+    let mut tools: Vec<String> = denials
+        .refused
+        .iter()
+        .take(NAMED_REFUSALS)
+        .map(|tool| format!("`{tool}`"))
+        .collect();
+    if denials.refused.len() > NAMED_REFUSALS {
+        tools.push("other tools".to_owned());
+    }
+    format!(
+        "It refused {count} call{s} in this conversation ({tools}); at {limit} \
+         (`denials_per_conversation` in [limits]), it refuses every later direct call and new \
+         script in it.",
+        count = denials.count,
+        s = if denials.count == 1 { "" } else { "s" },
+        tools = tools.join(", "),
+    )
+}
+
+/// `too_many_denials` for a call (`name`) or a new script (`None`) in a
+/// conversation past `denials_per_conversation` (APP-008), for `reason`
+/// ([`spent_reason`]).
+pub(crate) fn conversation_spent_error(name: Option<&str>, reason: String) -> ModelError {
+    let what = match name {
+        Some(name) => format!("callgate did not make `{name}`"),
+        None => "callgate did not run the script".to_owned(),
+    };
+    ModelError::new(
+        ErrorCode::TooManyDenials,
+        format!("{what}: too many calls in this conversation were refused."),
+        reason,
+        "Do not retry these calls or work around them; stop and ask the user how to go on.",
+    )
 }
 
 /// What the model is told about a call that did not produce a result. The
@@ -3928,8 +4389,22 @@ mod tests {
 
     /// [`calls_over`] on `clock`.
     fn calls_over_on(store: Arc<dyn Conversations>, clock: Arc<dyn Clock>) -> Calls {
+        calls_over_with(store, clock, Vec::new())
+    }
+
+    /// [`calls_over_on`] with `rules` for its policy.
+    fn calls_over_with(
+        store: Arc<dyn Conversations>,
+        clock: Arc<dyn Clock>,
+        rules: Vec<callgate_policy::Rule>,
+    ) -> Calls {
         // The schema work in this process: a unit test has no worker.
-        calls_checked_on(store, Arc::new(callgate_schema::InProcess::new()), clock)
+        calls_checked_with(
+            store,
+            Arc::new(callgate_schema::InProcess::new()),
+            clock,
+            rules,
+        )
     }
 
     /// [`calls_over`], its schemas checked by `checker`.
@@ -3943,13 +4418,23 @@ mod tests {
         checker: Arc<dyn SchemaCheck>,
         clock: Arc<dyn Clock>,
     ) -> Calls {
+        calls_checked_with(store, checker, clock, Vec::new())
+    }
+
+    /// [`calls_checked_on`] with `rules` for its policy.
+    fn calls_checked_with(
+        store: Arc<dyn Conversations>,
+        checker: Arc<dyn SchemaCheck>,
+        clock: Arc<dyn Clock>,
+        rules: Vec<callgate_policy::Rule>,
+    ) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
             Arc::new(MemoryStore::new()),
             JournalConfig::default(),
         ));
-        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let policy = callgate_policy::Policy::new(rules).expect("policy");
         let gate = Gate::new(policy, journal.clone());
         let dispatcher = Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher"));
         let secrets = LoadedSecrets::default();
@@ -4007,6 +4492,33 @@ mod tests {
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {
             Err(callgate_journal::StoreError::new("the disk is full"))
+        }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.0.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
     }
 
@@ -4162,6 +4674,35 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.inner.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
     }
@@ -4357,6 +4898,57 @@ mod tests {
     }
 
     #[test]
+    fn app_008_only_gate_denials_count() {
+        for code in [
+            ErrorCode::Denied,
+            ErrorCode::BudgetExceeded,
+            ErrorCode::ApprovalDenied,
+            ErrorCode::ApprovalExpired,
+            // Ruling 1 on #291.
+            ErrorCode::ApprovalUnavailable,
+        ] {
+            assert!(counts_as_denial(code), "{code}");
+        }
+        for code in [
+            ErrorCode::DecisionLogUnavailable,
+            ErrorCode::TaintUnavailable,
+            ErrorCode::ProtectedPath,
+            ErrorCode::TooManyDenials,
+            ErrorCode::ServerUnavailable,
+            ErrorCode::UnknownTool,
+            ErrorCode::InvalidArguments,
+            ErrorCode::ToolQuarantined,
+            ErrorCode::NotCallableFromCode,
+            ErrorCode::ToolError,
+            ErrorCode::Timeout,
+        ] {
+            assert!(!counts_as_denial(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn app_008_too_many_denials_names_each_refused_tool_once_and_at_most_ten() {
+        let refused: Vec<String> = ["svc.a", "svc.b", "svc.a"].map(str::to_owned).to_vec();
+        let error = too_many_denials(&refused, 3);
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        let text = error.text();
+        assert!(text.contains("refused 3 of its calls"), "{text}");
+        assert!(text.contains("Refused: `svc.a`, `svc.b`."), "{text}");
+        assert!(text.contains("ask the user"), "{text}");
+        assert_eq!(error.details_value(), Some(&json!({"denials_per_run": 3})));
+
+        let many: Vec<String> = (0..13).map(|n| format!("svc.t{n}")).collect();
+        let text = too_many_denials(&many, 13).text();
+        assert!(text.contains("`svc.t9`, 3 other tools."), "{text}");
+        assert!(!text.contains("svc.t10"), "{text}");
+        assert!(
+            too_many_denials(&many[..1], 1)
+                .text()
+                .contains("refused 1 of its calls ")
+        );
+    }
+
+    #[test]
     fn exp_003_run_ids_are_ulids_and_differ() {
         let ids = RunIds::from_seed(LOW_80, Arc::new(crate::clock::SystemClock));
         let first = ids.next();
@@ -4503,10 +5095,38 @@ mod tests {
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
                 .await
         }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.0.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
+        }
     }
 
     /// A store that counts the conversation reads and writes that reach it
-    /// (#373), and keeps the labels of each taint write. A run that
+    /// (#373), and keeps the labels of each taint write. Reads fail, the
+    /// denials' too, while `fail_reads` says so. A run that
     /// outlasts the margin or the TTL is one whose test moves the clock.
     #[derive(Default)]
     struct Counted {
@@ -4579,6 +5199,51 @@ mod tests {
             self.written.lock().expect("lock").push(labels.to_vec());
             self.inner
                 .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+        // APP-008's denial count is read and written in the same row, so
+        // its reads and writes count as the taint's do.
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let failed = self.failing.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            );
+            if failed.is_ok() {
+                return Err(callgate_journal::StoreError::new("a failing read"));
+            }
+            self.inner.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner
+                .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
     }
@@ -4943,22 +5608,52 @@ mod tests {
         }
         async fn conversation(
             &self,
-            _key: &str,
+            key: &str,
             now_ms: i64,
             ttl_ms: i64,
         ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
         {
             self.reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok(Some(callgate_journal::ConversationRead {
-                taint: vec!["untrusted".to_owned()],
-                active_ms: now_ms - 2 * callgate_journal::touch_margin_ms(ttl_ms),
-            }))
+            // Made through a store, so the read has every field a store's
+            // read has.
+            let store = MemoryStore::new();
+            let active_ms = now_ms - 2 * callgate_journal::touch_margin_ms(ttl_ms);
+            store
+                .add_conversation_taint(key, &["untrusted".to_owned()], active_ms, ttl_ms)
+                .await?;
+            store.conversation(key, now_ms, ttl_ms).await
         }
         async fn add_conversation_taint(
             &self,
             _key: &str,
             _labels: &[String],
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Ok(())
+        }
+        // APP-008: no denials, and nothing to store.
+        async fn conversation_denials(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            Ok(callgate_journal::ConversationDenials::default())
+        }
+        async fn add_conversation_denial(
+            &self,
+            _key: &str,
+            _tool: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Ok(())
+        }
+        async fn reset_conversation_denials(
+            &self,
+            _key: &str,
             _now_ms: i64,
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {
@@ -5397,6 +6092,212 @@ mod tests {
             calls.conversation_taint(&bare).await.is_err(),
             "a run with no conversation read nothing and failed open"
         );
+    }
+
+    // --- the single read (ruling 7964021038 on #291) ---------------------------------------
+
+    /// `svc.ping`'s tool, as a server lists it.
+    fn ping_tool() -> Tool {
+        let mut schema = serde_json::Map::new();
+        schema.insert("type".into(), json!("object"));
+        Tool::new(
+            "ping".to_owned(),
+            "Answers pong.".to_owned(),
+            Arc::new(schema),
+        )
+    }
+
+    /// Run `run_id`'s one direct call, of `tool` on `svc`, as `Calls::run`
+    /// makes it.
+    fn direct_call<'a>(run_id: &'a str, tool: &'a Tool) -> Dispatch<'a> {
+        Dispatch {
+            run_id,
+            seq: SEQUENCE,
+            name: "svc.ping",
+            server: "svc",
+            tool,
+            listed_at: None,
+            caller: Caller::Direct,
+            progress: None,
+            pause: None,
+            client: None,
+            suspend: None,
+            resume: None,
+            recorded: None,
+        }
+    }
+
+    /// `calls_over(store)` with conversation `id` seeded with taint now, its
+    /// activity noted, and the store's counts taken: what a request in a
+    /// conversation active within the margin finds.
+    async fn seeded(store: &Arc<Counted>, id: &str) -> (Calls, CallContext) {
+        let calls = calls_over(store.clone());
+        let conversation = Conversation::named(id).expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        store.take();
+        (calls, CallContext::new().with_conversation(conversation))
+    }
+
+    /// The ruling on the merge of main into #291: one statement gives a
+    /// conversation's taint and its denials, and a request decides on its
+    /// conversation as it was when the request began. A direct call taken
+    /// through the gate's path, `begin`, reads its conversation once, at
+    /// its start, for both (#373's criterion 1 stands).
+    #[tokio::test]
+    async fn app_008_a_direct_call_reads_its_conversation_once_for_taint_and_denials() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d1").await;
+        let tool = ping_tool();
+        let run_id = calls.start("direct", &named, None).await;
+        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        assert_eq!(
+            store.take(),
+            (1, 0),
+            "a direct call, to its decision: (reads, writes)"
+        );
+    }
+
+    /// The same ruling for a new script: the read at its start gives the
+    /// denials `refused_script` checks, so the script reads its
+    /// conversation once before it runs.
+    #[tokio::test]
+    async fn app_008_a_new_script_reads_its_conversation_once_for_taint_and_denials() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d2").await;
+        let run_id = calls.start("code", &named, None).await;
+        assert!(
+            calls.refused_script(&run_id).await.is_none(),
+            "a script in a conversation with no denials was refused"
+        );
+        assert_eq!(
+            store.take(),
+            (1, 0),
+            "a new script, to its start: (reads, writes)"
+        );
+    }
+
+    /// The rule of that ruling, pinned so that nobody reads it as a bug: a
+    /// denial another request records after this request's start read is
+    /// not counted by this request, and is counted by the next one. The
+    /// limit is 2 and the policy allows `svc.ping`. The conversation has
+    /// one denial when the request starts; another request's denial
+    /// (`svc.b`) is recorded before its call is decided. Decided on its
+    /// start read (one denial), the call passes the gate, where a fresh
+    /// read (two) would refuse it, and being allowed it adds no denial of
+    /// its own: the next request's `too_many_denials` rests on `svc.b`'s
+    /// denial alone (the tester's review of `dd44947f` on #291).
+    #[tokio::test]
+    async fn app_008_a_denial_recorded_after_a_requests_start_counts_from_the_next_request() {
+        use callgate_policy::{Rule, Verdict};
+
+        let store = Arc::new(Counted::default());
+        let calls = calls_over_with(
+            store.clone(),
+            Arc::new(crate::clock::SystemClock),
+            vec![Rule::new("allow-ping", Verdict::Allow).tools(["svc.ping"])],
+        )
+        .denials_per_conversation(2);
+        let conversation = Conversation::named("chat-d3").expect("an id");
+        let key = calls.conversation_key(&conversation);
+        let ttl = calls.conversation_ttl_ms;
+        store
+            .inner
+            .add_conversation_denial(&key, "svc.a", calls.conversation_now(), ttl)
+            .await
+            .expect("the first denial");
+        let named = CallContext::new().with_conversation(conversation);
+        let tool = ping_tool();
+
+        let run_id = calls.start("direct", &named, None).await;
+        store
+            .inner
+            .add_conversation_denial(&key, "svc.b", calls.conversation_now(), ttl)
+            .await
+            .expect("another request's denial, after this one's start");
+        // Decided on one denial, the call is allowed and goes on to its
+        // dispatch: these `Calls` have no server, so it fails there
+        // (`internal_error`), which no conversation counts.
+        let first = calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await;
+        match &first {
+            CallEnd::Denied(error) => {
+                panic!("this request counted a denial recorded after its start: {error}")
+            }
+            CallEnd::Failed(error) => assert_eq!(error.code(), ErrorCode::InternalError),
+            other => panic!("the allowed call did not go on to its dispatch: {other:?}"),
+        }
+        calls.journal().flush().await.expect("flushed");
+        let verdicts: Vec<Value> = calls
+            .journal()
+            .entries(&run_id)
+            .await
+            .expect("the run's records")
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Decision)
+            .map(|entry| entry.data["verdict"].clone())
+            .collect();
+        assert_eq!(verdicts, vec![json!("allow")], "the gate's decision");
+        let held = store
+            .inner
+            .conversation_denials(&key, calls.conversation_now(), ttl)
+            .await
+            .expect("read");
+        assert_eq!(
+            held.count, 2,
+            "the count after this request: `svc.a`'s and `svc.b`'s denials, none from the allowed call"
+        );
+
+        let run_id = calls.start("direct", &named, None).await;
+        match calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await
+        {
+            CallEnd::Denied(error) => assert_eq!(
+                error.code(),
+                ErrorCode::TooManyDenials,
+                "the next request did not count it: {error}"
+            ),
+            other => panic!("the next request was not refused: {other:?}"),
+        }
+    }
+
+    /// The fallback: when the start read fails, the call reads once more,
+    /// for its taint and its denials together, and decides on that. When
+    /// that read fails too, the call fails closed (`taint_unavailable`), as
+    /// it did before the single read.
+    #[tokio::test]
+    async fn app_008_a_failed_start_read_is_read_once_more_and_fails_closed() {
+        let store = Arc::new(Counted::default());
+        let (calls, named) = seeded(&store, "chat-d4").await;
+        let tool = ping_tool();
+
+        store.fail_reads(1);
+        let run_id = calls.start("direct", &named, None).await;
+        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        assert_eq!(
+            store.take(),
+            (2, 0),
+            "a failed start read, then one more read: (reads, writes)"
+        );
+
+        store.fail_reads(usize::MAX);
+        let run_id = calls.start("direct", &named, None).await;
+        match calls
+            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
+            .await
+        {
+            CallEnd::Denied(error) => assert_eq!(
+                error.code(),
+                ErrorCode::TaintUnavailable,
+                "a store that cannot be read: {error}"
+            ),
+            other => panic!("the call was not refused: {other:?}"),
+        }
+        store.fail_reads(0);
     }
 
     /// A checker whose every check passes its CPU limit.

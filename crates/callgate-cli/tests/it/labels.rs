@@ -205,6 +205,7 @@ async fn serve_stdio(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())
@@ -792,7 +793,15 @@ async fn gat_003_untrusted_annotations_never_change_a_decision() {
             }
         }
     }
+    // 81 direct calls in one `serve --stdio`, a third of them denied by
+    // `destructive`: more than APP-008's default `denials_per_conversation`
+    // (5) allows in the one conversation a stdio session is (#219; the ruling
+    // on the stateless client on #291). The test is about labels, not that
+    // limit.
     let policy = r#"
+[limits]
+denials_per_conversation = 1000
+
 [[rule]]
 id      = "reads"
 when    = 'tool.sinks.size() == 0'

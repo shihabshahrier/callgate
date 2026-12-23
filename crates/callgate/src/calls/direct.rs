@@ -111,7 +111,7 @@ impl Calls {
         if kind == RowKind::Script {
             return None;
         }
-        take_retried(suspensions, &row).await
+        take_retried(self, suspensions, &row, approval_id).await
     }
 
     /// The refusal of a `requestState` retry whose state names run
@@ -276,13 +276,49 @@ impl Calls {
             resume: None,
             recorded: None,
         };
+        // Run here from before it is stored to its end or suspension, as a
+        // script's run is (N2 of the re-check of #291): no sweep ends it,
+        // and no resume or retry claims it, meanwhile.
+        let running = self
+            .suspensions
+            .as_deref()
+            .map(|suspensions| suspensions.running_here(run_id));
         let end = self
             .call(dispatch, call.arguments.clone(), |result| {
                 shaper.shape(self, run_id, name, tool, result, from)
             })
             .await;
-        self.end_call(run_id, end, name, from, shaper, storing.as_ref())
-            .await
+        let answer = self
+            .end_call(run_id, end, name, from, shaper, storing.as_ref())
+            .await;
+        self.stopped_running(self.suspensions.as_deref(), run_id, &stored, running)
+            .await;
+        answer
+    }
+
+    /// One-call run `run_id` stopped running here, suspended or ended, as a
+    /// script's run does (N2 of the re-check of #291): a stored run's row
+    /// is marked as run by no process, then `running` is dropped, so a
+    /// sweep or a resume may take it at once; and the sweep is woken, since
+    /// its request may have been refused while the call still waited.
+    async fn stopped_running(
+        &self,
+        suspensions: Option<&Suspensions>,
+        run_id: &str,
+        stored: &RowHold,
+        running: Option<crate::suspend::Running<'_>>,
+    ) {
+        let Some(suspensions) = suspensions else {
+            return;
+        };
+        if !stored.is_stored() {
+            return;
+        }
+        suspensions.not_running(run_id).await;
+        drop(running);
+        if let Some(approver) = self.approver() {
+            approver.engine().refused().notify_one();
+        }
     }
 
     /// The answer to `call` from `from` when a one-call run of the same call
@@ -540,13 +576,21 @@ impl Calls {
             resume: Some(&stored.approval_id),
             recorded: None,
         };
+        // Run here to its end or suspension, as a script's replay is (N2 of
+        // the re-check of #291): stored again, its row is not swept under
+        // the call.
+        let running = suspensions.running_here(run_id);
         let end = self
             .call(dispatch, call.arguments.clone(), |result| {
                 shaper.shape(self, run_id, &call.name, &found, result, from)
             })
             .await;
-        self.end_call(run_id, end, &call.name, from, shaper, Some(&storing))
-            .await
+        let answer = self
+            .end_call(run_id, end, &call.name, from, shaper, Some(&storing))
+            .await;
+        self.stopped_running(Some(suspensions), run_id, &resumed, Some(running))
+            .await;
+        answer
     }
 
     /// What the model gets when one-call run `run_id`'s call ended with

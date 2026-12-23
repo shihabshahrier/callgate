@@ -99,6 +99,10 @@ pub fn run_with_env(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
         .env("HOME", home)
+        // The scratch root of the workers it starts: the test's own
+        // directory, so a run the test kills leaves nothing outside it
+        // (EXE-003, #422). Every test's own spawn sets it the same way.
+        .env("TMPDIR", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"));
