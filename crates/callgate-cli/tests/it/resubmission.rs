@@ -3797,7 +3797,8 @@ async fn app_001_an_approved_plan_claimed_again_over_a_chain_that_does_not_verif
     .await;
     let changed = edit_store(
         setup.path(),
-        "UPDATE journal_entries SET data = data || ' ' WHERE run_id = ?1 AND idx = 0",
+        "UPDATE journal_entries SET data = json_set(data, '$.changed', 1) \
+         WHERE run_id = ?1 AND idx = 0",
         &[&run],
     )
     .await;
