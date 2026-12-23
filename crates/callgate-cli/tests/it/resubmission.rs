@@ -327,7 +327,7 @@ async fn call(client: &Client, conversation: Option<&str>, tool: &str, arguments
 }
 
 /// `execute_code` of `code`, each plan request it raises approved (APP-001,
-/// ruling on #288): its answer.
+/// ruling on #288): its answer, past its plan ([`on_past_plans`]).
 async fn submit(setup: &Setup, client: &Client, conversation: Option<&str>, code: &str) -> Value {
     let peer = client.peer().clone();
     let request = params("execute_code", json!({"code": code}), conversation);
@@ -338,7 +338,49 @@ async fn submit(setup: &Setup, client: &Client, conversation: Option<&str>, code
         .await
         .unwrap_or_else(|_| panic!("execute_code: no answer in time"))
         .unwrap_or_else(|e| panic!("execute_code: {e}"));
-    serde_json::to_value(answer).expect("json")
+    let answer = serde_json::to_value(answer).expect("json");
+    on_past_plans(setup, client, conversation, answer).await
+}
+
+/// `answer`, an `execute_code`'s, once its run went past its plan (#397).
+/// A plan's wait is stored past the short wait, so under `"0s"` the call
+/// answers `approval_pending` for its plan's request at once, before any
+/// worker ran the script. That request approved (here, when it is still
+/// pending), `resume_run` in the same conversation starts the script under
+/// the plan, and its answer is the one the call gave when the plan waited
+/// live: the run's call that asks, or its result. An answer that waits for
+/// no plan, or for one already gone past, is returned as it is.
+async fn on_past_plans(
+    setup: &Setup,
+    client: &Client,
+    conversation: Option<&str>,
+    mut answer: Value,
+) -> Value {
+    let mut gone_past = std::collections::BTreeSet::new();
+    while code_of(&answer) == "approval_pending" {
+        let details = &answer["structuredContent"]["details"];
+        let (Some(id), Some(run)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        if !plan_ids(setup.path()).await.contains(&id) || !gone_past.insert(id) {
+            break;
+        }
+        setup.approve_plans().await;
+        answer = call(client, conversation, "resume_run", json!({"run_id": run})).await;
+    }
+    answer
+}
+
+/// The ids of every plan request in `dir`'s store, whatever its state.
+async fn plan_ids(dir: &Path) -> Vec<String> {
+    rows_as_text(
+        dir,
+        "SELECT approval_id FROM approvals WHERE json_extract(data, '$.kind') = 'plan'",
+    )
+    .await
 }
 
 fn code_of(answer: &Value) -> &str {
