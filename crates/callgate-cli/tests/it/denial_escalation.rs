@@ -2975,6 +2975,34 @@ async fn claimed(setup: &Setup, run_id: &str) -> Option<bool> {
     taken.map(|taken| taken != 0)
 }
 
+/// What is left of run `run_id`'s stored row once its run ended: `None`
+/// if the row is gone; else whether it keeps an answer, and whether that
+/// answer is a kept refusal, with its end in `suspended_refusals`. A
+/// sweep's end keeps the refusal on the row until its sealed end (#368,
+/// point 3; the ruling on #291's merge of #417).
+async fn kept(setup: &Setup, run_id: &str) -> Option<(bool, bool)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT s.answer IS NOT NULL,
+                EXISTS (SELECT 1 FROM suspended_refusals r WHERE r.run_id = s.run_id)
+         FROM suspended s WHERE s.run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the stored run");
+    pool.close().await;
+    row
+}
+
 /// Run `run_id`'s `run_finished` records.
 async fn run_finished(setup: &Setup, run_id: &str) -> Vec<callgate_journal::Entry> {
     journal_entries(setup.path())
@@ -3299,7 +3327,7 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     // before anything of its end is journaled. `serve` gets SIGTERM and
     // has not exited 2 s later. Released, the sweep ends the run: `serve`
     // exits 0, the run has one `run_finished`, `approval_denied`, last in
-    // an intact chain, and its row is gone.
+    // an intact chain, and its row keeps the refusal (#368, point 3).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3349,9 +3377,9 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     )
     .await;
     assert_eq!(
-        claimed(&setup, &run_id).await,
-        None,
-        "the row is still stored"
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the sweep's end did not keep its refusal on the row"
     );
 }
 
@@ -3364,7 +3392,7 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     // anything of the end is journaled) is not told the run is being
     // resumed by another process: it is not answered while the end is
     // held, and once released it answers `approval_denied`. The run has one
-    // `run_finished`, and its row is gone.
+    // `run_finished`, and its row keeps the refusal (#368, point 3).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3408,9 +3436,9 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     )
     .await;
     assert_eq!(
-        claimed(&setup, &run_id).await,
-        None,
-        "the row is still stored"
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the sweep's end did not keep its refusal on the row"
     );
 }
 
@@ -3627,8 +3655,9 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     // claim after that (held by `hold:claim` until the sweep holds, which
     // places the race) and finds the run claimed. It is not told that
     // another process resumes the run: it waits for that end, and once the
-    // end is released it answers `approval_denied`. The run has one
-    // `run_finished`, and its row is gone.
+    // end is released it answers `approval_denied`, the refusal the end
+    // kept on the row. The run has one `run_finished`, and its row keeps
+    // the refusal (#368, point 3).
     use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
     let setup = Setup::new("", "60s", "");
     with_mcp(&setup, "short_wait = \"0s\"");
@@ -3685,9 +3714,9 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     )
     .await;
     assert_eq!(
-        claimed(&setup, &run_id).await,
-        None,
-        "the row is still stored"
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the sweep's end did not keep its refusal on the row"
     );
 }
 
@@ -3698,8 +3727,8 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     // sweep claims the run to end it (held by `hold:end_refused`). A
     // `resume_run` reads the row as claimed and is held right after that
     // read (`hold:answer_claimed`). The sweep is released and finishes: the
-    // run's end is journaled, its row removed, and the end's mark here
-    // dropped. Then the resume goes on. It must not answer `run_resuming`
+    // run's end is journaled, its refusal kept on its row (#368, point 3),
+    // and the end's mark here dropped. Then the resume goes on. It must not answer `run_resuming`
     // from the row it read: it answers the run's end, `approval_denied`.
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
@@ -3734,14 +3763,16 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     .await;
     std::fs::write(hold.join("release"), b"").expect("release the sweep");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while claimed(&setup, &run_id).await.is_some() {
+    while kept(&setup, &run_id).await != Some((true, true)) {
         assert!(
             std::time::Instant::now() < deadline,
-            "the sweep did not end the run in 20 s"
+            "the sweep did not end the run in 20 s: {:?}",
+            kept(&setup, &run_id).await
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The row is gone; the sweep's mark goes when its end returns, at once.
+    // The refusal is kept, the end's last step; the sweep's mark goes when
+    // its end returns, at once.
     tokio::time::sleep(Duration::from_millis(300)).await;
     std::fs::write(hold.join("answer_claimed-release"), b"").expect("release the resume");
     let answer = resume.await.expect("task");

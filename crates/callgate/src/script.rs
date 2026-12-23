@@ -5089,25 +5089,64 @@ mod tests {
         )
         .suspending(suspensions.clone());
         scripts.end_refused_runs(&calls).await;
+        // A sweep's end keeps the refusal on the run's row until its sealed
+        // end (#368, point 3; the ruling on #291's merge of #417).
+        let ended = suspensions.peek("run_01000").await.expect("peek");
         assert!(
-            suspensions.peek("run_01000").await.expect("peek").is_none(),
-            "the refused run after the first 1,000 was not ended"
+            ended.as_ref().is_some_and(|row| row.answer.is_some()),
+            "the refused run after the first 1,000 was not ended (its row keeps no refusal): \
+             {ended:?}"
+        );
+        assert_eq!(
+            callgate_journal::SuspendedStore::refusals_due(&*store, u64::MAX, 2_000)
+                .await
+                .expect("refusals"),
+            vec!["run_01000".to_owned()],
+            "the kept answer is not a refusal with its end"
         );
         assert!(
-            suspensions.peek("run_00000").await.expect("peek").is_some(),
+            suspensions
+                .peek("run_00000")
+                .await
+                .expect("peek")
+                .is_some_and(|row| row.answer.is_none()),
             "a run with no refusal was ended"
         );
     }
 
-    /// A suspended store whose first `delete_suspended` fails, as a run's
-    /// end whose records were stored and whose row was not removed.
-    struct DeleteFailsOnce(
+    /// What [`FailsOnce`] fails, the first time.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FailOnce {
+        /// The row's removal (`delete_suspended`), as an answering end
+        /// removes it.
+        Removal,
+        /// The refusal kept on the row (`put_refusal`, or `put_answer`), as
+        /// a sweep's end keeps it (#368, point 3).
+        KeptRefusal,
+    }
+
+    /// A suspended store whose first call of one kind fails, as a run's end
+    /// whose records were stored and whose row was not finished.
+    struct FailsOnce(
         std::sync::Arc<callgate_journal::MemoryStore>,
+        FailOnce,
         std::sync::atomic::AtomicBool,
     );
 
+    impl FailsOnce {
+        /// An error the first time a call of kind `what` comes.
+        fn first(&self, what: FailOnce, call: &str) -> Result<(), callgate_journal::StoreError> {
+            if self.1 == what && !self.2.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Err(callgate_journal::StoreError::new(format!(
+                    "{call} fails once (the test's store)"
+                )));
+            }
+            Ok(())
+        }
+    }
+
     #[async_trait::async_trait]
-    impl callgate_journal::SuspendedStore for DeleteFailsOnce {
+    impl callgate_journal::SuspendedStore for FailsOnce {
         async fn put_suspended(
             &self,
             row: &callgate_journal::SuspendedRow,
@@ -5131,11 +5170,7 @@ mod tests {
         }
 
         async fn delete_suspended(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
-            if !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                return Err(callgate_journal::StoreError::new(
-                    "delete_suspended fails once (the test's store)",
-                ));
-            }
+            self.first(FailOnce::Removal, "delete_suspended")?;
             self.0.delete_suspended(run_id).await
         }
 
@@ -5157,6 +5192,7 @@ mod tests {
             run_id: &str,
             sealed: &[u8],
         ) -> Result<(), callgate_journal::StoreError> {
+            self.first(FailOnce::KeptRefusal, "put_answer")?;
             self.0.put_answer(run_id, sealed).await
         }
 
@@ -5216,6 +5252,7 @@ mod tests {
             sealed: &[u8],
             until_ms: u64,
         ) -> Result<(), callgate_journal::StoreError> {
+            self.first(FailOnce::KeptRefusal, "put_refusal")?;
             self.0.put_refusal(run_id, sealed, until_ms).await
         }
 
@@ -5261,12 +5298,23 @@ mod tests {
 
     /// F1 of the re-check of #291 at `fc0021d5` (`ended_before`): a stored
     /// run whose end was journaled and counted, and whose row was not
-    /// removed (its `delete_suspended` failed), is not ended again. Past the
-    /// claim's lease a `resume_run` claims the row again: `end_refused`
-    /// finds the run's `run_finished`, journals nothing, counts nothing and
-    /// removes the row, and the resume answers from the journal.
+    /// finished, is not ended again. In both forms (the ruling on #291's
+    /// merge of #417): a sweep's end whose refusal could not be kept on the
+    /// row (`put_refusal` failed), and an answering end, a `resume_run`'s,
+    /// whose row could not be removed (`delete_suspended` failed). Either
+    /// way the row stays claimed with no answer. Past the claim's lease a
+    /// `resume_run` claims the row again: `end_refused` finds the run's
+    /// `run_finished`, journals nothing, counts nothing and removes the row,
+    /// and the resume answers from the journal.
     #[tokio::test]
     async fn app_008_an_end_whose_row_was_not_removed_is_not_ended_again() {
+        not_ended_again(FailOnce::KeptRefusal).await;
+        not_ended_again(FailOnce::Removal).await;
+    }
+
+    /// [`app_008_an_end_whose_row_was_not_removed_is_not_ended_again`] with
+    /// `what` failing once at the run's first end.
+    async fn not_ended_again(what: FailOnce) {
         use std::sync::Arc;
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -5282,8 +5330,9 @@ mod tests {
         clock.0.store(1_935_817_689_000, Relaxed);
         let suspensions = Arc::new(
             Suspensions::new(
-                Arc::new(DeleteFailsOnce(
+                Arc::new(FailsOnce(
                     store.clone(),
+                    what,
                     std::sync::atomic::AtomicBool::new(false),
                 )),
                 Arc::new(ResultKey::new([3; 32])),
@@ -5394,36 +5443,58 @@ mod tests {
                 .count
         };
 
-        // Past the run's deadline, the sweep ends it: its end is journaled
-        // and counted, and removing its row fails, so the row stays claimed.
+        // Past the run's deadline, the run's first end: the sweep's, whose
+        // refusal is not kept on the row, or a resume's, whose removal of
+        // the row fails. Its end is journaled and counted, and the row stays
+        // claimed with no answer.
         clock.0.fetch_add(24 * 3_600_000, Relaxed);
-        scripts.end_refused_runs(&calls).await;
+        match what {
+            FailOnce::KeptRefusal => scripts.end_refused_runs(&calls).await,
+            FailOnce::Removal => {
+                let answer = scripts.resume(&calls, &run_id, &CallContext::new()).await;
+                let structured = answer.structured_content.clone().expect("structured");
+                assert_eq!(
+                    structured["code"], "approval_denied",
+                    "{what:?}: {answer:?}"
+                );
+            }
+        }
         let (mine, approvals) = records().await;
-        assert_eq!(finished(&mine), 1, "{mine:#?}");
-        assert_eq!(denials().await, 1);
+        assert_eq!(finished(&mine), 1, "{what:?}: {mine:#?}");
+        assert_eq!(denials().await, 1, "{what:?}");
         let row = suspensions
             .peek(&run_id)
             .await
             .expect("peek")
-            .expect("the row stays: its removal failed");
-        assert!(row.taken && row.answer.is_none(), "{row:?}");
+            .unwrap_or_else(|| panic!("{what:?}: the row stays, not finished"));
+        assert!(row.taken && row.answer.is_none(), "{what:?}: {row:?}");
 
         // Past the claim's lease, a resume claims it again, and the run is
         // not ended a second time.
         clock.0.fetch_add(24 * 3_600_000, Relaxed);
         let answer = scripts.resume(&calls, &run_id, &CallContext::new()).await;
         let structured = answer.structured_content.clone().expect("structured");
-        assert_eq!(structured["code"], "approval_denied", "{answer:?}");
+        assert_eq!(
+            structured["code"], "approval_denied",
+            "{what:?}: {answer:?}"
+        );
         let (mine_after, approvals_after) = records().await;
-        assert_eq!(mine_after, mine, "the second end journaled a run record");
+        assert_eq!(
+            mine_after, mine,
+            "{what:?}: the second end journaled a run record"
+        );
         assert_eq!(
             approvals_after, approvals,
-            "the second end journaled an approval record"
+            "{what:?}: the second end journaled an approval record"
         );
-        assert_eq!(denials().await, 1, "the second end counted a denial");
+        assert_eq!(
+            denials().await,
+            1,
+            "{what:?}: the second end counted a denial"
+        );
         assert!(
             suspensions.peek(&run_id).await.expect("peek").is_none(),
-            "the row was not removed"
+            "{what:?}: the row was not removed"
         );
     }
 
@@ -5720,14 +5791,31 @@ mod tests {
 
         here.end_refused_runs(&calls).await;
         assert!(
-            elsewhere.peek("run_01").await.expect("peek").is_some(),
+            elsewhere
+                .peek("run_01")
+                .await
+                .expect("peek")
+                .is_some_and(|row| row.answer.is_none()),
             "the start sweep ended a run that may still run"
         );
         clock.0.store(row.live_until_ms, Relaxed);
         here.end_refused_runs(&calls).await;
+        // A sweep's end keeps the refusal on the run's row until its sealed
+        // end (#368, point 3; the ruling on #291's merge of #417).
         assert!(
-            elsewhere.peek("run_01").await.expect("peek").is_none(),
-            "a run past its deadline was not ended"
+            elsewhere
+                .peek("run_01")
+                .await
+                .expect("peek")
+                .is_some_and(|row| row.answer.is_some()),
+            "a run past its deadline was not ended (its row keeps no refusal)"
+        );
+        assert_eq!(
+            callgate_journal::SuspendedStore::refusals_due(&*store, u64::MAX, 10)
+                .await
+                .expect("refusals"),
+            vec!["run_01".to_owned()],
+            "the kept answer is not a refusal with its end"
         );
     }
 
