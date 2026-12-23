@@ -312,6 +312,12 @@ callgate cannot run scripts here: the script sandbox could not start on this mac
 executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine. Make each call with `call_tool` instead.
 ```
 
+It also answers a script, a `resume_run` or a `requestState` retry's replay that comes once `serve` has begun to stop (#383): no run starts or is claimed, nothing is sent or journaled, and a stored run stays stored, for the next `serve` to resume. A resume's message says `callgate is stopping, so the run was not resumed.`
+
+```text
+executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
+```
+
 ### script_error
 
 The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch.

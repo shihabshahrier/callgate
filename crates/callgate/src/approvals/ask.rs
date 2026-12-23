@@ -716,7 +716,7 @@ impl Approver {
     }
 
     /// [`waited_here`](Self::waited_here)'s end.
-    async fn waited(&self, registered: &Registered<'_>, live: Option<&LiveWait<'_>>) -> WaitEnd {
+    async fn waited(&self, registered: &Registered<'_>, live: Option<&LiveWait>) -> WaitEnd {
         self.waited_here(registered, live).await.0
     }
 
@@ -735,7 +735,7 @@ impl Approver {
     async fn waited_here(
         &self,
         registered: &Registered<'_>,
-        live: Option<&LiveWait<'_>>,
+        live: Option<&LiveWait>,
     ) -> (WaitEnd, bool) {
         let approval_id = registered.approval_id.as_str();
         let until = live.map(|live| live.until);
@@ -1100,7 +1100,7 @@ impl Approver {
         &self,
         approval_id: &str,
         woken: &Notify,
-        live: Option<&LiveWait<'_>>,
+        live: Option<&LiveWait>,
         short_wait: Option<Instant>,
     ) -> WaitEnd {
         loop {
@@ -1159,7 +1159,7 @@ impl Approver {
 
 /// Resolves once `serve` stops, for a stored run's `live` wait; never
 /// without one.
-async fn stops(live: Option<&LiveWait<'_>>) {
+async fn stops(live: Option<&LiveWait>) {
     match live {
         Some(live) => live.stop().await,
         None => std::future::pending().await,

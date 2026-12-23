@@ -115,6 +115,127 @@ pub(crate) struct Scripts {
     /// Where runs that wait for a person are stored, when approvals are in
     /// use (APP-006).
     suspensions: Option<Arc<Suspensions>>,
+    /// This process's run tasks, which `serve`'s stop waits for (#383,
+    /// criterion 7).
+    tasks: Arc<RunTasks>,
+}
+
+/// The run tasks of this process (#383, criterion 7): each script's call
+/// from before it starts its run, each `resume_run` and each `requestState`
+/// retry's replay from before its claim, to their end: the run's end or
+/// suspension journaled, what it read added to its conversation, its row
+/// released. `serve`'s stop closes it first, so no task begins once the
+/// stop has begun and the set it waits for only shrinks; then it waits for
+/// every task left, up to `STOP_RUNS`, before the journal closes.
+#[derive(Debug, Default)]
+pub(crate) struct RunTasks {
+    state: Mutex<TaskState>,
+    /// Woken each time a task ends.
+    ended: tokio::sync::Notify,
+}
+
+/// [`RunTasks`]' state.
+#[derive(Debug, Default)]
+struct TaskState {
+    /// Set once the stop has begun: no task begins from then on.
+    closed: bool,
+    /// The next task's number.
+    next: u64,
+    /// The tasks under way, each with its run's id once it has one.
+    tasks: std::collections::HashMap<u64, Option<String>>,
+}
+
+/// A run task under way ([`RunTasks::begin`]): it ends when dropped.
+#[derive(Debug)]
+pub(crate) struct RunTask {
+    tasks: Arc<RunTasks>,
+    number: u64,
+}
+
+/// The run ids a stop names in its warning, at most; it counts the rest.
+const NAMED_LEFT: usize = 16;
+
+impl RunTasks {
+    fn state(&self) -> std::sync::MutexGuard<'_, TaskState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A task, for run `run_id` when it has one already; `None` once the
+    /// stop has begun.
+    pub(crate) fn begin(self: &Arc<Self>, run_id: Option<&str>) -> Option<RunTask> {
+        let mut state = self.state();
+        if state.closed {
+            return None;
+        }
+        let number = state.next;
+        state.next += 1;
+        state.tasks.insert(number, run_id.map(str::to_owned));
+        Some(RunTask {
+            tasks: self.clone(),
+            number,
+        })
+    }
+
+    /// The stop has begun: no task begins from now on (condition 1 of the
+    /// acceptance of criterion 7 on #388).
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+    }
+
+    /// Waits until every task has ended, or until `deadline`. Past it, one
+    /// warning names the runs left (up to [`NAMED_LEFT`] run ids, and how
+    /// many more): each is left as a kill would leave it, a stored one free
+    /// at its deadline (condition 4).
+    pub(crate) async fn wait_until(&self, deadline: tokio::time::Instant) {
+        let started = tokio::time::Instant::now();
+        let at_start = self.state().tasks.len();
+        let all_ended = async {
+            loop {
+                let ended = self.ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                if self.state().tasks.is_empty() {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, all_ended).await.is_ok() {
+            tracing::debug!(
+                runs = at_start,
+                waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "the stop waited for this process's runs",
+            );
+            return;
+        }
+        let left: Vec<Option<String>> = self.state().tasks.values().cloned().collect();
+        let named: Vec<&str> = left.iter().filter_map(Option::as_deref).collect();
+        let shown = named.len().min(NAMED_LEFT);
+        tracing::warn!(
+            runs = left.len(),
+            run_ids = %named[..shown].join(", "),
+            more = left.len() - shown,
+            "runs did not finish within STOP_RUNS as serve stopped: the journal closed without their last writes, and each stored one is free at its deadline, as after a kill",
+        );
+    }
+}
+
+impl RunTask {
+    /// The task's run is `run_id`.
+    pub(crate) fn named(&self, run_id: &str) {
+        if let Some(name) = self.tasks.state().tasks.get_mut(&self.number) {
+            *name = Some(run_id.to_owned());
+        }
+    }
+}
+
+impl Drop for RunTask {
+    fn drop(&mut self) {
+        self.tasks.state().tasks.remove(&self.number);
+        self.tasks.ended.notify_waiters();
+    }
 }
 
 /// Where the pool is.
@@ -156,7 +277,19 @@ impl Scripts {
             outputs: Arc::new(outputs),
             redact: None,
             suspensions: None,
+            tasks: Arc::default(),
         }
+    }
+
+    /// This process's run tasks, for `serve`'s stop (#383, criterion 7).
+    pub(crate) fn run_tasks(&self) -> Arc<RunTasks> {
+        self.tasks.clone()
+    }
+
+    /// A run task for run `run_id` (a resume's), or `None` once `serve`'s
+    /// stop has begun.
+    pub(crate) fn begin_task(&self, run_id: &str) -> Option<RunTask> {
+        self.tasks.begin(Some(run_id))
     }
 
     /// Stores runs that wait for a person in `suspensions` (APP-006): they
@@ -246,6 +379,12 @@ impl Scripts {
         from: &CallContext,
     ) -> CallToolResult {
         hold_if_asked("script_start").await;
+        // A script's call is a run task until it ends; none starts once
+        // `serve`'s stop has begun, and the call is told callgate stops
+        // (#383, criterion 7).
+        let Some(task) = self.tasks.begin(None) else {
+            return error_result(&stopping(Stopped::Script));
+        };
         // A 2026-07-28 client's retry with a plan's `requestState`, where no
         // call waits for it and no stored run does: the script runs here
         // under that plan, if it is the plan's (APP-001, ruling on #288).
@@ -256,6 +395,7 @@ impl Scripts {
             .approver()
             .and_then(|approver| approver.plan_retry(from))
         {
+            task.named(&run_id);
             let pool = match self.pool().await {
                 Ok(pool) => pool,
                 Err(error) => return error_result(&error),
@@ -264,7 +404,7 @@ impl Scripts {
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
-        if let Some(answer) = self.join(calls, code, from).await {
+        if let Some(answer) = self.join(&task, calls, code, from).await {
             return answer;
         }
         let tools = calls.script_tools_named().await;
@@ -282,6 +422,7 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
+        task.named(&run_id);
         // APP-008: a conversation past `denials_per_conversation` starts no
         // script; it is refused before any worker is used, with its run
         // record, before the pool is started (F7 of the design review of
@@ -507,8 +648,15 @@ impl Scripts {
     /// `from`'s and `code`, so a row whose key a writer to the store
     /// changed is not joined. When several wait (two that started before
     /// either was stored), the earliest is joined: by its `run_started`
-    /// entry, then by run id, the order `runs list` shows.
-    async fn join(&self, calls: &Calls, code: &str, from: &CallContext) -> Option<CallToolResult> {
+    /// entry, then by run id, the order `runs list` shows. The resume is
+    /// part of the script call's run task, `task`.
+    async fn join(
+        &self,
+        task: &RunTask,
+        calls: &Calls,
+        code: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
         let suspensions = self.suspensions.as_deref()?;
         let conversation = calls.own_conversation_key(from)?;
         let script_mac = suspensions.script_mac(code)?;
@@ -601,7 +749,8 @@ impl Scripts {
             run_id,
             "a script sent again in its conversation joined its waiting run"
         );
-        let answer = self.resume(calls, &run_id, from).await;
+        task.named(&run_id);
+        let answer = self.resume_here(calls, &run_id, from).await;
         // Recorded once it answered as the run, with the run's own answer:
         // a result, a refusal or `approval_pending` (F7 of the review of
         // #368 and its re-check); never an answer about the resume itself.
@@ -1052,13 +1201,23 @@ impl Scripts {
     /// run of the caller's that waits for a person, once the request is
     /// answered, by replaying it in a fresh worker. Before the answer it
     /// gives `approval_pending` again and sends nothing; it never answers the
-    /// request itself.
+    /// request itself. It is a run task until it ends; none starts once
+    /// `serve`'s stop has begun (#383, criterion 7).
     pub(crate) async fn resume(
         &self,
         calls: &Calls,
         run_id: &str,
         from: &CallContext,
     ) -> CallToolResult {
+        let Some(_task) = self.begin_task(run_id) else {
+            return error_result(&stopping(Stopped::Resume));
+        };
+        self.resume_here(calls, run_id, from).await
+    }
+
+    /// [`resume`](Self::resume), within a run task already under way: a
+    /// script sent again that joins its waiting run resumes it here.
+    async fn resume_here(&self, calls: &Calls, run_id: &str, from: &CallContext) -> CallToolResult {
         let refused = || error_result(&unknown_run());
         let Some(suspensions) = self.suspensions.as_deref() else {
             return refused();
@@ -2715,8 +2874,8 @@ fn panic_once_if_asked() {}
 ///   taint, its release (#383, criterion 7).
 /// - `script_start`: a script's call ([`Scripts::run`]), before it starts
 ///   its run (#383, condition 1 of the acceptance of criterion 7).
-/// - `stop_began`: `serve`'s stop (`Service::stop`), once it has begun and
-///   before anything of it stops (#383, criterion 7).
+/// - `stop_began`: `serve`'s stop (`Service::stop`), once no run task can
+///   start any more and before anything of it stops (#383, criterion 7).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -5039,6 +5198,32 @@ fn plan_claimed(run_id: &str, approval_id: &str) -> ModelError {
         format!("Read the run's result with `callgate runs show {run_id}`; do not run it again."),
     )
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
+}
+
+/// What a call that would start or resume a run once `serve`'s stop has
+/// begun did not do (#383, criterion 7).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stopped {
+    /// A script's run.
+    Script,
+    /// A stored run's resume, by `resume_run` or a `requestState` retry.
+    Resume,
+}
+
+/// `executor_unavailable` for a call that would start or resume a run once
+/// `serve`'s stop has begun (#383, criterion 7): nothing ran, nothing was
+/// sent and nothing was journaled; a stored run stays stored.
+pub(crate) fn stopping(what: Stopped) -> ModelError {
+    let message = match what {
+        Stopped::Script => "callgate is stopping, so the script did not start.",
+        Stopped::Resume => "callgate is stopping, so the run was not resumed.",
+    };
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        message,
+        "Nothing ran and nothing was sent.",
+        "Try again once callgate is running again.",
+    )
 }
 
 fn unavailable() -> ModelError {
@@ -7781,5 +7966,95 @@ mod tests {
         for bad in ["...", ".refund", "svc.", "svcrefund", "svc.re fund"] {
             assert!(!listed_tool(bad), "{bad}");
         }
+    }
+
+    /// What `run` logs at warn and above, while it runs on this thread.
+    fn warnings<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, run);
+        let text = lines
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (out, String::from_utf8(text).expect("UTF-8"))
+    }
+
+    /// #383, criterion 7, conditions 1 and 4 of the acceptance on #388: no
+    /// run task begins once the stop has begun; past the deadline, one
+    /// warning names the runs left over, up to 16 run ids, and how many
+    /// more. A task that ended is not among them.
+    #[test]
+    fn app_006_the_stop_warns_once_naming_up_to_16_runs_left_over() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let tasks = Arc::new(RunTasks::default());
+        let left: Vec<RunTask> = (0..20)
+            .map(|n| {
+                let task = tasks.begin(None).expect("not stopping");
+                task.named(&format!("run_left_{n:02}"));
+                task
+            })
+            .collect();
+        let unnamed = tasks.begin(None).expect("not stopping");
+        drop(tasks.begin(Some("run_ended")).expect("not stopping"));
+        tasks.close();
+        assert!(
+            tasks.begin(Some("run_late")).is_none(),
+            "a run task began once the stop had begun"
+        );
+        let ((), text) = warnings(|| {
+            runtime.block_on(
+                tasks.wait_until(tokio::time::Instant::now() + Duration::from_millis(50)),
+            );
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "not one warning: {text}");
+        assert!(lines[0].contains("WARN"), "{text}");
+        assert!(lines[0].contains("runs=21"), "{text}");
+        assert!(lines[0].contains("more=5"), "{text}");
+        let named = (0..20)
+            .filter(|n| lines[0].contains(&format!("run_left_{n:02}")))
+            .count();
+        assert_eq!(named, 16, "{text}");
+        assert!(!lines[0].contains("run_ended"), "{text}");
+        assert!(!lines[0].contains("run_late"), "{text}");
+        drop((left, unnamed));
+    }
+
+    /// #383, criterion 7: the stop waits for a run task that ends within the
+    /// deadline, returns once it has, and warns of nothing.
+    #[test]
+    fn app_006_the_stop_waits_for_a_run_task_that_ends_in_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let tasks = Arc::new(RunTasks::default());
+        let task = tasks.begin(Some("run_1")).expect("not stopping");
+        tasks.close();
+        let (waited, text) = warnings(|| {
+            runtime.block_on(async {
+                let ends = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    drop(task);
+                });
+                let started = tokio::time::Instant::now();
+                tasks.wait_until(started + Duration::from_secs(30)).await;
+                ends.await.expect("ended");
+                started.elapsed()
+            })
+        });
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < Duration::from_secs(30), "{waited:?}");
+        assert!(text.is_empty(), "{text}");
     }
 }

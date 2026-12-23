@@ -298,12 +298,6 @@ pub(crate) struct Suspensions {
     /// The runs this process runs now, each counted once per run of it:
     /// no sweep here ends one (N2 of the re-check of #291).
     running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
-    /// Woken each time a run stops running here (#383).
-    left: tokio::sync::Notify,
-    /// The runs that wait live here for a person now, each counted once per
-    /// wait ([`Suspensions::live_wait`]). When `serve` stops, each stops
-    /// waiting and is released (#383).
-    waiting: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// Set once `serve` stops (#383): every live wait ends then.
     stopping: tokio::sync::watch::Sender<bool>,
     /// The runs this process is ending now on their request's refusal
@@ -378,22 +372,18 @@ impl Drop for Running<'_> {
                 running.remove(&self.1);
             }
         }
-        drop(running);
-        self.0.left.notify_waiters();
     }
 }
 
 /// A stored run's live wait for a person ([`Suspensions::live_wait`]): it
 /// lasts until its short wait passes, or until `serve` stops (#383).
-pub(crate) struct LiveWait<'a> {
-    suspensions: &'a Suspensions,
-    run_id: String,
+pub(crate) struct LiveWait {
     /// When the short wait passes.
     pub(crate) until: std::time::Instant,
     stopping: tokio::sync::watch::Receiver<bool>,
 }
 
-impl LiveWait<'_> {
+impl LiveWait {
     /// Whether `serve` stops, which ends the wait.
     pub(crate) fn stopped(&self) -> bool {
         *self.stopping.borrow()
@@ -406,18 +396,6 @@ impl LiveWait<'_> {
         if !stopped {
             // The sender is gone: `serve` never says it stops.
             std::future::pending::<()>().await;
-        }
-    }
-}
-
-impl Drop for LiveWait<'_> {
-    fn drop(&mut self) {
-        let mut waiting = self.suspensions.waiting();
-        if let Some(count) = waiting.get_mut(&self.run_id) {
-            *count -= 1;
-            if *count == 0 {
-                waiting.remove(&self.run_id);
-            }
         }
     }
 }
@@ -448,8 +426,6 @@ impl Suspensions {
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
             running: std::sync::Mutex::default(),
-            left: tokio::sync::Notify::new(),
-            waiting: std::sync::Mutex::default(),
             stopping: tokio::sync::watch::Sender::new(false),
             ending: std::sync::Mutex::default(),
             unopened: std::sync::Mutex::default(),
@@ -499,70 +475,29 @@ impl Suspensions {
         Running(self, run_id.to_owned())
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
-        self.waiting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn ending(&self) -> std::sync::MutexGuard<'_, Ends> {
         self.ending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A live wait of stored run `run_id` for a person, until `until`, the
-    /// end of its short wait. The wait ends sooner if `serve` stops (#383).
-    pub(crate) fn live_wait(&self, run_id: &str, until: std::time::Instant) -> LiveWait<'_> {
-        *self.waiting().entry(run_id.to_owned()).or_default() += 1;
+    /// A live wait of a stored run for a person, until `until`, the end of
+    /// its short wait. The wait ends sooner if `serve` stops (#383).
+    pub(crate) fn live_wait(&self, until: std::time::Instant) -> LiveWait {
         LiveWait {
-            suspensions: self,
-            run_id: run_id.to_owned(),
             until,
             stopping: self.stopping.subscribe(),
         }
     }
 
     /// `serve` stops (#383): every live wait ends now, as at the end of its
-    /// short wait. Each run that waited is stored already, so it stops
-    /// running here and is released once its records are stored, and the
-    /// next `serve` resumes it at once. Waits at most `bound` for those
-    /// runs. One still running then is left to its deadline, as after a
-    /// kill.
-    pub(crate) async fn stop_waits(&self, bound: Duration) {
-        let waited: Vec<String> = {
-            // Under the lock a wait counts itself in: a wait counted after
-            // this finds `stopping` set, and ends at once.
-            let waiting = self.waiting();
-            self.stopping.send_replace(true);
-            waiting.keys().cloned().collect()
-        };
-        let all_stopped = async {
-            loop {
-                let left = self.left.notified();
-                tokio::pin!(left);
-                left.as_mut().enable();
-                let stopped = {
-                    let running = self.running();
-                    waited.iter().all(|run_id| !running.contains_key(run_id))
-                };
-                if stopped {
-                    return;
-                }
-                left.await;
-            }
-        };
-        if tokio::time::timeout(bound, all_stopped).await.is_err() {
-            let running = self.running();
-            let runs = waited
-                .iter()
-                .filter(|run_id| running.contains_key(*run_id))
-                .count();
-            tracing::warn!(
-                runs,
-                "stored runs did not stop in time as serve stopped: each is free at its deadline",
-            );
-        }
+    /// short wait, and one that starts later ends at once. Each run that
+    /// waited is stored already, so it stops running here and is released
+    /// once its records are stored, and the next `serve` resumes it at
+    /// once. `stop` waits for those runs with every other run task of the
+    /// process ([`RunTasks`](crate::script::RunTasks), criterion 7).
+    pub(crate) fn end_live_waits(&self) {
+        self.stopping.send_replace(true);
     }
 
     /// Marks run `run_id` as being ended here, on its request's refusal,
@@ -1175,11 +1110,9 @@ impl<'a> Suspend<'a> {
 
     /// The run's live wait for a person, from now: its short wait, or
     /// until `serve` stops (#383).
-    pub(crate) fn live_wait(&self) -> LiveWait<'a> {
-        self.suspensions.live_wait(
-            &self.snapshot.run_id,
-            std::time::Instant::now() + self.short_wait(),
-        )
+    pub(crate) fn live_wait(&self) -> LiveWait {
+        self.suspensions
+            .live_wait(std::time::Instant::now() + self.short_wait())
     }
 }
 
