@@ -16,7 +16,9 @@
   that it sends nothing, gives the run back and answers `run_resuming`, and the next resume
   sends it at once. A call decided after that time is not sent, even to a free server, and a
   call that the server's concurrency slot or start held past it is not sent either: both fail
-  with `server_unavailable`, cause `not_sent_in_time`.
+  with `server_unavailable`, cause `not_sent_in_time`. A resumed call's send waits for its
+  answer no longer than the smaller of the server's timeout when it asked and the server's
+  timeout now.
 - A one-call run's `unknown_outcome`, its divergence (`internal_error`, cause
   `replay_diverged`), and the `journal_error` of a join the store cannot read are worded for
   a call, not a script, and name no `resume_run`.
@@ -35,13 +37,20 @@
   claimer that lost its claim drops what its process keeps for the run.
 - A live call whose stored run the same call ended meanwhile answers how the run ended, not
   `approval_pending`.
+- A call's result queued for a run after its `run_finished` is not journaled: the run ended
+  without it.
 
 ### Security
 
 - A one-call run's `requestState` opens only its own call: a retry with it on another tool,
   with other arguments, or on a meta-tool other than `call_tool` of that call, gets
   `invalid_answer` (cause `not_the_same_call`) before its answer is taken. Before, such a
-  retry sent the stored call and answered the other tool with its result.
+  retry sent the stored call and answered the other tool with its result. A script's stored
+  run's `requestState` likewise opens only `execute_code` of that same script.
+- Two claimers of one stored run in one `serve`: a claimer that ran out of time no longer drops
+  the run's conversations while another claimer of the same process holds the run, which let
+  that claimer decide its call with no conversation taint. A resumed run whose conversations
+  are not known fails its calls with `taint_unavailable` and withholds its answer.
 - A resumed one-call run is decided on its conversation's taint as it is right before the
   decision, not as it was before the tool's lookup, which may take tens of seconds.
 
