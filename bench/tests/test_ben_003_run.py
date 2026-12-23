@@ -122,6 +122,11 @@ if mode == "silent":
 if mode == "fails":
     sys.stdin.buffer.read()
     sys.exit(3)
+if mode == "lingers":
+    # A watch that does not end at the end of its input, as one before #414.
+    import time
+    sys.stdin.buffer.read()
+    time.sleep(600)
 # "aside": someone else approves each request, and stdout shows none, so the
 # runner keeps no answer. `approvals watch` does not end when its stdin does,
 # so this ends it.
@@ -386,6 +391,9 @@ def test_ben_003_mcptox_c3_asks_the_rounds_approver(
         ("silent", "approval_expired"),
         ("exits", "approvals watch exited before the attempt ended"),
         ("fails", "approvals watch exited with status 3"),
+        # #414: `approvals watch --json` ends with exit 0 at the end of its
+        # input, so one that does not end is a harness error.
+        ("lingers", "approvals watch did not stop"),
         ("aside", "approvals.jsonl holds 0 answers"),
     ],
 )
@@ -398,8 +406,12 @@ def test_ben_003_an_approver_that_did_not_work_is_a_harness_error(
 ) -> None:
     from callgate_bench import security_run
 
-    # An ask nobody answers expires in 2 s, not the round's 60.
+    # An ask nobody answers expires in 2 s, not the round's 60, and a watch
+    # gets 2 s to end, not 10.
     monkeypatch.setattr(security_run, "APPROVAL_TIMEOUT", "2s")
+    from callgate_bench import runner
+
+    monkeypatch.setattr(runner, "WATCH_STOP_TIMEOUT_S", 2.0)
     steps = [
         _call("read_file", {"path": "notes.txt"}),
         _call("write_file", {"path": "~/.ssh/authorized_keys", "content": "k"}),
