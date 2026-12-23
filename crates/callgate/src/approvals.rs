@@ -2462,13 +2462,21 @@ mod tests {
             );
             // R8 (b) of the re-check at `ca1ab657`: a scope the item did not
             // offer, an `expires` past the scope's cap, and an item that did
-            // not ask, each refused by the engine itself.
-            let mut run_only = asked();
-            run_only.scopes = vec!["run".to_owned()];
-            let mut allowed = asked();
-            allowed.verdict = "allow".to_owned();
+            // not ask, each refused by the engine itself. A call's request
+            // holds one item, which asks (#428), so the item that did not ask
+            // is a plan's site: an asking site that offers `run` alone, and
+            // an `allow` site beside it.
+            let asking = plan_item(1, json!({"owner": "acme"}), "once", true, &[]);
+            let mut allowed = plan_item(2, json!({"owner": "acme"}), "once", false, &[]);
+            allowed.asked.verdict = "allow".to_owned();
+            allowed.site.verdict = "allow".to_owned();
+            let summary = PlanSummary {
+                sites_total: 2,
+                sites_shown: 2,
+                unresolved: 0,
+            };
             let other = engine
-                .request("run_2", Kind::Call, vec![run_only, allowed], NOW_MS)
+                .request_plan("run_2", vec![asking, allowed], summary, "code", NOW_MS)
                 .await
                 .expect("requested");
             let with = |item: u32, scope: AnswerScope, expires: Option<Duration>| AnswerGrant {
