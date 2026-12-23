@@ -339,6 +339,9 @@ pub struct Detail {
     pub output: Option<String>,
     /// The limit that stopped it (EXE-003).
     pub limit: Option<String>,
+    /// `run_finished`'s `code`, for a run that did not end `done` with one,
+    /// such as `too_many_denials` (APP-008; data.md, "Phase 2 records").
+    pub code: Option<String>,
     /// For a run whose only call was refused before the gate, the
     /// refusal's code, such as `unknown_tool`.
     pub rejected: Option<String>,
@@ -360,6 +363,10 @@ pub struct Detail {
     /// its time as RFC 3339. None for a run that never asked and had no
     /// plan preview.
     pub states: Vec<Value>,
+    /// The resubmissions that joined it while it waited (#341, criterion
+    /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
+    /// keys it. None for a run never joined.
+    pub joined: Vec<Value>,
     /// Its state now (runtime.md, "Run lifecycle"): its end's `state` once
     /// it ended, else its last `run_state`, else `running`.
     pub state: String,
@@ -477,6 +484,8 @@ impl Detail {
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
                 fields.insert("code".into(), json!(code));
+            } else if let Some(code) = &self.code {
+                fields.insert("code".into(), json!(code));
             }
             if let Some(bytes) = self.script_cut {
                 fields.insert("script_truncated".into(), json!(true));
@@ -502,6 +511,9 @@ impl Detail {
         }
         if !self.grants.is_empty() {
             document["grants"] = json!(self.grants);
+        }
+        if !self.joined.is_empty() {
+            document["joined"] = json!(self.joined);
         }
         document
     }
@@ -573,6 +585,15 @@ pub async fn show(
         return Ok(None);
     };
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // Kept beside the run's chain, which has one writer (#341).
+    detail.joined = reader
+        .suspended_joins(id)
+        .await?
+        .into_iter()
+        .map(|join| {
+            json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
+        })
+        .collect();
     // A grant's revocation is in a chain of its own, the grant's: shown
     // with the grant (F9 of the review of #289).
     for grant in &mut detail.grants {
@@ -741,12 +762,14 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
+        code: finished.and_then(|f| text(&f["code"])),
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
         grants,
         grants_invalid,
         states,
+        joined: Vec::new(),
         state,
         plan: started.and_then(|s| s.get("plan")).cloned(),
     }

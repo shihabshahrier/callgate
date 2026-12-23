@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
-    python_tool_stub_checked,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_named,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -152,11 +151,14 @@ impl CodeMode {
                 NEXT,
             ));
         };
-        match self.calls.lookup(server, tool).await {
+        match self.calls.lookup_shown(server, tool).await {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
-            // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found, _)) => {
+            // its header carries the lock's hash (CON-004). The tool comes
+            // with its name in its server's one naming, from the listing the
+            // lookup used (#404, item 2 of the review of #416): one listing
+            // per request (CON-005), named once.
+            Ok((Lookup::Offered(found, _), shown)) => {
                 // TYP-004: a tool without an `outputSchema` shows the type
                 // its results gave, marked as observed.
                 let observed = self
@@ -164,14 +166,19 @@ impl CodeMode {
                     .observed(&found, &format!("{server}.{tool}"))
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
-                match self.calls.secrets().tools(vec![found]).pop() {
-                    Some(shown) => {
-                        let stub = python_tool_stub_checked(
-                            server,
-                            &shown,
-                            note.as_ref(),
-                            self.calls.lock_hash().as_deref(),
-                        );
+                let stub = shown.and_then(|(shown, function)| {
+                    python_tool_stub_named(
+                        server,
+                        &shown,
+                        &function,
+                        note.as_ref(),
+                        self.calls.lock_hash().as_deref(),
+                    )
+                    .ok()
+                    .map(|stub| (shown, stub))
+                });
+                match stub {
+                    Some((shown, stub)) => {
                         // A tool whose schema is too large to describe
                         // (TYP-001, #349): its stub is `Any` and says to see
                         // `get_tool`, so `get_tool` shows the schemas
@@ -185,6 +192,8 @@ impl CodeMode {
                         }
                         Ok(text_result(stub.text))
                     }
+                    // Redaction left it unusable, or its name was refused:
+                    // it is never named some other way.
                     None => Err(unknown_tool(
                         name,
                         &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -192,8 +201,10 @@ impl CodeMode {
                     )),
                 }
             }
-            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
-            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok((Lookup::Quarantined(changed), _)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok((Lookup::NotListed, _)) => {
+                Err(unknown_tool(name, &not_listed(name, server, tool), NEXT))
+            }
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -306,11 +317,27 @@ impl Surface for CodeMode {
         // A call can wait for its client's answer to an approval (APP-005).
         match self.calls.approver() {
             Some(approver) => {
+                // The call's script, which a plan's `requestState` retry
+                // must be (criterion 8b of #397).
+                let script = match from.retry() {
+                    Some(_) => {
+                        let arguments = request.arguments.clone().unwrap_or_default();
+                        match MetaToolCall::parse(request.name.as_ref(), &arguments) {
+                            Ok(MetaToolCall::ExecuteCode { code }) => Some(code.to_owned()),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
                 let mode = self.clone();
                 approver
-                    .respond(from, Some(self), &*self.calls, move |from| async move {
-                        Ok(mode.answer(request, &from).await)
-                    })
+                    .respond(
+                        from,
+                        script.as_deref(),
+                        Some(self),
+                        &*self.calls,
+                        move |from| async move { Ok(mode.answer(request, &from).await) },
+                    )
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
@@ -326,6 +353,10 @@ impl Resume for CodeMode {
         self.scripts
             .next_open(&self.calls, run_id, approval_id)
             .await
+    }
+
+    async fn stores(&self, run_id: &str) -> Result<bool, CallToolResult> {
+        self.scripts.stores(run_id).await
     }
 
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
@@ -370,8 +401,11 @@ impl CodeMode {
                 "Runs here never wait for a person: no approval channel is configured.",
                 NEXT,
             )),
-            Ok(MetaToolCall::ResumeRun { run_id }) => {
-                Ok(self.scripts.resume(&self.calls, run_id, from).await)
+            Ok(MetaToolCall::ResumeRun {
+                run_id: Some(run_id),
+            }) => Ok(self.scripts.resume(&self.calls, run_id, from).await),
+            Ok(MetaToolCall::ResumeRun { run_id: None }) => {
+                Ok(self.scripts.list(&self.calls, from).await)
             }
         };
         // Whatever the answer (search results, stubs, a tool's result or an
@@ -511,7 +545,7 @@ pub enum MetaToolCall<'a> {
     /// `resume_run` (APP-006).
     ResumeRun {
         /// The run, as `execute_code`'s answer named it.
-        run_id: &'a str,
+        run_id: Option<&'a str>,
     },
 }
 
@@ -582,9 +616,8 @@ impl<'a> MetaToolCall<'a> {
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
-                let run_id = args
-                    .string("run_id")?
-                    .ok_or_else(|| args.missing("run_id"))?;
+                // With none, the conversation's runs are listed (#341).
+                let run_id = args.string("run_id")?;
                 Ok(Self::ResumeRun { run_id })
             }
             other => Err(unknown_tool(
@@ -689,16 +722,16 @@ pub(crate) fn resume_run_tool() -> Tool {
             the request is answered. If it is still waiting, you get `approval_pending` again and \
             nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
             and you get what `execute_code` gives for a finished script; calls it made before \
-            are not made again.",
+            are not made again. Without a `run_id`, it lists this conversation's runs that wait \
+            for approval or have a kept answer.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {
                     "type": "string",
-                    "description": "The run, as `execute_code`'s answer named it."
+                    "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs."
                 }
             },
-            "required": ["run_id"],
             "additionalProperties": false
         }
     }))

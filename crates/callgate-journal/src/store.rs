@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sqlx::Row;
@@ -13,6 +13,7 @@ use sqlx::sqlite::{
 };
 
 use crate::approvals::MemoryApprovals;
+use crate::checkpoint::{Checkpointer, Shared, WalCounts};
 use crate::results::SealedResult;
 use crate::{Entry, EntryKind};
 
@@ -160,6 +161,9 @@ fn charge_rows(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
+    /// A row was read and does not decode, as opposed to a store that
+    /// could not be read (N2 of the re-check of #368).
+    undecodable: bool,
     /// Refused because an entry's index is stored already
     /// ([`index_taken`](Self::index_taken)).
     index_taken: bool,
@@ -242,8 +246,24 @@ impl StoreError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            undecodable: false,
             index_taken: false,
         }
+    }
+
+    /// A row that was read and does not decode.
+    pub fn undecodable(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            undecodable: true,
+            index_taken: false,
+        }
+    }
+
+    /// Whether a row was read and does not decode: retrying cannot help,
+    /// as it can when the store could not be read.
+    pub fn is_undecodable(&self) -> bool {
+        self.undecodable
     }
 
     /// An append refused, all of it, because one of its entries has an
@@ -255,6 +275,7 @@ impl StoreError {
     pub fn index_taken(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            undecodable: false,
             index_taken: true,
         }
     }
@@ -308,6 +329,9 @@ pub struct MemoryStore {
     observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
     grants: Mutex<crate::grants::MemoryGrants>,
+    suspended_scripts: Mutex<crate::suspended::MemoryScripts>,
+    suspended_joins: Mutex<Vec<crate::suspended::SuspendedJoin>>,
+    suspended_refusals: Mutex<HashMap<String, u64>>,
 }
 
 #[async_trait]
@@ -361,6 +385,28 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, crate::suspended::MemorySuspended> {
         self.suspended.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_scripts(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::suspended::MemoryScripts> {
+        self.suspended_scripts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_joins(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Vec<crate::suspended::SuspendedJoin>> {
+        self.suspended_joins
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_refusals(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.suspended_refusals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -436,12 +482,25 @@ pub struct SqliteStore {
     pool: SqlitePool,
     /// This process's write turn: one write transaction at a time (#373).
     writes: WriteTurn,
+    /// The WAL's checkpoint task, when `serve` opened the store (#378;
+    /// [`SqliteStore::open_serving`]).
+    checkpoints: Option<Arc<Checkpointer>>,
 }
 
 /// How long a write waits for the database's write lock: in SQLite's busy
 /// handler, and for this process's write turn (S3 of the design review of
 /// #376). It is sqlx's default, stated.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// In tests, the most a write refused for want of the write turn may take:
+/// the busy time the tests open with (250 ms), with room for a loaded
+/// runner. A test's `is_err()` and its check of what the store holds are
+/// what catch a write that does not take the turn; this bound only
+/// catches one that waits with no end (the architect on #368, the read of
+/// `f5072f43`; the tester's review of `eca1cae3` on #291). Every test of a
+/// refused write uses it, #368's of the suspended runs' writes among them.
+#[cfg(test)]
+pub(crate) const REFUSED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One process's turn to write a store's database (#373): its connections,
 /// and its pending tools' too, take turns here, so a second writer waits
@@ -450,17 +509,39 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// the busy handler.
 #[derive(Debug, Clone)]
 pub(crate) struct WriteTurn {
-    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<tokio::sync::Mutex<()>>,
     /// The store's busy timeout: no writer waits longer than it for the
     /// turn (S3 of the design review of #376).
     busy: std::time::Duration,
+    /// What the WAL's checkpoint task shares, when `serve` opened the store:
+    /// each turn that ends tells it (#378).
+    checkpoints: Option<Arc<Shared>>,
+}
+
+/// One holder's write turn: given back when dropped. Its end is counted
+/// toward the checkpoint task's triggers and reads the WAL's bound (#378),
+/// whatever was written under it.
+pub(crate) struct Turn<'a> {
+    _held: tokio::sync::MutexGuard<'a, ()>,
+    ended: Option<&'a WriteTurn>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some(turn) = self.ended
+            && let Some(shared) = &turn.checkpoints
+        {
+            shared.turn_ended(turn);
+        }
+    }
 }
 
 impl WriteTurn {
-    fn new(busy: std::time::Duration) -> Self {
+    fn new(busy: std::time::Duration, checkpoints: Option<Arc<Shared>>) -> Self {
         Self {
-            lock: std::sync::Arc::default(),
+            lock: Arc::default(),
             busy,
+            checkpoints,
         }
     }
 
@@ -469,7 +550,27 @@ impl WriteTurn {
     /// process holds the write lock, this process's writers fail each
     /// within the timeout of the turn and the timeout of the lock, never
     /// one timeout after another in a queue.
-    pub(crate) async fn take(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+    pub(crate) async fn take(&self) -> Result<Turn<'_>, StoreError> {
+        let held = self.held().await?;
+        Ok(Turn {
+            _held: held,
+            ended: Some(self),
+        })
+    }
+
+    /// The turn for the checkpoint task's own writes and the writers' Case
+    /// 2 job's, which do not count toward the task's triggers or read the
+    /// bound: a restart write would otherwise arm the next checkpoint, and
+    /// that one the next restart write, for ever.
+    pub(crate) async fn take_unsignalled(&self) -> Result<Turn<'_>, StoreError> {
+        let held = self.held().await?;
+        Ok(Turn {
+            _held: held,
+            ended: None,
+        })
+    }
+
+    async fn held(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
         tokio::time::timeout(self.busy, self.lock.lock())
             .await
             .map_err(|_| {
@@ -519,6 +620,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
         .chain(crate::grants::SCHEMA)
+        .chain(crate::checkpoint::SCHEMA)
         .copied()
 }
 
@@ -579,6 +681,21 @@ impl SqliteStore {
         Self::open_busy(path, durability, BUSY_TIMEOUT).await
     }
 
+    /// Opens (or creates) the database at `path` as `serve` does (#378):
+    /// every connection with `wal_autocheckpoint = 0` and
+    /// `journal_size_limit` at [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT), and the
+    /// WAL's checkpoint task started on a connection of its own, so no
+    /// commit runs a checkpoint ([`crate::checkpoint`]). [`Store::close`]
+    /// stops the task. Other commands open with
+    /// [`open_with`](Self::open_with), which keeps SQLite's own
+    /// autocheckpoint.
+    pub async fn open_serving(
+        path: impl AsRef<Path>,
+        durability: Durability,
+    ) -> Result<SqliteStore, StoreError> {
+        Self::open_as(path.as_ref(), durability, BUSY_TIMEOUT, true).await
+    }
+
     /// [`open_with`](Self::open_with), a write waiting at most `busy` for
     /// the write lock, and at most `busy` for this process's turn.
     pub(crate) async fn open_busy(
@@ -586,10 +703,19 @@ impl SqliteStore {
         durability: Durability,
         busy: std::time::Duration,
     ) -> Result<SqliteStore, StoreError> {
-        private_store(path.as_ref())?;
-        create_private(path.as_ref())?;
+        Self::open_as(path.as_ref(), durability, busy, false).await
+    }
+
+    async fn open_as(
+        path: &Path,
+        durability: Durability,
+        busy: std::time::Duration,
+        serving: bool,
+    ) -> Result<SqliteStore, StoreError> {
+        private_store(path)?;
+        create_private(path)?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
@@ -611,21 +737,62 @@ impl SqliteStore {
                 }
             }
         };
+        let options = if serving {
+            serving_options(options)
+        } else {
+            options
+        };
         // All four connections are opened at once and kept, so the store's
         // descriptors do not grow with load (a count that grows is a leak).
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .min_connections(4)
-            .connect_with(options)
+            .connect_with(options.clone())
             .await
             .map_err(sql)?;
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
+        // A table made before a column was added gets it (APP-008).
+        crate::conversations::add_columns(&pool, "conversations", crate::conversations::ADDED)
+            .await?;
+        crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
+        let shared = if serving {
+            Some(Arc::new(Shared::open(wal_path(path), &options).await?))
+        } else {
+            None
+        };
+        let writes = WriteTurn::new(busy, shared.clone());
+        let checkpoints = match shared {
+            // The task's connection is a fifth, with the same settings: a
+            // long checkpoint never holds a connection a write needs.
+            Some(shared) => Some(Arc::new(
+                Checkpointer::start(&options, shared, writes.clone()).await?,
+            )),
+            None => None,
+        };
         Ok(SqliteStore {
             pool,
-            writes: WriteTurn::new(busy),
+            writes,
+            checkpoints,
         })
+    }
+
+    /// Dates the WAL's Case 2 checkpoints and Case 1 warnings in
+    /// `wal_restart` with the host's clock (#266, #378), in a store `serve`
+    /// opened: `serve` gives the clock it dates everything with. Without
+    /// one they are counted and not dated. A clock already given stays.
+    pub fn date_wal_events(&self, clock: Arc<dyn callgate_proto::clock::Clock>) {
+        if let Some(shared) = self.writes.checkpoints.as_deref() {
+            shared.set_clock(clock);
+        }
+    }
+
+    /// `wal_restart`'s row: the store's totals of restarts, closes at R,
+    /// Case 2 checkpoints and Case 1 warnings, and when Case 2 and Case 1
+    /// last happened (#378).
+    pub async fn wal_counts(&self) -> Result<WalCounts, StoreError> {
+        crate::checkpoint::wal_counts(&self.pool).await
     }
 
     pub(crate) fn pool(&self) -> &SqlitePool {
@@ -638,14 +805,45 @@ impl SqliteStore {
     /// counters and observed types), and so do the pending tools that
     /// `serve` opens on the same file ([`crate::PendingTools::taking_turns`]).
     /// `Err` when the busy timeout passed first.
-    pub(crate) async fn write_turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, StoreError> {
+    pub(crate) async fn write_turn(&self) -> Result<Turn<'_>, StoreError> {
         self.writes.take().await
+    }
+
+    /// The `busy_timeout`, in ms, of the bound's connection and of the
+    /// checkpoint task's (the task's as read when it last opened one), in a
+    /// store `serve` opened; `None` for one that is not open or not read.
+    #[cfg(test)]
+    pub(crate) async fn checkpoint_busy_timeouts(&self) -> (Option<i64>, Option<i64>) {
+        match self.writes.checkpoints.as_deref() {
+            Some(shared) => shared.busy_timeouts().await,
+            None => (None, None),
+        }
     }
 
     /// This process's write turn, for another pool on the same file.
     pub(crate) fn turn(&self) -> WriteTurn {
         self.writes.clone()
     }
+}
+
+/// `options` as `serve` opens the store (#378): no connection checkpoints in
+/// its own commit, and the first commit after a restart cuts `-wal` back to
+/// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT).
+pub(crate) fn serving_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .pragma("wal_autocheckpoint", "0")
+        .pragma("journal_size_limit", crate::WAL_FILE_LIMIT.to_string())
+}
+
+/// `<path>-wal`, where SQLite keeps the WAL of the database at `path`:
+/// beside the file `path` resolves to, since SQLite follows symbolic links
+/// to the database (#378, review change 10). `path` as given when it does
+/// not resolve (no such file yet).
+pub fn wal_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut wal = resolved.into_os_string();
+    wal.push("-wal");
+    PathBuf::from(wal)
 }
 
 pub(crate) fn sql(error: sqlx::Error) -> StoreError {
@@ -741,11 +939,12 @@ pub struct RunRow {
 /// Which runs [`JournalReader::runs`] returns, newest first. A run's status
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
 /// `error`). One with no end is `waiting` while its last `run_state` is
-/// `awaiting_call_approval` or `suspended` (APP-006): it is stored, and a
-/// resume continues it. It is `waiting` too while its last `run_state` is
-/// `awaiting_plan_approval` (APP-001), until its plan's request expires and
-/// [`GRACE_MS`] passes, and `abandoned` after: the request no longer waits,
-/// and no process ended the run. Otherwise it is `running` until its start's
+/// `awaiting_call_approval` or `suspended` (APP-006), or
+/// `awaiting_plan_approval` with a stored row (#397): it is stored, and a
+/// resume continues it. A plan's wait with no stored row (APP-001) is
+/// `waiting` until its plan's request expires and [`GRACE_MS`] passes, and
+/// `abandoned` after: the request no longer waits, and no process ended
+/// the run. Otherwise it is `running` until its start's
 /// `wall_ms` ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`]
 /// have passed at `now_ms`, counted from its start or its last change of
 /// state (a resume), whichever is later, then `abandoned`, which is never
@@ -837,22 +1036,29 @@ macro_rules! runs_query {
         END
         -- A stored run whose request was refused ends when `serve` next
         -- sees it; until then it is shown as it will end, derived from the
-        -- request in the same file (Q6 on #280).
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        -- request in the same file (Q6 on #280). A run stored while it
+        -- waits for its plan is one (#397): it has a stored row.
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND request_state = 'denied' THEN 'denied'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND (request_state = 'expired'
                  OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
-        -- A plan's request waits live, until it expires (APP-001).
+        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+            OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL) THEN 'waiting'
+        -- A plan's request that waits live, with no stored run, until it
+        -- expires (APP-001).
         WHEN run_state = 'awaiting_plan_approval'
             AND ?1 <= COALESCE(plan_expires, state_ms, started_ms) + ?3 THEN 'waiting'
         WHEN run_state = 'awaiting_plan_approval' THEN 'abandoned'
         -- A stored run claimed to go on (its answer came, or a resume),
         -- past the claim's lease: the claimer stopped mid-way, and
-        -- `resume_run` continues it (A2 of the review of #280). 30000 is
-        -- `LEASE_GRACE_MS`.
-        WHEN run_state = 'running' AND stored AND started_ms IS NOT NULL
+        -- `resume_run` continues it (A2 of the review of #280). A run
+        -- stored while it waited for its plan has a stored row (#397).
+        -- 30000 is `LEASE_GRACE_MS`.
+        WHEN run_state = 'running' AND (stored OR request_state IS NOT NULL)
+            AND started_ms IS NOT NULL
             AND ?1 > COALESCE(state_ms, started_ms) + COALESCE(wall_ms, ?2) + 30000
             THEN 'interrupted'
         WHEN started_ms IS NOT NULL
@@ -1222,6 +1428,12 @@ impl JournalReader {
         .map_err(sql)
     }
 
+    /// `wal_restart`'s row, as [`SqliteStore::wal_counts`] reads it; the
+    /// default in a store from before #378.
+    pub async fn wal_counts(&self) -> Result<WalCounts, StoreError> {
+        crate::checkpoint::wal_counts(&self.pool).await
+    }
+
     /// How many stored runs were claimed for a replay that stopped before
     /// it ended (A2 of the review of #280): claimed, with no answer kept,
     /// and past the claim's lease at `now_ms`. `resume_run` continues them.
@@ -1304,6 +1516,24 @@ impl JournalReader {
             .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
+    /// The resubmissions that joined stored run `run_id` (#341, criterion
+    /// 7), oldest first, at most [`crate::MAX_JOINS_SHOWN`]. A journal from
+    /// before them has none.
+    pub async fn suspended_joins(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::SuspendedJoin>, StoreError> {
+        let table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'suspended_joins'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table.is_none() {
+            return Ok(Vec::new());
+        }
+        crate::suspended::joins_in(&self.pool, run_id).await
+    }
 }
 
 #[async_trait]
@@ -1369,7 +1599,7 @@ impl Store for SqliteStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
-        let _turn = self.write_turn().await?;
+        let turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
         for row in results {
             let sequence = i64::try_from(row.sequence)
@@ -1404,7 +1634,9 @@ impl Store for SqliteStore {
                 _ => sql(error),
             })?;
         }
-        transaction.commit().await.map_err(sql)
+        transaction.commit().await.map_err(sql)?;
+        drop(turn);
+        Ok(())
     }
 
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
@@ -1435,9 +1667,19 @@ impl Store for SqliteStore {
             .map_err(sql)
     }
 
-    /// Closes every connection. The last one to close checkpoints the WAL
-    /// and removes `-wal` and `-shm` (#131).
+    /// Stops the WAL's checkpoint task, if `serve` opened the store, letting
+    /// a checkpoint in flight finish and closing its connection, writes the
+    /// WAL counts kept for a later write, once, and closes the bound's
+    /// connection; then closes every other. The last one to close
+    /// checkpoints the WAL and removes `-wal` and `-shm` (#131).
     async fn close(&self) {
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.stop().await;
+        }
+        if let Some(shared) = self.writes.checkpoints.as_deref() {
+            shared.flush_pending(&self.writes).await;
+            shared.close_bound().await;
+        }
         self.pool.close().await;
     }
 }
@@ -1671,6 +1913,7 @@ mod tests {
             "DROP TABLE observed_types",
             "DROP TABLE observed_salt",
             "DROP TABLE grants",
+            "DROP TABLE wal_restart",
         ] {
             sqlx::query(statement)
                 .execute(&store.pool)
@@ -1683,7 +1926,16 @@ mod tests {
         .fetch_all(&store.pool)
         .await
         .expect("tables");
-        assert_eq!(left, ["suspended", "suspended_requests"]);
+        assert_eq!(
+            left,
+            [
+                "suspended",
+                "suspended_requests",
+                "suspended_scripts",
+                "suspended_joins",
+                "suspended_refusals"
+            ]
+        );
         store.pool.close().await;
         let reader = JournalReader::open(&path).await.expect("open");
         let query = RunQuery {
@@ -2197,5 +2449,295 @@ mod tests {
                 .expect("the turn is free"),
             "no such request: nothing to claim"
         );
+    }
+
+    // --- #378: the checkpoint off the call path --------------------------
+
+    /// The WAL's bound B (data.md, #378): past it, a checkpoint runs under
+    /// the write turn (Case 2), or a reader that holds the WAL is warned
+    /// about (Case 1).
+    const WAL_BOUND: u64 = 64 << 20;
+
+    /// The most a test waits for the checkpoint task to restart the WAL: a
+    /// hang bound only, far past the 1 s quiet trigger on a loaded machine.
+    const RESTARTED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// `PRAGMA wal_autocheckpoint` on `connection`.
+    async fn autocheckpoint(connection: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(connection)
+            .await
+            .expect("the pragma")
+    }
+
+    /// The `-wal` file's checkpoint sequence (bytes 12 to 15 of its header),
+    /// which each restart of the WAL moves on; `None` without a header.
+    fn wal_checkpoint_sequence(wal: &Path) -> Option<u32> {
+        let bytes = std::fs::read(wal).ok()?;
+        let field = bytes.get(12..16)?;
+        Some(u32::from_be_bytes(field.try_into().ok()?))
+    }
+
+    /// The bytes of pages the WAL holds now: its frames after the 32-byte
+    /// header whose salts are the header's. A restart changes the salts,
+    /// so the frames of an earlier cycle left in the file do not count.
+    fn wal_in_use(wal: &Path) -> u64 {
+        let Ok(bytes) = std::fs::read(wal) else {
+            return 0;
+        };
+        let Some(header) = bytes.get(..32) else {
+            return 0;
+        };
+        let page = u64::from(u32::from_be_bytes(
+            header[8..12].try_into().expect("four bytes"),
+        ));
+        let salts = &header[16..24];
+        let frame = usize::try_from(24 + page).expect("a frame's size");
+        let mut frames = 0;
+        let mut at = 32;
+        while bytes.get(at + 8..at + 16) == Some(salts) && at + frame <= bytes.len() {
+            frames += 1;
+            at += frame;
+        }
+        frames * page
+    }
+
+    /// A connection of the test's own on `path`, outside the store.
+    async fn connection(path: &Path) -> sqlx::SqliteConnection {
+        let options = SqliteConnectOptions::new().filename(path);
+        <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .expect("a connection of the test's")
+    }
+
+    /// One recorded result of `bytes` bytes, as the journal writer stores a
+    /// sealed one.
+    async fn append_bytes(store: &SqliteStore, sequence: u64, bytes: usize) {
+        store
+            .append_with_results(
+                &[],
+                &[crate::SealedResult {
+                    run_id: "run-378".to_owned(),
+                    sequence,
+                    sealed: vec![0x5a; bytes],
+                }],
+            )
+            .await
+            .expect("append");
+    }
+
+    /// #378, review of #417 (the tester's proposal, accepted): the
+    /// checkpoint task's connection and the bound's have no busy handler
+    /// (`busy_timeout = 0`), whatever the store's own, so nothing they do
+    /// sleeps waiting for a lock. Read on each connection, under both
+    /// durabilities.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_task_and_the_bound_connections_have_no_busy_handler() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            let mut pooled = store.pool().acquire().await.expect("a connection");
+            let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *pooled)
+                .await
+                .expect("the pool's busy_timeout");
+            drop(pooled);
+            assert!(
+                busy > 0,
+                "{}: the pool's own busy handler",
+                durability.as_str()
+            );
+            assert_eq!(
+                store.checkpoint_busy_timeouts().await,
+                (Some(0), Some(0)),
+                "{}: the bound's and the task's busy_timeout",
+                durability.as_str()
+            );
+            crate::Store::close(&store).await;
+        }
+    }
+
+    /// #378, after the measurements of #417: a count kept for a later count
+    /// write (a short close's, E2 of the third read) is written once as the
+    /// store closes, so it reaches `doctor`'s totals though no later count
+    /// write came; a second close writes it no second time.
+    #[tokio::test]
+    async fn jrn_001_counts_kept_for_a_later_write_are_written_once_as_the_store_closes() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            store
+                .writes
+                .checkpoints
+                .as_ref()
+                .expect("serve's checkpoints")
+                .keep_short_close();
+            crate::Store::close(&store).await;
+            for opening in ["the first", "the second"] {
+                let store = SqliteStore::open_serving(&path, durability)
+                    .await
+                    .expect("open again");
+                let counts = store.wal_counts().await.expect("the counts");
+                assert_eq!(
+                    (counts.closes, counts.short_closes),
+                    (1, 1),
+                    "{}: after {opening} close, the short close kept for a later write",
+                    durability.as_str()
+                );
+                crate::Store::close(&store).await;
+            }
+        }
+    }
+
+    /// #378, criterion 7: no write `serve` makes runs a checkpoint of its
+    /// own. Every connection of the store `serve` opens reports
+    /// `wal_autocheckpoint = 0`: all four of the pool's at once, and one the
+    /// pool opens again after one is gone, so the setting is in the
+    /// connections' options, not run once on each. Another command's store
+    /// (`callgate approvals` opens it with `open`) keeps SQLite's default,
+    /// so a WAL left with no `serve` running is still checkpointed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_serves_store_connections_never_checkpoint_in_a_commit() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                held.push(store.pool().acquire().await.expect("a connection"));
+            }
+            for (n, connection) in held.iter_mut().enumerate() {
+                assert_eq!(
+                    autocheckpoint(connection).await,
+                    0,
+                    "{}: connection {n} of serve's store",
+                    durability.as_str()
+                );
+            }
+            // One goes; the pool opens another in its place.
+            drop(held.pop().expect("four").detach());
+            let mut reopened = store.pool().acquire().await.expect("a reopened connection");
+            assert_eq!(
+                autocheckpoint(&mut reopened).await,
+                0,
+                "{}: a connection serve's store opened again",
+                durability.as_str()
+            );
+            drop((held, reopened));
+            crate::Store::close(&store).await;
+
+            let other = SqliteStore::open_with(&path, durability)
+                .await
+                .expect("open as another command does");
+            let mut connection = other.pool().acquire().await.expect("a connection");
+            assert_eq!(
+                autocheckpoint(&mut connection).await,
+                1000,
+                "{}: another command's store keeps SQLite's default",
+                durability.as_str()
+            );
+            drop(connection);
+            crate::Store::close(&other).await;
+        }
+    }
+
+    /// #378, criterion 12: a WAL that reached B is back under the bound on
+    /// its file once it restarts. `serve`'s connections set
+    /// `journal_size_limit` (data.md states the value), and the restart
+    /// truncates the `-wal` file to it. A reader's snapshot keeps the WAL
+    /// from restarting until it is past B; then the reader lets go, one more
+    /// write comes, and the WAL restarts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_wal_file_is_back_under_its_limit_after_a_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let wal = dir.path().join("journal.db-wal");
+        let store = SqliteStore::open_serving(&path, Durability::Process)
+            .await
+            .expect("open as serve does");
+        let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(store.pool())
+            .await
+            .expect("the pragma");
+        let limit = u64::try_from(limit)
+            .unwrap_or_else(|_| panic!("serve's store sets no journal_size_limit: {limit}"));
+
+        append_bytes(&store, 1, 1 << 10).await;
+        let mut reader = connection(&path).await;
+        sqlx::query("BEGIN")
+            .execute(&mut reader)
+            .await
+            .expect("begin");
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM results")
+            .fetch_one(&mut reader)
+            .await
+            .expect("a snapshot");
+        let mut sequence = 2;
+        while wal_in_use(&wal) <= WAL_BOUND {
+            append_bytes(&store, sequence, 1 << 20).await;
+            sequence += 1;
+            assert!(sequence < 1_000, "the WAL never passed B");
+        }
+        let before = wal_checkpoint_sequence(&wal).expect("a WAL header");
+        sqlx::query("COMMIT")
+            .execute(&mut reader)
+            .await
+            .expect("the reader lets go");
+        sqlx::Connection::close(reader).await.expect("close");
+        append_bytes(&store, sequence, 1 << 10).await;
+
+        let deadline = std::time::Instant::now() + RESTARTED_WITHIN;
+        while wal_checkpoint_sequence(&wal) == Some(before) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the WAL did not restart within {RESTARTED_WITHIN:?} of the reader letting go"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let size = std::fs::metadata(&wal).expect("the -wal file").len();
+        assert!(
+            size <= limit,
+            "the -wal file is {size} bytes after the restart, past journal_size_limit {limit}"
+        );
+        crate::Store::close(&store).await;
+    }
+
+    /// #378, criterion 17: the restart write's one-row table
+    /// (`wal_restart`) comes with the store's migration. A store made
+    /// before it (today's tables, that one dropped) has it once opened,
+    /// with at most its one row, and opening again adds nothing.
+    #[tokio::test]
+    async fn jrn_001_a_store_from_before_gets_the_wal_restart_table() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("open");
+            sqlx::query("DROP TABLE IF EXISTS wal_restart")
+                .execute(store.pool())
+                .await
+                .expect("a store from before #378");
+            crate::Store::close(&store).await;
+        }
+        for opening in ["opened", "opened again"] {
+            let store = SqliteStore::open(&path).await.expect("open");
+            let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM wal_restart")
+                .fetch_one(store.pool())
+                .await
+                .unwrap_or_else(|e| panic!("{opening}: the wal_restart table: {e}"));
+            assert!(rows <= 1, "{opening}: wal_restart holds {rows} rows");
+            crate::Store::close(&store).await;
+        }
+        let serving = SqliteStore::open_serving(&path, Durability::Process)
+            .await
+            .expect("serve opens it");
+        crate::Store::close(&serving).await;
     }
 }

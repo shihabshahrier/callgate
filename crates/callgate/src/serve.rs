@@ -189,9 +189,17 @@ pub(crate) struct Parts {
     /// Observed types (TYP-004): every sample queued is stored before the
     /// journal closes.
     pub(crate) observations: Arc<Observations>,
+    /// The pending tools (CON-004), on a pool of their own in the journal's
+    /// store: closed before the journal, so the journal's last connection
+    /// is the store's last, and its close checkpoints the WAL and removes
+    /// `-wal` and `-shm` (#131, #378).
+    pub(crate) pending: Arc<PendingTools>,
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
+    /// The sweep that ends refused stored runs while `serve` runs (R6 of
+    /// the re-check of #291), stopped first.
+    pub(crate) sweeper: Option<crate::script::Sweeper>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -259,7 +267,7 @@ impl Service {
         // of #372).
         let schema_worker = schema_worker_path().map_err(ServeError)?;
         let worker = worker_path().map_err(ServeError)?;
-        let (calls, parts) = open(loaded, redaction, schema_worker).await?;
+        let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
@@ -277,6 +285,10 @@ impl Service {
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
                 scripts.end_refused_runs(&calls).await;
+                // And while it runs, without a resume: when a request is
+                // denied, and soon after one expires (R6 of the re-check of
+                // #291).
+                parts.sweeper = scripts.sweep_refused(calls.clone());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -319,9 +331,12 @@ impl Service {
     /// stored every record, and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         self.begin_stop();
-        let Some(parts) = self.parts else {
+        let Some(mut parts) = self.parts else {
             return Ok(());
         };
+        if let Some(sweeper) = parts.sweeper.take() {
+            sweeper.stop().await;
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
@@ -331,6 +346,8 @@ impl Service {
         // Samples queued before the stop are kept for the next start; a
         // store that hangs never holds the exit past the bound.
         let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
+        // Nothing records a pending tool once the servers are stopped.
+        parts.pending.close().await;
         parts
             .journal
             .close()
@@ -443,11 +460,15 @@ pub(crate) async fn open(
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
     let mut result_key = None;
+    // The key a stored run's script MAC is made with (#341), derived from
+    // the result key, which every config that stores runs has.
+    let mut script_key = None;
     if let (Some(store), true) = (&secrets, sealing) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
         result_key = Some(Arc::new(ResultKey::new(bytes)));
+        script_key = Some(crate::suspend::script_key(&bytes));
     }
     // The resume key signs the `requestState` that resumes a suspended run
     // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
@@ -470,6 +491,8 @@ pub(crate) async fn open(
         )
     })?;
     let store = Arc::new(open_store(path, &loaded.path, loaded.journal.durability).await?);
+    // The WAL's Case 2 and Case 1 events are dated on the same clock (#378).
+    store.date_wal_events(clock.clone());
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
@@ -508,7 +531,8 @@ pub(crate) async fn open(
                 journal.clone(),
                 loaded.approvals.short_wait,
             )
-            .clocked(clock.clone()),
+            .clocked(clock.clone())
+            .scripts_keyed(script_key),
         )),
         _ => None,
     };
@@ -545,20 +569,20 @@ pub(crate) async fn open(
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open(path)
+    let pending = PendingTools::open_serving(path, &store)
         .await
         .map_err(|error| {
             ServeError(format!(
                 "cannot open the journal at {}: {error}",
                 path.display()
             ))
-        })?
-        .taking_turns(&store);
+        })?;
+    let pending = Arc::new(pending);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
             loaded.lock_bound(),
-            Arc::new(pending),
+            pending.clone(),
         )
         .map_err(ServeError)?,
     );
@@ -636,6 +660,7 @@ pub(crate) async fn open(
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
     .grants(grants, run_grant_lasts)
+    .denials_per_conversation(loaded.denials_per_conversation)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
     .observing(observations.clone());
@@ -651,7 +676,9 @@ pub(crate) async fn open(
             listener,
             telemetry,
             observations,
+            pending,
             suspensions,
+            sweeper: None,
             stopping,
         },
     ))
@@ -859,7 +886,9 @@ async fn open_store(
 ) -> Result<SqliteStore, ServeError> {
     crate::journal_store::migrate(path).map_err(ServeError)?;
     journal_dir(path, config).map_err(ServeError)?;
-    SqliteStore::open_with(path, durability)
+    // As `serve` opens it: no commit runs a checkpoint; the WAL's
+    // checkpoint task does (#378).
+    SqliteStore::open_serving(path, durability)
         .await
         .map_err(|error| {
             ServeError(format!(

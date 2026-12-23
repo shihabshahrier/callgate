@@ -76,6 +76,8 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub use body::{MAX_ARGUMENTS_JSON_BYTES, RequestBody};
+pub use callback::MAX_REQUEST_BYTES;
 pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
 pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
@@ -286,6 +288,19 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// `text`, a rendered request, with a line before its last that tells the
+/// person what to give the assistant once they answer: `resume_run
+/// <run_id>` (#341, criterion 9). The run id is callgate's own, in the form
+/// `is_run_id` checks, so it needs no escaping.
+fn with_resume_line(text: String, run_id: &str) -> String {
+    let line = format!("  then tell the assistant: resume_run {run_id}\n");
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match body.rfind('\n') {
+        Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
+        None => format!("{line}{text}"),
+    }
+}
+
 /// An approver's answer to a whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -311,6 +326,9 @@ pub(crate) enum RequestError {
     /// A call's arguments hold a redacted value, and there is no journal
     /// MAC key to bind them by.
     Unbound(NoMacKey),
+    /// A call's request asked for with other than exactly one item, this
+    /// many (#428, the architect on #434): a call's request is for one call.
+    CallItems(usize),
     /// The store failed.
     Store(StoreError),
 }
@@ -493,6 +511,9 @@ pub(crate) struct Approvals {
     /// `[taint] conversation_ttl`: the longest a conversation grant may
     /// last (APP-004, ruling 2 on #216).
     conversation_ttl: Duration,
+    /// Woken each time this engine stores a denial: `serve` ends the stored
+    /// run that waited on it then (R6 of the re-check of #291).
+    refused: Arc<tokio::sync::Notify>,
     /// Set once `serve` has begun its own shutdown: a call it cancels then
     /// is not a client going away (#350, the ruling of 05:20).
     stopping: Arc<AtomicBool>,
@@ -524,6 +545,7 @@ impl Approvals {
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             clock: Arc::new(SystemClock),
             conversation_ttl: answer::CONVERSATION_TTL,
+            refused: Arc::new(tokio::sync::Notify::new()),
             stopping: Arc::default(),
         }
     }
@@ -539,6 +561,7 @@ impl Approvals {
             timeout_ms: 0,
             clock: Arc::new(SystemClock),
             conversation_ttl: answer::CONVERSATION_TTL,
+            refused: Arc::new(tokio::sync::Notify::new()),
             stopping: Arc::default(),
         }
     }
@@ -560,6 +583,13 @@ impl Approvals {
     pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Woken each time this engine stores a denial (R6 of the re-check of
+    /// #291). Another process's denial does not wake it: `serve` finds
+    /// that one at its next sweep.
+    pub(crate) fn refused(&self) -> &Arc<tokio::sync::Notify> {
+        &self.refused
     }
 
     /// The engine, told by `stopping` when `serve` begins its own shutdown.
@@ -683,7 +713,7 @@ impl Approvals {
         Ok(pending)
     }
 
-    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// Stores `pending`, a request [`prepare_for`](Self::prepare_for) made: from
     /// now on it can be answered.
     pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
         self.store.insert_approval(&pending.row).await?;
@@ -691,9 +721,12 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
-    /// pending, without storing it: a suspendable run is stored first, under
-    /// the request's id (APP-006, ruling 4 on #218), and only then the
-    /// request ([`insert`](Self::insert)).
+    /// pending, without storing it: a suspendable run and its requests are
+    /// stored together, in one transaction, under the request's id (APP-006,
+    /// ruling 4 on #218, N1 of the re-check of #368); outside a stored run,
+    /// [`insert`](Self::insert) stores it. Asks use
+    /// [`prepare_for`](Self::prepare_for).
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         run_id: &str,
@@ -701,7 +734,22 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms)
+        self.prepare_with(run_id, kind, items, None, now_ms, false)
+    }
+
+    /// [`prepare`](Self::prepare), for a run that is stored while it waits
+    /// when `resumable`: its text then also says what to give the assistant,
+    /// `resume_run <run_id>`, so a person can lead a client that lost the
+    /// answer back to the run (#341, criterion 9).
+    pub(crate) fn prepare_for(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
+        self.prepare_with(run_id, kind, items, None, now_ms, resumable)
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
@@ -724,6 +772,39 @@ impl Approvals {
         script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        // Building the largest plan's request is a few renders of a 1 MiB
+        // body (item 3 of the review of `2d47678b` on #289): CPU work, off
+        // the async threads, as the plan's extraction is.
+        let engine = self.clone();
+        let (run_id, script) = (run_id.to_owned(), script.to_owned());
+        let pending = tokio::task::spawn_blocking(move || {
+            engine.prepare_plan(&run_id, items, summary, &script, now_ms, false)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "a plan's approval request could not be built");
+            RequestError::Store(StoreError::new(
+                "the plan's approval request could not be built",
+            ))
+        })??;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// [`request_plan`](Self::request_plan)'s request, made and sealed but
+    /// not stored: a run stored while it waits for its plan is stored with
+    /// it, in one transaction (#397; N1 of the re-check of #368). Its text
+    /// then also says what to give the assistant, `resume_run <run_id>`,
+    /// when `resumable`, as a stored call's does (#341, criterion 9).
+    pub(crate) fn prepare_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
         let mut asked = Vec::with_capacity(items.len());
         let mut sites = Vec::with_capacity(items.len());
         for item in items {
@@ -739,23 +820,7 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        // Building the largest plan's request is a few renders of a 1 MiB
-        // body (item 3 of the review of `2d47678b` on #289): CPU work, off
-        // the async threads, as the plan's extraction is.
-        let engine = self.clone();
-        let run_id = run_id.to_owned();
-        let pending = tokio::task::spawn_blocking(move || {
-            engine.prepare_with(&run_id, Kind::Plan, asked, Some(plan), now_ms)
-        })
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "a plan's approval request could not be built");
-            RequestError::Store(StoreError::new(
-                "the plan's approval request could not be built",
-            ))
-        })??;
-        self.insert(&pending).await?;
-        Ok(pending)
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resumable)
     }
 
     /// What request `run_id`'s text and row are written from (APP-003,
@@ -770,6 +835,11 @@ impl Approvals {
         mut plan: Option<PlanParts>,
         now_ms: u64,
     ) -> Result<Parts, RequestError> {
+        // A call's request is for one call: its callers pass one item each,
+        // and a request of more or none is refused before anything is made.
+        if kind == Kind::Call && items.len() != 1 {
+            return Err(RequestError::CallItems(items.len()));
+        }
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
@@ -929,6 +999,7 @@ impl Approvals {
         items: Vec<Asked>,
         plan: Option<PlanParts>,
         now_ms: u64,
+        resumable: bool,
     ) -> Result<Pending, RequestError> {
         let Parts {
             approval_id,
@@ -950,6 +1021,7 @@ impl Approvals {
             &args,
             kind,
             now_ms,
+            resumable,
         );
         if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
             // The most items, in order, whose offers the body holds. Each
@@ -990,6 +1062,7 @@ impl Approvals {
                 &args,
                 kind,
                 now_ms,
+                resumable,
             );
             let base = body::request_body(&none).to_string().len();
             let mut keep = 0;
@@ -1011,6 +1084,7 @@ impl Approvals {
                     &args,
                     kind,
                     now_ms,
+                    resumable,
                 );
                 if keep == 0
                     || body::request_body(&row).to_string().len() <= callback::MAX_REQUEST_BYTES
@@ -1050,6 +1124,7 @@ impl Approvals {
         args: &[BoundArgs],
         kind: Kind,
         now_ms: u64,
+        resumable: bool,
     ) -> (String, ApprovalRow) {
         let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
             .iter()
@@ -1077,6 +1152,12 @@ impl Approvals {
             ),
             None => render_with_offers(request, &offers, now_ms),
         };
+        // A run stored while it waits says what to give the assistant (#341,
+        // criterion 9), on the line before its choices, before any notice
+        // is appended: it is part of the text the seals cover.
+        if resumable {
+            text = with_resume_line(text, &request.run_id);
+        }
         // Said once when the size rule left offers out (the architect's
         // addition on #289, 15:30), so an approver who sees offers stop
         // knows it was the request's size, not the sites.
@@ -1174,7 +1255,9 @@ impl Approvals {
     /// call's own value for each key the approver kept, and how long it
     /// lasts), and the run that asked makes it when it sees the answer.
     /// The answer was checked against the request first
-    /// ([`AnswerForm::check`]).
+    /// ([`AnswerForm::check`]). A denial wakes [`refused`](Self::refused),
+    /// so a stored run that waited on the request ends then (R6 of the
+    /// re-check of #291).
     pub(crate) async fn answer_with_grants(
         &self,
         approval_id: &str,
@@ -1302,6 +1385,9 @@ impl Approvals {
                 Some(state) => AnswerError::Decided(state),
                 None => AnswerError::Unknown,
             });
+        }
+        if answer == Answer::Deny {
+            self.refused.notify_one();
         }
         Ok(())
     }
@@ -1643,33 +1729,6 @@ impl Approvals {
         }
     }
 
-    /// Withdraws request `pending`, stored and still pending: it is made
-    /// expired now, by compare-and-set, and journaled so, as a request
-    /// nobody can answer any more. A batch whose requests could not all be
-    /// stored withdraws those that were, so nobody is asked about a run
-    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
-    /// `false` when it was answered first.
-    pub(crate) async fn withdraw(
-        &self,
-        pending: &Pending,
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        let journal = self.journal()?;
-        let mut row = pending.row.clone();
-        row.state = ApprovalState::Expired;
-        row.decided_ms = Some(now_ms);
-        if !self.store.decide_approval(&row, now_ms).await? {
-            return Ok(false);
-        }
-        if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            let failures = self.failures(&row.approval_id).await;
-            journal
-                .approval(record(&row, &bindings, now_ms, failures))
-                .await;
-        }
-        Ok(true)
-    }
-
     /// Expires request `approval_id` if it is still pending at its expiry,
     /// `now_ms` or before, by compare-and-set, and journals it with response
     /// `expired`: the wait of the call that asked does, in its own process
@@ -1688,6 +1747,14 @@ impl Approvals {
                 .await;
         }
         Ok(true)
+    }
+
+    /// Whether every item of `row` is sealed as callgate made it, checked
+    /// and nothing written: for a listing, which reads only (N3 of the
+    /// re-check of #368). The record of a row that fails is written by
+    /// whoever next acts on that request, under the run's claim.
+    pub(crate) fn seals_hold_read_only(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.bindings(row, now_ms).is_ok()
     }
 
     /// The binding of each of `row`'s items, in order, once its seal is
@@ -1709,19 +1776,19 @@ impl Approvals {
         if row.state != ApprovalState::Approved {
             return Ok(None);
         }
-        Ok(self.check_seals(&row, now_ms).is_ok().then_some(row))
+        Ok(self.bindings(&row, now_ms).is_ok().then_some(row))
     }
 
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
-        let checked = self.check_seals(row, now_ms);
+        let checked = self.bindings(row, now_ms);
         if let Err(invalid) = checked {
             self.invalid(row, invalid).await;
         }
         checked
     }
 
-    /// Every item's binding of `row`, when each item's seal verifies.
-    fn check_seals(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+    /// [`sealed`](Self::sealed)'s check, journaling nothing.
+    fn bindings(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
         row.items
             .iter()
             .map(|item| {
@@ -1736,7 +1803,7 @@ impl Approvals {
                 )?;
                 Ok(bound)
             })
-            .collect::<Result<Vec<_>, Invalid>>()
+            .collect()
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
@@ -1989,6 +2056,19 @@ mod tests {
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;
+
+    /// #341, criterion 9: a stored run's request says what to give the
+    /// assistant, on the line before its choices.
+    #[test]
+    fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let shown = with_resume_line(text.to_owned(), "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8");
+        assert_eq!(
+            shown,
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
+             resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
 
     /// A store that can edit an item's binding as it reads the request
     /// back, as a write to the store's file would.
@@ -2489,6 +2569,40 @@ mod tests {
         }
     }
 
+    /// R6 of the re-check of #291: a denial this engine stores wakes
+    /// `refused`, so `serve` ends the stored run that waited on it then;
+    /// an approval, or an answer refused, wakes nothing.
+    #[tokio::test]
+    async fn app_008_a_stored_denial_wakes_the_sweep() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let woken = || {
+                let refused = engine.refused().clone();
+                async move {
+                    tokio::time::timeout(Duration::from_millis(200), refused.notified())
+                        .await
+                        .is_ok()
+                }
+            };
+            let approved = requested(&fixture).await.approval_id;
+            engine
+                .answer(&approved, Answer::Approve, "local", "terminal", NOW_MS)
+                .await
+                .expect("approved");
+            assert!(!woken().await, "{name}: an approval woke the sweep");
+            let _ = engine
+                .answer(&approved, Answer::Deny, "other", "mcp", NOW_MS + 1)
+                .await;
+            assert!(!woken().await, "{name}: a refused answer woke the sweep");
+            let denied = requested(&fixture).await.approval_id;
+            engine
+                .answer(&denied, Answer::Deny, "local", "mcp", NOW_MS)
+                .await
+                .expect("denied");
+            assert!(woken().await, "{name}: a denial did not wake the sweep");
+        }
+    }
+
     /// Two tasks permitting the same item at once: exactly one is spent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn app_003_racing_permits_spend_an_item_once() {
@@ -2671,74 +2785,6 @@ mod tests {
                 Err(PermitError::NotApproved(ApprovalState::Denied)),
                 "{name}"
             );
-        }
-    }
-
-    /// `withdraw` expires a pending request at once, journaled as expired,
-    /// and an answer after it is refused; a request answered first stays
-    /// as it was answered (F7 of the re-check of #285).
-    #[tokio::test]
-    async fn exe_006_withdraw_expires_a_pending_request_at_once() {
-        for (name, fixture) in fixtures().await {
-            let engine = &fixture.engine;
-            let pending = requested(&fixture).await;
-            let answered = requested(&fixture).await;
-            engine
-                .answer(
-                    &answered.approval_id,
-                    Answer::Approve,
-                    "local",
-                    "terminal",
-                    NOW_MS,
-                )
-                .await
-                .expect("approved");
-            assert_eq!(engine.withdraw(&pending, NOW_MS).await, Ok(true), "{name}");
-            assert_eq!(
-                engine.withdraw(&pending, NOW_MS).await,
-                Ok(false),
-                "{name}: once"
-            );
-            assert_eq!(
-                engine.withdraw(&answered, NOW_MS).await,
-                Ok(false),
-                "{name}: an answered request stays answered"
-            );
-            for (id, state) in [
-                (&pending.approval_id, ApprovalState::Expired),
-                (&answered.approval_id, ApprovalState::Approved),
-            ] {
-                let row = fixture
-                    .store
-                    .approval(id)
-                    .await
-                    .expect("read")
-                    .expect("stored");
-                assert_eq!(row.state, state, "{name}: {id}");
-            }
-            assert_eq!(
-                engine
-                    .answer(
-                        &pending.approval_id,
-                        Answer::Approve,
-                        "local",
-                        "terminal",
-                        NOW_MS
-                    )
-                    .await,
-                Err(AnswerError::Decided(ApprovalState::Expired)),
-                "{name}"
-            );
-            let expired: Vec<Value> = fixture
-                .records("run_1")
-                .await
-                .into_iter()
-                .filter(|(kind, data)| {
-                    *kind == EntryKind::Approval && data["response"] == "expired"
-                })
-                .map(|(_, data)| data["approval_id"].clone())
-                .collect();
-            assert_eq!(expired, [json!(pending.approval_id)], "{name}");
         }
     }
 
@@ -3769,6 +3815,7 @@ mod tests {
             &parts.args,
             parts.kind,
             parts.now_ms,
+            false,
         );
         (text, body::request_body(&row).to_string().len())
     }
@@ -4568,6 +4615,37 @@ mod tests {
                     body.len(),
                     pending.text.len()
                 );
+                // G of the review of #419: a plan stored with its run (#397)
+                // also says what to give the assistant once answered, so its
+                // text is the longest a plan's request has. Run ids are of one
+                // length, so any is the longest.
+                const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+                let stored = fixture
+                    .engine
+                    .prepare_plan(RUN, items.clone(), summary, "code", NOW_MS, true)
+                    .expect("prepared");
+                assert!(
+                    stored
+                        .text
+                        .contains(&format!("then tell the assistant: resume_run {RUN}")),
+                    "{name}: no resume line"
+                );
+                let stored_body = body::request_body(&stored.row).to_string();
+                assert!(
+                    stored_body.len() > body.len(),
+                    "{name}: the resume line is not in the body"
+                );
+                assert!(
+                    stored_body.len() <= callback::MAX_REQUEST_BYTES,
+                    "{name}: the largest stored plan's body is {} bytes, its text {}",
+                    stored_body.len(),
+                    stored.text.len()
+                );
+                println!(
+                    "{name}: stored: body {} bytes, text {} bytes",
+                    stored_body.len(),
+                    stored.text.len()
+                );
             }
         }
     }
@@ -4790,6 +4868,342 @@ mod tests {
                 assert_eq!(item["bound"], json!(bound), "{name}: item {n}");
                 assert_eq!(item["depends"], json!(false), "{name}: item {n}");
             }
+        }
+    }
+
+    // --- APP-005: a call's arguments as values (#428) ---------------------------------
+
+    /// The arguments of #428's criterion 1: a list, an empty list, a nested
+    /// object, `null`, a number, a boolean, a string of 300 characters and a
+    /// string with a newline and U+202E; and, item 2 of the tester's review
+    /// of #434, an integer past 2^53 and one past `u64`, where callgate's
+    /// canonical JSON keeps the exact digits and RFC 8785 would not.
+    fn every_kind() -> Value {
+        let mut arguments = json!({
+            "id": 9_007_199_254_740_993_u64,
+            "recipients": ["a@x.org", "b@x.org"],
+            "cc": [],
+            "meta": {"thread": {"id": 7, "tags": ["x"]}},
+            "reply_to": null,
+            "count": 3,
+            "ratio": 0.5,
+            "urgent": true,
+            "body": "b".repeat(300),
+            "subject": "line one\nline two \u{202e}gnp.exe",
+        });
+        arguments["big"] =
+            serde_json::from_str("18446744073709551617").expect("an integer past u64");
+        arguments
+    }
+
+    /// #428, criteria 1 and 2: a call's item has `arguments_json`, the
+    /// arguments the client sent, value for value; `arguments` is what it
+    /// was; and the gate's own hash of `arguments_json` is the item's
+    /// `args_hash`.
+    #[tokio::test]
+    async fn app_005_a_calls_arguments_json_is_its_arguments_and_hashes_to_its_binding() {
+        let arguments = every_kind();
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert_eq!(
+                item["arguments"],
+                callgate_gate::approvals::shown_arguments(&arguments),
+                "{name}: `arguments` as today"
+            );
+            assert_eq!(
+                item["arguments"]["recipients"],
+                json!(r#"["a@x.org","b@x.org"]"#),
+                "{name}: a list is still shown as its text"
+            );
+            assert_eq!(
+                item["args_hash"],
+                json!(args_hash(&item["arguments_json"]).to_string()),
+                "{name}"
+            );
+            assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 3: each bound site of a plan has `arguments_json`;
+    /// a site it does not bind (dynamic, in a loop) has neither it nor
+    /// `arguments_json_omitted`.
+    #[tokio::test]
+    async fn app_005_a_plans_bound_sites_have_arguments_json_and_no_other_site_does() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let body = body::request_body(&row);
+            let items = body["items"].as_array().expect("items");
+            assert_eq!(items.len(), 4, "{name}");
+            for item in &items[..2] {
+                assert_eq!(
+                    item["arguments_json"],
+                    json!({"order": "o-1", "amount": 5}),
+                    "{name}"
+                );
+                assert_eq!(
+                    item["args_hash"],
+                    json!(args_hash(&item["arguments_json"]).to_string()),
+                    "{name}"
+                );
+            }
+            for item in &items[2..] {
+                assert!(item.get("arguments_json").is_none(), "{name}: {item}");
+                assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+            }
+        }
+    }
+
+    /// #428, criterion 4: a redacted argument is its marker in
+    /// `arguments_json`, never the secret, and the item is bound by its MAC.
+    #[tokio::test]
+    async fn app_005_a_redacted_argument_is_its_marker_in_arguments_json() {
+        const MAC_KEY: [u8; 32] = [5; 32];
+        let config = JournalConfig::default()
+            .redact(["args.code"])
+            .mac_key(MAC_KEY);
+        let real = json!({"to": "bob", "code": "492817", "list": ["x"]});
+        for (name, fixture) in fixtures_with(config).await {
+            let mut asked = asked();
+            asked.arguments = real.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert!(!body.to_string().contains("492817"), "{name}: {body}");
+            assert_eq!(item["arguments_json"]["to"], "bob", "{name}");
+            assert_eq!(item["arguments_json"]["list"], json!(["x"]), "{name}");
+            // The journal's marker (`callgate_journal`'s `REDACTED`), not a
+            // hash of the secret or another stand-in.
+            assert_eq!(item["arguments_json"]["code"], "[redacted]", "{name}");
+            assert_eq!(
+                item["args_mac"],
+                json!(callgate_gate::args_mac(&MAC_KEY, &real).to_string()),
+                "{name}"
+            );
+            assert!(item.get("args_hash").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 5: an item whose arguments are at most
+    /// `MAX_ARGUMENTS_JSON_BYTES` of compact JSON has `arguments_json`; one
+    /// byte more and it has `"arguments_json_omitted": "too_large"` instead,
+    /// and the request is still made and answered.
+    #[tokio::test]
+    async fn app_005_arguments_json_past_its_bound_is_omitted_and_the_request_still_answers() {
+        // `{"text":"…"}` is 11 bytes around the text.
+        let sized = |bytes: usize| json!({"text": "x".repeat(bytes - 11)});
+        let under = sized(body::MAX_ARGUMENTS_JSON_BYTES);
+        let over = sized(body::MAX_ARGUMENTS_JSON_BYTES + 1);
+        assert_eq!(under.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            for (arguments, kept) in [(&under, true), (&over, false)] {
+                let mut asked = asked();
+                asked.arguments = arguments.clone();
+                let pending = fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let item = &body["items"][0];
+                if kept {
+                    assert_eq!(&item["arguments_json"], arguments, "{name}");
+                    assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+                } else {
+                    assert!(item.get("arguments_json").is_none(), "{name}");
+                    assert_eq!(item["arguments_json_omitted"], "too_large", "{name}");
+                }
+                assert!(item["args_hash"].is_string(), "{name}");
+                let id = &pending.approval_id;
+                fixture
+                    .engine
+                    .answer(id, Answer::Approve, "local", "terminal", NOW_MS)
+                    .await
+                    .expect("answered");
+                journal_decided(&fixture, id, NOW_MS).await;
+                assert!(
+                    fixture
+                        .engine
+                        .permit(id, 1, &call(arguments), NOW_MS + 1)
+                        .await
+                        .is_ok(),
+                    "{name}: kept {kept}"
+                );
+            }
+        }
+    }
+
+    /// #428, criterion 6: the largest plan, 64 bound sites with the largest
+    /// arguments a site is bound with and the listed sites past them, each
+    /// bound site with its `arguments_json`, stays within the callback's
+    /// 1 MiB. (A bound site's arguments are shown whole in at most
+    /// `MAX_BOUND_ARGUMENT_BYTES`, so they never reach
+    /// `MAX_ARGUMENTS_JSON_BYTES`.)
+    #[tokio::test]
+    async fn app_005_the_largest_plan_with_its_arguments_json_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        // The most keys a bound site's arguments can hold, each a value
+        // whose shown text is longest for its JSON.
+        let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
+        let mut whole = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = whole.clone();
+            more.insert(format!("k{key:02}"), json!(quotes));
+            if !callgate_gate::approvals::plan_binds_whole(&Value::Object(more.clone())) {
+                break;
+            }
+            whole = more;
+        }
+        let whole = Value::Object(whole);
+        let wide: Value = (0..MAX_SHOWN_ARGUMENTS)
+            .map(|key| (format!("k{key:02}"), json!("😀".repeat(MAX_VALUE_CHARS))))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES + 4)
+            .map(|line| plan_item(line, whole.clone(), "conditional", true, &[]))
+            .collect();
+        let first_listed = items.len() + 1;
+        items.extend(
+            (first_listed..first_listed + MAX_LISTED_SITES + 10)
+                .map(|line| plan_item(line, wide.clone(), "conditional", false, &[])),
+        );
+        let summary = PlanSummary {
+            sites_total: items.len(),
+            sites_shown: items.len(),
+            unresolved: 3,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let with: Vec<&Value> = body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter(|item| item.get("arguments_json").is_some())
+                .collect();
+            assert_eq!(with.len(), MAX_BOUND_SITES, "{name}");
+            assert!(
+                with.iter().all(|item| item["arguments_json"] == whole),
+                "{name}"
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest plan's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes with arguments_json");
+        }
+    }
+
+    /// #434's A1: a call's request holds one item. Both places that make
+    /// one, `Approver::ask` and the batch's asks (`approvals/ask.rs`), pass
+    /// one item each. So the largest call request is one item whose
+    /// arguments are `MAX_ARGUMENTS_JSON_BYTES` of compact JSON in the shape
+    /// that makes `arguments` shown largest:
+    /// - `MAX_SHOWN_ARGUMENTS` values of U+202E, 3 bytes of JSON each and
+    ///   `\u{202e}`, 8 characters, shown, each cut at `MAX_VALUE_CHARS`;
+    /// - one more argument, sorted after them and so not shown, filling the
+    ///   rest.
+    #[tokio::test]
+    async fn app_005_the_largest_call_request_with_its_arguments_json_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        let mut arguments = serde_json::Map::new();
+        for key in 0..MAX_SHOWN_ARGUMENTS {
+            arguments.insert(
+                format!("k{key:02}"),
+                json!("\u{202e}".repeat(MAX_VALUE_CHARS / 8 + 1)),
+            );
+        }
+        let base = Value::Object(arguments.clone()).to_string().len();
+        // `,"zz":""` is 8 bytes around the filler.
+        arguments.insert(
+            "zz".to_owned(),
+            json!("x".repeat(body::MAX_ARGUMENTS_JSON_BYTES - base - 8)),
+        );
+        let arguments = Value::Object(arguments);
+        assert_eq!(arguments.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{name}");
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert!(
+                item["arguments"]["k00"]
+                    .as_str()
+                    .is_some_and(|shown| shown.contains("\\u{202e}")),
+                "{name}: {}",
+                item["arguments"]["k00"]
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest call request's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes for the largest call request");
+        }
+    }
+
+    /// #434: a call's request holds exactly one item. `prepare_for` refuses
+    /// one with no item or with two, so the bound is a rule and not a habit
+    /// of its two callers: nothing is stored, and the caller answers
+    /// `Unavailable`, as for any request that cannot be made.
+    #[tokio::test]
+    async fn app_005_a_call_request_of_other_than_one_item_is_refused_and_nothing_stored() {
+        for (name, fixture) in fixtures().await {
+            for items in [Vec::new(), vec![asked(), asked()]] {
+                let count = items.len();
+                let error = fixture
+                    .engine
+                    .request("run_1", Kind::Call, items, NOW_MS)
+                    .await
+                    .err();
+                assert!(
+                    matches!(error, Some(RequestError::CallItems(n)) if n == count),
+                    "{name}: {count} items: {error:?}"
+                );
+                assert_eq!(
+                    fixture.engine.pending(NOW_MS).await.expect("listed").len(),
+                    0,
+                    "{name}: {count} items stored a request"
+                );
+            }
+            assert!(
+                fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked()], NOW_MS)
+                    .await
+                    .is_ok(),
+                "{name}: one item"
+            );
         }
     }
 }

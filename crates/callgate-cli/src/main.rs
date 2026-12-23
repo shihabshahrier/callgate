@@ -302,7 +302,19 @@ fn cli() -> Command {
         )
 }
 
+/// A backstop (EXE-003, #422): when `main` returns while something still
+/// holds a worker's directory, such as a task the runtime's background
+/// shutdown leaves running, the process's scratch homes are removed anyway.
+struct ReleaseScratch;
+
+impl Drop for ReleaseScratch {
+    fn drop(&mut self) {
+        callgate::release_scratch();
+    }
+}
+
 fn main() -> ExitCode {
+    let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a

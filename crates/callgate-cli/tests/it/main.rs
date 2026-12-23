@@ -2,6 +2,8 @@
 //! crate, see docs/engineering/testing.md).
 
 mod approval_answers;
+// APP-005, #428: `arguments_json` in the request body.
+mod approval_arguments_json;
 mod approval_channels;
 mod approval_expiry;
 mod approval_failures;
@@ -15,11 +17,14 @@ mod budgets;
 mod calling_modes;
 mod catalog_cache;
 mod check;
+#[cfg(unix)]
+mod checkpoints;
 mod closed_output;
 mod config_defaults;
 mod conventions;
 mod conversation_taint;
 mod decision_ids;
+mod denial_escalation;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
@@ -61,7 +66,9 @@ mod renamed_parameters;
 mod repeated_key_paths;
 mod repeated_keys;
 mod replay;
+mod resubmission;
 mod resume_key;
+mod retry_past_wait;
 mod run_taint;
 mod runs;
 mod runtime_ask;
@@ -69,6 +76,9 @@ mod schema;
 mod schema_serve;
 mod schema_worker;
 mod scoped_grants;
+// Workers' scratch directories (EXE-003, #422).
+#[cfg(unix)]
+mod scratch_dirs;
 mod secrets;
 mod serve;
 mod serve_logs;
