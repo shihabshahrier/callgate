@@ -33,6 +33,7 @@ async fn app_005_watch_json_and_the_callback_get_the_same_body() {
         "recipients": ["a@x.org", "b@x.org"],
         "cc": [],
         "note": null,
+        "subject": "\u{1b}[31mred\u{9b}2J \u{202e}gnp.exe",
     });
     let call = call_in_background_with(&client, "refund", arguments.clone());
     let delivered: Value =
@@ -42,7 +43,14 @@ async fn app_005_watch_json_and_the_callback_get_the_same_body() {
         .expect("a request in time")
         .expect("read")
         .expect("watch printed a line");
+    // `watch --json` writes the line through `escape::json`: no raw ESC,
+    // CSI or U+202E from an argument reaches the terminal, and parsing the
+    // line gives the argument back exactly (the architect on #434).
+    for raw in ['\u{1b}', '\u{9b}', '\u{202e}'] {
+        assert!(!line.contains(raw), "a raw {raw:?} in the line: {line:?}");
+    }
     let watched: Value = serde_json::from_str(&line).expect("a JSON request");
+    assert_eq!(watched["items"][0]["arguments_json"], arguments, "{line}");
 
     assert_eq!(watched, delivered, "the two channels' bodies differ");
     let item = &delivered["items"][0];

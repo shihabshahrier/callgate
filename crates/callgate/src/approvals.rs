@@ -3417,9 +3417,12 @@ mod tests {
 
     /// The arguments of #428's criterion 1: a list, an empty list, a nested
     /// object, `null`, a number, a boolean, a string of 300 characters and a
-    /// string with a newline and U+202E.
+    /// string with a newline and U+202E; and, item 2 of the tester's review
+    /// of #434, an integer past 2^53 and one past `u64`, where callgate's
+    /// canonical JSON keeps the exact digits and RFC 8785 would not.
     fn every_kind() -> Value {
-        json!({
+        let mut arguments = json!({
+            "id": 9_007_199_254_740_993_u64,
             "recipients": ["a@x.org", "b@x.org"],
             "cc": [],
             "meta": {"thread": {"id": 7, "tags": ["x"]}},
@@ -3429,7 +3432,10 @@ mod tests {
             "urgent": true,
             "body": "b".repeat(300),
             "subject": "line one\nline two \u{202e}gnp.exe",
-        })
+        });
+        arguments["big"] =
+            serde_json::from_str("18446744073709551617").expect("an integer past u64");
+        arguments
     }
 
     /// #428, criteria 1 and 2: a call's item has `arguments_json`, the
@@ -3526,7 +3532,9 @@ mod tests {
             assert!(!body.to_string().contains("492817"), "{name}: {body}");
             assert_eq!(item["arguments_json"]["to"], "bob", "{name}");
             assert_eq!(item["arguments_json"]["list"], json!(["x"]), "{name}");
-            assert!(item["arguments_json"]["code"].is_string(), "{name}");
+            // The journal's marker (`callgate_journal`'s `REDACTED`), not a
+            // hash of the secret or another stand-in.
+            assert_eq!(item["arguments_json"]["code"], "[redacted]", "{name}");
             assert_eq!(
                 item["args_mac"],
                 json!(callgate_gate::args_mac(&MAC_KEY, &real).to_string()),
@@ -3648,6 +3656,62 @@ mod tests {
                 "{name}: the largest plan's body is {bytes} bytes"
             );
             println!("{name}: body {bytes} bytes with arguments_json");
+        }
+    }
+
+    /// #434's A1: a call's request holds one item. Both places that make
+    /// one, `Approver::ask` and the batch's asks (`approvals/ask.rs`), pass
+    /// one item each. So the largest call request is one item whose
+    /// arguments are `MAX_ARGUMENTS_JSON_BYTES` of compact JSON in the shape
+    /// that makes `arguments` shown largest:
+    /// - `MAX_SHOWN_ARGUMENTS` values of U+202E, 3 bytes of JSON each and
+    ///   `\u{202e}`, 8 characters, shown, each cut at `MAX_VALUE_CHARS`;
+    /// - one more argument, sorted after them and so not shown, filling the
+    ///   rest.
+    #[tokio::test]
+    async fn app_005_the_largest_call_request_with_its_arguments_json_fits_the_callbacks_limit()
+    {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        let mut arguments = serde_json::Map::new();
+        for key in 0..MAX_SHOWN_ARGUMENTS {
+            arguments.insert(
+                format!("k{key:02}"),
+                json!("\u{202e}".repeat(MAX_VALUE_CHARS / 8 + 1)),
+            );
+        }
+        let base = Value::Object(arguments.clone()).to_string().len();
+        // `,"zz":""` is 8 bytes around the filler.
+        arguments.insert(
+            "zz".to_owned(),
+            json!("x".repeat(body::MAX_ARGUMENTS_JSON_BYTES - base - 8)),
+        );
+        let arguments = Value::Object(arguments);
+        assert_eq!(arguments.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{name}");
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert!(
+                item["arguments"]["k00"]
+                    .as_str()
+                    .is_some_and(|shown| shown.contains("\\u{202e}")),
+                "{name}: {}",
+                item["arguments"]["k00"]
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest call request's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes for the largest call request");
         }
     }
 }
