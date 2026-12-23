@@ -304,28 +304,27 @@ impl Surface for CodeMode {
         // A call can wait for its client's answer to an approval (APP-005).
         match self.calls.approver() {
             Some(approver) => {
-                // A plan's `requestState` retry whose call is not the plan's
-                // script changes nothing (criterion 8b of #397): refused
-                // before its answer is taken.
-                if from.retry().is_some() {
-                    let arguments = request.arguments.clone().unwrap_or_default();
-                    let code = match MetaToolCall::parse(request.name.as_ref(), &arguments) {
-                        Ok(MetaToolCall::ExecuteCode { code }) => Some(code),
-                        _ => None,
-                    };
-                    if let Some(refused) = self
-                        .scripts
-                        .plan_retry_refused(&self.calls, code, from)
-                        .await
-                    {
-                        return Ok(refused.into());
+                // The call's script, which a plan's `requestState` retry
+                // must be (criterion 8b of #397).
+                let script = match from.retry() {
+                    Some(_) => {
+                        let arguments = request.arguments.clone().unwrap_or_default();
+                        match MetaToolCall::parse(request.name.as_ref(), &arguments) {
+                            Ok(MetaToolCall::ExecuteCode { code }) => Some(code.to_owned()),
+                            _ => None,
+                        }
                     }
-                }
+                    None => None,
+                };
                 let mode = self.clone();
                 approver
-                    .respond(from, Some(self), &*self.calls, move |from| async move {
-                        Ok(mode.answer(request, &from).await)
-                    })
+                    .respond(
+                        from,
+                        script.as_deref(),
+                        Some(self),
+                        &*self.calls,
+                        move |from| async move { Ok(mode.answer(request, &from).await) },
+                    )
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
@@ -381,7 +380,7 @@ impl Resume for CodeMode {
             .await
     }
 
-    async fn stores(&self, run_id: &str) -> bool {
+    async fn stores(&self, run_id: &str) -> Result<bool, CallToolResult> {
         self.scripts.stores(run_id).await
     }
 

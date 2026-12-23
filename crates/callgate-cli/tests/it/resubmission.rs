@@ -101,6 +101,19 @@ impl Setup {
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
     }
 
+    /// The config served in `hybrid`, listing `direct` directly besides
+    /// the meta-tools.
+    fn hybrid(&self, direct: &[&str]) {
+        let config = self.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config).expect("config");
+        assert!(text.contains("mode = \"code\""), "{text}");
+        let text = text.replace(
+            "mode = \"code\"",
+            &format!("mode = \"hybrid\"\ndirect = {direct:?}"),
+        );
+        callgate_testkit::home::write_config(&config, &text);
+    }
+
     fn path(&self) -> &Path {
         self.dir.path()
     }
@@ -3046,4 +3059,106 @@ async fn app_001_a_wrong_script_retry_changes_nothing_even_where_a_seal_is_broke
         "the run did not end once"
     );
     assert_eq!(made(&setup), (0, 0), "a broken seal ran the script");
+}
+
+/// The `approval` records of request `approval_id` in `dir`'s journal.
+async fn approvals_of(dir: &Path, approval_id: &str) -> usize {
+    crate::support::journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.kind == callgate_journal::EntryKind::Approval
+                && entry.data["approval_id"] == json!(approval_id)
+        })
+        .count()
+}
+
+/// The architect's review of #419, A: a stored plan wait that ended on
+/// its denial ends once in all (criterion 4, ruling 2). The denial is
+/// collected by each of the three continuations, its end delivered and
+/// its row gone. A later `requestState` retry with the same state, on a
+/// `serve` with no call waiting for it (here, after a restart), finds the
+/// plan claimed: `approval_decided`, with one `approval` record and one
+/// `run_finished`, and nothing ran.
+#[rstest::rstest]
+#[case::by_resume_run("resume_run")]
+#[case::by_the_identical_script("script")]
+#[case::by_a_request_state_retry("retry")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_retry_after_a_delivered_plan_denial_ends_nothing_twice(#[case] collector: &str) {
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    deny(&setup, &request).await;
+    let collect = match collector {
+        "resume_run" => resume_params(&run, Some("c1")),
+        "script" => execute(PLANNED, Some("c1")),
+        _ => retry(execute(PLANNED, Some("c1")), &state, approve()),
+    };
+    let refused = completed(at_once(&client, collect).await);
+    stop_answering(child, client).await;
+    let (child, client) = setup.serve_answering().await;
+    let again = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    stop_answering(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(
+        approvals_of(setup.path(), &request).await,
+        1,
+        "the denial was journaled again"
+    );
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "the run ended twice");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+/// The architect's review of #419, B: criterion 8b in every mode. In
+/// `hybrid`, a `tools/call` of a directly listed tool that carries a
+/// stored plan's `requestState` is never the plan's script. It gets
+/// `invalid_answer` before its answer is taken: the request stays
+/// pending, nothing is journaled as `approval_invalid`, the run stays
+/// stored, and the direct call is not made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_state_on_a_hybrid_direct_call_changes_nothing() {
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    setup.hybrid(&["svc.ping"]);
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    let direct = completed(
+        at_once(
+            &client,
+            retry(
+                params("svc__ping", json!({}), Some("c1")),
+                &state,
+                approve(),
+            ),
+        )
+        .await,
+    );
+    let pending = setup.pending().await;
+    stop_answering(child, client).await;
+    assert_eq!(code_of(&direct), "invalid_answer", "{direct}");
+    assert_eq!(setup.called("ping"), 0, "the direct call was made");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0]["id"], json!(request), "{pending:?}");
+    assert_eq!(invalid_entries(setup.path(), &request).await, 0);
+    stored(&setup, &run).await;
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
 }

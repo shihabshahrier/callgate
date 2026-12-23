@@ -558,11 +558,14 @@ impl Scripts {
 
     /// The retry, on this `serve`, of run `run_id` whose script waited for
     /// the plan of request `approval_id` on another (APP-001, ruling on
-    /// #288): the retry's answer has decided the request. Plan waits are
-    /// not stored, so the script is analyzed again: it runs only if it is
-    /// the script the request was made for (its MAC) and its plan is the
-    /// request's, and only if this retry claims the plan first. A denied or
-    /// expired plan ends the run here instead.
+    /// #288): the retry's answer has decided the request. The run has no
+    /// stored row (runs are not stored here, or its row is gone once its
+    /// end was given; a stored one is continued from its row, #397), so
+    /// the script is analyzed again: it runs only if it is the script the
+    /// request was made for (its MAC) and its plan is the request's, and
+    /// only if this retry claims the plan first. A denied or expired plan
+    /// ends the run here instead. A plan whose run ended already was
+    /// claimed by whoever ended it: the retry gets `approval_decided`.
     #[allow(clippy::too_many_arguments)]
     async fn run_planned(
         &self,
@@ -985,45 +988,26 @@ impl Scripts {
         }
     }
 
-    /// Whether run `run_id` of the caller is stored ([`Resume::stores`]):
-    /// a row that cannot be read is no stored run.
+    /// Whether run `run_id` of the caller is stored ([`Resume::stores`]).
+    /// A row that cannot be read is "cannot tell": `Err` with
+    /// `journal_error`, and the retry takes nothing (C of the review of
+    /// #419).
     ///
     /// [`Resume::stores`]: crate::approvals::Resume::stores
-    pub(crate) async fn stores(&self, run_id: &str) -> bool {
+    pub(crate) async fn stores(&self, run_id: &str) -> Result<bool, CallToolResult> {
         let Some(suspensions) = self.suspensions.as_deref() else {
-            return false;
+            return Ok(false);
         };
-        is_run_id(run_id)
-            && matches!(suspensions.peek(run_id).await, Ok(Some(row)) if row.user == LOCAL_USER)
-    }
-
-    /// The refusal of a plan's `requestState` retry from `from` whose call
-    /// is not the plan's script, `code` (criterion 8b of #397):
-    /// `invalid_answer`, before its answer is taken, so the request stays
-    /// as it was, nothing is journaled and a stored run stays stored. The
-    /// script's MAC is checked first, and reads none of the plan's items
-    /// (N3 of the re-check of #288). `None` when the retry carries no
-    /// plan's state, or one past its request's expiry, or its call is the
-    /// plan's script, or the request cannot be read: the retry goes on,
-    /// and is answered where its request is read.
-    pub(crate) async fn plan_retry_refused(
-        &self,
-        calls: &Calls,
-        code: Option<&str>,
-        from: &CallContext,
-    ) -> Option<CallToolResult> {
-        let approver = calls.approver()?;
-        let (run_id, approval_id) = approver.plan_retry(from)?;
-        let engine = approver.engine();
-        let now = engine.now_ms();
-        let row = engine.row(&approval_id).await.ok()??;
-        if row.expires_at_ms <= now {
-            return None;
+        if !is_run_id(run_id) {
+            return Ok(false);
         }
-        let ours = row.run_id == run_id
-            && row.user == LOCAL_USER
-            && code.is_some_and(|code| engine.plan_script_is(&row, code, now));
-        (!ours).then(|| error_result(&not_the_plan(&run_id, &approval_id)))
+        match suspensions.peek(run_id).await {
+            Ok(row) => Ok(row.is_some_and(|row| row.user == LOCAL_USER)),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                Err(error_result(&store_unavailable(run_id)))
+            }
+        }
     }
 
     /// The first request besides `approval_id` that run `run_id`, stored
@@ -1209,11 +1193,18 @@ impl Scripts {
     ///
     /// The plan no longer holds when an item's seal is broken, when its
     /// script MAC does not name this script, run and request, or when the
-    /// script analyzed again with the catalog and policy now gives another
-    /// plan (the policy or the listing changed): the run ends there, and
-    /// nothing runs (criterion 8a). Its answer is kept on its row and given
-    /// once: `approval_unavailable` for the seal, as a live wait's is, and
-    /// `invalid_answer` for the changed plan.
+    /// script analyzed again with the catalog, policy and taint now gives
+    /// another plan (the policy, the listing or the conversation's taint
+    /// changed): the run ends there, and nothing runs (criterion 8a). Its
+    /// answer is kept on its row and given once: `approval_unavailable` for
+    /// the seal, as a live wait's is, and `invalid_answer` for the changed
+    /// plan. A plan a person denied, or that expired, ends the run with
+    /// that answer: a run claimed again can find one, its claimer having
+    /// stopped before it ended the run (F of the review of #419).
+    ///
+    /// Once the seals hold, the plan is claimed and its answer journaled
+    /// before the run ends or starts, so the journal has the person's
+    /// answer however the run ends, once (ruling E of the review of #419).
     #[allow(clippy::too_many_arguments)]
     async fn continue_plan(
         &self,
@@ -1270,24 +1261,14 @@ impl Scripts {
         };
         // Nothing of the plan is read before every item's seal holds (N3 of
         // the re-check of #288): a broken one is journaled as
-        // `approval_invalid`.
-        if request.state != ApprovalState::Approved
-            || !engine.seals_hold(&request, now).await
-            || !engine.plan_script_is(&request, &snapshot.code, now)
-        {
+        // `approval_invalid`. A request still pending was not answered: its
+        // row in the store was changed.
+        if request.state == ApprovalState::Pending || !engine.seals_hold(&request, now).await {
             return end(plan_refused(run_id, &PlanAnswer::Unavailable)).await;
         }
-        // The same script, analyzed again with the catalog and policy now,
-        // must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, &snapshot.code).await {
-            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
-            _ => false,
-        };
-        if !same {
-            return end(plan_changed(run_id, &approval_id)).await;
-        }
-        // One claimer of the plan journals its answer. A run claimed again
-        // was claimed with its plan by the claimer that stopped.
+        // One claimer of the plan journals its answer, before the run ends
+        // or starts. A run claimed again was claimed with its plan by the
+        // claimer that stopped.
         match engine.claim_plan(&approval_id).await {
             Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
             Ok(false) if again => {}
@@ -1315,6 +1296,31 @@ impl Scripts {
                 calls.leave(run_id);
                 return error_result(&store_unavailable(run_id));
             }
+        }
+        // A person refused the plan, or nobody answered it in time.
+        let refused = match request.state {
+            ApprovalState::Denied => Some(PlanAnswer::Denied {
+                approval_id: approval_id.clone(),
+            }),
+            ApprovalState::Expired => Some(PlanAnswer::Expired {
+                approval_id: approval_id.clone(),
+            }),
+            ApprovalState::Approved | ApprovalState::Pending => None,
+        };
+        if let Some(refused) = refused {
+            return end(plan_refused(run_id, &refused)).await;
+        }
+        if !engine.plan_script_is(&request, &snapshot.code, now) {
+            return end(plan_refused(run_id, &PlanAnswer::Unavailable)).await;
+        }
+        // The same script, analyzed again with the catalog, policy and
+        // taint now, must give the plan the person answered.
+        let same = match crate::plan::analyze(calls, run_id, &snapshot.code).await {
+            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
+            _ => false,
+        };
+        if !same {
+            return end(plan_changed(run_id, &approval_id)).await;
         }
         // What it sent before a claimer stopped is served from its journal,
         // whose chain is checked first (forward note 3).
@@ -2294,6 +2300,20 @@ async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallToolResult> {
         .filter_map(|entry| entry.data["sequence"].as_u64())
         .filter(|seq| !answered.contains(seq))
         .collect();
+    // A run that waited for its plan, and asked nothing else, ran nothing:
+    // its refusal says the script was not run, as it did when the run
+    // ended (F of the review of #419).
+    let waited_for_plan = entries.iter().any(|entry| {
+        entry.kind == callgate_journal::EntryKind::RunState
+            && entry.data["state"] == RunStateKind::AwaitingPlanApproval.as_str()
+    });
+    if waited_for_plan && waited.is_empty() {
+        return Some(error_result(&plan_wait_refused(
+            run_id,
+            approval_id,
+            refusal,
+        )));
+    }
     Some(error_result(&run_refused(
         run_id,
         approval_id,
@@ -2545,6 +2565,14 @@ async fn standing(
 /// for the first resubmission of its script, until its sealed end (point 3
 /// of the re-check of #368). `None` when another process claimed it first,
 /// or the row keeps an answer already: an ended run is not ended again.
+///
+/// A run that waited for its plan has its plan claimed before the plan's
+/// answer is journaled (A of the review of #419): a later `requestState`
+/// retry with the plan's state, once the row is gone, finds it claimed
+/// and gets `approval_decided`, so nothing is journaled or ended twice.
+/// A plan another process claimed first was ended there: the row goes,
+/// and nothing is journaled here. A claim the store cannot tell leaves
+/// the row claimed, its lease running, for a later continuation.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -2562,6 +2590,9 @@ async fn end_refused(
             return None;
         }
     };
+    // A run that waited for its plan ran nothing: its refusal says the
+    // script was not run (#397).
+    let plan = suspensions.open(row).is_ok_and(|stored| stored.plan);
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
@@ -2571,19 +2602,30 @@ async fn end_refused(
         {
             let id = id.as_str();
             match engine.row(id).await {
+                // Past its expiry, a plan's retry is answered how its
+                // request ended, and never runs the script: it needs no
+                // claim.
                 Ok(Some(request)) if request.state == ApprovalState::Pending => {
                     if let Err(error) = engine.expire(id, now).await {
                         tracing::warn!(run_id, error = %error, "an approval request could not be expired");
                     }
                 }
+                Ok(Some(request)) if plan => match engine.claim_plan(id).await {
+                    Ok(true) => engine.journal_decided(&request, now).await,
+                    Ok(false) => {
+                        suspensions.remove(run_id).await;
+                        return Some(error_result(&plan_claimed(run_id, id)));
+                    }
+                    Err(error) => {
+                        tracing::warn!(run_id, error = %error, "a plan could not be claimed");
+                        return Some(error_result(&store_unavailable(run_id)));
+                    }
+                },
                 Ok(Some(request)) => engine.journal_decided(&request, now).await,
                 _ => {}
             }
         }
     }
-    // A run that waited for its plan ran nothing: its refusal says the
-    // script was not run (#397).
-    let plan = suspensions.open(row).is_ok_and(|stored| stored.plan);
     let answer = error_result(&if plan {
         plan_wait_refused(run_id, approval_id, refusal)
     } else {
@@ -3822,7 +3864,7 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
 /// The error of a plan's retry whose script, or whose plan analyzed again,
 /// is not the one its request was made for (APP-001): nothing runs, and the
 /// request is left as it is.
-fn not_the_plan(run_id: &str, approval_id: &str) -> ModelError {
+pub(crate) fn not_the_plan(run_id: &str, approval_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::InvalidAnswer,
         "The retried script is not the one whose plan was asked about, so it was not run.",
@@ -3834,15 +3876,16 @@ fn not_the_plan(run_id: &str, approval_id: &str) -> ModelError {
 
 /// The error of a run whose plan was approved, and whose script, analyzed
 /// again, no longer gives that plan (APP-001; criterion 8a of #397): the
-/// policy or the listing changed since. Nothing ran, and the script is the
-/// same: it must be run again for a new plan.
+/// policy, the listing or the conversation's taint changed since. Nothing
+/// ran, and the script is the same: it must be run again for a new plan.
 fn plan_changed(run_id: &str, approval_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::InvalidAnswer,
         "The script was not run: its plan changed since it was approved, so that approval no \
          longer holds.",
-        "The policy or the tools changed after the person approved the plan, and the script's \
-         tool calls are no longer the ones they were shown.",
+        "The policy, the tools, or the labels of what the conversation has read changed after \
+         the person approved the plan, and the script's tool calls are no longer the ones they \
+         were shown.",
         "Run the script again: it asks for a new plan.",
     )
     .details(json!({"run_id": run_id, "approval_id": approval_id}))

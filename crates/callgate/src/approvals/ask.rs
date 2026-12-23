@@ -371,7 +371,7 @@ impl Approver {
                 // The live run continues only if it claims the stored run:
                 // a resume on another replica may have claimed it first.
                 if let Some(suspend) = &ask.suspend
-                    && !suspend.claim(&approval_id).await
+                    && !matches!(suspend.claim(&approval_id).await, Ok(true))
                 {
                     return Waited::Suspended {
                         approval_id,
@@ -383,7 +383,7 @@ impl Approver {
         };
         if let Some(suspend) = &ask.suspend
             && matches!(waited, Answered::Expired { .. })
-            && !suspend.claim(&approval_id).await
+            && !matches!(suspend.claim(&approval_id).await, Ok(true))
         {
             return Waited::Suspended {
                 approval_id,
@@ -509,7 +509,7 @@ impl Approver {
         }
         // Every request is answered: the live run goes on only if it claims
         // the stored run, which a resume elsewhere may have claimed first.
-        if !suspend.claim(&waits[0].approval_id).await {
+        if !matches!(suspend.claim(&waits[0].approval_id).await, Ok(true)) {
             let open = waits
                 .iter()
                 .zip(&each)
@@ -701,11 +701,21 @@ impl Approver {
             WaitEnd::Decided(row) => {
                 // The stored run goes on here only if this wait claims it:
                 // a continuation on another `serve` may have claimed it
-                // first, and goes on there.
-                if let Some(suspend) = &ask.suspend
-                    && !suspend.claim(&approval_id).await
-                {
-                    return PlanAnswer::Elsewhere { approval_id };
+                // first, and goes on there. A claim the store cannot tell
+                // leaves the run stored, as a wait past the short wait
+                // does, for its next continuation (D of the review of
+                // #419).
+                if let Some(suspend) = &ask.suspend {
+                    match suspend.claim(&approval_id).await {
+                        Ok(true) => {}
+                        Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                        Err(_) => {
+                            return PlanAnswer::Stored {
+                                approval_id,
+                                expires_at_ms,
+                            };
+                        }
+                    }
                 }
                 // A decided plan whose row changed in the store answers
                 // nothing (N3 of the re-check of #288): journaled as
@@ -734,10 +744,17 @@ impl Approver {
             // Expired here, and journaled with it. A stored run is ended
             // by whoever claims it.
             WaitEnd::ExpiredHere => {
-                if let Some(suspend) = &ask.suspend
-                    && !suspend.claim(&approval_id).await
-                {
-                    return PlanAnswer::Elsewhere { approval_id };
+                if let Some(suspend) = &ask.suspend {
+                    match suspend.claim(&approval_id).await {
+                        Ok(true) => {}
+                        Ok(false) => return PlanAnswer::Elsewhere { approval_id },
+                        Err(_) => {
+                            return PlanAnswer::Stored {
+                                approval_id,
+                                expires_at_ms,
+                            };
+                        }
+                    }
                 }
                 PlanAnswer::Expired { approval_id }
             }
