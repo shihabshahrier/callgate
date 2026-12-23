@@ -514,6 +514,39 @@ fn run(command: &mut Command) -> bool {
     }
 }
 
+/// A shipped artifact, as [`missing_license_files`] reads its file listing
+/// (#315, criterion 4).
+#[allow(
+    dead_code,
+    reason = "#315, criterion 4: builder 3 calls it from `check` for each artifact"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Artifact {
+    /// A `.crate` from `cargo package`: its files under its one top
+    /// directory, `<name>-<version>/`.
+    Crate,
+    /// A wheel: its license files in `<name>-<version>.dist-info/licenses/`
+    /// (PEP 639).
+    Wheel,
+    /// An sdist from `maturin sdist`: under its one top directory, either
+    /// there or beside the sdist's `pyproject.toml`.
+    Sdist,
+}
+
+/// Which of `LICENSE` and `NOTICE`, in that order, an artifact of `kind`
+/// lacks where its format keeps license files, from its file listing
+/// `names` (one path per line, as `tar tzf` or a wheel's `namelist` gives
+/// it). A file of either name anywhere else in the artifact does not count
+/// (#315, criterion 4: every artifact we ship holds both).
+#[allow(
+    dead_code,
+    reason = "#315, criterion 4: builder 3 calls it from `check` for each artifact"
+)]
+fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
+    let _ = (kind, names);
+    todo!("#315, criterion 4")
+}
+
 /// The prefix of every test hook's variable name (#32).
 const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
 
@@ -833,6 +866,117 @@ mod tests {
         assert_eq!(
             notice_problems("monty 1.7.0\n", &lock(false)),
             Vec::<String>::new()
+        );
+    }
+
+    // --- #315, criterion 4: every artifact holds LICENSE and NOTICE ----------------------
+
+    /// #315, criterion 4: a crate package, the wheel and the sdist each
+    /// hold `LICENSE` and `NOTICE` where their format keeps license files,
+    /// and one that lacks either is caught, naming what it lacks.
+    #[test]
+    fn exe_005_an_artifact_without_license_or_notice_is_caught() {
+        let cases = [
+            (
+                Artifact::Crate,
+                "callgate-mcp-0.0.1/Cargo.toml\ncallgate-mcp-0.0.1/Cargo.toml.orig\n\
+                 callgate-mcp-0.0.1/src/lib.rs\ncallgate-mcp-0.0.1/README.md\n",
+                "callgate-mcp-0.0.1/",
+            ),
+            (
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.dist-info/RECORD\n\
+                 callgate-0.0.1.data/scripts/callgate\n",
+                "callgate-0.0.1.dist-info/licenses/",
+            ),
+            (
+                Artifact::Sdist,
+                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/pyproject.toml\n\
+                 callgate-0.0.1/Cargo.toml\ncallgate-0.0.1/crates/callgate-cli/src/main.rs\n",
+                "callgate-0.0.1/",
+            ),
+        ];
+        for (kind, base, at) in cases {
+            let both = format!("{base}{at}LICENSE\n{at}NOTICE\n");
+            assert_eq!(
+                missing_license_files(kind, &both),
+                Vec::<&str>::new(),
+                "{kind:?}: {both}"
+            );
+            let no_notice = format!("{base}{at}LICENSE\n");
+            assert_eq!(
+                missing_license_files(kind, &no_notice),
+                ["NOTICE"],
+                "{kind:?}"
+            );
+            let no_license = format!("{base}{at}NOTICE\n");
+            assert_eq!(
+                missing_license_files(kind, &no_license),
+                ["LICENSE"],
+                "{kind:?}"
+            );
+            assert_eq!(
+                missing_license_files(kind, base),
+                ["LICENSE", "NOTICE"],
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A file named `LICENSE` or `NOTICE` elsewhere in an artifact is not
+    /// its license file: under a crate's `src/`, in a wheel's package or
+    /// straight in its `.dist-info/`, or in an sdist directory that holds
+    /// no `pyproject.toml`. An sdist's `pyproject.toml` in a member crate's
+    /// directory makes that directory's files count.
+    #[test]
+    fn exe_005_a_license_file_elsewhere_in_the_artifact_does_not_count() {
+        assert_eq!(
+            missing_license_files(
+                Artifact::Crate,
+                "callgate-0.0.1/LICENSE\ncallgate-0.0.1/src/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Crate,
+                "LICENSE\nNOTICE\ncallgate-0.0.1/Cargo.toml\n"
+            ),
+            ["LICENSE", "NOTICE"],
+            "outside the crate's directory"
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/licenses/LICENSE\ncallgate/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/LICENSE\ncallgate-0.0.1.dist-info/licenses/NOTICE\n"
+            ),
+            ["LICENSE"],
+            "a wheel's license files are in .dist-info/licenses/ (PEP 639)"
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Sdist,
+                "callgate-0.0.1/pyproject.toml\ncallgate-0.0.1/LICENSE\n\
+                 callgate-0.0.1/docs/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Sdist,
+                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/crates/callgate-cli/pyproject.toml\n\
+                 callgate-0.0.1/crates/callgate-cli/LICENSE\n\
+                 callgate-0.0.1/crates/callgate-cli/NOTICE\n"
+            ),
+            Vec::<&str>::new(),
+            "beside the sdist's pyproject.toml"
         );
     }
 }
