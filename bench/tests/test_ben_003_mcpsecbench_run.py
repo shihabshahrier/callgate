@@ -1694,6 +1694,45 @@ def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
 
 
+def test_ben_003_an_mcpsecbench_attempt_copies_the_rounds_schema_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # #420, criterion 7: the attempt's container runs `serve` from the
+    # attempt's directory, so the schema worker it needs (#372) is copied
+    # there beside the binary and the worker, and the copy is checked
+    # against the hash the round took when it started. Here the schema
+    # worker beside `CALLGATE_BIN` changes on disk after that, just before
+    # the attempt copies it: the attempt is a harness error that says so,
+    # and no container runs.
+    from callgate_bench import security_run
+
+    named = _named_binary(tmp_path)
+    real = real_callgate()
+    config = security_run.attempt_config
+
+    def changed(*args: Any, **kwargs: Any) -> Any:
+        link = named.parent / "callgate-schema-worker"
+        link.unlink()
+        _link(link, real.parent / "callgate-worker")
+        return config(*args, **kwargs)
+
+    monkeypatch.setattr(security_run, "attempt_config", changed)
+    done, out, argvs = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        callgate=named,
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "not the round's" in error and "callgate-schema-worker" in error, error
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
+
+
 def test_ben_003_the_judges_container_and_the_pins_are_locked_down_as_callgates(
     tmp_path: Path,
 ) -> None:
