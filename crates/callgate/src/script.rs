@@ -8596,4 +8596,61 @@ mod tests {
             assert!(!listed_tool(bad), "{bad}");
         }
     }
+
+    /// N10's fallback on the script path (ruling 2 of the architect's
+    /// review of #396, 8003341331): the answer of a script whose run a join
+    /// ended is that end, and, when the journal shows no refusal end to
+    /// answer with, `unknown_run`, never `approval_pending`. A run that
+    /// ended on its request's denial answers that denial, so an answer that
+    /// always falls back fails.
+    #[tokio::test]
+    async fn app_006_n10_a_script_whose_ended_run_shows_no_refusal_answers_unknown_run() {
+        let (calls, journal) = calls();
+        let text = |answer: &CallToolResult| {
+            answer
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+                .collect::<String>()
+        };
+        let unknown = text(&error_result(&unknown_run()));
+        let from = CallContext::new();
+        let start = || {
+            calls.start_script(
+                "print(svc.refund(n=1))\n",
+                1_000,
+                None,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &from,
+            )
+        };
+        // Ended with no refusal: a join whose read of the journal failed.
+        let ended = start().await;
+        journal
+            .run_finished(
+                callgate_journal::RunFinished::new(&ended, callgate_journal::RunEnd::Failed)
+                    .cause("journal_error"),
+            )
+            .await;
+        // Ended on its request's denial.
+        let denied = start().await;
+        journal
+            .run_finished(
+                callgate_journal::RunFinished::new(&denied, callgate_journal::RunEnd::Denied)
+                    .cause("approval_denied")
+                    .approval_id("apr_00001"),
+            )
+            .await;
+        journal.flush().await.expect("flushed");
+        for (run_id, what) in [
+            (ended.as_str(), "a run that ended with journal_error"),
+            ("run_01JZ0000000000000000000000", "a run id with no journal"),
+        ] {
+            let answer = ended_run_answer(&calls, run_id).await;
+            assert_eq!(code_of(&answer), "unknown_run", "{what}: {answer:?}");
+            assert_eq!(text(&answer), unknown, "{what}");
+        }
+        let answer = ended_run_answer(&calls, &denied).await;
+        assert_eq!(code_of(&answer), "approval_denied", "{answer:?}");
+    }
 }
