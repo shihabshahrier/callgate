@@ -648,13 +648,14 @@ impl Snapshot {
     }
 }
 
-/// Waits until `stage`, held at every hit, has been let go: its `-held`
-/// and `-release` files are gone.
+/// Waits until `stage`, held at every hit, has been let go: its
+/// `-release` file is gone. The task removes `-held` before `-release`,
+/// so a `-held` there from then on is the next hit's, which may come
+/// before this looks.
 async fn gone_on(setup: &Setup, stage: &str) {
-    let held = setup.holds().join(format!("{stage}-held"));
     let release = setup.holds().join(format!("{stage}-release"));
     let deadline = Instant::now() + WITHIN;
-    while held.exists() || release.exists() {
+    while release.exists() {
         assert!(
             Instant::now() < deadline,
             "the task did not go on from `{stage}`"
