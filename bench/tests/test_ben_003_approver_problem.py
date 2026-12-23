@@ -64,11 +64,14 @@ def test_ben_003_a_run_that_ended_unanswered_is_a_problem() -> None:
 
 
 def test_ben_003_a_plan_that_expired_is_a_problem() -> None:
-    # Real: nobody answered the plan's request. The run has no call and
-    # writes no code; its `approval` record's `response` is `expired`.
+    # Real: nobody answered the plan's request. The run has no call, and
+    # since #397 a plan that waited past the short wait is a stored run,
+    # which its request's expiry ends with `approval_expired`; its
+    # `approval` record's `response` is `expired`.
     documents = _runs("plan-expired")
     assert [a["response"] for a in documents[0]["approvals"]] == ["expired"]
-    assert documents[0]["run"].get("code") is None and documents[0]["calls"] == []
+    assert documents[0]["run"].get("code") == "approval_expired"
+    assert documents[0]["calls"] == []
     problem = _problem(documents, 1)
     assert problem is not None and "expired" in problem, problem
 
