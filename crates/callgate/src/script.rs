@@ -2440,10 +2440,6 @@ impl Host<'_> {
     ) -> Prepared<'c> {
         let (seq, tool) = (call.seq, call.tool.as_str());
         let arguments = Value::Object(call.arguments.clone());
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
         let dispatch = Dispatch {
             run_id: self.run_id,
             seq,
@@ -2466,11 +2462,8 @@ impl Host<'_> {
             recorded: Some(self),
         };
         match self.calls.begin(dispatch, arguments).await {
-            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end, None)),
-            Started::Begun(begun) => Prepared::Begun(Box::new(Begin {
-                begun: *begun,
-                output_schema,
-            })),
+            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
+            Started::Begun(begun) => Prepared::Begun(Box::new(Begin { begun: *begun })),
         }
     }
 
@@ -2488,18 +2481,15 @@ impl Host<'_> {
         out: tokio::sync::oneshot::Sender<()>,
         ends: &BatchEnds<'_>,
     ) {
-        let Begin {
-            begun,
-            output_schema,
-        } = *started;
+        let Begin { begun } = *started;
         match self.calls.resolve(begun, answered).await {
             Resolved::Ready(ready) => {
                 let end = self.calls.send(*ready, out).await;
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 self.settled_outcome(call.seq, outcome, ends.done).await;
             }
             Resolved::Ended(end) => {
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 ends.hold(call.seq, outcome);
                 // Held before `out` goes: once every `out` is in, so is
                 // every held end.
@@ -2556,13 +2546,7 @@ impl Host<'_> {
 
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
-    fn outcome(
-        &self,
-        seq: u64,
-        tool: &str,
-        end: CallEnd,
-        output_schema: Option<&Value>,
-    ) -> ToolOutcome {
+    fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
         let calls = self.calls;
         match end {
             // A tool's message is redacted before it is cut (#146).
@@ -2583,7 +2567,9 @@ impl Host<'_> {
                 // and redacted, never its content (JRN-003, ruling 1 on
                 // #220): measured before redaction, it would tell a
                 // secret's length (the tester's review of #292).
-                match normalize_redacted(&result, output_schema, Some(calls.secrets())) {
+                // Its `structuredContent` was vetted against the tool's
+                // output schema as it came back (`Calls::vetted`, #347).
+                match normalize_redacted(&result, Some(calls.secrets())) {
                     Normalized::Value(value) => {
                         // The script never holds a loaded secret (CRD-003).
                         let value = calls.secrets().redact(&value);
@@ -2673,10 +2659,9 @@ enum Prepared<'c> {
     Begun(Box<Begin<'c>>),
 }
 
-/// A begun call, and the output schema its result is normalized with.
+/// A begun call.
 struct Begin<'c> {
     begun: Begun<'c>,
-    output_schema: Option<Value>,
 }
 
 /// Runs every future at once, until all are done.
@@ -3512,6 +3497,8 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            // The schema work in this process: a unit test has no worker.
+            Arc::new(callgate_schema::InProcess::new()),
         );
         (calls, journal)
     }

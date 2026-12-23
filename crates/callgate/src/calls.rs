@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
+use callgate_catalog::{
+    ArgumentsError, Catalog, InputSchemas, Note, ObservedType, OutputSchemas, SchemaCheck, Vouch,
+};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
@@ -34,7 +36,7 @@ use callgate_policy::labels::LabelUse;
 use callgate_policy::{Caller, Unknowns};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
@@ -56,6 +58,13 @@ const SEQUENCE: u64 = 1;
 /// name (ruling 4 on #215). Runs and approval bindings name it.
 pub(crate) const LOCAL_USER: &str = "local";
 
+/// Most milliseconds between two lines about results dropped for one tool's
+/// refused output schema (item 4 of the architect's re-check on #372).
+const REFUSED_RESULT_INTERVAL_MS: u64 = 60_000;
+
+/// Most tools whose dropped results are counted at once.
+const MAX_COUNTED_TOOLS: usize = 4096;
+
 /// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
@@ -66,9 +75,17 @@ pub(crate) struct Calls {
     run_ids: RunIds,
     /// What is redacted from every answer, tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
-    /// The tools' input schemas, compiled, that every call is checked
-    /// against before the gate (#113).
+    /// The tools' input schemas, that every call is checked against before
+    /// the gate (#113), in a schema worker (#347).
     schemas: InputSchemas,
+    /// The tools' output schemas, that a result's `structuredContent` is
+    /// vetted against (TYP-003), in a schema worker (#347).
+    outputs: OutputSchemas,
+    /// Results dropped because their tool's output schema is refused, by
+    /// tool: when the last line about them was logged, in milliseconds on
+    /// `serve`'s clock, and how many since (item 4 of the architect's
+    /// re-check on #372).
+    refused_results: Mutex<HashMap<String, (u64, u64)>>,
     /// The spans of runs and calls, when telemetry is on (JRN-006).
     telemetry: Telemetry,
     /// The configured servers `[servers]` excludes, with why (CON-006):
@@ -221,6 +238,7 @@ impl fmt::Debug for Calls {
 }
 
 impl Calls {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dispatcher: Arc<Dispatcher>,
         gate: Gate,
@@ -229,6 +247,7 @@ impl Calls {
         run_ids: RunIds,
         secrets: Arc<LoadedSecrets>,
         pins: Arc<Pins>,
+        schemas: Arc<dyn SchemaCheck>,
     ) -> Self {
         Self {
             listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
@@ -237,7 +256,9 @@ impl Calls {
             journal,
             run_ids,
             secrets,
-            schemas: InputSchemas::new(),
+            schemas: InputSchemas::new(schemas.clone()),
+            outputs: OutputSchemas::new(schemas),
+            refused_results: Mutex::default(),
             telemetry: Telemetry::off(),
             excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
@@ -1231,7 +1252,13 @@ impl Calls {
                     format!(
                         "`{name}` was not called: its arguments do not match its input schema at {place}."
                     ),
-                    &sentence(&format!("{message} (the value: {value})")),
+                    // No value is quoted at a pointer the worker cut (F12 of
+                    // the review of #372).
+                    &sentence(&if value.is_empty() {
+                        message
+                    } else {
+                        format!("{message} (the value: {value})")
+                    }),
                     "Fix the arguments to match the tool's schema (`get_tool` shows it) and call \
                      it again.",
                     Some(self.secrets.as_ref()),
@@ -1249,6 +1276,24 @@ impl Calls {
                 ),
                 format!(
                     "Use another tool, or tell the user that the server `{server}` must fix the tool's schema."
+                ),
+                Some(self.secrets.as_ref()),
+            ),
+            // #347: the check, not the schema, failed: this call is not made.
+            ArgumentsError::CheckFailed { reason } => ModelError::with_outside_reason(
+                ErrorCode::ToolSchemaInvalid,
+                format!(
+                    "`{name}` was not called: its arguments could not be checked against its \
+                     input schema."
+                ),
+                &format!(
+                    "callgate checks every call against its tool's schema and never skips the \
+                     check: {}.",
+                    reason.trim_end_matches('.')
+                ),
+                format!(
+                    "Do not retry with the same arguments; use another tool, or tell the user \
+                     that the server `{server}`'s schema for it is too costly to check."
                 ),
                 Some(self.secrets.as_ref()),
             ),
@@ -1603,9 +1648,15 @@ impl Calls {
         };
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
-        if let Err(refusal) =
-            self.schemas
-                .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+        if let Err(refusal) = self
+            .schemas
+            .check_redacted_for(
+                server,
+                &tool.input_schema,
+                &arguments,
+                Some(self.secrets.as_ref()),
+            )
+            .await
         {
             let error = self.schema_error(name, server, refusal);
             let call =
@@ -1736,6 +1787,7 @@ impl Calls {
             client,
             sources,
             sampled: tool.output_schema.is_none(),
+            output_schema: tool.output_schema.clone(),
             why,
             suspend,
             floor,
@@ -1785,6 +1837,7 @@ impl Calls {
             client,
             sources,
             sampled,
+            output_schema,
             why,
             suspend,
             floor,
@@ -1934,6 +1987,7 @@ impl Calls {
             progress,
             sources,
             sampled,
+            output_schema,
             permit,
             rules,
         }))
@@ -1946,6 +2000,88 @@ impl Calls {
         sent: tokio::sync::oneshot::Sender<()>,
     ) -> CallEnd {
         self.send_shaped(ready, Shaped::whole, Some(sent)).await
+    }
+
+    /// `result` as its caller may read it: its `structuredContent` dropped
+    /// unless the tool has no output schema, or the content is valid
+    /// against it (TYP-003), checked in a schema worker (#347). The rest of
+    /// the result then stands, as the normalizer reads it.
+    async fn vetted(
+        &self,
+        tool: &str,
+        mut result: CallToolResult,
+        output_schema: Option<&Map<String, Value>>,
+    ) -> CallToolResult {
+        let (Some(schema), Some(structured)) = (output_schema, &result.structured_content) else {
+            return result;
+        };
+        if result.is_error == Some(true) {
+            return result;
+        }
+        let server = tool.split_once('.').map_or("", |(server, _)| server);
+        match self
+            .outputs
+            .vouch_for(server, &Value::Object(schema.clone()), structured)
+            .await
+        {
+            Vouch::Yes => {}
+            // As any invalid structured result: dropped, its text stands.
+            Vouch::No => result.structured_content = None,
+            // Dropped too, every result of the tool: counted, and said at
+            // most once a minute (item 4 of the architect's re-check).
+            Vouch::Refused(reason) => {
+                result.structured_content = None;
+                self.count_refused_result(tool, &reason);
+            }
+            // Dropped too, and the reason logged: a limit the schema worker
+            // passed, or how it failed (F9 of the review of #372).
+            Vouch::Unchecked(reason) => {
+                tracing::warn!(tool, reason = %reason, "a result's structuredContent is not vouched for: its text stands");
+                result.structured_content = None;
+            }
+        }
+        result
+    }
+
+    /// Counts a result of `tool` dropped because its output schema is
+    /// refused for `reason`, and logs at `warn` the first, then at most one
+    /// line a minute per tool with the count since the last: never a line
+    /// per result, which a server could use to flood the log (item 4 of the
+    /// architect's re-check on #372; #386 does the same for its path).
+    fn count_refused_result(&self, tool: &str, reason: &str) {
+        let now = self.now_ms();
+        let mut counts = lock(&self.refused_results);
+        // Bounded: past it the counts start again, and each tool's next
+        // result is said at once.
+        if counts.len() >= MAX_COUNTED_TOOLS && !counts.contains_key(tool) {
+            counts.clear();
+        }
+        let said = match counts.get_mut(tool) {
+            None => {
+                counts.insert(tool.to_owned(), (now, 0));
+                Some(1)
+            }
+            Some((last, since)) => {
+                *since += 1;
+                (now.saturating_sub(*last) >= REFUSED_RESULT_INTERVAL_MS).then(|| {
+                    let said = *since;
+                    *last = now;
+                    *since = 0;
+                    said
+                })
+            }
+        };
+        drop(counts);
+        if let Some(results) = said {
+            tracing::warn!(
+                tool,
+                reason = %reason,
+                results,
+                "results' structuredContent dropped: the tool's output schema is refused, so \
+                 their text stands (said at most once a minute per tool, with the results since \
+                 the last line)"
+            );
+        }
     }
 
     /// The second part of [`complete_shaped`](Self::complete_shaped): a call
@@ -1971,6 +2107,7 @@ impl Calls {
             progress,
             sources,
             sampled,
+            output_schema,
             permit,
             rules,
         } = ready;
@@ -2004,7 +2141,13 @@ impl Calls {
                 } else {
                     (CallStatus::Ok, None)
                 };
+                // The journal records what the server sent; the caller gets
+                // it vetted against the tool's output schema (TYP-003), in a
+                // schema worker (#347).
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
+                let result = self
+                    .vetted(&namespaced, result, output_schema.as_deref())
+                    .await;
                 let shaped = shape(result);
                 (
                     status,
@@ -2414,6 +2557,9 @@ pub(crate) struct Begun<'a> {
     /// Whether its tool has no `outputSchema`, so a successful result is a
     /// sample of its observed type (TYP-004).
     sampled: bool,
+    /// Its tool's `outputSchema`, which its `structuredContent` is vetted
+    /// against (TYP-003).
+    output_schema: Option<Arc<Map<String, Value>>>,
     /// For an ask, the call that first added each label of the run's taint
     /// when the gate decided.
     why: Vec<Taint>,
@@ -2489,6 +2635,7 @@ pub(crate) struct Ready<'a> {
     progress: Option<&'a dyn ProgressSink>,
     sources: Vec<String>,
     sampled: bool,
+    output_schema: Option<Arc<Map<String, Value>>>,
     permit: Permit,
     rules: Vec<String>,
 }
@@ -3157,6 +3304,21 @@ mod tests {
 
     /// [`calls_over`] on `clock`.
     fn calls_over_on(store: Arc<dyn Conversations>, clock: Arc<dyn Clock>) -> Calls {
+        // The schema work in this process: a unit test has no worker.
+        calls_checked_on(store, Arc::new(callgate_schema::InProcess::new()), clock)
+    }
+
+    /// [`calls_over`], its schemas checked by `checker`.
+    fn calls_checked_by(store: Arc<dyn Conversations>, checker: Arc<dyn SchemaCheck>) -> Calls {
+        calls_checked_on(store, checker, Arc::new(crate::clock::SystemClock))
+    }
+
+    /// [`calls_checked_by`], on `clock`.
+    fn calls_checked_on(
+        store: Arc<dyn Conversations>,
+        checker: Arc<dyn SchemaCheck>,
+        clock: Arc<dyn Clock>,
+    ) -> Calls {
         use callgate_journal::JournalConfig;
 
         let journal = Arc::new(Journal::new(
@@ -3186,6 +3348,7 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            checker,
         )
         .conversations(store, Duration::from_secs(3600), Some([7; 32]))
     }
@@ -4466,5 +4629,213 @@ mod tests {
             calls.conversation_taint(&bare).await.is_err(),
             "a run with no conversation read nothing and failed open"
         );
+    }
+
+    /// A checker whose every check passes its CPU limit.
+    #[derive(Debug)]
+    struct PassesItsLimit;
+
+    impl SchemaCheck for PassesItsLimit {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: bool,
+            _: &'a str,
+            _: callgate_catalog::CheckPath,
+        ) -> callgate_catalog::CheckFuture<'a> {
+            Box::pin(std::future::ready(
+                callgate_catalog::SchemaOutcome::CheckFailed(callgate_catalog::Failure {
+                    limit: true,
+                    what: "1 s of CPU time".to_owned(),
+                }),
+            ))
+        }
+    }
+
+    /// Log lines, as a writer for a subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// F9 of the review of #372: a result whose check passed a limit is not
+    /// vouched for, its `structuredContent` dropped as an invalid one's is,
+    /// and the reason, naming the limit, is logged at warn with the tool.
+    #[test]
+    fn gat_002_a_result_that_could_not_be_checked_is_logged_with_the_reason() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let calls = calls_checked_by(Arc::new(MemoryStore::new()), Arc::new(PassesItsLimit));
+        let schema: Map<String, Value> =
+            serde_json::from_value(json!({"type": "object"})).expect("a schema");
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("{}")]);
+        result.structured_content = Some(json!({"n": 1}));
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let vetted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(calls.vetted("svc.get", result, Some(&schema)))
+        });
+        assert_eq!(vetted.structured_content, None);
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        assert!(text.contains("WARN") && text.contains("svc.get"), "{text}");
+        assert!(
+            text.contains("passed the limit of 1 s of CPU time"),
+            "{text}"
+        );
+    }
+
+    /// A checker that answers every check: the schema does not compile,
+    /// with `reason`.
+    #[derive(Debug)]
+    struct RefusesIt(&'static str);
+
+    impl SchemaCheck for RefusesIt {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: bool,
+            _: &'a str,
+            _: callgate_catalog::CheckPath,
+        ) -> callgate_catalog::CheckFuture<'a> {
+            Box::pin(std::future::ready(
+                callgate_catalog::SchemaOutcome::Refused(self.0.to_owned()),
+            ))
+        }
+    }
+
+    /// Item 4 of the architect's re-check on #372 (F9): every result whose
+    /// tool's output schema is refused loses its `structuredContent`. Each is
+    /// counted, and said at most once a minute per tool: the first at once,
+    /// then one line a minute with the count since the last, never a line
+    /// per result (a server could flood the log). Logged: four results of
+    /// `svc.get` over 61 s give two lines (1, then 3 since), and `svc.other`'s
+    /// first is said at once.
+    fn a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+        checker: Arc<dyn SchemaCheck>,
+        schema: Value,
+        reason: &str,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let clock = Arc::new(Moved(AtomicU64::new(1_800_000_000_000)));
+        let calls = calls_checked_on(Arc::new(MemoryStore::new()), checker, clock.clone());
+        let Value::Object(schema) = schema else {
+            panic!("a schema object")
+        };
+        let result = || {
+            let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("{}")]);
+            result.structured_content = Some(json!({"n": 1}));
+            result
+        };
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let lines = |tool: &str| -> Vec<String> {
+            String::from_utf8(lock(&logged.0).clone())
+                .expect("UTF-8")
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(tool))
+                .map(str::to_owned)
+                .collect()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                for _ in 0..3 {
+                    let vetted = calls.vetted("svc.get", result(), Some(&schema)).await;
+                    assert_eq!(vetted.structured_content, None);
+                }
+                let said = lines("svc.get");
+                assert_eq!(said.len(), 1, "{said:#?}");
+                assert!(said[0].contains("results=1"), "{said:#?}");
+                assert!(said[0].contains(reason), "{said:#?}");
+                clock.advance(30_000);
+                calls.vetted("svc.get", result(), Some(&schema)).await;
+                assert_eq!(lines("svc.get").len(), 1, "a second line within the minute");
+                clock.advance(31_000);
+                let vetted = calls.vetted("svc.get", result(), Some(&schema)).await;
+                assert_eq!(vetted.structured_content, None);
+                let said = lines("svc.get");
+                assert_eq!(said.len(), 2, "{said:#?}");
+                assert!(said[1].contains("results=4"), "{said:#?}");
+                calls.vetted("svc.other", result(), Some(&schema)).await;
+                let other = lines("svc.other");
+                assert_eq!(other.len(), 1, "{other:#?}");
+                assert!(other[0].contains("results=1"), "{other:#?}");
+            });
+        });
+    }
+
+    #[test]
+    fn gat_002_a_result_of_a_schema_that_does_not_compile_is_counted_and_said_once_a_minute() {
+        a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+            Arc::new(RefusesIt("the library's reason")),
+            json!({"type": "object"}),
+            "the library's reason",
+        );
+    }
+
+    #[test]
+    fn gat_002_a_result_of_a_schema_past_the_pattern_count_is_counted_and_said_once_a_minute() {
+        let properties: Map<String, Value> = (0..300)
+            .map(|i| (format!("p{i}"), json!({"type": "string", "pattern": "^a$"})))
+            .collect();
+        a_result_of_a_refused_schema_is_counted_and_said_once_a_minute(
+            Arc::new(callgate_schema::InProcess::new()),
+            json!({"type": "object", "properties": properties}),
+            "300 patterns",
+        );
+    }
+
+    /// F12 of the review of #372: arguments invalid past a pointer the
+    /// schema worker cut quote no value; the pointer is given by its
+    /// length, as any pointer too long to quote is.
+    #[test]
+    fn gat_002_an_error_past_a_cut_pointer_quotes_no_value() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        // The journal's writer is spawned as `Calls` is made.
+        let _entered = runtime.enter();
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let pointer = callgate_proto::schema::cut_schema_text(&format!("/{}", "k".repeat(5000)));
+        let error = calls.schema_error(
+            "svc.get",
+            "svc",
+            ArgumentsError::Invalid {
+                pointer,
+                message: "the value is not of type \"string\"".to_owned(),
+                value: String::new(),
+            },
+        );
+        let text = error.text();
+        assert!(text.contains("a pointer of 4000 characters"), "{text}");
+        assert!(text.contains("is not of type"), "{text}");
+        assert!(!text.contains("the value:"), "{text}");
     }
 }
