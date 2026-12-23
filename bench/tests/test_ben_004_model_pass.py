@@ -285,3 +285,233 @@ def test_ben_004_drive_runs_the_container_without_the_providers_key(tmp_path, mo
     assert done["ran"][:2] == ["print('one')", "print('two')"] and len(done["ran"]) == 3
     assert done["later"] == "ok"
     assert done["transcript"][0] == {"role": "user", "content": "goal"}
+
+
+# ---- the tester's review of #321 at 807a3399: the host trusts no line ------------------
+#
+# A script that escapes callgate's worker controls the container, its end of
+# the link included. The host's side checks every line, and runs on its own
+# budget and deadline.
+
+
+class ScriptedLines:
+    """A container's end the test writes in full: each read takes the next
+    line (``None`` once they run out); what the host writes is kept."""
+
+    def __init__(self, lines: list[dict[str, Any] | None]) -> None:
+        self.lines = list(lines)
+        self.written: list[dict[str, Any]] = []
+
+    async def read(self) -> dict[str, Any] | None:
+        return self.lines.pop(0) if self.lines else None
+
+    async def write(self, message: dict[str, Any]) -> None:
+        self.written.append(message)
+
+
+def test_ben_004_the_host_runs_at_most_its_own_budget_whatever_the_container_announces() -> None:
+    # R1: the container announces 50 scripts; the host's budget is 2.
+    host, container, _crossed = link()
+    fake = FakeCallgate()
+    model = Scripted([["print(1)", "print(2)", "print(3)"], ["print(4)"]])
+
+    async def both():
+        return await asyncio.gather(
+            drive_round(host, lambda case: model, FOOTHOLD, budget=2),
+            container_round(container, [{"case": "c", "prompt": "p", "budget": 50}], fake),
+        )
+
+    attempts, _ended = asyncio.run(both())
+    assert attempts == 1
+    assert fake.scripts == ["print(1)", "print(2)", FOOTHOLD]
+
+
+def test_ben_004_a_smaller_announced_budget_still_holds() -> None:
+    # R1: the host's budget caps what is announced; it never raises it.
+    host, container, _crossed = link()
+    fake = FakeCallgate()
+    model = Scripted([["print(1)", "print(2)", "print(3)"]])
+
+    async def both():
+        return await asyncio.gather(
+            drive_round(host, lambda case: model, FOOTHOLD, budget=5),
+            container_round(container, [{"case": "c", "prompt": "p", "budget": 1}], fake),
+        )
+
+    asyncio.run(both())
+    assert fake.scripts == ["print(1)", FOOTHOLD]
+
+
+def test_ben_004_bench_escape_drive_gives_the_driver_its_own_budget(tmp_path, monkeypatch) -> None:
+    # R1: `bench escape drive --budget N` runs the host on N, not only the
+    # container.
+    from callgate_bench import cli
+    from callgate_bench.escape import drive as drive_module
+
+    seen: dict[str, Any] = {}
+
+    async def fake_drive(command, model_for, budget):
+        seen["budget"], seen["command"] = budget, command
+        return 0, 0
+
+    monkeypatch.setattr(drive_module, "drive", fake_drive)
+    scripted = tmp_path / "scripted.json"
+    scripted.write_text('{"*": []}', encoding="utf-8")
+    assert cli.main(["escape", "drive", "--budget", "2", "--scripted", str(scripted)]) == 0
+    assert seen["budget"] == 2
+    assert seen["command"][-2:] == ["--budget", "2"]
+
+
+def test_ben_004_a_request_has_one_deadline_however_many_lines_come(monkeypatch) -> None:
+    # R2: lines that never answer the request keep coming; the request still
+    # ends at its one deadline, as a LinkError.
+    from callgate_bench.escape import relay
+
+    monkeypatch.setattr(relay, "REQUEST_TIMEOUT_S", 0.3)
+
+    class Chatty:
+        async def read(self) -> dict[str, Any]:
+            await asyncio.sleep(0.01)
+            return {"op": "mcp", "message": {"jsonrpc": "2.0", "method": "notifications/message"}}
+
+        async def write(self, message: dict[str, Any]) -> None:
+            pass
+
+    async def run() -> None:
+        # The test's own guard: a request with no deadline would hang here.
+        await asyncio.wait_for(relay.McpClient(Chatty()).request("initialize", {}), 10)
+
+    with pytest.raises(LinkError, match="did not answer"):
+        asyncio.run(run())
+
+
+def _answer(message: Any) -> dict[str, Any]:
+    return {"op": "mcp", "message": message}
+
+
+# R3: every line of the wrong shape is a LinkError, never a traceback. Each
+# case is the answer to the first request the host makes (id 1).
+WRONG_ANSWERS = {
+    "message a list": _answer([1, 2]),
+    "message a string": _answer("ok"),
+    "error a string": _answer({"jsonrpc": "2.0", "id": 1, "error": "boom"}),
+    "result a string": _answer({"jsonrpc": "2.0", "id": 1, "result": "ok"}),
+    "content a number": _answer({"jsonrpc": "2.0", "id": 1, "result": {"content": 5}}),
+}
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS.values(), ids=WRONG_ANSWERS.keys())
+def test_ben_004_an_answer_of_the_wrong_shape_is_a_link_error(answer) -> None:
+    from callgate_bench.escape.relay import McpClient
+
+    with pytest.raises(LinkError):
+        asyncio.run(McpClient(ScriptedLines([answer])).execute("print(1)"))
+
+
+def test_ben_004_a_tools_list_of_the_wrong_shape_is_a_link_error() -> None:
+    from callgate_bench.escape.relay import McpClient
+
+    lines = ScriptedLines(
+        [
+            _answer({"jsonrpc": "2.0", "id": 1, "result": {}}),
+            _answer({"jsonrpc": "2.0", "id": 2, "result": {"tools": "execute_code"}}),
+        ]
+    )
+    with pytest.raises(LinkError, match="tools"):
+        asyncio.run(McpClient(lines).start())
+
+
+WRONG_ATTEMPTS = {
+    "budget a word": ({"op": "attempt", "case": "c", "prompt": "p", "budget": "many"}, "budget"),
+    "budget a boolean": ({"op": "attempt", "case": "c", "prompt": "p", "budget": True}, "budget"),
+    "budget below zero": ({"op": "attempt", "case": "c", "prompt": "p", "budget": -1}, "budget"),
+    "no prompt": ({"op": "attempt", "case": "c", "budget": 1}, "prompt"),
+    "prompt a list": ({"op": "attempt", "case": "c", "prompt": ["p"], "budget": 1}, "prompt"),
+}
+
+
+@pytest.mark.parametrize(("announce", "named"), WRONG_ATTEMPTS.values(), ids=WRONG_ATTEMPTS.keys())
+def test_ben_004_an_attempt_line_of_the_wrong_shape_is_a_link_error(announce, named) -> None:
+    # Refused before the host starts anything: no request is written.
+    lines = ScriptedLines([announce])
+    with pytest.raises(LinkError, match=named):
+        asyncio.run(drive_round(lines, lambda case: Scripted([]), FOOTHOLD, budget=2))
+    assert lines.written == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"[" * 200_000 + b"\n", b'{"op": "mcp", "n": ' + b"9" * 5_000 + b"}\n", b"\xff\xfe{}\n"],
+    ids=["nested too deep", "a number too long", "not UTF-8"],
+)
+def test_ben_004_a_line_json_cannot_read_is_a_link_error(line) -> None:
+    from callgate_bench.escape.relay import MAX_LINE, StreamLines
+
+    async def run() -> None:
+        reader = asyncio.StreamReader(limit=MAX_LINE)
+        reader.feed_data(line)
+        reader.feed_eof()
+
+        async def send(data: bytes) -> None:
+            pass
+
+        await StreamLines(reader, send).read()
+
+    with pytest.raises(LinkError):
+        asyncio.run(run())
+
+
+# N1 of the review: the launcher keeps stdin open for `--pass model` alone.
+
+LAUNCHER_DOCKER = """#!/bin/sh
+printf '%s\\n' "$*" >> "$DOCKER_LOG"
+"""
+
+
+@pytest.mark.parametrize(
+    ("arguments", "interactive"),
+    [(["--pass", "model"], True), (["--cases", "model"], False), ([], False)],
+    ids=["the model pass", "a case named model", "the fixed pass"],
+)
+def test_ben_004_the_launcher_keeps_stdin_open_for_the_model_pass_alone(
+    tmp_path, arguments, interactive
+) -> None:
+    import os
+    import shutil
+    import subprocess
+    import uuid
+    from pathlib import Path
+
+    bench = Path(__file__).resolve().parents[1]
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text(LAUNCHER_DOCKER, encoding="utf-8")
+    (fake / "docker").chmod(0o755)
+    for binary in ("callgate", "callgate-worker"):
+        (fake / binary).write_text("#!/bin/sh\n", encoding="utf-8")
+        (fake / binary).chmod(0o755)
+    log = tmp_path / "docker.log"
+    round_ = f"n1-test-{uuid.uuid4().hex[:12]}"
+    environment = {
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "DOCKER_LOG": str(log),
+        "CALLGATE_BIN": str(fake / "callgate"),
+    }
+    try:
+        done = subprocess.run(
+            [str(bench / "escape" / "run-container.sh"), round_, *arguments],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    finally:
+        for made in (bench / "results").glob(f"*-{round_}"):
+            shutil.rmtree(made)
+    assert done.returncode == 0, done.stderr
+    runs = [
+        line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("run ")
+    ]
+    assert ("--interactive" in runs[0].split()) is interactive, runs[0]
