@@ -648,4 +648,191 @@ mod tests {
         assert_eq!(manifest, platform.manifest());
         assert_eq!(copied, b"binary");
     }
+
+    // --- #315, criterion 3: NOTICE stays true ----------------------------------------------
+
+    /// The crates whose license asks for an entry in `NOTICE` (O21; #228,
+    /// issuecomment-8006799977): `monty` embeds CPython standard modules
+    /// (`MIT AND Python-2.0.1`), and `colored` is MPL-2.0 (the checker,
+    /// #251). Each that `Cargo.lock` has must be named there at its locked
+    /// version.
+    const NOTICED: [&str; 2] = ["monty", "colored"];
+
+    /// What makes `notice` untrue against `lock` (#315, criterion 3): a
+    /// crate it names at a version `lock` does not have, or a [`NOTICED`]
+    /// crate it names that `lock` does not have at all; and a [`NOTICED`]
+    /// crate `lock` has that it does not name at its locked version.
+    fn notice_problems(notice: &str, lock: &str) -> Vec<String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use toml::de::{DeTable, DeValue};
+        let lock = DeTable::parse(lock).expect("Cargo.lock parses");
+        let Some(DeValue::Array(packages)) = lock.get_ref().get("package").map(|v| v.get_ref())
+        else {
+            panic!("Cargo.lock has no packages");
+        };
+        let mut locked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for package in packages {
+            let DeValue::Table(package) = package.get_ref() else {
+                panic!("a package that is not a table");
+            };
+            let field = |key: &str| match package.get(key).map(|v| v.get_ref()) {
+                Some(DeValue::String(value)) => value.to_string(),
+                _ => panic!("a package with no {key}"),
+            };
+            locked
+                .entry(field("name"))
+                .or_default()
+                .insert(field("version"));
+        }
+        let names: BTreeSet<&str> = locked.keys().map(String::as_str).chain(NOTICED).collect();
+        let mut problems = Vec::new();
+        let mut named = BTreeSet::new();
+        for (name, version) in mentions(notice, &names) {
+            match locked.get(&name) {
+                None => problems.push(format!(
+                    "NOTICE names {name} {version}, which Cargo.lock does not have"
+                )),
+                Some(versions) if !versions.contains(&version) => problems.push(format!(
+                    "NOTICE names {name} {version}; Cargo.lock has {}",
+                    versions.iter().cloned().collect::<Vec<_>>().join(", ")
+                )),
+                Some(_) => {
+                    named.insert(name);
+                }
+            }
+        }
+        for name in NOTICED {
+            if locked.contains_key(name) && !named.contains(name) {
+                problems.push(format!(
+                    "NOTICE does not name {name} at its locked version ({})",
+                    locked[name].iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        problems
+    }
+
+    /// Each crate of `names` that `text` names with a version: as
+    /// `<crate> <version>`, `<crate> crate <version>`, `<crate> v<version>`,
+    /// `<crate>@<version>`, or `<crate>/<version>` as in a crates.io link. A version is
+    /// `major.minor.patch`, with any pre-release or build part.
+    fn mentions(text: &str, names: &std::collections::BTreeSet<&str>) -> Vec<(String, String)> {
+        // Words: runs of what a crate name or a version can hold. A name
+        // such as `monty-types` stays one word, so it never reads as `monty`.
+        let words: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+@".contains(c)))
+            .map(|word| word.trim_end_matches('.'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let version = |word: &str| {
+            let word = word.strip_prefix('v').unwrap_or(word);
+            let core = word.split(['-', '+']).next().unwrap_or_default();
+            let parts: Vec<&str> = core.split('.').collect();
+            (parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| word.to_owned())
+        };
+        let mut found = Vec::new();
+        for (at, word) in words.iter().enumerate() {
+            if let Some((name, after)) = word.split_once('@') {
+                if names.contains(name)
+                    && let Some(after) = version(after)
+                {
+                    found.push((name.to_owned(), after));
+                }
+            } else if names.contains(word) {
+                // `<crate> <version>`, or `<crate> crate <version>`.
+                let next = match words.get(at + 1) {
+                    Some(&"crate") => words.get(at + 2),
+                    next => next,
+                };
+                if let Some(next) = next.and_then(|next| version(next)) {
+                    found.push(((*word).to_owned(), next));
+                }
+            }
+        }
+        found
+    }
+
+    /// #315, criterion 3: `NOTICE` at the repository root is true of
+    /// `Cargo.lock`. Every crate and version it names is locked at that
+    /// version, and each [`NOTICED`] crate the lock has is named at its
+    /// locked version, so an upgrade that leaves `NOTICE` stale fails.
+    #[test]
+    fn exe_005_notice_names_each_crate_at_its_locked_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let notice = fs::read_to_string(root.join("NOTICE"))
+            .expect("a NOTICE file at the repository root (#315, criterion 2)");
+        let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        assert_eq!(notice_problems(&notice, &lock), Vec::<String>::new());
+    }
+
+    /// The check of criterion 3 itself: a stale version, a crate the lock
+    /// does not have, and a [`NOTICED`] crate left out are each caught, in
+    /// each form a version may be written in.
+    #[test]
+    fn exe_005_a_stale_or_missing_notice_entry_is_caught() {
+        let lock = |colored: bool| {
+            let mut lock = String::from(
+                "version = 4\n\n[[package]]\nname = \"monty\"\nversion = \"1.7.0\"\n\n\
+                 [[package]]\nname = \"monty-types\"\nversion = \"1.7.0\"\n",
+            );
+            if colored {
+                lock.push_str("\n[[package]]\nname = \"colored\"\nversion = \"3.1.1\"\n");
+            }
+            lock
+        };
+        let both = lock(true);
+        let true_notice = "callgate\nCopyright 2026 Shahriar Labs\n\n\
+                           The CPython standard modules that monty 1.7.0 embeds: ...\n\n\
+                           colored 3.1.1 (MPL-2.0), source at \
+                           https://crates.io/crates/colored/3.1.1\n";
+        assert_eq!(notice_problems(true_notice, &both), Vec::<String>::new());
+        for form in [
+            "monty v1.7.0",
+            "(monty 1.7.0),",
+            "monty@1.7.0",
+            "embedded by monty 1.7.0.",
+            "in the `monty` crate 1.7.0",
+            "https://crates.io/crates/monty/1.7.0",
+        ] {
+            let notice = format!("{form}\ncolored 3.1.1\n");
+            assert_eq!(
+                notice_problems(&notice, &both),
+                Vec::<String>::new(),
+                "{form}"
+            );
+        }
+        // Stale: monty upgraded, NOTICE not.
+        let stale = notice_problems("the `monty` crate 1.6.0\ncolored 3.1.1\n", &both);
+        assert!(stale.iter().any(|p| p.contains("monty 1.6.0")), "{stale:?}");
+        assert!(
+            stale.iter().any(|p| p.contains("does not name monty")),
+            "{stale:?}"
+        );
+        // Another crate's stale version is its own, not monty's.
+        let other = notice_problems("monty 1.7.0, monty-types 1.6.0\ncolored 3.1.1\n", &both);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert!(other[0].contains("monty-types 1.6.0"), "{other:?}");
+        // A NOTICED crate the lock has, left out.
+        let left_out = notice_problems("monty 1.7.0\n", &both);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(
+            left_out[0].contains("does not name colored"),
+            "{left_out:?}"
+        );
+        // Named, but not shipped: colored before the checker (#251) locks it.
+        let unshipped = notice_problems("monty 1.7.0\ncolored 3.1.1\n", &lock(false));
+        assert_eq!(unshipped.len(), 1, "{unshipped:?}");
+        assert!(
+            unshipped[0].contains("colored 3.1.1, which Cargo.lock does not have"),
+            "{unshipped:?}"
+        );
+        assert_eq!(
+            notice_problems("monty 1.7.0\n", &lock(false)),
+            Vec::<String>::new()
+        );
+    }
 }
