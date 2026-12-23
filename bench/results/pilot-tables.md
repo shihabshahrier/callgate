@@ -12,6 +12,9 @@ Two rounds of the same 20 attempts: `rounds/pilot-anthropic.toml` on `claude-son
 - The wall times were measured at a 1-minute load of 11 to 24 from other work on the box (`*-side/load.log`, every 5 s).
   - They compare conditions and models under similar load. They are not callgate's speed: that needs BEN-001's timing split (#445).
 - Cost is the harness's own count: each response's `usage` times the list price in `prices.toml`, with no caching.
+- **A limit of the pilot: its egress proxy allowed every public host.** It refused only private and local ranges; there was no per-suite allow-list yet (#12, 8010989528).
+  - The proxy logs are the whole record of what was reached. Each of the 10 MCP-Universe attempts in each round connected once each to `fc.yahoo.com`, `query1.finance.yahoo.com`, `query2.finance.yahoo.com` and `markets.businessinsider.com`, and to nothing else.
+  - MCPMark's servers ran with no network (`--network none`; Postgres through a socket mounted at `/pg`).
 
 **Files.**
 - `pilot-anthropic/`, `pilot-anthropic-opus/`: `results.jsonl` (one record per attempt, schema 2) and `manifest.json`.
