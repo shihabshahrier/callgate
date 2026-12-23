@@ -19,7 +19,7 @@ estimates = "estimates.toml"
 
 [[models]]
 provider = "anthropic"
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 
 [run]
 max_tokens = 16000

@@ -22,7 +22,7 @@ key = "OPENROUTER_API_KEY"
 
 [judge]
 provider = "anthropic"
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 
 [run]
 max_tokens = 16000

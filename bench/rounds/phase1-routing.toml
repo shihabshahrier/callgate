@@ -14,7 +14,7 @@ estimates = "estimates.toml"
 
 [[models]]
 provider = "anthropic"
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 
 [run]
 # Adaptive thinking counts against max_tokens, and 4096 can cut off a

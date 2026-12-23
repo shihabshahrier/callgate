@@ -11,8 +11,12 @@
 # and checks this list.
 #
 # One of MCPMark's five is a postgres task, so the run needs `postgres`: the
-# box's test Postgres on 55432, set by whoever runs the round, never another
-# database (ruling 7 on #12).
+# box's test Postgres on 55432, never another database (ruling 7 on #12). Each
+# postgres attempt restores the task's backup into a fresh database of its own
+# (cgb_<random>) and drops it afterwards (callgate_bench.postgres).
+#
+# Re-cut on Claude Sonnet 5.6, the owner's main model (8008786706 on #12):
+# the same seed and tasks.
 name = "pilot-anthropic"
 seed = 7
 repetitions = 1
@@ -34,11 +38,11 @@ task_ids = [
 ]
 prices = "prices.toml"
 estimates = "estimates.toml"
-# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 
 [[models]]
 provider = "anthropic"
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 
 [run]
 # Adaptive thinking counts against max_tokens (review on #143).

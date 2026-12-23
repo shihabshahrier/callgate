@@ -1,8 +1,9 @@
 # List prices in USD per million tokens, for the models this directory's
-# rounds use. Source: Anthropic's pricing page
-# (https://platform.claude.com/docs/en/about-claude/pricing), 2026-11-03;
-# checked again 2026-12-23, unchanged.
-[anthropic.claude-sonnet-5-5]
+# rounds use. Source: Anthropic's models overview and pricing page
+# (https://platform.claude.com/docs/en/about-claude/pricing), read
+# 2026-12-23 21:04 UTC. The main model is Claude Sonnet 5.6 (the owner's
+# models, ruled on #12, 8008786706).
+[anthropic.claude-sonnet-5-6]
 input_usd_per_mtok = 2.0
 output_usd_per_mtok = 10.0
 

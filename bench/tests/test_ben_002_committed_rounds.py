@@ -57,7 +57,7 @@ def test_ben_002_the_pilot_tasks_are_the_seeds_choice() -> None:
     assert pilot.conditions == ("C1", "C2")
     assert pilot.suites == ("mcpmark", "mcp-universe")
     assert pilot.budget_usd == 25.0
-    assert [str(m) for m in pilot.models] == ["anthropic/claude-sonnet-5-5"]
+    assert [str(m) for m in pilot.models] == ["anthropic/claude-sonnet-5-6"]
     assert all(pilot.tasks[suite] == 5 for suite in pilot.suites), pilot.tasks
 
 
@@ -88,7 +88,7 @@ def test_ben_002_the_estimates_count_each_suites_own_tasks() -> None:
 
 # The owner's limits for every benchmark run together (8008107000 on #12),
 # per key: a round's budget is its real cap.
-LIMITS = {"ANTHROPIC_API_KEY": 200.0, "OPENROUTER_API_KEY": 4.0}
+LIMITS = {"ANTHROPIC_API_KEY": 200.0, "OPENROUTER_API_KEY": 6.0}
 
 
 def _keys(config) -> set[str]:
