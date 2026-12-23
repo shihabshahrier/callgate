@@ -40,8 +40,8 @@ use callgate_exec::{
 use callgate_gate::Answered;
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    ApprovalState, MAX_JOIN_CANDIDATES, OutputRead as ReadRecord, ReplayFacts, RunEnd, RunFinished,
-    RunStateKind, SecretValues as _, SuspendedRow,
+    ApprovalRow, ApprovalState, MAX_JOIN_CANDIDATES, OutputRead as ReadRecord, ReplayFacts, RunEnd,
+    RunFinished, RunStateKind, SecretValues as _, SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -51,7 +51,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
+use crate::approvals::{Approvals, Approver, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 use crate::calls::{
     Begun, CallEnd, Calls, Dispatch, Failing, LOCAL_USER, OnRecord, Printed, Resolved, Started,
     dispatch_error, quarantined_tool, unknown_tool,
@@ -1538,6 +1538,25 @@ impl Scripts {
         let run_id = row.run_id.as_str();
         let approval_id = stored.approval_id.clone();
         let snapshot = stored.snapshot;
+        // Every continuation verifies the run's chain first, claimed again
+        // or not (ruling 2 on the tester's H tests of #419): a plan wait
+        // that goes on sends everything its script calls, and what it
+        // sends is decided from the journal (forward note 3). A chain that
+        // cannot be read or does not verify ends the run with
+        // `journal_error`, kept on its row: nothing runs, the plan is not
+        // claimed, and nothing of it is journaled.
+        let recorded = match Recorded::read(calls.journal(), run_id).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                let kept = Kept {
+                    answer: error_result(&error),
+                    taint: Vec::new(),
+                    refused_until_ms: None,
+                };
+                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                return kept.answer;
+            }
+        };
         // The run belongs to the conversation it started in and to the one
         // that continues it (GAT-005), from the floor it kept: an end here
         // reaches both.
@@ -1587,10 +1606,14 @@ impl Scripts {
         }
         // One claimer of the plan journals its answer, before the run ends
         // or starts. A run claimed again was claimed with its plan by the
-        // claimer that stopped.
+        // claimer that stopped, whose answer may not have been stored: the
+        // chain read above tells, and the answer is journaled once (H).
         match engine.claim_plan(&approval_id).await {
             Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
-            Ok(false) if again => {}
+            Ok(false) if again => {
+                let chain = Ok(recorded.holds_approval(&approval_id));
+                journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
+            }
             // Another `serve` ran the script under this plan, with no
             // stored run (APP-001's retry): it ends the run there, and
             // nothing is replayed here.
@@ -1616,6 +1639,7 @@ impl Scripts {
                 return error_result(&store_unavailable(run_id));
             }
         }
+        approval_journaled(calls).await;
         // A person refused the plan, or nobody answered it in time.
         let refused = match request.state {
             ApprovalState::Denied => Some(PlanAnswer::Denied {
@@ -1642,20 +1666,7 @@ impl Scripts {
             return end(plan_changed(run_id, &approval_id)).await;
         }
         // What it sent before a claimer stopped is served from its journal,
-        // whose chain is checked first (forward note 3).
-        let recorded = match Recorded::read(calls.journal(), run_id).await {
-            Ok(recorded) => recorded,
-            Err(error) => {
-                calls.leave(run_id);
-                let kept = Kept {
-                    answer: error_result(&error),
-                    taint: Vec::new(),
-                    refused_until_ms: None,
-                };
-                suspensions.keep_answer(run_id, &row.user, &kept).await;
-                return kept.answer;
-            }
-        };
+        // read and verified above (forward note 3).
         calls.running_again(run_id, from).await;
         calls.planned(run_id, &approval_id);
         // Its taint so far: none for a run no worker ran, and what its
@@ -2423,6 +2434,60 @@ async fn standing(
 /// its lease passed), is ended here, as `continue_plan` goes on with a run
 /// claimed again. A claim the store cannot tell leaves the row claimed,
 /// its lease running, for a later continuation.
+///
+/// On a row taken before, plan or not, each request's answer is journaled
+/// only if the run's chain does not hold it ([`journal_decided_once`], H
+/// of the architect's read of `c361954f`): its earlier claimer may have
+/// got it stored. A chain that cannot be read gets it all the same, since
+/// nothing runs here and a second record is better than none. The test
+/// stage `approval_journaled` holds once the answers are stored, before
+/// the run's end.
+/// Journals request `request`'s answer in run `run_id`, whose row is
+/// claimed again (H of the architect's read of #419's `c361954f`), once:
+/// unless `chain`, what the run's chain holds once it verifies, says the
+/// request's `approval` record is there. A claim is stored when it
+/// returns, and the record after it is only queued, so a claimer that
+/// stopped may have left the claim with or without the record. A chain
+/// that cannot be read or does not verify (`Err`) gets the record all the
+/// same: only [`end_refused`] passes one, where nothing runs and a second
+/// record is better than none; [`Scripts::continue_plan`] ends a run over
+/// such a chain before this. A claimer that outlived its lease, and whose
+/// queued record is stored late, can still leave a second record: the
+/// lease already counts it as stopped.
+async fn journal_decided_once(
+    engine: &Approvals,
+    run_id: &str,
+    request: &ApprovalRow,
+    now_ms: u64,
+    chain: Result<bool, String>,
+) {
+    match chain {
+        Ok(true) => {}
+        Ok(false) => engine.journal_decided(request, now_ms).await,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a run's journal does not verify; its answer is journaled again");
+            engine.journal_decided(request, now_ms).await;
+        }
+    }
+}
+
+/// The test stage `approval_journaled` (test-hooks builds only; H of the
+/// architect's read of #419's `c361954f`): a continuation that journaled
+/// a request's `approval` record for a stored run holds here once the
+/// record is in the store, before the run goes on or ends, so a test can
+/// stop its claimer there. Without the feature it does nothing, and
+/// waits for no store.
+async fn approval_journaled(calls: &Calls) {
+    #[cfg(feature = "test-hooks")]
+    {
+        if calls.journal().flush().await.is_ok() {
+            crate::approvals::terminal::hold_if_asked("approval_journaled").await;
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = calls;
+}
+
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -2462,10 +2527,14 @@ async fn end_refused(
                 }
                 Ok(Some(request)) if plan => match engine.claim_plan(id).await {
                     Ok(true) => engine.journal_decided(&request, now).await,
-                    // Its earlier claimer claimed the plan, journaled its
-                    // answer if it got that far, and stopped before the
-                    // run's end: this one ends it.
-                    Ok(false) if row.taken => {}
+                    // Its earlier claimer claimed the plan and stopped
+                    // before the run's end: this one ends it, with the
+                    // answer journaled once (H).
+                    Ok(false) if row.taken => {
+                        let chain =
+                            crate::recorded::approval_recorded(calls.journal(), run_id, id).await;
+                        journal_decided_once(engine, run_id, &request, now, chain).await;
+                    }
                     Ok(false) => {
                         suspensions.remove(run_id).await;
                         return Some(error_result(&plan_claimed(run_id, id)));
@@ -2475,10 +2544,18 @@ async fn end_refused(
                         return Some(error_result(&store_unavailable(run_id)));
                     }
                 },
+                // A row claimed before: its claimer may have journaled the
+                // answer already (H).
+                Ok(Some(request)) if row.taken => {
+                    let chain =
+                        crate::recorded::approval_recorded(calls.journal(), run_id, id).await;
+                    journal_decided_once(engine, run_id, &request, now, chain).await;
+                }
                 Ok(Some(request)) => engine.journal_decided(&request, now).await,
                 _ => {}
             }
         }
+        approval_journaled(calls).await;
     }
     let answer = error_result(&if plan {
         plan_wait_refused(run_id, approval_id, refusal)
