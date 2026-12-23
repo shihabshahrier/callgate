@@ -130,7 +130,7 @@ impl Setup {
         callgate_with_env(self.path(), self.path(), &Setup::env(), args)
     }
 
-    async fn serve(&self) -> (Child, Client) {
+    pub(crate) async fn serve(&self) -> (Child, Client) {
         self.serve_with((), Revision::V2026_07_28).await
     }
 
