@@ -6,8 +6,10 @@
 
 use std::time::{Duration, Instant};
 
-use callgate_catalog::{ArgumentsError, InputSchemas};
+use callgate_catalog::ArgumentsError;
 use serde_json::{Map, Value, json};
+
+use crate::in_process::check_args;
 
 /// The time a hostile schema may take to compile and check, far above what
 /// a linear build takes, far below what an exponential one does.
@@ -41,7 +43,7 @@ fn gat_002_a_file_ref_in_an_input_schema_is_never_read() {
         json!({"type": "object", "properties": {"a": {"$ref": url}}}),
         json!({"$id": format!("file://{}/", dir.display()), "$ref": "schema.json"}),
     ] {
-        let checked = InputSchemas::new().check(&object(schema.clone()), &json!({"a": "text"}));
+        let checked = check_args(&object(schema.clone()), &json!({"a": "text"}));
         let shown = format!("{checked:?}");
         assert!(
             matches!(checked, Err(ArgumentsError::SchemaInvalid { .. })),
@@ -78,8 +80,8 @@ fn gat_002_doubled_ref_targets_under_unevaluated_properties_take_linear_time() {
         "unevaluatedProperties": false
     }));
     let started = Instant::now();
-    let ok = InputSchemas::new().check(&schema, &json!({"x": 1}));
-    let refused = InputSchemas::new().check(&schema, &json!({"x": 1, "y": 2}));
+    let ok = check_args(&schema, &json!({"x": 1}));
+    let refused = check_args(&schema, &json!({"x": 1, "y": 2}));
     let took = started.elapsed();
     assert!(took < BOUND, "took {took:?}");
     assert_eq!(ok, Ok(()), "a valid value was refused");
@@ -120,7 +122,7 @@ fn gat_002_a_long_ref_chain_in_an_input_schema_is_refused_not_compiled() {
     // compiling, as a schema that does not compile, within the bound.
     for (links, uneval) in [(10_000, true), (50_000, false)] {
         let started = Instant::now();
-        let checked = InputSchemas::new().check(&ref_chain(links, uneval), &json!({"x": 1}));
+        let checked = check_args(&ref_chain(links, uneval), &json!({"x": 1}));
         let took = started.elapsed();
         assert!(took < BOUND, "{links} links: took {took:?}");
         assert!(
@@ -161,7 +163,7 @@ fn gat_002_deeply_nested_arguments_validate_on_a_default_stack() {
         ),
     ] {
         let started = Instant::now();
-        let checked = InputSchemas::new().check(&object(schema), &arguments);
+        let checked = check_args(&object(schema), &arguments);
         let took = started.elapsed();
         assert_eq!(checked, Ok(()), "{what}");
         assert!(took < BOUND, "{what}: took {took:?}");
