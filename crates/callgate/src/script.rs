@@ -930,14 +930,12 @@ impl Scripts {
         };
         let now = suspensions.now_ms();
         // A run that ended: the answer it keeps, whether or not a resume
-        // claimed it. A row with an answer is never claimed, replayed or
-        // ended again (F1 of the re-check of #291 at `fc0021d5`; M2 of the
-        // re-check of #368 at `4cf7ae16`).
+        // claimed it, and a refusal a sweep kept given once (ruling 2 on
+        // #291's merge of #417). A row with an answer is never claimed,
+        // replayed or ended again (F1 of the re-check of #291 at
+        // `fc0021d5`; M2 of the re-check of #368 at `4cf7ae16`).
         if row.answer.is_some() {
-            return match suspensions.answer_of(&row) {
-                Some(kept) => calls.deliver_kept(run_id, from, &kept).await,
-                None => error_result(&state_unreadable(run_id)),
-            };
+            return self.answer_kept(calls, suspensions, &row, from).await;
         }
         // A claimed run with none: `run_resuming` while its claim's lease
         // holds, once any end of it under way here is done
@@ -1029,7 +1027,10 @@ impl Scripts {
     ) -> CallToolResult {
         hold_if_asked("answer_claimed").await;
         match self.after_ending_here(calls, suspensions, row).await {
-            Ok(row) => claimed(calls, suspensions, &row, suspensions.now_ms(), from).await,
+            Ok(row) => {
+                self.claimed(calls, suspensions, &row, suspensions.now_ms(), from)
+                    .await
+            }
             Err(answer) => answer.unwrap_or_else(|| error_result(&unknown_run())),
         }
     }
@@ -1070,10 +1071,12 @@ impl Scripts {
     /// For a `requestState` retry of request `approval_id`
     /// ([`claim`](Self::claim)) that lost the claim of run `run_id` to
     /// another claimer: what a `resume_run` gets then. Once any end of the
-    /// run under way here is done, the run's end when its row is gone;
-    /// `run_resuming` while the row is still claimed with no answer and
-    /// still waits on `approval_id` ([`retried`]); and `None` otherwise (the
-    /// retry is told how its request was decided).
+    /// run under way here is done: the run's end when its row is gone, or
+    /// the refusal its row keeps, given once ([`retry_kept`](Self::retry_kept);
+    /// item 1 of the review of #291's merge of #417), never
+    /// `approval_pending`; `run_resuming` while the row is still claimed
+    /// with no answer and still waits on `approval_id` ([`retried`]); and
+    /// `None` otherwise (the retry is told how its request was decided).
     async fn lost_claim(
         &self,
         calls: &Calls,
@@ -1089,7 +1092,9 @@ impl Scripts {
             {
                 row
             }
-            Ok(Some(_)) => return None,
+            Ok(Some(row)) => {
+                return self.retry_kept(calls, suspensions, &row, approval_id).await;
+            }
             Ok(None) => return self.ended_answer(calls, run_id).await.map(Err),
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run cannot be read");
@@ -1104,16 +1109,107 @@ impl Scripts {
             {
                 Some(Err(still_resuming(&row, suspensions.now_ms())))
             }
-            Ok(_) => None,
+            Ok(row) => self.retry_kept(calls, suspensions, &row, approval_id).await,
             Err(answer) => answer.map(Err),
         }
     }
 
+    /// For a `requestState` retry of request `approval_id`: the refusal run
+    /// `row` keeps, when a sweep kept one and the retry names one of the
+    /// run's requests ([`retried`]: the user and the request checked on
+    /// this row, N1 of the re-check at `da99bf61`), given once as
+    /// [`answer_kept`](Self::answer_kept) gives it (item 1 of the review of
+    /// #291's merge of #417). `None` for any other row: no answer, or a
+    /// finished run's (the retry is told how its request was decided).
+    async fn retry_kept(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: &SuspendedRow,
+        approval_id: &str,
+    ) -> Option<Result<Claimed, CallToolResult>> {
+        retried(suspensions, row, approval_id)?;
+        suspensions
+            .answer_of(row)
+            .filter(|kept| kept.refused_until_ms.is_some())?;
+        Some(Err(self
+            .answer_kept(calls, suspensions, row, &CallContext::new())
+            .await))
+    }
+
+    /// The answer run `row` keeps, to a caller answered with it: `from`'s
+    /// `resume_run` or join, the run's own caller, or a `requestState`
+    /// retry (with no conversation of its own). A finished run's final
+    /// answer stays, for every later caller. A refusal a sweep kept,
+    /// answering nobody, is given once (ruling 2 on #291's merge of #417):
+    /// this caller takes it by compare-and-set and the row goes, so the
+    /// same script sent again starts a new run; a caller that loses the
+    /// take gets the run's end from its journal, as every later
+    /// `resume_run` does. `journal_error` when the answer does not open
+    /// (`state_unreadable`), or when the store cannot take it.
+    async fn answer_kept(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: &SuspendedRow,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let run_id = row.run_id.as_str();
+        let (Some(sealed), Some(kept)) = (row.answer.as_deref(), suspensions.answer_of(row)) else {
+            return error_result(&state_unreadable(run_id));
+        };
+        if kept.refused_until_ms.is_some() {
+            match suspensions.take_kept(run_id, sealed).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return self
+                        .ended_answer(calls, run_id)
+                        .await
+                        .unwrap_or_else(|| error_result(&unknown_run()));
+                }
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a kept refusal could not be taken");
+                    return error_result(&store_unavailable(run_id));
+                }
+            }
+        }
+        calls.deliver_kept(run_id, from, &kept).await
+    }
+
+    /// The answer to a resume of run `row` from `from`, claimed by its live
+    /// run or another resume, at `now_ms`: the run's final answer once it
+    /// has one ([`answer_kept`](Self::answer_kept), so a refusal a sweep
+    /// kept is given once, and an answer that does not open is
+    /// `journal_error` as at a resume's first read), or, while the claim's
+    /// lease holds, `run_resuming`, retryable after the lease (A2 of the
+    /// review of #280). It never says the run waits for a person: its
+    /// request was answered. The final answer carries the run's output, so
+    /// the taint kept with it joins `from`'s conversations first (GAT-005;
+    /// J1 of the delta re-review of #281).
+    async fn claimed(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: &SuspendedRow,
+        now_ms: u64,
+        from: &CallContext,
+    ) -> CallToolResult {
+        if row.answer.is_some() {
+            return self.answer_kept(calls, suspensions, row, from).await;
+        }
+        still_resuming(row, now_ms)
+    }
+
     /// Ends every stored run whose request refused its call (denied, or
     /// expired with nobody answering), unreplayed, with that refusal:
-    /// `serve` does it as it starts, and a `resume_run` of such a run does
-    /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
-    /// waits for a person has no deadline of its own, but its request does.
+    /// `serve` does it as it starts, every 10 seconds and when a denial
+    /// wakes it, and a `resume_run` of such a run does it too (A3 and A8 of
+    /// the review of #280). Criterion 8: a run that waits for a person has
+    /// no deadline of its own, but its request does. A run it ends keeps
+    /// the refusal on its row, since the sweep answers nobody (point 3 of
+    /// the re-check of #368): the first caller answered with it takes it
+    /// ([`answer_kept`](Self::answer_kept)), and past its end the sweep
+    /// removes it.
     ///
     /// No sweep ends a run that some process still runs (N2 of the
     /// re-check of #291): one this process runs, between its store and its
@@ -1130,6 +1226,10 @@ impl Scripts {
     /// page of [`SWEEP_PAGE`] at a time, so runs that never clear (a row
     /// that does not open, requests that cannot be read) never keep a
     /// later refused run from being reached (N3 of the re-check of #291).
+    /// Each run it ends keeps its refusal on its row. Then, unless
+    /// `stopping` is set, it removes the kept refusals past their end, at
+    /// most [`KEPT_REFUSAL_SWEEP`] of them (point 3 of the re-check of
+    /// #368).
     async fn end_refused_until(&self, calls: &Calls, stopping: &AtomicBool) {
         self.sweep_pass(calls, stopping).await;
         if let Some(suspensions) = self.suspensions.as_deref() {
@@ -1327,13 +1427,16 @@ impl Scripts {
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
     /// a `requestState` retry that resumes it (Q3 on #280): `None` when it
-    /// is not the caller's, waits for another request, or was claimed and
-    /// its answer kept (the retry is told how the request was decided); an
-    /// error, and no claim, when it cannot run here. A run found claimed
-    /// with no answer answers as `resume_run` does (E1 of the re-review of
-    /// #280; F3 of the review of the race fixes on #291): once any end of
-    /// it under way in this process is done, the run's end when its row is
-    /// gone, and `run_resuming` while another claimer still holds it.
+    /// is not the caller's, waits for another request, or keeps a finished
+    /// run's answer (the retry is told how the request was decided); an
+    /// error, and no claim, when it cannot run here. A row that keeps a
+    /// refusal a sweep kept answers that refusal, given once
+    /// ([`answer_kept`](Self::answer_kept); item 1 of the review of #291's
+    /// merge of #417). A run found claimed with no answer answers as
+    /// `resume_run` does (E1 of the re-review of #280; F3 of the review of
+    /// the race fixes on #291): once any end of it under way in this
+    /// process is done, the run's end when its row is gone or keeps a
+    /// refusal, and `run_resuming` while another claimer still holds it.
     pub(crate) async fn claim(
         &self,
         calls: &Calls,
@@ -1366,25 +1469,19 @@ impl Scripts {
                 Ok(row) => row,
                 Err(answer) => return answer.map(Err),
             };
-            // The end it waited for kept its refusal on the row, for a
-            // resubmission (a sweep's end: point 3 of the re-check of #368):
-            // the retry gets that end, as it gets one whose row is gone. A
-            // refusal carries no taint, so no conversation is needed for it.
-            if let Some(kept) = suspensions
-                .answer_of(&row)
-                .filter(|kept| kept.refused_until_ms.is_some())
-            {
-                return Some(Err(kept.answer));
-            }
             waits = retried(suspensions, &row, approval_id)?;
             row
         } else {
             row
         };
-        // A row with an answer is an ended run, claimed or not: not here
-        // (F1 of the re-check of #291 at `fc0021d5`).
+        // A row with an answer is an ended run, claimed or not: never
+        // claimed here (F1 of the re-check of #291 at `fc0021d5`). A refusal
+        // a sweep kept on it is this retry's answer, given once, whether the
+        // first read found it or the end the retry waited for kept it; a
+        // finished run's answer is not (item 1 of the review of #291's
+        // merge of #417).
         if row.answer.is_some() {
-            return None;
+            return self.retry_kept(calls, suspensions, &row, approval_id).await;
         }
         let now = suspensions.now_ms();
         if !row.taken
@@ -1673,19 +1770,30 @@ impl Scripts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        // A run that stored itself and finds no row was ended meanwhile, on
-        // its request's refusal: its end is journaled, and nothing is
+        // A run that stored itself and finds no row, or a row with an
+        // answer, was ended meanwhile: on its request's refusal, the row
+        // removed or, by a sweep, keeping the refusal (item 4 of the review
+        // of #291's merge of #417). Its end is journaled, and nothing is
         // journaled after it (F2 of the re-check of #291 at `fc0021d5`).
-        // The answer is that end's, as a resume gets it.
+        // The answer is that end's, as a resume gets it: a kept refusal is
+        // taken, given once.
         if let (Ok(RunOutcome::Stopped { .. }), Some(Stop::Suspended { .. }), Some(suspensions)) =
             (&outcome, &stop, self.suspensions.as_deref())
-            && let Ok(None) = suspensions.peek(&run_id).await
         {
-            tracing::warn!(run_id = %run_id, "a stored run was ended while it still ran");
-            return self
-                .ended_answer(calls, &run_id)
-                .await
-                .unwrap_or_else(|| error_result(&unknown_run()));
+            match suspensions.peek(&run_id).await {
+                Ok(None) => {
+                    tracing::warn!(run_id = %run_id, "a stored run was ended while it still ran");
+                    return self
+                        .ended_answer(calls, &run_id)
+                        .await
+                        .unwrap_or_else(|| error_result(&unknown_run()));
+                }
+                Ok(Some(row)) if row.answer.is_some() => {
+                    tracing::warn!(run_id = %run_id, "a stored run was ended while it still ran");
+                    return self.answer_kept(calls, suspensions, &row, client).await;
+                }
+                _ => {}
+            }
         }
         // The denial that ended the run, when its outcome was still held as
         // the run ended (its wall time came first): decided, never sent,
@@ -1957,14 +2065,9 @@ impl Scripts {
                         Some(suspensions) => {
                             if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
                                 calls.journal().forget(&run_id);
-                                return claimed(
-                                    calls,
-                                    suspensions,
-                                    &row,
-                                    suspensions.now_ms(),
-                                    client,
-                                )
-                                .await;
+                                return self
+                                    .claimed(calls, suspensions, &row, suspensions.now_ms(), client)
+                                    .await;
                             }
                         }
                         None => {
@@ -2550,12 +2653,15 @@ async fn standing(
 /// `waits` (its sealed state's, F4 of the re-check of #285) still
 /// pending past its expiry, or journals how it was decided; and journals
 /// `run_finished` with the refusal as its code and cause. `answering` (a
-/// `resume_run` or a `requestState` retry): the row is removed, and every
-/// later `resume_run` gets the answer from the journal. Else (a sweep):
-/// the refusal is kept on the row for the first resubmission of its
-/// script, until its sealed end (point 3 of the re-check of #368). `None`
-/// when another process claimed it first, or when the run had ended
-/// already.
+/// `resume_run`, a join or a `requestState` retry): the row is removed, and
+/// every later `resume_run` gets the answer from the journal. Else (a
+/// sweep, which answers nobody): the refusal is kept on the row until its
+/// sealed end (point 3 of the re-check of #368), and given once: the first
+/// caller answered with it, a resubmission of its script, a `resume_run`,
+/// a join or a `requestState` retry, takes it and the row goes, and later
+/// ones get the answer from the journal (`Scripts::answer_kept`; ruling 2
+/// on #291's merge of #417). `None` when another process claimed it
+/// first, or when the run had ended already.
 ///
 /// A run ends once (F1 of the re-check of #291 at `fc0021d5`). A row with
 /// an answer is never claimed, so never ended here. A claimed row whose
@@ -2568,8 +2674,8 @@ async fn standing(
 /// answering, counts one denial in the conversation the run started in
 /// (APP-008; F1 of the design review of #291), exactly once: only once
 /// `run_finished` is recorded, and only by the call that records it first,
-/// so a retry after a failed flush, a resume and the sweep at `serve`'s
-/// start count it once between them. An approval nobody used in time is no
+/// so a retry after a failed flush, a resume and a sweep count it once
+/// between them. An approval nobody used in time is no
 /// denial.
 async fn end_refused(
     calls: &Calls,
@@ -2756,26 +2862,6 @@ fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal, several: bool)
 pub(crate) struct Claimed {
     row: SuspendedRow,
     pool: WorkerPool,
-}
-
-/// The answer to a resume of run `row` from `from`, claimed by its live run
-/// or another resume, at `now_ms`: the run's final answer once it has one,
-/// or, while the claim's lease holds, `run_resuming`, retryable after the
-/// lease (A2 of the review of #280). It never says the run waits for a
-/// person: its request was answered. The final answer carries the run's
-/// output, so the taint kept with it joins `from`'s conversations first
-/// (GAT-005; J1 of the delta re-review of #281).
-async fn claimed(
-    calls: &Calls,
-    suspensions: &Suspensions,
-    row: &SuspendedRow,
-    now_ms: u64,
-    from: &CallContext,
-) -> CallToolResult {
-    if let Some(kept) = suspensions.answer_of(row) {
-        return calls.deliver_kept(&row.run_id, from, &kept).await;
-    }
-    still_resuming(row, now_ms)
 }
 
 /// `run_resuming` for run `row`, claimed and not yet answered, at
