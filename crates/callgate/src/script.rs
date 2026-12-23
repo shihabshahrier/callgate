@@ -1988,6 +1988,10 @@ impl Scripts {
                     refused_until_ms: None,
                 };
                 suspensions.keep_answer(run_id, &row.user, &kept).await;
+                // The run ends here, and its run grants with it, as a
+                // resume's does on the same failure (R3 of the re-check of
+                // #289; F3 of the review at `ad454994`).
+                calls.end_run_grants(run_id).await;
                 return kept.answer;
             }
         };
@@ -1999,10 +2003,11 @@ impl Scripts {
                 run_id,
                 from,
                 snapshot.conversation.as_deref(),
-                // Its own only when it had one and the retry that takes the
-                // plan up names it, as for a plan answered on another
-                // `serve` (`join_planned`; R8 of the re-check of #289).
-                snapshot.own_conversation && calls.names(from, snapshot.conversation.as_deref()),
+                // A stored run's own conversation is the one its snapshot
+                // names, under its seal, whatever the continuing request
+                // names (F2 of the review of #289 at `ad454994`), as for a
+                // resume (`resume_script`).
+                snapshot.own_conversation,
                 &snapshot.floor,
             )
             .await;
@@ -2110,6 +2115,9 @@ impl Scripts {
         // The grants its approval carries, as for a plan answered live
         // (APP-004): made by the run that takes the plan up.
         calls.make_plan_grants(run_id, &approval_id).await;
+        // Where a test stops a claimer once it made them (F1 of the review
+        // of #289 at `ad454994`).
+        hold_if_asked("plan_grants_made").await;
         // Its taint so far: none for a run no worker ran, and what its
         // recorded calls read for one claimed again (GAT-004).
         calls.taint(run_id, recorded.taint(&[]));

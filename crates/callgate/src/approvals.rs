@@ -1757,10 +1757,6 @@ impl Approvals {
         self.bindings(row, now_ms).is_ok()
     }
 
-    /// The binding of each of `row`'s items, in order, once its seal is
-    /// checked at `now_ms` against the binding, the row's text and the
-    /// item's detail (R7.1 on #241). A refusal is journaled as
-    /// `approval_invalid`.
     /// Request `approval_id`, approved, with its seals checked (APP-004):
     /// what the run that asked makes its grants from. `None` for a request
     /// that is not approved, or whose seals do not verify; the wait that
@@ -1779,6 +1775,10 @@ impl Approvals {
         Ok(self.bindings(&row, now_ms).is_ok().then_some(row))
     }
 
+    /// The binding of each of `row`'s items, in order, once its seal is
+    /// checked at `now_ms` against the binding, the row's text and the
+    /// item's detail (R7.1 on #241). A refusal is journaled as
+    /// `approval_invalid`.
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
         let checked = self.bindings(row, now_ms);
         if let Err(invalid) = checked {

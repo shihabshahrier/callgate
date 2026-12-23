@@ -891,12 +891,17 @@ impl Calls {
                 GRANT_PURPOSE,
                 &grant.sealed_bytes(),
             );
-            // Made already (this run saw the answer before, or another
-            // process did): recorded then.
-            if let Ok(kept) = self.grants.grants_for(&grant.tool, now).await
-                && kept.live.iter().any(|row| row.grant_id == grant.grant_id)
-            {
-                continue;
+            // Made already, live or revoked since (this run saw the answer
+            // before, or another process did): recorded then, and never
+            // made or recorded again (F1 of the review of #289 at
+            // `ad454994`). A store that cannot say makes none: the call asks.
+            match self.grants.grant_known(&grant.grant_id).await {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    tracing::warn!(run_id = %run_id, error = %error, "the grants cannot be read; none is made");
+                    continue;
+                }
             }
             // The record first, stored, then the row (R8 of the re-check of
             // #289): a crash between the two leaves a record with no grant,
@@ -3194,13 +3199,26 @@ impl Calls {
         let also = started_in.as_deref().map(|key| (key, own));
         self.join_conversations(run_id, from, also, &[], false, false)
             .await;
+        // A start that names no conversation gives the run none of its own:
+        // never the retry's, so a record without the key fails toward
+        // asking (F4 of the review of #289 at `ad454994`).
+        if started_in.is_none()
+            && let Some(conversation) = lock(&self.run_conversations).get_mut(run_id)
+        {
+            conversation.grant_own = None;
+        }
         Ok(())
     }
 
     /// Whether `from` names, as its own, the conversation keyed `key`: a
-    /// plan's retry that takes the run up keys a `conversation` grant by
-    /// the conversation the run started in only then (R8 of the re-check of
-    /// #289). A retry that names no conversation, or another, makes none.
+    /// plan answered on another `serve` with no stored run keys a
+    /// `conversation` grant by the conversation the run started in only
+    /// then (R8 of the re-check of #289). There the journal names the start
+    /// conversation but not whether the client named it or callgate minted
+    /// it, and the retry naming it is the only evidence; a stored run has
+    /// that evidence under its seal (`own_conversation`, F2 of the review
+    /// at `ad454994`). A retry that names no conversation, or another,
+    /// makes none here.
     pub(crate) fn names(&self, from: &CallContext, key: Option<&str>) -> bool {
         from.conversation().is_some()
             && self.conversations_of(from).0.first().map(String::as_str) == key
@@ -3300,6 +3318,9 @@ impl Calls {
             record = record.code(code);
         }
         self.journal.run_finished(record).await;
+        // Every writer of `run_finished` ends the run's grants (R3 of the
+        // re-check of #289; F3 of the review at `ad454994`).
+        self.end_run_grants(run_id).await;
         self.telemetry
             .run_finished(run_id, answer_code(&ended.answer));
         ended

@@ -212,6 +212,12 @@ impl GrantRow {
         self.revoked_ms.is_none() && self.expires_at_ms.is_none_or(|at| now_ms < at)
     }
 
+    /// Whether it has expired at `now_ms`, revoked or not: what the sweep
+    /// removes it for (F1 of the review of #289 at `ad454994`).
+    pub fn expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms.is_some_and(|at| now_ms >= at)
+    }
+
     /// What its MAC covers (F3 of the review of #289), as canonical JSON:
     /// everything that decides what it allows. Its id, tool, constraints,
     /// rules, scope and keys, its expiry, the policy and tool hashes, and
@@ -309,6 +315,10 @@ pub trait GrantStore: Send + Sync {
     /// Keeps `grant`, unless a grant with its id is kept already: `true`
     /// when this kept it.
     async fn insert_grant(&self, grant: &GrantRow) -> Result<bool, StoreError>;
+    /// Whether a row with id `grant_id` is kept, live, revoked or expired
+    /// but not yet swept: a grant that was ever made is never made again
+    /// (F1 of the review of #289 at `ad454994`).
+    async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError>;
     /// The grants of `tool` live at `now_ms`, by their columns and by
     /// their rows, and the rows of it that grant nothing ([`GrantsRead`]).
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError>;
@@ -330,9 +340,11 @@ pub trait GrantStore: Send + Sync {
     /// review of #289): it covers that run alone, so it covers nothing
     /// after. The ids of the grants it removed.
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError>;
-    /// Removes every grant that is not live at `now_ms` by its columns or
-    /// by its row: expired, revoked, or not readable (R6 of the re-check
-    /// of #289). How many it removed.
+    /// Removes every grant that has expired at `now_ms` by its columns or
+    /// by its row, or whose row is not readable (R6 of the re-check of
+    /// #289). A revoked grant stays, granting nothing, until its own
+    /// expiry, so its id is never kept again meanwhile (F1 of the review
+    /// at `ad454994`). How many it removed.
     async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError>;
 }
 
@@ -354,6 +366,10 @@ impl GrantStore for MemoryStore {
         }
         grants.0.insert(grant.grant_id.clone(), grant.clone());
         Ok(true)
+    }
+
+    async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError> {
+        Ok(self.grants().0.contains_key(grant_id))
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
@@ -419,7 +435,7 @@ impl GrantStore for MemoryStore {
     async fn sweep_grants(&self, now_ms: u64) -> Result<usize, StoreError> {
         let mut grants = self.grants();
         let before = grants.0.len();
-        grants.0.retain(|_, grant| grant.live(now_ms));
+        grants.0.retain(|_, grant| !grant.expired(now_ms));
         Ok(before - grants.0.len())
     }
 }
@@ -472,6 +488,15 @@ impl GrantStore for SqliteStore {
         .await
         .map_err(crate::store::sql)?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError> {
+        let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM grants WHERE grant_id = ?1")
+            .bind(grant_id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(crate::store::sql)?;
+        Ok(found.is_some())
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
@@ -607,11 +632,12 @@ impl GrantStore for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(crate::store::sql)?;
-        // Dead by their columns, then by their rows: a writer may have
-        // cleared a column, and a row that does not parse grants nothing.
+        // Expired by their columns, then by their rows: a writer may have
+        // changed a column, and a row that does not parse grants nothing.
+        // A revoked grant stays until its own expiry, so its id is never
+        // kept again meanwhile (F1 of the review of #289 at `ad454994`).
         let by_column = sqlx::query(
-            "DELETE FROM grants WHERE revoked_ms IS NOT NULL
-             OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?1)",
+            "DELETE FROM grants WHERE expires_at_ms IS NOT NULL AND expires_at_ms <= ?1",
         )
         .bind(millis(now_ms)?)
         .execute(&mut *tx)
@@ -624,9 +650,9 @@ impl GrantStore for SqliteStore {
             .map_err(crate::store::sql)?;
         let mut by_row = 0;
         for row in rows {
-            let live = GrantRow::from_json(&row.get::<String, _>("data"))
-                .is_ok_and(|grant| grant.live(now_ms));
-            if !live {
+            let kept = GrantRow::from_json(&row.get::<String, _>("data"))
+                .is_ok_and(|grant| !grant.expired(now_ms));
+            if !kept {
                 sqlx::query("DELETE FROM grants WHERE grant_id = ?1")
                     .bind(row.get::<String, _>("grant_id"))
                     .execute(&mut *tx)
