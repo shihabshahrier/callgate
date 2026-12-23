@@ -2099,11 +2099,7 @@ mod tests {
         use std::future::Future;
         use std::time::{Duration, Instant};
 
-        /// The most a refused write may take: the busy time (250 ms) with
-        /// room for a loaded runner. `is_err()` is what catches a write
-        /// that does not take the turn; this only catches one that waits
-        /// with no bound (the architect on #368, the read of `f5072f43`).
-        const REFUSED_WITHIN: Duration = Duration::from_secs(10);
+        use crate::store::REFUSED_WITHIN;
 
         /// `write`'s result, its value dropped, and how long it took.
         async fn timed<T>(
@@ -2192,9 +2188,11 @@ mod tests {
     /// marking a run's row as run by no process is a write, so it takes
     /// the store's write turn. While the store's writer holds the turn, it
     /// fails as a busy store does, within the bound, and the row keeps its
-    /// `live_until_ms`. #368 brings the same test for the suspended runs'
-    /// other writes; whichever of the two merges second puts this one with
-    /// it.
+    /// `live_until_ms`. #368's
+    /// `gat_005_the_suspended_runs_writes_take_the_stores_write_turn` tests
+    /// the suspended runs' other writes, with the same bound; this one stays
+    /// apart, since it also checks that a refused mark leaves the row as it
+    /// was.
     #[tokio::test]
     async fn app_006_marking_a_run_free_takes_the_stores_write_turn() {
         let dir = tempfile::tempdir().expect("dir");
