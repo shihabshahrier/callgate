@@ -131,7 +131,9 @@ def test_ben_002_the_proxy_refuses_private_ranges_and_other_ports() -> None:
     ranges = refused.split()[3:]
     for cidr in [*FIXED, "203.0.113.7/32", "172.17.0.0/16"]:
         assert cidr in ranges, cidr
-    allow = lines.index("http_access allow all")
+    # Every refusal comes before the first allow (which is no longer "allow
+    # all": the suite's host list, #12's 8010989528).
+    allow = next(i for i, line in enumerate(lines) if line.startswith("http_access allow"))
     for deny in (
         "http_access deny refused_dst",
         "http_access deny CONNECT !SSL_ports",
