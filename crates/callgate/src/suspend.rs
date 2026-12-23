@@ -621,6 +621,14 @@ impl Suspensions {
     /// claim can take the row; past it, the row says, as it is read now. A
     /// row that cannot be read is taken as held: the end is journaled, and
     /// keeping it compares the claim.
+    ///
+    /// The check is by clock and the answer's write after it is by
+    /// compare-and-set, so a claimer that stalls between the two, past its
+    /// lease, while another claim takes the row, still journals its
+    /// `run_finished`, and writes no answer: the chain then holds two
+    /// ends. That remainder is the one data.md's "Suspended runs" names
+    /// for a claimer that stops between its end and its answer, and
+    /// readers of the chain handle it (#402); nothing more guards it here.
     pub(crate) async fn still_holds(&self, run_id: &str, held: &Held) -> bool {
         if self.now_ms() < held.lease_until_ms {
             return true;
