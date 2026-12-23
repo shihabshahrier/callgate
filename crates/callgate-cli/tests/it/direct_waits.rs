@@ -3203,3 +3203,396 @@ async fn app_002_n11_a_failed_read_of_the_answer_journals_no_second_approval() {
         "the call decided again journaled the request's answer a second time"
     );
 }
+
+// --- findings 1, 2 and 4 of the architect's read of #396 at `178378a6` (8009769789) ---
+
+/// A refund the plan preview shows: the run waits for its plan, and the
+/// plan's approval covers the call.
+const PLANNED_REFUND: &str = "svc.refund(order='o-1')\nprint('done')\n";
+
+/// The test clock's start (`set_clock`'s 0 s), in milliseconds since the epoch.
+const CLOCK_START_MS: u64 = 1_935_817_689_000;
+
+/// The script run's wall-time limit, `RESUME_PRE_RUN_MS` and `LEASE_GRACE_MS`.
+const WALL_MS: u64 = 30_000;
+const WINDOW_MS: u64 = 60_000;
+const GRACE_MS: u64 = 30_000;
+
+/// Runs `svc.ping()` in conversation `c2`, a run that holds the one worker
+/// while its call is held at `script_call`. Its answer, once it ends.
+fn occupy(client: &Client) -> tokio::task::JoinHandle<Value> {
+    let peer = client.peer().clone();
+    tokio::spawn(async move {
+        let answer = peer
+            .call_tool(params(
+                "execute_code",
+                json!({"code": "svc.ping()\nprint('pinged')\n"}),
+                Some("c2"),
+            ))
+            .await
+            .expect("O's answer");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+/// Run `run`'s journal entries of `kind`, as data.
+async fn of_kind(dir: &Path, run: &str, kind: callgate_journal::EntryKind) -> Vec<Value> {
+    journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == kind)
+        .map(|e| e.data)
+        .collect()
+}
+
+/// Run `run`'s row: its `wall_ms` and `lease_until_ms`, or `None` when it
+/// has none.
+async fn row_times(dir: &Path, run: &str) -> Option<(i64, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT wall_ms, lease_until_ms FROM suspended WHERE run_id = ?1")
+            .bind(run)
+            .fetch_optional(&pool)
+            .await
+            .expect("the run's row");
+    pool.close().await;
+    row
+}
+
+/// Stores, `serve`d with the test clock at 0 s and `script_call` and
+/// `worker_waiting` held: run S, waiting for its plan past the short wait
+/// (0 s), its plan then approved; and run O holding the one worker. A
+/// `resume_run` of S (claimer A) claims S's row and its plan at 0 s and
+/// waits for a worker; the clock passes A's window (61 s), and A answers.
+/// Returns `serve`, its client, S's run and plan ids, O's task and A's
+/// answer.
+async fn plan_given_back(
+    setup: &Setup,
+    clock: &Path,
+    holds: &Path,
+) -> (
+    Child,
+    Client,
+    String,
+    String,
+    tokio::task::JoinHandle<Value>,
+    Value,
+) {
+    set_clock(clock, 0);
+    let hook = format!("hold:script_call,worker_waiting:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let asked = client
+        .peer()
+        .call_tool(params(
+            "execute_code",
+            json!({"code": PLANNED_REFUND}),
+            Some("c1"),
+        ))
+        .await
+        .expect("execute_code");
+    let (run, plan) = waiting(&serde_json::to_value(asked).expect("json"));
+    assert!(
+        setup
+            .pending()
+            .await
+            .iter()
+            .any(|r| r["id"] == plan.as_str() && r["kind"] == "plan"),
+        "S does not wait for its plan"
+    );
+    let occupier = occupy(&client);
+    wait_held(holds, "script_call").await;
+    setup.approve(&plan).await;
+    let answer = {
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, holds, "worker_waiting").await;
+        release(holds, "worker_waiting");
+        // A is in its wait for a worker when its window passes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_clock(clock, 61);
+        tokio::time::timeout(Duration::from_secs(20), a)
+            .await
+            .expect("A waited for a worker past its window")
+    };
+    (child, client, run, plan, occupier, answer)
+}
+
+/// Finding 1 of the architect's read of #396 at `178378a6` (8009769789): a
+/// plan's continuation that gives its row back leaves the run to the next
+/// claimer, which runs the script. S waits for its plan and is stored; O
+/// holds the one worker; the plan is approved. Claimer A, a `resume_run`,
+/// claims S's row and its plan, journals the plan's answer, has no worker
+/// by the end of its window, and gives the row back (`run_resuming`, 0 ms).
+/// Once O ends, the same `resume_run` runs the script: the plan's answer
+/// journaled once, one decision for the refund, one refund, one end, done.
+/// Before: the next claimer read "plan claimed, row not taken" as another
+/// `serve` having run it, answered `approval_decided`, and the approved
+/// script never ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_f1_a_plan_continuation_that_gave_its_row_back_runs_at_the_next_resume() {
+    let setup = Setup::with("code", "0s", ONE_WORKER);
+    let clock = setup.path().join("clock");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let (child, client, run, plan, occupier, given_back) =
+        plan_given_back(&setup, &clock, &holds).await;
+    let refunds_then = setup.called("refund");
+    release(&holds, "script_call");
+    let pinged = tokio::time::timeout(LIMIT, occupier)
+        .await
+        .expect("O ends")
+        .expect("task");
+    assert!(pinged.to_string().contains("pinged"), "{pinged}");
+    let done = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&given_back), "run_resuming", "{given_back}");
+    assert_eq!(
+        given_back["structuredContent"]["details"]["retry_after_ms"], 0,
+        "A did not give its row back: {given_back}"
+    );
+    assert_eq!(refunds_then, 0, "A sent the refund");
+    assert!(
+        done["isError"] != json!(true) && done.to_string().contains("done"),
+        "the next resume did not run the script: {done}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(ends(setup.path(), &run).await.len(), 1);
+    let answers: Vec<Value> = of_kind(setup.path(), &run, callgate_journal::EntryKind::Approval)
+        .await
+        .into_iter()
+        .filter(|a| a["approval_id"] == plan.as_str())
+        .collect();
+    assert_eq!(answers.len(), 1, "the plan's answer: {answers:#?}");
+    let refunds: Vec<Value> = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision)
+        .await
+        .into_iter()
+        .filter(|d| d["tool"] == "svc.refund")
+        .collect();
+    assert_eq!(refunds.len(), 1, "the refund's decisions: {refunds:#?}");
+}
+
+/// Finding 1, the sweep: a plan row given back (as in the test above) and
+/// then past its request's expiry (the approval timeout, 1 h) is ended by a
+/// `serve`'s start-up sweep: one end, `approval_expired` (an approval past
+/// its expiry, unused), the plan's answer journaled once, nothing sent.
+/// Before: the sweep read "plan claimed, row not taken" as another `serve`
+/// having run it, removed the row and journaled nothing, so the chain kept
+/// `running` with no end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_f1_a_given_back_plan_row_past_its_expiry_is_ended_by_the_sweep() {
+    let setup = Setup::with("code", "0s", ONE_WORKER);
+    let clock = setup.path().join("clock");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let (child, client, run, plan, occupier, given_back) =
+        plan_given_back(&setup, &clock, &holds).await;
+    assert_eq!(code_of(&given_back), "run_resuming", "{given_back}");
+    release(&holds, "script_call");
+    let _ = tokio::time::timeout(LIMIT, occupier).await;
+    stop(child, client).await;
+    assert_eq!(setup.called("refund"), 0, "A sent the refund");
+    set_clock(&clock, 3_700);
+    let (child, client) = setup
+        .serve_with(&[("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))])
+        .await;
+    stop(child, client).await;
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(
+        ends.len(),
+        1,
+        "the sweep ended nothing or ended it twice: {ends:#?}"
+    );
+    assert_eq!(ends[0]["cause"], "approval_expired", "{ends:#?}");
+    let answers: Vec<Value> = of_kind(setup.path(), &run, callgate_journal::EntryKind::Approval)
+        .await
+        .into_iter()
+        .filter(|a| a["approval_id"] == plan.as_str())
+        .collect();
+    assert_eq!(answers.len(), 1, "the plan's answer: {answers:#?}");
+    assert_eq!(setup.called("refund"), 0);
+}
+
+/// Finding 2 of the architect's read of #396 at `178378a6` (8009769789): a
+/// live `execute_code` whose plan is approved within the short wait claims
+/// its row and starts through the same bounded start as every claimer of a
+/// script row (its start-by instant). O holds the one worker; S's plan is
+/// approved within the 30 s short wait, and S claims its row at 0 s; S's
+/// start has no worker by the end of its window (the clock at 61 s) and answers
+/// `run_resuming`, its row given back (0 ms), nothing sent. Once O ends,
+/// `resume_run` runs the script once. Before: the live start waited for a
+/// worker with no bound, past its lease, while another `serve` could take
+/// the row and run the script a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_f2_a_live_start_with_no_worker_by_its_window_gives_its_row_back() {
+    let setup = Setup::with("code", "30s", ONE_WORKER);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let occupier = occupy(&client);
+    wait_held(&holds, "script_call").await;
+    let live = {
+        let peer = client.peer().clone();
+        tokio::spawn(async move {
+            peer.call_tool(params(
+                "execute_code",
+                json!({"code": PLANNED_REFUND}),
+                Some("c1"),
+            ))
+            .await
+        })
+    };
+    let plan = setup
+        .wait_pending(1)
+        .await
+        .into_iter()
+        .find(|r| r["kind"] == "plan")
+        .expect("S's plan");
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    setup.approve(plan["id"].as_str().expect("id")).await;
+    // S's start claims its row at 0 s (its lease set), then waits for the
+    // worker O holds; the clock then passes its window.
+    let deadline = Instant::now() + LIMIT;
+    while !row_times(setup.path(), &run)
+        .await
+        .is_some_and(|(_, lease)| lease > 0)
+    {
+        assert!(Instant::now() < deadline, "S's start never claimed its row");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    set_clock(&clock, 61);
+    let started = tokio::time::timeout(Duration::from_secs(20), live)
+        .await
+        .expect("the live start waited for a worker past its window")
+        .expect("task")
+        .expect("execute_code");
+    let started = serde_json::to_value(started).expect("json");
+    let refunds_then = setup.called("refund");
+    release(&holds, "script_call");
+    let pinged = tokio::time::timeout(LIMIT, occupier)
+        .await
+        .expect("O ends")
+        .expect("task");
+    assert!(pinged.to_string().contains("pinged"), "{pinged}");
+    let done = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&started), "run_resuming", "{started}");
+    assert_eq!(
+        started["structuredContent"]["details"]["run_id"],
+        run.as_str(),
+        "{started}"
+    );
+    assert_eq!(
+        started["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the live start did not give its row back: {started}"
+    );
+    assert_eq!(refunds_then, 0, "the live start sent the refund");
+    assert!(
+        done["isError"] != json!(true) && done.to_string().contains("done"),
+        "the resume did not run the script: {done}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(ends(setup.path(), &run).await.len(), 1);
+}
+
+/// Finding 4 of the architect's read of #396 at `178378a6` (8009769789): a
+/// script row stored before the window (its `wall_ms` the wall time only,
+/// as `main` stores it) gets the window's lease at its first claim. S waits
+/// for its plan and is stored; its row is put back to the old form; the
+/// plan is approved. A `resume_run` at 0 s claims it and runs it: while its
+/// refund is held at `script_call`, the row's lease is claim + window +
+/// wall time + grace, and it runs to its end once, the refund sent once.
+/// Before: its start-by instant was its claim, so the claimer gave it back
+/// at once ("no worker was free", 0 ms) at every claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_f4_a_row_stored_without_the_window_gets_it_at_its_first_claim() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let asked = client
+        .peer()
+        .call_tool(params(
+            "execute_code",
+            json!({"code": PLANNED_REFUND}),
+            Some("c1"),
+        ))
+        .await
+        .expect("execute_code");
+    let (run, plan) = waiting(&serde_json::to_value(asked).expect("json"));
+    let (stored_wall, _) = row_times(setup.path(), &run).await.expect("S's row");
+    assert_eq!(
+        stored_wall,
+        (WINDOW_MS + WALL_MS) as i64,
+        "S's row as stored now"
+    );
+    {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+            )
+            .await
+            .expect("open the store");
+        let changed = sqlx::query("UPDATE suspended SET wall_ms = ?1 WHERE run_id = ?2")
+            .bind(WALL_MS as i64)
+            .bind(&run)
+            .execute(&pool)
+            .await
+            .expect("put the row back to its old form")
+            .rows_affected();
+        pool.close().await;
+        assert_eq!(changed, 1);
+    }
+    setup.approve(&plan).await;
+    let (held_row, done) = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "script_call").await;
+        let held_row = row_times(setup.path(), &run).await;
+        release(&holds, "script_call");
+        (held_row, resume.await)
+    };
+    stop(child, client).await;
+    let (wall, lease) = held_row.expect("the row while its claimer runs it");
+    assert_eq!(
+        lease,
+        (CLOCK_START_MS + WINDOW_MS + WALL_MS + GRACE_MS) as i64,
+        "the claim's lease (wall_ms {wall})"
+    );
+    assert!(
+        done["isError"] != json!(true) && done.to_string().contains("done"),
+        "the resume did not run the script: {done}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(ends(setup.path(), &run).await.len(), 1);
+}
