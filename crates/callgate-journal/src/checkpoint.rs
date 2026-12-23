@@ -920,7 +920,8 @@ impl Shared {
     /// closes: after the task has stopped and before the bound's connection
     /// closes, on that connection, under the write turn. With none kept it
     /// writes nothing. One it cannot write (another process holds the write
-    /// lock, or the write fails) is lost with the process, and said once.
+    /// lock, or the write fails) is lost with the process, and logged at
+    /// `debug`: an operator can do nothing about it.
     pub(crate) async fn flush_pending(&self, turn: &WriteTurn) {
         let kept = *self
             .pending
@@ -940,11 +941,11 @@ impl Shared {
         .await;
         match written {
             Ok(true) => {}
-            Ok(false) => tracing::warn!(
+            Ok(false) => tracing::debug!(
                 "the journal's WAL counts kept for a later write were not written as the store \
                  closed: another process held the write lock; doctor's totals miss them",
             ),
-            Err(error) => tracing::warn!(
+            Err(error) => tracing::debug!(
                 error = %error,
                 "the journal's WAL counts kept for a later write could not be written as the \
                  store closed; doctor's totals miss them",
