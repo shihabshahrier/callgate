@@ -1211,6 +1211,18 @@ enum Trigger {
     Bound,
 }
 
+/// What one cycle did.
+#[derive(Debug, Clone, Copy)]
+struct Cycled {
+    /// Its checkpoint left frames it saw uncopied (a reader held them, or
+    /// another process's checkpoint ran); frames written while it ran are
+    /// not that. The quiet trigger is armed again.
+    left: bool,
+    /// Its checkpoint copied at least one frame it had not copied before,
+    /// or the WAL restarted after it: the count trigger counts.
+    progress: bool,
+}
+
 /// What the task waits for next.
 enum Next {
     Trigger(Trigger),
@@ -1232,13 +1244,15 @@ struct Task {
     /// When the last close whose tail did not copy everything ended: no
     /// close for [`CHECKPOINT_QUIET`] after it (criterion 10b).
     unfinished_close: Option<tokio::time::Instant>,
-    /// The count trigger counts. `false` after a cycle whose checkpoint
-    /// left frames it saw uncopied (a reader held them, or another
-    /// process's checkpoint ran) or that failed: the next cycle then starts
-    /// at the quiet interval's end or when a writer finds `-wal` past B,
-    /// and at nothing else, so the task does not spin on frames it cannot
-    /// copy. `true` again after a cycle that leaves none: it copied all it
-    /// saw, or the WAL restarted (the second review of #417, A).
+    /// The count trigger counts: `true` after a cycle with progress (its
+    /// checkpoint copied at least one frame it had not copied before, or
+    /// the WAL restarted after it), whatever the cycle left. `false` after
+    /// a cycle with none (a reader holds everything that is left, another
+    /// process's checkpoint ran, or the cycle failed): the next cycle then
+    /// starts at the quiet interval's end or when a writer finds `-wal`
+    /// past B, and at nothing else, until a cycle makes progress. So the
+    /// task does not spin on frames it cannot copy (the second review of
+    /// #417, A, and the ruling on its form).
     count_armed: bool,
     /// The warning that a cycle failed.
     cycle_failed: Limited,
@@ -1262,8 +1276,8 @@ impl Task {
             if hold_each_time(CheckpointStage::Panic.name()).await {
                 panic!("the journal's checkpoint task panics, as a test asked");
             }
-            let left = match self.cycle(trigger).await {
-                Ok(left) => left,
+            let cycled = match self.cycle(trigger).await {
+                Ok(cycled) => cycled,
                 Err(error) => {
                     if self.conn.ping().await.is_err() {
                         return Ended::Gone(error);
@@ -1276,14 +1290,17 @@ impl Task {
                              tries again after the quiet interval",
                         );
                     }
-                    true
+                    Cycled {
+                        left: true,
+                        progress: false,
+                    }
                 }
             };
             self.shared
                 .cycle_ended
                 .store(self.shared.now(), Ordering::Release);
-            self.count_armed = !left;
-            if left {
+            self.count_armed = cycled.progress;
+            if cycled.left {
                 // Frames are left in the WAL: the quiet trigger stays armed,
                 // with no further commit, and only it or a writer past B
                 // starts the next cycle.
@@ -1299,8 +1316,8 @@ impl Task {
     /// Waits for a commit not yet copied, then for a writer past B, the
     /// count, or the quiet trigger. While the count is armed it is read on
     /// every wake, so once per commit, and wakes that come during a read
-    /// are one; while it is not ([`Task::count_armed`]), only the quiet
-    /// trigger or a writer past B ends the wait.
+    /// are one; while it is not (`count_armed`), only the quiet trigger or
+    /// a writer past B ends the wait.
     async fn next_trigger(&mut self) -> Next {
         let Task {
             conn,
@@ -1367,13 +1384,12 @@ impl Task {
     }
 
     /// One checkpoint, then the restart write or a close, as the WAL needs.
-    /// `true` when its checkpoint left frames it saw uncopied (a reader held
-    /// them, or another process's checkpoint ran); frames written while it
-    /// ran are not that.
-    async fn cycle(&mut self, trigger: Trigger) -> Result<bool, StoreError> {
+    async fn cycle(&mut self, trigger: Trigger) -> Result<Cycled, StoreError> {
         // A commit from here on arms the next trigger.
         self.shared.dirty.store(false, Ordering::Release);
         hold_if_asked(CheckpointStage::Checkpoint.name()).await;
+        // What was copied before, so the checkpoint's progress can be told.
+        let before = wal_checkpoint(&mut self.conn, NOOP).await?;
         self.shared.task_checkpoints.fetch_add(1, Ordering::AcqRel);
         self.shared
             .task_checkpointing
@@ -1388,8 +1404,12 @@ impl Task {
             // Another process is checkpointing: tried again at the next
             // trigger, which this commit-less wait must still get.
             tracing::debug!(?trigger, "the WAL's checkpoint found another running");
-            return Ok(true);
+            return Ok(Cycled {
+                left: true,
+                progress: false,
+            });
         }
+        let progress = copy.copied > before.copied || copy.restarted_since(before);
         // The WAL in use as the checkpoint found it.
         let seen = in_use(copy.log, self.page);
         if self.shared.checkpoint_saw(copy, seen) {
@@ -1411,15 +1431,20 @@ impl Task {
             count_write(&mut self.conn, count, &self.shared.pending, false).await?;
         }
         let now = wal_checkpoint(&mut self.conn, NOOP).await?;
+        // The WAL restarts after this cycle: progress.
+        let restarts = Cycled {
+            left: false,
+            progress: true,
+        };
         if now.all_copied() {
             self.restart(now).await?;
-            return Ok(false);
+            return Ok(restarts);
         }
         if now.restarted_since(copy) {
             // A writer restarted the WAL meanwhile (SQLite's own fallback);
             // its commit armed the next trigger.
             self.shared.restarted(in_use(now.log, self.page));
-            return Ok(false);
+            return Ok(restarts);
         }
         // A test steps the wait with the `quiet` stage, as the quiet
         // trigger's own.
@@ -1428,9 +1453,16 @@ impl Task {
                 .map_or_else(|| since.elapsed() < CHECKPOINT_QUIET, |over| !over)
         });
         if seen > WAL_CLOSE_AT && !backing_off {
-            return self.close(seen).await;
+            let closed = self.close(seen, copy).await?;
+            return Ok(Cycled {
+                left: closed.left,
+                progress: progress || closed.progress,
+            });
         }
-        Ok(copy.reader_held())
+        Ok(Cycled {
+            left: copy.reader_held(),
+            progress,
+        })
     }
 
     /// The restart write after a checkpoint that copied the whole WAL (as
@@ -1470,9 +1502,9 @@ impl Task {
     /// not write during the copy) and the restart write, which counts the
     /// close; nothing else, and no retry if a reader holds frames, which is
     /// Case 1's business. With no restart write, one small write counts the
-    /// close while the turn is still held. `true` when it left frames in the
-    /// WAL that it could not copy.
-    async fn close(&mut self, seen: u64) -> Result<bool, StoreError> {
+    /// close while the turn is still held. `copy` is the report of the
+    /// cycle's `PASSIVE`, against which the tail's progress is told.
+    async fn close(&mut self, seen: u64, copy: Wal) -> Result<Cycled, StoreError> {
         hold_each_time(CheckpointStage::Close.name()).await;
         let turn = self.turn.take_unsignalled().await?;
         let began = Instant::now();
@@ -1537,6 +1569,11 @@ impl Task {
             restarted,
             "the checkpoint task closed the WAL's cycle under the write turn",
         );
-        Ok(!tail.all_copied())
+        Ok(Cycled {
+            left: !tail.all_copied(),
+            // A tail that copied all of it (the restart write follows) or
+            // more than the cycle's `PASSIVE` did.
+            progress: tail.all_copied() || tail.copied > copy.copied,
+        })
     }
 }
