@@ -5090,20 +5090,22 @@ async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own
     assert_eq!(setup.received("slow"), 2, "each `slow` once");
 }
 
-/// E of the architect's review of #396 at `721a8899`: the end at a stored
-/// run's `denials_per_run`th denial checks its claim, as every other end
-/// does. Run S asks for a refund and is stored; once it is approved,
-/// claimer A (the first `serve`) replays it: the refund goes out, and its
-/// next call, `blocked`, is the run's first denial, with `denials_per_run =
-/// 1`. A is held right before its check (`run_ending`) while its whole
-/// lease passes. Claimer B, in a second `serve`, takes the run, replays it
+/// E of the architect's review of #396 at `721a8899`: the end at a stored run's
+/// `denials_per_run`th denial checks its claim, as every other end does. Run S
+/// asks for a refund and is stored; once it is approved, claimer A (the first
+/// `serve`) replays it: the refund goes out, and its next call, `blocked`, is
+/// the run's first denial, with `denials_per_run = 1`. A is held right before
+/// its check (`run_ending`) while its whole lease passes. Claimer B, in a
+/// second `serve` (its start-up sweep, or a resume), takes the run, replays it
 /// to the same denial and ends it. A goes on: its claim no longer holds the
-/// row, so it journals no end and answers as `lost_claim` does, with B's
-/// kept end. Before, that end journaled A's `run_finished` with no check,
-/// and the chain held two.
+/// row, so it journals no end and answers as `lost_claim` does, with B's kept
+/// end. Before, that end journaled A's `run_finished` with no check (A never
+/// reached `run_ending`), and the chain held two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
-    let setup = Setup::new("denials_per_run = 1", "60s", "");
+    // Its request stays valid past A's lease, so B replays the approved
+    // call rather than ending the run with it unused.
+    let setup = Setup::new("denials_per_run = 1", "10m", "");
     with_approvals(&setup, "short_wait = \"0s\"");
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
@@ -5125,12 +5127,19 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
     let run_id = run_id_of(&pending);
     let request = watch.next().await;
     watch.answer(&request, "approve").await;
-    let stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    // A resumes once the answer is in (the watcher's answer is stored a
+    // moment after it is given), and is held at its check.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
     while !holds.join("run_ending-held").exists() {
         if stale.is_finished() {
             let answer = stale.await.expect("task");
-            panic!("A ended without checking its claim: {answer}");
+            assert_eq!(
+                code_of(&answer),
+                "approval_pending",
+                "A ended without checking its claim: {answer}"
+            );
+            stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -5138,12 +5147,26 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // Past A's lease, whatever its window.
-    set_clock(&clock, 600);
+    // Past A's lease (its 60 s window, the 30 s wall time and the 30 s
+    // grace), before its request's expiry.
+    set_clock(&clock, 300);
+    // The second `serve` takes the run, by its start-up sweep or by this
+    // resume, and ends it; a resume while it runs is `run_resuming`.
     let (second, other) = setup.serve(&[clock_env]).await;
-    let current = send(&other, "c-1", "resume_run", json!({"run_id": run_id}))
-        .await
-        .expect("task");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let current = loop {
+        let answer = send(&other, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        if code_of(&answer) != "run_resuming" {
+            break answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B still runs after 60 s: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     stop(second, other).await;
     std::fs::write(holds.join("run_ending-release"), b"").expect("release");
     let stale = stale.await.expect("task");

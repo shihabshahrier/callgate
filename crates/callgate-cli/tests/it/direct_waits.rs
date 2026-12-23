@@ -2765,10 +2765,14 @@ fn release(holds: &Path, stage: &str) {
     std::fs::write(holds.join(format!("{stage}-release")), b"").expect("release");
 }
 
-/// Makes `stage` hold the next one to reach it, once the last one passed.
+/// Makes `stage` hold the next one to reach it, once every one before
+/// passed (whether or not one reached it).
 fn rearm(holds: &Path, stage: &str) {
     std::fs::remove_file(holds.join(format!("{stage}-release"))).expect("re-arm");
-    std::fs::remove_file(holds.join(format!("{stage}-held"))).expect("re-arm");
+    let held = holds.join(format!("{stage}-held"));
+    if held.exists() {
+        std::fs::remove_file(held).expect("re-arm");
+    }
 }
 
 /// L1 of the architect's review of #396 at `721a8899`: a claimer that has
@@ -2795,15 +2799,14 @@ async fn app_006_l1_a_claimer_with_no_worker_by_the_end_of_its_window_gives_its_
             ("CALLGATE_TEST_STORE", &hook),
         ])
         .await;
-    // S's own call passes its hold; S asks and is stored.
-    let asked = {
-        let s = setup.past_plans(&client, "c1", ONE_REFUND);
-        tokio::pin!(s);
-        until_held(&mut s, &holds, "script_call").await;
-        release(&holds, "script_call");
-        s.await
-    };
+    // S passes both stages: its plan, approved past the short wait, is
+    // continued by a resume (`worker_waiting`), and its call reaches the
+    // host (`script_call`). It asks and is stored.
+    release(&holds, "script_call");
+    release(&holds, "worker_waiting");
+    let asked = setup.past_plans(&client, "c1", ONE_REFUND).await;
     rearm(&holds, "script_call");
+    rearm(&holds, "worker_waiting");
     let (run, id) = waiting(&asked);
     let occupier = {
         let peer = client.peer().clone();
@@ -2904,27 +2907,21 @@ async fn app_006_l2_a_late_started_resume_keeps_its_run_until_its_lease() {
     let (child, client) = setup.serve_answering_with(&env).await;
     let execute = CallToolRequestParams::new("execute_code")
         .with_arguments(object(json!({"code": ONE_REFUND})));
-    // S's own call passes its hold; S asks, and is stored past the short
-    // wait.
-    let asked = {
-        let peer = client.peer().clone();
-        let first = execute.clone();
-        let s = tokio::spawn(async move { peer.call_tool_once(first).await });
-        wait_held(&holds, "script_call").await;
-        release(&holds, "script_call");
-        input_required(
-            tokio::time::timeout(LIMIT, s)
-                .await
-                .expect("S asks")
-                .expect("task")
-                .expect("S's answer"),
-        )
-    };
+    // S passes both stages, past its plan if one is asked for first
+    // (APP-001); its call asks, and S is stored past the short wait.
+    release(&holds, "script_call");
+    release(&holds, "worker_waiting");
+    let mut asked = input_required(once(&client, execute.clone()).await);
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(execute.clone(), &state, approve())).await);
+    }
     let (_, state) = the_request(&asked);
     let pending = setup.wait_pending(1).await;
     let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
     setup.suspended(&run).await;
     rearm(&holds, "script_call");
+    rearm(&holds, "worker_waiting");
     let a = {
         let peer = client.peer().clone();
         let approving = retry(execute.clone(), &state, approve());
