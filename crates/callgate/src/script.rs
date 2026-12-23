@@ -2678,6 +2678,9 @@ fn panic_once_if_asked() {}
 ///   reaches it (#431).
 /// - `past_wait`: the same wait once it has given up, past its short wait,
 ///   before the call stores its run or answers (#431).
+/// - `sent_out`: a request's call, batch or plan, once its request has
+///   gone out (a 2026-07-28 client's `input_required` handed) and before
+///   its wait first reads it (S3 of the review of #431's fix).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {

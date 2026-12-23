@@ -239,6 +239,12 @@ pub(crate) struct Approver {
     /// answered through the `mcp` channel elsewhere belongs to the retry
     /// that carried the answer, which runs its script on its own `serve`.
     answered_here: Mutex<HashSet<String>>,
+    /// The `sent_out` stage in this process, for unit tests: when set, a
+    /// request's call, batch or plan, once its request has gone out and
+    /// before its wait reads it, notifies the first and waits for the
+    /// second (S3 of the review of #431's fix).
+    #[cfg(test)]
+    pub(crate) sent_out_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 impl Approver {
@@ -252,6 +258,26 @@ impl Approver {
             resume_keys: None,
             waiting: Mutex::new(HashMap::new()),
             answered_here: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            sent_out_stage: Mutex::new(None),
+        }
+    }
+
+    /// The `sent_out` stage (`script.rs`, [`hold_if_asked`]): a request
+    /// has gone out on every channel, its `input_required` handed, and its
+    /// wait has not read it yet. An answer taken here finds the wait
+    /// (#431).
+    ///
+    /// [`hold_if_asked`]: crate::script::hold_if_asked
+    async fn sent_out(&self) {
+        crate::script::hold_if_asked("sent_out").await;
+        #[cfg(test)]
+        {
+            let stage = lock(&self.sent_out_stage).clone();
+            if let Some((held, release)) = stage {
+                held.notify_one();
+                release.notified().await;
+            }
         }
     }
 
@@ -361,6 +387,7 @@ impl Approver {
         // `serve` of the store.
         let (delivery, elicitation) =
             self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
+        self.sent_out().await;
         let short_wait = ask
             .suspend
             .as_ref()
@@ -488,6 +515,7 @@ impl Approver {
             .enumerate()
             .map(|(index, pending)| self.send_out(pending, client, true, index == 0))
             .collect();
+        self.sent_out().await;
         let short_wait = Instant::now() + suspend.short_wait();
         let mut ends = Vec::with_capacity(pendings.len());
         for (index, pending) in pendings.iter().enumerate() {
@@ -721,6 +749,7 @@ impl Approver {
         let approval_id = pending.approval_id.clone();
         let expires_at_ms = pending.row.expires_at_ms;
         let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true);
+        self.sent_out().await;
         let short_wait = ask
             .suspend
             .as_ref()
