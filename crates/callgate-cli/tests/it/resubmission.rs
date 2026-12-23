@@ -3179,14 +3179,43 @@ async fn app_001_a_plan_state_on_a_hybrid_direct_call_changes_nothing() {
         .await,
     );
     let pending = setup.pending().await;
+    // Nothing journaled for the run, its row not taken, nothing called.
+    let after_direct = (
+        approvals_of(setup.path(), &request).await,
+        ends_of(setup.path(), &run).await,
+        rows_as_text(
+            setup.path(),
+            "SELECT run_id || ' ' || quote(answer) FROM suspended",
+        )
+        .await,
+        made(&setup),
+    );
+    // The plan's own retry, with the same state, then runs the script
+    // once, under the plan: the direct call took nothing it needs.
+    let done = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
     stop_answering(child, client).await;
     assert_eq!(code_of(&direct), "invalid_answer", "{direct}");
-    assert_eq!(setup.called("ping"), 0, "the direct call was made");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0]["id"], json!(request), "{pending:?}");
     assert_eq!(invalid_entries(setup.path(), &request).await, 0);
-    stored(&setup, &run).await;
-    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+    assert_eq!(
+        after_direct,
+        (0, 0, vec![format!("{run} NULL")], (0, 0)),
+        "a direct call with the plan's state journaled, took the run or was made \
+         (`approval` records, ends, the row and its answer, (ping, refund))"
+    );
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1), "the script did not run once");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
 }
 
 /// The architect's read of #419's delta: a stored plan wait whose claimer
