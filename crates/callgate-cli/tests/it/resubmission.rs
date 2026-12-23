@@ -2989,6 +2989,32 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
     assert_ne!(pending[0]["id"], json!(request), "the old request again");
     assert_ne!(pending[0]["run_id"], json!(run), "the ended run again");
     assert_eq!(made(&setup), (0, 0), "a plan that no longer holds ran");
+    // E of the review of #419: the continuation that took the row journals
+    // the person's answer, once, before the run's end.
+    let recorded: Vec<(bool, Value)> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.run_id == run
+                && (entry.kind == callgate_journal::EntryKind::Approval
+                    || entry.kind == callgate_journal::EntryKind::RunFinished)
+        })
+        .map(|entry| {
+            (
+                entry.kind == callgate_journal::EntryKind::Approval,
+                entry.data,
+            )
+        })
+        .collect();
+    let approvals: Vec<bool> = recorded.iter().map(|(approval, _)| *approval).collect();
+    assert_eq!(
+        approvals,
+        [true, false],
+        "one `approval` record, then the run's end: {recorded:?}"
+    );
+    assert_eq!(recorded[0].1["approval_id"], json!(request), "{recorded:?}");
+    assert_eq!(recorded[0].1["kind"], "plan", "{recorded:?}");
+    assert_eq!(recorded[0].1["response"], "approved", "{recorded:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3153,14 +3179,43 @@ async fn app_001_a_plan_state_on_a_hybrid_direct_call_changes_nothing() {
         .await,
     );
     let pending = setup.pending().await;
+    // Nothing journaled for the run, its row not taken, nothing called.
+    let after_direct = (
+        approvals_of(setup.path(), &request).await,
+        ends_of(setup.path(), &run).await,
+        rows_as_text(
+            setup.path(),
+            "SELECT run_id || ' ' || quote(answer) FROM suspended",
+        )
+        .await,
+        made(&setup),
+    );
+    // The plan's own retry, with the same state, then runs the script
+    // once, under the plan: the direct call took nothing it needs.
+    let done = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
     stop_answering(child, client).await;
     assert_eq!(code_of(&direct), "invalid_answer", "{direct}");
-    assert_eq!(setup.called("ping"), 0, "the direct call was made");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0]["id"], json!(request), "{pending:?}");
     assert_eq!(invalid_entries(setup.path(), &request).await, 0);
-    stored(&setup, &run).await;
-    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+    assert_eq!(
+        after_direct,
+        (0, 0, vec![format!("{run} NULL")], (0, 0)),
+        "a direct call with the plan's state journaled, took the run or was made \
+         (`approval` records, ends, the row and its answer, (ping, refund))"
+    );
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1), "the script did not run once");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
 }
 
 /// The architect's read of #419's delta: a stored plan wait whose claimer
@@ -3234,4 +3289,526 @@ async fn app_001_a_plan_denial_whose_claimer_stopped_is_ended_by_the_next_resume
         finished.is_some_and(|end| approvals[0] < end),
         "the answer after the run's end: {chain:?}"
     );
+}
+
+// G of the review of #419 (ruling 3 on #397): a stored plan wait's own row,
+// edited in the store. The older `..._edited_...` tests reach call-wait
+// rows, since their helpers go past the plan.
+
+/// Changes one byte in the middle of run `run_id`'s sealed state in the
+/// store `serve` left in `dir`, and gives the row's sequence (0 for a plan
+/// wait's).
+async fn change_sealed(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let (sequence, mut sealed): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT sequence, sealed FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the run's row");
+    let at = sealed.len() / 2;
+    sealed[at] ^= 0x01;
+    let changed = sqlx::query("UPDATE suspended SET sealed = ?1 WHERE run_id = ?2")
+        .bind(sealed)
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .expect("change the sealed state")
+        .rows_affected();
+    assert_eq!(changed, 1);
+    pool.close().await;
+    sequence
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing() {
+    // c1's script waits for its plan, stored. One byte of the row's sealed
+    // state is then changed, and the plan approved. The identical script
+    // in c1 does not join a row that does not open: it is a new run with a
+    // plan request of its own. The run's `resume_run` gets what a stored
+    // run whose state does not open gets today, `journal_error`, and the
+    // run ends once. Nothing runs, under either request.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    assert_eq!(
+        change_sealed(setup.path(), &run).await,
+        0,
+        "not a plan wait's row"
+    );
+    setup.approve(&requests[0]).await;
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c1"), PLANNED).await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "a row that does not open was joined: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(made(&setup), (0, 0), "a changed plan wait ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_conversation_was_edited_is_not_joined() {
+    // A writer to the store points c1's waiting plan run at c2 in
+    // `suspended_scripts`. The run's sealed state still names c1, so c2's
+    // identical script is not joined to it: it is a run of its own, with
+    // its own plan request, and c1's request still waits. Nothing runs.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET conversation = 'c2' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c2"), PLANNED).await;
+    stop(child, client).await;
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "an edited row was joined: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(setup.runs().await.len(), 2);
+    assert_eq!(setup.pending().await.len(), 2, "c1's request and c2's");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
+    // A writer to the store copies the MAC of another script into c1's
+    // waiting plan run's `suspended_scripts` row. The run's sealed state
+    // still holds its own MAC and script, so that other script, sent in
+    // c1, is not joined to it, nor to the run it came from: a third run,
+    // with its own plan request. Nothing runs.
+    let other = format!("# other\n{PLANNED}");
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    let (source, _) = pending_run(&send(&client, Some("c3"), &other).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET script_mac =
+             (SELECT script_mac FROM suspended_scripts WHERE run_id = ?2)
+         WHERE run_id = ?1",
+        &[&run, &source],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c1"), &other).await;
+    stop(child, client).await;
+    let (third, _) = pending_run(&again);
+    assert_ne!(third, run, "an edited row was joined: {again}");
+    assert_ne!(third, source, "another conversation's run was joined");
+    assert_eq!(setup.runs().await.len(), 3);
+    assert_eq!(setup.pending().await.len(), 3, "one plan request a run");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+/// A of the review of #419, the start-up sweep's case: the plan is denied
+/// while `serve` is down, so the next start's sweep ends the run and keeps
+/// its refusal for the script, and the identical script takes it. A later
+/// `requestState` retry with the same state, after another restart, finds
+/// the plan claimed: `approval_decided`, with one `approval` record and one
+/// `run_finished`, and nothing ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothing_twice() {
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    stop_answering(child, client).await;
+    deny(&setup, &request).await;
+
+    let (child, client) = setup.serve_answering().await;
+    let refused = completed(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    stop_answering(child, client).await;
+    let (child, client) = setup.serve_answering().await;
+    let again = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    stop_answering(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(
+        approvals_of(setup.path(), &request).await,
+        1,
+        "the denial was not journaled once"
+    );
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+// H of the review of #419: a claimer that stopped after it claimed a
+// request leaves the next continuation to end or run the run. The
+// request's `approval` record is in the run's chain once, with the
+// person's decision, before the run ends or makes its first call.
+// "Stopped after the claim, nothing journaled" is built by editing the
+// store, as a claimer that stopped would leave it. "Stopped once the
+// record was stored" needs the test stage `approval_journaled`: a
+// continuation that journals a request's `approval` record for a stored
+// run holds there once the record is in the store, before the run goes
+// on or ends.
+
+/// Marks run `run_id`'s row as a claimer that stopped leaves it: taken, its
+/// lease long past; with `plan`, that plan request spent (`claim_plan`).
+async fn stopped_claimer(dir: &Path, run_id: &str, plan: Option<&str>) {
+    let taken = edit_store(
+        dir,
+        "UPDATE suspended SET taken = 1, claimer = 'stopped', lease_until_ms = 1 \
+         WHERE run_id = ?1",
+        &[run_id],
+    )
+    .await;
+    assert_eq!(taken, 1, "no row for {run_id}");
+    if let Some(request) = plan {
+        let spent = edit_store(
+            dir,
+            "INSERT INTO approval_spends (approval_id, item) VALUES (?1, 0)",
+            &[request],
+        )
+        .await;
+        assert_eq!(spent, 1, "the plan {request} was not spent");
+    }
+}
+
+/// Request `approval_id`'s `approval` records in run `run_id`'s chain: one,
+/// saying `response`, before every entry of the kinds in `before` (the
+/// run's end; for a plan that ran, its calls too).
+async fn journaled_once_before(
+    dir: &Path,
+    run_id: &str,
+    approval_id: &str,
+    response: &str,
+    before: &[callgate_journal::EntryKind],
+) {
+    let chain: Vec<(callgate_journal::EntryKind, Value)> = crate::support::journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .map(|entry| (entry.kind, entry.data))
+        .collect();
+    let records: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, data))| {
+            *kind == callgate_journal::EntryKind::Approval
+                && data["approval_id"] == json!(approval_id)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "not one `approval` record for {approval_id}: {chain:?}"
+    );
+    let at = records[0];
+    assert_eq!(chain[at].1["response"], response, "{chain:?}");
+    if let Some(first) = chain.iter().position(|(kind, _)| before.contains(kind)) {
+        assert!(
+            at < first,
+            "the `approval` record comes after the run's {:?}: {chain:?}",
+            chain[first].0
+        );
+    }
+    assert!(
+        chain
+            .iter()
+            .any(|(kind, _)| *kind == callgate_journal::EntryKind::RunFinished)
+            || !before.contains(&callgate_journal::EntryKind::RunFinished),
+        "the run has no end: {chain:?}"
+    );
+}
+
+/// Sends `resume_run` of `run_id` to `client`'s `serve` and waits until it
+/// holds at `stage` (in `stages`), then kills it: a claimer that stopped
+/// there. The row stays as it left it.
+async fn killed_at(stage: &str, stages: &Path, mut child: Child, client: Client, run_id: &str) {
+    let held = stages.join(format!("{stage}-held"));
+    let peer = client.peer().clone();
+    let request = params("resume_run", json!({"run_id": run_id}), Some("c1"));
+    let resuming = tokio::spawn(async move { peer.call_tool(request).await });
+    let deadline = Instant::now() + AT_ONCE;
+    while !held.exists() {
+        assert!(
+            !resuming.is_finished(),
+            "resume_run was answered before `serve` held at `{stage}`"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "`serve` did not hold at `{stage}` within {AT_ONCE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    resuming.abort();
+    drop(client);
+}
+
+/// `serve` with the test stage `approval_journaled` named, and the stages'
+/// directory.
+async fn serve_holding(setup: &Setup) -> (Child, Client, std::path::PathBuf) {
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let hold = format!("hold:approval_journaled:{}", stages.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    (child, client, stages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_denied_plan_whose_claimer_stopped_unjournaled_is_journaled_once_by_resume_run() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    deny(&setup, &requests[0]).await;
+    stopped_claimer(setup.path(), &run, Some(&requests[0])).await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &requests[0],
+        "denied",
+        &[callgate_journal::EntryKind::RunFinished],
+    )
+    .await;
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_denied_plan_whose_claimer_stopped_unjournaled_is_journaled_once_by_the_sweep() {
+    // Denied while `serve` is down: the next start's sweep ends the run.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    deny(&setup, &requests[0]).await;
+    stopped_claimer(setup.path(), &run, Some(&requests[0])).await;
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    let swept = ends_of(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(swept, 1, "serve's start did not end the run");
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &requests[0],
+        "denied",
+        &[callgate_journal::EntryKind::RunFinished],
+    )
+    .await;
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_whose_claimer_stopped_unjournaled_is_journaled_before_it_runs() {
+    // The run claimed again goes on (`continue_plan`'s `again`), and the
+    // person's approval is in the chain before its first call.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    stopped_claimer(setup.path(), &run, Some(&requests[0])).await;
+    let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    ran(&done, &run);
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &requests[0],
+        "approved",
+        &[
+            callgate_journal::EntryKind::Call,
+            callgate_journal::EntryKind::RunFinished,
+        ],
+    )
+    .await;
+    assert_eq!(made(&setup), (1, 1), "the script did not run once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_denied_plan_whose_claimer_stopped_once_journaled_is_journaled_once() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    let (child, client, stages) = serve_holding(&setup).await;
+    deny(&setup, &requests[0]).await;
+    killed_at("approval_journaled", &stages, child, client, &run).await;
+    let stopped = (
+        approvals_of(setup.path(), &requests[0]).await,
+        ends_of(setup.path(), &run).await,
+    );
+    let lease = edit_store(
+        setup.path(),
+        "UPDATE suspended SET lease_until_ms = 1 WHERE run_id = ?1 AND taken = 1",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        stopped,
+        (1, 0),
+        "at `approval_journaled`: the record stored, the run not ended"
+    );
+    assert_eq!(lease, 1, "the stopped claimer's row is not taken");
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &requests[0],
+        "denied",
+        &[callgate_journal::EntryKind::RunFinished],
+    )
+    .await;
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+/// A run past its plan, waiting for its refund's own request (no plan
+/// binds a call in a loop): the run, and that request.
+async fn call_wait(setup: &Setup, client: &Client) -> (String, String) {
+    let (run, requests) = pending_run(&submit(setup, client, Some("c1"), SCRIPT).await);
+    let pending = setup.pending().await;
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(pending[0]["kind"], "call", "{pending:?}");
+    assert_eq!(requests, [pending[0]["id"].as_str().expect("id")]);
+    (run, requests[0].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_denied_call_whose_claimer_stopped_unjournaled_is_journaled_once() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, request) = call_wait(&setup, &client).await;
+    deny(&setup, &request).await;
+    stopped_claimer(setup.path(), &run, None).await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &request,
+        "denied",
+        &[callgate_journal::EntryKind::RunFinished],
+    )
+    .await;
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(setup.called("refund"), 0, "a denied refund went out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_denied_call_whose_claimer_stopped_once_journaled_is_journaled_once() {
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, request) = call_wait(&setup, &client).await;
+    stop(child, client).await;
+    let (child, client, stages) = serve_holding(&setup).await;
+    deny(&setup, &request).await;
+    killed_at("approval_journaled", &stages, child, client, &run).await;
+    let stopped = (
+        approvals_of(setup.path(), &request).await,
+        ends_of(setup.path(), &run).await,
+    );
+    let lease = edit_store(
+        setup.path(),
+        "UPDATE suspended SET lease_until_ms = 1 WHERE run_id = ?1 AND taken = 1",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let ended = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        stopped,
+        (1, 0),
+        "at `approval_journaled`: the record stored, the run not ended"
+    );
+    assert_eq!(lease, 1, "the stopped claimer's row is not taken");
+    assert_eq!(code_of(&ended), "approval_denied", "{ended}");
+    journaled_once_before(
+        setup.path(),
+        &run,
+        &request,
+        "denied",
+        &[callgate_journal::EntryKind::RunFinished],
+    )
+    .await;
+    assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
+    assert_eq!(setup.called("refund"), 0, "a denied refund went out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_claimed_again_over_a_chain_that_does_not_verify_runs_nothing() {
+    // H, point 3: `continue_plan` claimed again reads the run's chain; one
+    // that does not verify ends the run as a resume over a broken chain
+    // does, and nothing runs. The chain is changed in the store, its
+    // trigger dropped first, as anyone who can write the file can.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    setup.approve(&requests[0]).await;
+    stopped_claimer(setup.path(), &run, Some(&requests[0])).await;
+    let dropped = edit_store(
+        setup.path(),
+        "DROP TRIGGER IF EXISTS journal_entries_no_update",
+        &[],
+    )
+    .await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE journal_entries SET data = data || ' ' WHERE run_id = ?1 AND idx = 0",
+        &[&run],
+    )
+    .await;
+    let (child, client) = setup.serve().await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        (dropped, changed),
+        (0, 1),
+        "the run's first entry was not changed"
+    );
+    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
+    assert_eq!(made(&setup), (0, 0), "a run over a broken chain ran");
 }
