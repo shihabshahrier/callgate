@@ -19,7 +19,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use callgate_exec::{Probe, Sandbox};
+use callgate_exec::{Probe, Sandbox, WorkerPool};
 
 use crate::support::worker_path;
 
@@ -176,4 +176,38 @@ async fn exe_003_a_probe_leaves_no_directory_refused_or_failed() {
         Vec::<String>::new(),
         "a probe left something"
     );
+}
+
+#[tokio::test]
+async fn exe_003_a_home_and_its_workers_directories_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().expect("a root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = WorkerPool::start(sandbox, 1)
+        .await
+        .expect("the pool started");
+    let mode = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .expect("its metadata")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    let homes = names(root.path());
+    assert_eq!(homes.len(), 1, "{homes:?}");
+    let home = root.path().join(&homes[0]);
+    assert_eq!(mode(&home), 0o700, "the home {}", home.display());
+    let workers: Vec<String> = names(&home)
+        .into_iter()
+        .filter(|name| name.starts_with("callgate-worker-"))
+        .collect();
+    assert!(
+        !workers.is_empty(),
+        "no worker's directory in {:?}",
+        names(&home)
+    );
+    for worker in workers {
+        assert_eq!(mode(&home.join(&worker)), 0o700, "{worker}");
+    }
+    drop(pool);
 }
