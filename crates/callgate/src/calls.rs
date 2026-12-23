@@ -6696,4 +6696,59 @@ mod tests {
         assert!(text.contains("is not of type"), "{text}");
         assert!(!text.contains("the value:"), "{text}");
     }
+
+    /// N10's fallback on the one-call path (ruling 2 of the architect's
+    /// review of #396, 8003341331): the answer of a direct call whose run a
+    /// join ended is that end, and, when the journal shows no refusal end to
+    /// answer with, `call_run_gone`, never `approval_pending`. A run that
+    /// ended on its request's denial answers that denial, so an answer that
+    /// always falls back fails.
+    #[tokio::test]
+    async fn app_002_n10_a_call_whose_ended_run_shows_no_refusal_answers_call_run_gone() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let text = |answer: &CallToolResult| {
+            answer
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+                .collect::<String>()
+        };
+        let gone = text(&error_result(&crate::suspend::call_run_gone()));
+        assert_ne!(
+            gone,
+            text(&error_result(&crate::suspend::unknown_run())),
+            "the one-call form is not told from the script's"
+        );
+        // Ended with no refusal: a join whose read of the journal failed.
+        let ended = calls.start("direct", &CallContext::new(), None).await;
+        calls
+            .journal()
+            .run_finished(RunFinished::new(&ended, RunEnd::Failed).cause("journal_error"))
+            .await;
+        // Ended on its request's denial.
+        let denied = calls.start("direct", &CallContext::new(), None).await;
+        calls
+            .journal()
+            .run_finished(
+                RunFinished::new(&denied, RunEnd::Denied)
+                    .cause("approval_denied")
+                    .approval_id("apr_00001"),
+            )
+            .await;
+        calls.journal().flush().await.expect("flushed");
+        for (run_id, what) in [
+            (ended.as_str(), "a run that ended with journal_error"),
+            ("run_01JZ0000000000000000000000", "a run id with no journal"),
+        ] {
+            let answer = direct::ended_call_answer(&calls, run_id).await;
+            assert_eq!(
+                answer_code(&answer),
+                Some("unknown_run"),
+                "{what}: {answer:?}"
+            );
+            assert_eq!(text(&answer), gone, "{what}");
+        }
+        let answer = direct::ended_call_answer(&calls, &denied).await;
+        assert_eq!(answer_code(&answer), Some("approval_denied"), "{answer:?}");
+    }
 }
