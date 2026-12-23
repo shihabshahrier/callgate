@@ -1182,14 +1182,14 @@ pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
 pub(crate) const RESUME_PRE_RUN_MS: u64 = 60_000;
 
 /// The latest instant, on `serve`'s clock, at which a claimer that runs a
-/// worker may still start its run, from its claim's row `row` and its
-/// run's wall time `duration_ms` (L of the architect's review of #396 at
-/// `721a8899`): its lease, less the run's wall time and the grace, so a
-/// run started by then is ended by its wall-time kill within the lease.
-/// For a row stored with the pre-run window, its claim's time plus
-/// [`RESUME_PRE_RUN_MS`].
-pub(crate) fn start_by_ms(row: &SuspendedRow, duration_ms: u64) -> u64 {
-    row.lease_until_ms
+/// worker may still start its run, from its claim's lease
+/// `lease_until_ms` and its run's wall time `duration_ms` (L of the
+/// architect's review of #396 at `721a8899`): the lease, less the run's
+/// wall time and the grace, so a run started by then is ended by its
+/// wall-time kill within the lease. For a row stored with the pre-run
+/// window, its claim's time plus [`RESUME_PRE_RUN_MS`].
+pub(crate) fn start_by_ms(lease_until_ms: u64, duration_ms: u64) -> u64 {
+    lease_until_ms
         .saturating_sub(duration_ms)
         .saturating_sub(LEASE_GRACE_MS)
 }

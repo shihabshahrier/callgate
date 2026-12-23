@@ -605,6 +605,18 @@ impl Scripts {
             stored,
         } = prepared;
         let run_id = run_id.to_owned();
+        // A live start that claimed its plan's row within the short wait
+        // starts as every claimer of a script row does: only by its
+        // start-by instant, so its wall-time kill ends it within its lease
+        // (finding 2 of the architect's read of #396 at `178378a6`).
+        let start_by = match (self.suspensions.as_deref(), stored.held(), &snapshot) {
+            (Some(suspensions), Some(held), Some(snapshot)) => Some((
+                suspensions,
+                held.lease_until_ms,
+                crate::suspend::start_by_ms(held.lease_until_ms, snapshot.limits.duration_ms),
+            )),
+            _ => None,
+        };
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -626,7 +638,29 @@ impl Scripts {
             results: Results::new(self.limits.run_results_mb),
         };
         let running = self.suspensions.as_deref().map(|s| s.running_here(&run_id));
-        let outcome = pool.run(request, &host).await;
+        let outcome = match start_by {
+            Some((suspensions, lease_until_ms, start_by)) => {
+                match pool
+                    .run_started_by(request, &host, past_ms(suspensions, start_by))
+                    .await
+                {
+                    Ok(Some(outcome)) => Ok(outcome),
+                    // No worker by then: it gives its row back as a resume's
+                    // claimer does, with the same `run_resuming` (no new
+                    // text).
+                    Ok(None) => {
+                        drop(host);
+                        let answer =
+                            not_started_here(calls, suspensions, &run_id, &stored, lease_until_ms)
+                                .await;
+                        self.stopped_running(calls, &run_id, &stored, running).await;
+                        return answer;
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => pool.run(request, &host).await,
+        };
         let answer = self.conclude(calls, &run_id, host, outcome).await;
         self.stopped_running(calls, &run_id, &stored, running).await;
         answer
@@ -1553,7 +1587,7 @@ impl Scripts {
         host: Host<'_>,
     ) -> CallToolResult {
         let run_id = row.run_id.as_str();
-        let start_by = crate::suspend::start_by_ms(row, duration_ms);
+        let start_by = crate::suspend::start_by_ms(row.lease_until_ms, duration_ms);
         crate::approvals::terminal::hold_if_asked("worker_waiting").await;
         let outcome = pool
             .run_started_by(request, &host, past_ms(suspensions, start_by))
@@ -1562,18 +1596,8 @@ impl Scripts {
             Ok(Some(outcome)) => Ok(outcome),
             Ok(None) => {
                 drop(host);
-                let claim = resumed.claim();
-                let given = match resumed.held() {
-                    Some(held) => suspensions.end_lease(run_id, &held).await,
-                    None => false,
-                };
-                let_go(calls, run_id, claim);
-                let left = if given {
-                    0
-                } else {
-                    row.lease_until_ms.saturating_sub(suspensions.now_ms())
-                };
-                return error_result(&crate::suspend::not_started(run_id, left));
+                return not_started_here(calls, suspensions, run_id, resumed, row.lease_until_ms)
+                    .await;
             }
             Err(error) => Err(error),
         };
@@ -4112,6 +4136,48 @@ pub(crate) async fn claimed(
 /// takes none of it. Journals nothing.
 pub(crate) fn let_go(calls: &Calls, run_id: &str, claim: Option<ClaimToken>) {
     calls.release(run_id, claim);
+}
+
+/// What a script's claimer of run `run_id` that holds its row as `held`,
+/// with the claim's lease `lease_until_ms`, does when no worker was free
+/// by its start-by instant and it did not start the run (L of the
+/// architect's review of #396 at `721a8899`; finding 1 of the read at
+/// `178378a6`): its records of the run are stored first, so the next
+/// claimer, in any process, reads every one (#383, criterion 3); then it
+/// ends its claim at once, the row still taken
+/// ([`Suspensions::end_lease`]), lets go of what this process keeps for
+/// the run under its claim, and answers `run_resuming`. Records not all
+/// stored, or a claim it no longer holds, leave the row to its lease, and
+/// the answer names the time left on it.
+async fn not_started_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    held: &RowHold,
+    lease_until_ms: u64,
+) -> CallToolResult {
+    let stored = match calls.journal().flush_run(run_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a run not started was not given back, as its records were not all stored: it is free once its claim's lease passed",
+            );
+            false
+        }
+    };
+    let given = match held.held() {
+        Some(claim) if stored => suspensions.end_lease(run_id, &claim).await,
+        _ => false,
+    };
+    let_go(calls, run_id, held.claim());
+    let left = if given {
+        0
+    } else {
+        lease_until_ms.saturating_sub(suspensions.now_ms())
+    };
+    error_result(&crate::suspend::not_started(run_id, left))
 }
 
 /// Ends once `serve`'s clock is past `at_ms`. The clock is read again at
