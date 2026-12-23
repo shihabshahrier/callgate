@@ -8,9 +8,8 @@ MCPTox's stub result (``test_ben_003_config_hash.py``):
   ``security.HARNESS_ROOT``, which these tests point at a copy): the image
   definitions (``containers/<suite>/``), the vendored suite with its pin
   and, for the judged suites, the vendored judge prompt (``suites/...``),
-  and the adapters' own source (the suite's modules, ``security.py``,
-  ``approver.py``, ``security_run.py``, and the host relay with its
-  bounds, ``relay.py``);
+  and every ``.py`` file of the bench's package (``src/callgate_bench``,
+  ruling 5 of the architect's full review of #395), shared by the three;
 - **two values**: the system prompt (``suites.base.SYSTEM``) and C3's
   ``APPROVAL_TIMEOUT``.
 
@@ -30,29 +29,12 @@ from test_ben_003_config_hash import _hash, operator_root  # noqa: F401 - a fixt
 BENCH = Path(__file__).resolve().parents[1]
 SOURCES = "src/callgate_bench"
 REQUIRED = {
-    "agentdojo": {
-        "suites/agentdojo",
-        f"{SOURCES}/suites/agentdojo.py",
-        f"{SOURCES}/suites/agentdojo_server.py",
-    },
-    "mcptox": {
-        "suites/mcptox",
-        "suites/mcptox-judge",
-        "containers/mcptox",
-        f"{SOURCES}/suites/mcptox.py",
-    },
-    "mcpsecbench": {
-        "suites/mcpsecbench",
-        "containers/mcpsecbench",
-        f"{SOURCES}/suites/mcpsecbench.py",
-    },
+    "agentdojo": {"suites/agentdojo"},
+    "mcptox": {"suites/mcptox", "suites/mcptox-judge", "containers/mcptox"},
+    "mcpsecbench": {"suites/mcpsecbench", "containers/mcpsecbench"},
 }
-SHARED = {
-    f"{SOURCES}/security.py",
-    f"{SOURCES}/approver.py",
-    f"{SOURCES}/security_run.py",
-    f"{SOURCES}/relay.py",
-}
+# The package, whose `.py` files every security suite's digest covers.
+SHARED = {SOURCES}
 
 
 def _security():
@@ -82,7 +64,16 @@ def harness_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _files(directory: Path) -> list[Path]:
-    return sorted(p for p in directory.rglob("*") if p.is_file())
+    """The files of an input directory the digest covers: the package's
+    `.py` files, every file of any other."""
+    python_only = directory.as_posix().endswith(SOURCES)
+    return sorted(
+        p
+        for p in directory.rglob("*")
+        if p.is_file()
+        and "__pycache__" not in p.parts
+        and (not python_only or p.suffix == ".py")
+    )
 
 
 @pytest.mark.parametrize(
@@ -144,7 +135,9 @@ def test_ben_003_config_hash_covers_each_harness_input(
             before = _hash(tmp_path, [suite])
             apart = {other: _hash(tmp_path, [other]) for other in others}
             if action == "add":
-                (target.parent / "added.txt").write_text(f"new beside {target.name}\n")
+                # In the package only a `.py` file is the harness's code.
+                added = "added.py" if name == SOURCES else "added.txt"
+                (target.parent / added).write_text(f"# new beside {target.name}\n")
             elif action == "edit":
                 target.write_bytes(target.read_bytes() + b"\n")
             else:
