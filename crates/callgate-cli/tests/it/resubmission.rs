@@ -2265,11 +2265,11 @@ async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
     // in the same conversation and `resume_run` get the same request and
     // run: no second request, no second run, nothing run. Another
     // conversation does not join (#368's scope rule, which keys the join
-    // and the listing by conversation): its identical script is its own,
-    // with its own plan request. Its `resume_run` names the run, which
-    // #368 does not scope, so it gets what a stored call's run gives
-    // there today: the run's open request (the architect's rule on #397,
-    // no second rule for the plan path).
+    // and the listing by conversation): its identical script, sent while
+    // c1's run waits, is a second run with its own plan request, and c1's
+    // run and request are as they were. `resume_run` names the run and has
+    // no conversation check (the architect's ruling on #397), so c2's gets
+    // the run's open request, as c1's does.
     let setup = Setup::new("0s");
     let (child, client) = setup.serve().await;
     let first = send(&client, Some("c1"), PLANNED).await;
@@ -2280,6 +2280,9 @@ async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
     let runs = setup.runs().await.len();
     let elsewhere = call(&client, Some("c2"), "resume_run", json!({"run_id": run})).await;
     let other = send(&client, Some("c2"), PLANNED).await;
+    let plans_after = setup.pending().await;
+    let runs_after = setup.runs().await.len();
+    let ours_after = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
     stop(child, client).await;
     assert_eq!(
         pending_run(&again),
@@ -2301,6 +2304,18 @@ async fn app_006_the_same_script_joins_a_run_waiting_for_its_plan() {
     let (theirs, their_requests) = pending_run(&other);
     assert_ne!(theirs, run, "another conversation joined: {other}");
     assert_ne!(their_requests, requests, "{other}");
+    assert_eq!(their_requests.len(), 1, "{other}");
+    assert_eq!(
+        plans_after.len(),
+        2,
+        "c2's script has no request of its own beside c1's: {plans_after:?}"
+    );
+    assert_eq!(runs_after, 2, "c2's script did not start a run of its own");
+    assert_eq!(
+        pending_run(&ours_after),
+        (run.clone(), requests.clone()),
+        "c2's script changed c1's run: {ours_after}"
+    );
     assert_eq!(made(&setup), (0, 0), "a worker ran the script");
 }
 
