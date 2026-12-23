@@ -64,8 +64,8 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, Open, RowHold, Snapshot, Stored, StoredCall, Suspend, Suspensions, Waits,
-    pending_call, plan_waiting, resuming, state_unreadable, store_unavailable, unknown_run,
-    waiting_all,
+    pending_call, plan_waiting, resuming, resuming_call, state_unreadable, store_unavailable,
+    unknown_run, waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
@@ -828,6 +828,7 @@ impl Scripts {
             stored,
             waited,
             floor: &[],
+            resume_run: true,
         })
     }
 
@@ -2164,7 +2165,7 @@ pub(crate) async fn retried_row(
         }
         let now = suspensions.now_ms();
         if now < row.lease_until_ms {
-            return Some(Err(still_resuming(&row, now)));
+            return Some(Err(still_resuming(suspensions, &row, now)));
         }
     }
     Some(Ok((row, kind)))
@@ -2184,7 +2185,7 @@ pub(crate) async fn take_retried(
         // being resumed there.
         Ok(None) => match suspensions.peek(run_id).await {
             Ok(Some(row)) if row.taken && row.answer.is_none() => {
-                Some(Err(still_resuming(&row, suspensions.now_ms())))
+                Some(Err(still_resuming(suspensions, &row, suspensions.now_ms())))
             }
             _ => None,
         },
@@ -2267,7 +2268,7 @@ pub(crate) async fn before_claim(
     // the lease with no answer, the claimer stopped mid-way, and this
     // resume claims it again (A2 of the review of #280).
     if row.taken && now < row.lease_until_ms {
-        return BeforeClaim::Answer(still_resuming(&row, now));
+        return BeforeClaim::Answer(still_resuming(suspensions, &row, now));
     }
     // From the sealed state (F4 of the re-check of #285); one that does
     // not open goes on to its claim, and ends with `journal_error`.
@@ -2371,10 +2372,13 @@ async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallToolResult> {
         return None;
     }
     let entries = calls.journal().entries(run_id).await.ok()?;
-    let user = entries
+    let started = entries
         .iter()
-        .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
-        .and_then(|entry| entry.data["user"].as_str().map(str::to_owned));
+        .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted);
+    let user = started.and_then(|entry| entry.data["user"].as_str().map(str::to_owned));
+    // A one-call run (#390) started as a direct or passthrough call.
+    let one_call = started
+        .is_some_and(|entry| matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough")));
     if user.as_deref() != Some(LOCAL_USER) {
         return None;
     }
@@ -2427,12 +2431,11 @@ async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallToolResult> {
             refusal,
         )));
     }
-    Some(error_result(&run_refused(
-        run_id,
-        approval_id,
-        refusal,
-        waited.len() > 1,
-    )))
+    Some(error_result(&if one_call {
+        call_refused(run_id, approval_id, refusal)
+    } else {
+        run_refused(run_id, approval_id, refusal, waited.len() > 1)
+    }))
 }
 
 /// The tools a stored run's open requests ask about, sorted, each once,
@@ -2829,6 +2832,8 @@ async fn end_refused(
     }
     let answer = error_result(&if plan {
         plan_wait_refused(run_id, approval_id, refusal)
+    } else if is_call_row(suspensions, row) {
+        call_refused(run_id, approval_id, refusal)
     } else {
         run_refused(run_id, approval_id, refusal, waits.len() > 1)
     });
@@ -2877,6 +2882,44 @@ async fn end_refused(
             .await;
     }
     Some(answer)
+}
+
+/// `approval_denied` or `approval_expired`, for a one-call run (#390)
+/// whose request refused its call (D of the architect's review of #396):
+/// its run ended there, and the call was not made. Kept on the run for
+/// every later resume, whatever surface it comes from, so it names the
+/// same call again, which resumes a one-call run on every surface, and not
+/// `resume_run`.
+fn call_refused(run_id: &str, approval_id: &str, refusal: Refusal) -> ModelError {
+    let (how, reason, next) = match refusal {
+        Refusal::Denied => (
+            "which the person asked denied",
+            "The approver refused the call.",
+            "Do not retry this call; ask the user.",
+        ),
+        Refusal::Expired => (
+            "which expired before anyone answered it",
+            "Pending approvals fail closed.",
+            "Do not retry on your own; ask the user to approve the call or to make it. The same \
+             call made again asks for approval again.",
+        ),
+        Refusal::Unused => (
+            "which was approved, but the call was not resumed before the approval expired",
+            "An approval is used only when the call is resumed, and this one expired first.",
+            "Do not retry on your own; ask the user. The same call made again asks for approval \
+             again, and once that is approved, the same call made again sends it.",
+        ),
+    };
+    ModelError::new(
+        refusal.code(),
+        format!(
+            "The call of run {run_id} waited for approval {approval_id}, {how}, so it was not \
+             made."
+        ),
+        reason,
+        next,
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
 
 /// `approval_denied` or `approval_expired`, for a stored run whose request
@@ -2995,7 +3038,7 @@ pub(crate) async fn claimed(
     if let Some(kept) = suspensions.answer_of(row) {
         return calls.deliver_kept(&row.run_id, from, &kept).await;
     }
-    still_resuming(row, now_ms)
+    still_resuming(suspensions, row, now_ms)
 }
 
 /// A live run whose row a resume claimed before its stop
@@ -3054,12 +3097,23 @@ pub(crate) async fn lost_claim(
 }
 
 /// `run_resuming` for run `row`, claimed and not yet answered, at
-/// `now_ms`: retryable once the claim's lease passes.
-fn still_resuming(row: &SuspendedRow, now_ms: u64) -> CallToolResult {
-    error_result(&resuming(
-        &row.run_id,
-        row.lease_until_ms.saturating_sub(now_ms),
-    ))
+/// `now_ms`: retryable once the claim's lease passes. A one-call run's
+/// says to make the same call again (D of the architect's review of #396).
+fn still_resuming(suspensions: &Suspensions, row: &SuspendedRow, now_ms: u64) -> CallToolResult {
+    let left = row.lease_until_ms.saturating_sub(now_ms);
+    error_result(&if is_call_row(suspensions, row) {
+        resuming_call(&row.run_id, left)
+    } else {
+        resuming(&row.run_id, left)
+    })
+}
+
+/// Whether stored run `row` is a one-call run (#390), from its sealed
+/// state: a row that does not open is taken as a script's.
+fn is_call_row(suspensions: &Suspensions, row: &SuspendedRow) -> bool {
+    suspensions
+        .open(row)
+        .is_ok_and(|stored| stored.snapshot.call.is_some())
 }
 
 /// Whether `id` has the form of a run id: `run_` and 26 Crockford base32
@@ -4847,6 +4901,31 @@ mod tests {
 
         fn offers_resume_run(&self) -> bool {
             true
+        }
+    }
+
+    /// D of the architect's review of #396: a one-call run whose request
+    /// refused its call ends with errors.md's one-call examples, to the
+    /// byte: they name the call and the same call again, never
+    /// `resume_run` or a script.
+    #[test]
+    fn app_002_d_a_one_call_runs_refusals_are_errors_md_golden() {
+        for (refusal, code, n) in [
+            (Refusal::Expired, "approval_expired", 4),
+            (Refusal::Unused, "approval_expired", 5),
+            (Refusal::Denied, "approval_denied", 3),
+        ] {
+            let error = call_refused(
+                "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+                "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P",
+                refusal,
+            );
+            let text = error.text();
+            assert_eq!(text, crate::suspend::errors_md_example(code, n), "{code}");
+            assert!(
+                !text.contains("resume_run") && !text.contains("script"),
+                "{text}"
+            );
         }
     }
 

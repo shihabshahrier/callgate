@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem};
+use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem, ResumeLine};
 use crate::suspend::{Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -313,7 +313,14 @@ impl Approver {
             Kind::Call,
             vec![asked(&ask)],
             self.engine.now_ms(),
-            ask.suspend.is_some(),
+            // What the person gives the assistant once they answer, where
+            // the run is stored: what its surface offers (C of the
+            // architect's review of #396).
+            match &ask.suspend {
+                None => ResumeLine::None,
+                Some(suspend) if suspend.resume_run => ResumeLine::ResumeRun,
+                Some(_) => ResumeLine::SameCall,
+            },
         ) {
             Ok(pending) => pending,
             Err(error) => {
@@ -427,10 +434,13 @@ impl Approver {
         let now = self.engine.now_ms();
         let mut pendings = Vec::with_capacity(asks.len());
         for ask in &asks {
-            match self
-                .engine
-                .prepare_for(ask.run_id, Kind::Call, vec![asked(ask)], now, true)
-            {
+            match self.engine.prepare_for(
+                ask.run_id,
+                Kind::Call,
+                vec![asked(ask)],
+                now,
+                ResumeLine::ResumeRun,
+            ) {
                 Ok(pending) => pendings.push(pending),
                 Err(error) => {
                     tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");

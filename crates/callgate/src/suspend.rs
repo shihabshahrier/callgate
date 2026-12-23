@@ -1010,6 +1010,11 @@ pub(crate) struct Suspend<'a> {
     /// The run's floor at the call that asks (GAT-005), stored with the
     /// run: [`Suspend::with_floor`] sets it for that call.
     pub(crate) floor: &'a [String],
+    /// Whether the surface the run came through offers `resume_run`: a
+    /// script's run's always does; a one-call run's does in code mode and
+    /// hybrid, and not in passthrough, where the same call resumes it. Its
+    /// request's text says so (C of the architect's review of #396).
+    pub(crate) resume_run: bool,
 }
 
 impl<'a> Suspend<'a> {
@@ -1230,8 +1235,25 @@ pub(crate) fn unknown_run() -> ModelError {
     ModelError::new(
         ErrorCode::UnknownRun,
         "There is no run waiting for approval with that id that you can resume.",
-        "`resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval.",
-        "Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.",
+        "`resume_run` continues only a run of yours that was reported as waiting for a person's \
+         approval: a script's run from `execute_code`, or a call that answered `approval_pending`.",
+        "Use the `run_id` that `approval_pending` or the approval request named (the user can \
+         also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list \
+         this conversation's runs; to run a script again, submit it with `execute_code`, and to \
+         make a call again, make it as before.",
+    )
+}
+
+/// `unknown_run`, for the same direct call made again (#390) whose waiting
+/// run went while the call looked for it (D of the architect's review of
+/// #396): the call named no run, so the text names none, and says the
+/// call can be made again.
+pub(crate) fn call_run_gone() -> ModelError {
+    ModelError::new(
+        ErrorCode::UnknownRun,
+        "The run this call waited in is gone, so it was not resumed.",
+        "It ended, or was removed, while this call looked for it; nothing was sent.",
+        "Make the call again: it is a new call, and asks for approval again if the policy asks.",
     )
 }
 
@@ -1247,6 +1269,28 @@ pub(crate) fn resuming(run_id: &str, retry_after_ms: u64) -> ModelError {
          was sent from here.",
         format!(
             "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
+            retry_after_ms.div_ceil(1000)
+        ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
+/// `run_resuming`, for a one-call run (#390; D of the architect's review
+/// of #396): another resume holds run `run_id`'s claim, or this one ran
+/// out of time to send its call (B), for `retry_after_ms` more. The same
+/// call again resumes the run on every surface, so the text names that,
+/// and not `resume_run`, which passthrough does not offer.
+pub(crate) fn resuming_call(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!(
+            "Run {run_id}'s call was not sent from here: another resume holds it, or this one \
+             ran out of time to send it."
+        ),
+        "A call that waited for approval is sent by one resume at a time, and only within a \
+         bounded time of being claimed, so it is never sent twice.",
+        format!(
+            "Make the same call again in {} seconds to get its result.",
             retry_after_ms.div_ceil(1000)
         ),
     )
@@ -2191,6 +2235,24 @@ mod tests {
                 sequence: 4,
             }]
         );
+    }
+
+    /// D of the architect's review of #396: a one-call run's
+    /// `run_resuming`, the same call's `unknown_run` and `resume_run`'s
+    /// `unknown_run` are errors.md's, to the byte.
+    #[test]
+    fn app_002_d_one_call_texts_are_errors_md_golden() {
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let error = resuming_call(run_id, 30_500);
+        assert_eq!(error.code(), ErrorCode::RunResuming);
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"run_id": run_id, "retry_after_ms": 30_500})
+        );
+        assert_eq!(error.text(), errors_md_example("run_resuming", 2));
+        assert_eq!(call_run_gone().code(), ErrorCode::UnknownRun);
+        assert_eq!(call_run_gone().text(), errors_md_example("unknown_run", 2));
+        assert_eq!(unknown_run().text(), errors_md_example("unknown_run", 1));
     }
 
     /// A2 of the review of #280: a run another process is resuming answers

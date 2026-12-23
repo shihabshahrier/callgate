@@ -71,6 +71,16 @@ An approval is used only when the run resumes, before the request expires. A sto
 approval_expired: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which was approved, but the run was not resumed before the approval expired, so the run ended. An approval is used only when the run resumes, and this one expired first: the call that asked was not made, and nothing after it ran. Do not retry on your own; ask the user to approve the call again or to make it, then run the script again, and call `resume_run` as soon as it is approved.
 ```
 
+A one-call run (#390) whose request expired, or was approved and not resumed in time, ends the same way. Its text names the call, and the same call made again, which resumes a one-call run on every surface (D of the review of #396):
+
+```text
+approval_expired: The call of run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which expired before anyone answered it, so it was not made. Pending approvals fail closed. Do not retry on your own; ask the user to approve the call or to make it. The same call made again asks for approval again.
+```
+
+```text
+approval_expired: The call of run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which was approved, but the call was not resumed before the approval expired, so it was not made. An approval is used only when the call is resumed, and this one expired first. Do not retry on your own; ask the user. The same call made again asks for approval again, and once that is approved, the same call made again sends it.
+```
+
 ### approval_denied
 
 The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
@@ -83,6 +93,12 @@ A stored run (APP-006) whose every request was refused, with a denial among them
 
 ```text
 approval_denied: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which the person asked denied, so the run ended. The approver refused every call the run waited on, so none of them was made; calls gathered with them may have run, and nothing after them did. Do not retry these calls; ask the user.
+```
+
+A one-call run (#390) whose request was denied:
+
+```text
+approval_denied: The call of run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P, which the person asked denied, so it was not made. The approver refused the call. Do not retry this call; ask the user.
 ```
 
 ### approval_pending
@@ -358,7 +374,13 @@ unknown_handle: This output is no longer available. Outputs are kept for 30 minu
 `resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer. The text does not assume the client received an answer naming the run (#341): it says where the id can be found, and that `resume_run` with no `run_id` lists the conversation's runs.
 
 ```text
-unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that was reported as waiting for a person's approval: a script's run from `execute_code`, or a call that answered `approval_pending`. Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`, and to make a call again, make it as before.
+```
+
+The same direct or passthrough call made again, whose waiting run (#390) ended or was removed while the call looked for it, gets this code too, in a form that names no run, since the call named none (D of the review of #396):
+
+```text
+unknown_run: The run this call waited in is gone, so it was not resumed. It ended, or was removed, while this call looked for it; nothing was sent. Make the call again: it is a new call, and asks for approval again if the policy asks.
 ```
 
 ### run_resuming
@@ -367,6 +389,12 @@ unknown_run: There is no run waiting for approval with that id that you can resu
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
+```
+
+A one-call run (#390, a direct or passthrough call that waited) says to make the same call again, which resumes it on every surface, passthrough included, where there is no `resume_run`. It gets this code also when its own resume ran out of time to send the call: a resumed call is decided and sent only within 60 seconds of its claim, so it is never sent after its claim's lease could pass, and the next resume, once the lease passes, sends it (data.md, "Suspended runs"):
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again in 31 seconds to get its result.
 ```
 
 ## Downstream servers

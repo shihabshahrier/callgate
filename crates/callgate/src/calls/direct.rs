@@ -41,7 +41,7 @@ use crate::script::{
 use crate::sizes::Shaped;
 use crate::suspend::{
     AtStop, CALL_PRE_SEND_MS, Kept, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
-    pending_call, resuming, state_unreadable,
+    call_run_gone, pending_call, resuming_call, state_unreadable,
 };
 
 /// What a surface makes of a direct call's result, and how it says a
@@ -228,6 +228,7 @@ impl Calls {
                 stored: storing.stored,
                 waited: &[],
                 floor: &[],
+                resume_run: shaper.offers_resume_run(),
             }),
             resume: None,
             recorded: None,
@@ -288,6 +289,14 @@ impl Calls {
                 }
                 Err(answer) => answer,
             },
+        };
+        // The call named no run: one whose row went while the call looked
+        // for it gets `unknown_run`'s one-call form (D of the architect's
+        // review of #396).
+        let answer = if super::answer_code(&answer) == Some("unknown_run") {
+            error_result(&call_run_gone())
+        } else {
+            answer
         };
         joined(suspensions, &run_id, &conversation, &answer).await;
         Some(answer)
@@ -446,6 +455,7 @@ impl Calls {
                 stored: &resumed,
                 waited: &waits,
                 floor: &[],
+                resume_run: shaper.offers_resume_run(),
             }),
             resume: Some(&stored.approval_id),
             recorded: None,
@@ -485,7 +495,7 @@ impl Calls {
             // this claim's lease passed, sends it.
             CallEnd::Unheld { lease_until_ms } => {
                 let now = storing.map_or(0, |storing| storing.suspensions.now_ms());
-                return error_result(&resuming(run_id, lease_until_ms.saturating_sub(now)));
+                return error_result(&resuming_call(run_id, lease_until_ms.saturating_sub(now)));
             }
             CallEnd::Suspended {
                 approval_id,

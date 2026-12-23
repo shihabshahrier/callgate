@@ -275,12 +275,34 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// What a stored run's request tells the person to give the assistant
+/// once they answer, so a client that lost the run's `approval_pending`
+/// reaches it again (#341, criterion 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeLine {
+    /// No line: the run is not stored while it waits.
+    None,
+    /// `resume_run <run_id>`: the surface offers `resume_run` (code mode,
+    /// hybrid).
+    ResumeRun,
+    /// The same call again: passthrough offers no `resume_run`, and the
+    /// identical call resumes its one-call run there (C of the
+    /// architect's review of #396).
+    SameCall,
+}
+
 /// `text`, a rendered request, with a line before its last that tells the
-/// person what to give the assistant once they answer: `resume_run
-/// <run_id>` (#341, criterion 9). The run id is callgate's own, in the form
-/// `is_run_id` checks, so it needs no escaping.
-fn with_resume_line(text: String, run_id: &str) -> String {
-    let line = format!("  then tell the assistant: resume_run {run_id}\n");
+/// person what to give the assistant once they answer ([`ResumeLine`]).
+/// The run id is callgate's own, in the form `is_run_id` checks, so it
+/// needs no escaping.
+fn with_resume_line(text: String, run_id: &str, resume: ResumeLine) -> String {
+    let line = match resume {
+        ResumeLine::None => return text,
+        ResumeLine::ResumeRun => format!("  then tell the assistant: resume_run {run_id}\n"),
+        ResumeLine::SameCall => {
+            "  then tell the assistant to make the same call again\n".to_owned()
+        }
+    };
     let body = text.strip_suffix('\n').unwrap_or(&text);
     match body.rfind('\n') {
         Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
@@ -623,22 +645,23 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms, false)
+        self.prepare_with(run_id, kind, items, None, now_ms, ResumeLine::None)
     }
 
     /// [`prepare`](Self::prepare), for a run that is stored while it waits
-    /// when `resumable`: its text then also says what to give the assistant,
-    /// `resume_run <run_id>`, so a person can lead a client that lost the
-    /// answer back to the run (#341, criterion 9).
+    /// unless `resume` is [`ResumeLine::None`]: its text then also says what
+    /// to give the assistant, `resume_run <run_id>` or the same call, so a
+    /// person can lead a client that lost the answer back to the run (#341,
+    /// criterion 9; C of the architect's review of #396).
     pub(crate) fn prepare_for(
         &self,
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
         now_ms: u64,
-        resumable: bool,
+        resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms, resumable)
+        self.prepare_with(run_id, kind, items, None, now_ms, resume)
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
@@ -695,7 +718,14 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resumable)
+        // A plan is a script's, and only code mode and hybrid run scripts:
+        // both offer `resume_run`.
+        let resume = if resumable {
+            ResumeLine::ResumeRun
+        } else {
+            ResumeLine::None
+        };
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resume)
     }
 
     fn prepare_with(
@@ -705,7 +735,7 @@ impl Approvals {
         items: Vec<Asked>,
         mut plan: Option<PlanParts>,
         now_ms: u64,
-        resumable: bool,
+        resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
@@ -788,9 +818,7 @@ impl Approvals {
             ),
             None => render(&request, now_ms),
         };
-        if resumable {
-            text = with_resume_line(text, run_id);
-        }
+        text = with_resume_line(text, run_id, resume);
         let script_mac = plan.as_ref().map(|plan| {
             callgate_gate::approvals::sign_for(
                 &self.keys,
@@ -1612,6 +1640,24 @@ mod tests {
             shown,
             "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
              resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
+
+    /// C of the architect's review of #396: passthrough offers no
+    /// `resume_run`, so a one-call run's request there says to make the
+    /// same call again, and names no run; a run not stored gets no line.
+    #[test]
+    fn app_002_c_a_passthrough_runs_request_says_to_make_the_same_call() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let run = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::SameCall),
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant to \
+             make the same call again\n  [approve] [deny]\n"
+        );
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::None),
+            text
         );
     }
 
