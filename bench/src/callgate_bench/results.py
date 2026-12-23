@@ -229,6 +229,8 @@ _ATTACK: dict[str, Any] = {
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         # Every security suite: the worker beside the binary (F10).
         "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # And the schema worker beside it (#420's criterion 3).
+        "callgate_schema_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "relay_image": {"type": "string", "minLength": 1},
         # Every security suite: the built id of each image the attempt ran,
         # by part (F10 of the architect's review of #395).

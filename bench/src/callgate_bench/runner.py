@@ -486,6 +486,9 @@ class Runner:
         # run in (the architect's answer on F10); `bench run` refuses a round
         # without one, so None only for a runner made some other way.
         self.worker_sha256: str | None = None
+        # And of `callgate-schema-worker` beside it, which compiles and checks
+        # every tool schema of the round (#372; #420's criterion 3).
+        self.schema_worker_sha256: str | None = None
         self.image_ids: dict[str, dict[str, str]] = {}
         # The `CALLGATE_SECRET_*` values of the security attempt last run:
         # scrubbed from every file written for it, its record included (F11
@@ -513,16 +516,24 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
+        from callgate_bench import binaries
+
+        # Each binary `serve` needs, from the bench's one list (#420).
+        found = binaries.beside(self.callgate)
         self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
-        worker = self.callgate.parent / "callgate-worker"
-        if worker.is_file():
-            self.worker_sha256 = hashlib.sha256(worker.read_bytes()).hexdigest()
+        if found["callgate-worker"].is_file():
+            self.worker_sha256 = hashlib.sha256(found["callgate-worker"].read_bytes()).hexdigest()
+        if found["callgate-schema-worker"].is_file():
+            self.schema_worker_sha256 = hashlib.sha256(
+                found["callgate-schema-worker"].read_bytes()
+            ).hexdigest()
         # Before any attempt, so a round stopped part way still says what it is.
         write_manifest(
             self.results,
             self.config,
             callgate_sha256=self.callgate_sha256,
             worker_sha256=self.worker_sha256,
+            schema_worker_sha256=self.schema_worker_sha256,
         )
         out = self.results / "results.jsonl"
         work = self.work()
@@ -1500,6 +1511,8 @@ class Runner:
             record["callgate_sha256"] = self.callgate_sha256
         if self.worker_sha256 is not None:
             record["callgate_worker_sha256"] = self.worker_sha256
+        if self.schema_worker_sha256 is not None:
+            record["callgate_schema_worker_sha256"] = self.schema_worker_sha256
         images = self.suite_images(suite)
         if images:
             record["images"] = images
