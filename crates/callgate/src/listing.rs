@@ -430,14 +430,29 @@ impl Listings {
         }
     }
 
-    /// A server's one naming (#404): each tool it lists that can be shown,
-    /// offered or quarantined, in listing order, with its shown (redacted)
-    /// form and its function's name in scripts, claimed over all of them
-    /// from their shown forms ([`python_functions`]). The run's module, its
-    /// names and its parameter tables, `get_tool` and `search_tools` all
-    /// read it, so a tool has one name wherever it is shown.
-    fn named<'t>(&self, tools: &'t [Tool]) -> Vec<(&'t Tool, Tool, String)> {
-        let (raw, shown) = self.shown(tools.iter().collect());
+    /// A server's one naming (#404), over `kept`, one listing of it: each
+    /// tool that has a pin, the offered and the changed, that can be shown,
+    /// in listing order, with its shown (redacted) form and its function's
+    /// name in scripts, claimed over all of them from their shown forms
+    /// ([`python_functions`]). A new tool, never accepted, takes part in no
+    /// naming: it has no name, reserves none, and changes no other tool's
+    /// name until it is accepted (the architect's ruling in the review of
+    /// #416). The run's module, its names and its parameter tables,
+    /// `get_tool`, `search_tools` and `callgate tools show` all read it, each
+    /// tool with its name from the same listing, so a tool has one name
+    /// wherever it is shown.
+    fn named<'t>(&self, kept: &'t Kept) -> Vec<(&'t Tool, Tool, String)> {
+        let pinned: Vec<&Tool> = kept
+            .tools
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    kept.quarantined.get(tool.name.as_ref()),
+                    None | Some(Pinning::Changed(_))
+                )
+            })
+            .collect();
+        let (raw, shown) = self.shown(pinned);
         let functions = python_functions(&shown);
         raw.into_iter()
             .zip(shown)
@@ -446,25 +461,40 @@ impl Listings {
             .collect()
     }
 
-    /// The function name of `server`'s tool `tool` in its server's one
-    /// naming (#404), over the listing kept now: the one a lookup just
-    /// used, so nothing is listed again (CON-005, ruling 5: at most one
-    /// listing per request). `None` when the server or the tool is not in
-    /// it.
-    pub(crate) fn function(&self, server: &str, tool: &str) -> Option<String> {
-        let tools = lock(&self.kept)
-            .get(&(LOCAL_USER.to_owned(), server.to_owned()))?
-            .tools
-            .clone();
-        self.naming(&tools).remove(tool)
-    }
-
-    /// [`named`](Self::named) by the tool's real name: its function's name.
-    fn naming(&self, tools: &[Tool]) -> HashMap<String, String> {
-        self.named(tools)
-            .into_iter()
-            .map(|(tool, _, function)| (tool.name.to_string(), function))
-            .collect()
+    /// [`lookup`](Self::lookup), and for a tool offered, its shown
+    /// (redacted) form and its function's name in its server's one naming
+    /// (#404), from the listing the lookup found it in (item 2 of the
+    /// review of #416): no listing is read twice, and none is named twice.
+    /// `None` beside an offered tool that cannot be shown.
+    pub(crate) async fn lookup_shown(
+        &self,
+        server: &str,
+        tool: &str,
+    ) -> Result<(Lookup, Option<(Tool, String)>), DispatchError> {
+        self.refresh().await;
+        let fresh = {
+            let now = self.now_ms();
+            let kept = lock(&self.kept);
+            kept.get(&(LOCAL_USER.to_owned(), server.to_owned()))
+                .filter(|entry| self.fresh(server, entry, now))
+                .filter(|entry| entry.tools.iter().any(|t| t.name == tool))
+                .cloned()
+        };
+        let kept = match fresh {
+            Some(kept) => kept,
+            // Just listed: this request uses it, whatever its `ttlMs`.
+            None => self.relist(LOCAL_USER, server).await?,
+        };
+        let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
+        let shown = match &found {
+            Lookup::Offered(..) => self
+                .named(&kept)
+                .into_iter()
+                .find(|(raw, _, _)| raw.name == tool)
+                .map(|(_, shown, function)| (shown, function)),
+            Lookup::Quarantined(_) | Lookup::NotListed => None,
+        };
+        Ok((found, shown))
     }
 
     /// Each of `tools` as shown, redacted, beside it; a tool redaction
@@ -712,22 +742,13 @@ impl Listings {
         {
             return catalog;
         }
-        let mut functions = HashMap::new();
-        let listed: Vec<(String, Vec<Tool>)> = self
+        let listed: Vec<(String, Kept)> = self
             .snapshot(LOCAL_USER)
             .await
             .into_iter()
-            .filter_map(|(server, kept)| {
-                let kept = kept.ok()?;
-                // The server's one naming, over its quarantined tools too
-                // (#404), as the run's module names them.
-                for (tool, function) in self.naming(&kept.tools) {
-                    functions.insert(format!("{server}.{tool}"), function);
-                }
-                Some((server, offered(kept.tools, &kept.quarantined)))
-            })
+            .filter_map(|(server, kept)| Some((server, kept.ok()?)))
             .collect();
-        let catalog = self.build_catalog(listed, &functions);
+        let catalog = self.build_catalog(&listed);
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
@@ -741,51 +762,34 @@ impl Listings {
         {
             return catalog;
         }
-        let mut functions = HashMap::new();
-        let listed: Vec<(String, Vec<Tool>)> = lock(&self.kept)
+        let listed: Vec<(String, Kept)> = lock(&self.kept)
             .iter()
             .filter(|((principal, _), _)| principal == LOCAL_USER)
-            .map(|((_, server), kept)| {
-                for (tool, function) in self.naming(&kept.tools) {
-                    functions.insert(format!("{server}.{tool}"), function);
-                }
-                (
-                    server.clone(),
-                    offered(kept.tools.clone(), &kept.quarantined),
-                )
-            })
+            .map(|((_, server), kept)| (server.clone(), kept.clone()))
             .collect();
-        let catalog = self.build_catalog(listed, &functions);
+        let catalog = self.build_catalog(&listed);
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
 
-    /// The catalog of `listed`, each server's offered tools, redacted.
-    fn build_catalog(
-        &self,
-        listed: Vec<(String, Vec<Tool>)>,
-        functions: &HashMap<String, String>,
-    ) -> Arc<Catalog> {
-        // A note is looked up by the tool's real name, which redaction may
-        // change.
-        let entries: Vec<(String, Tool, Option<Note>)> = listed
-            .into_iter()
-            .flat_map(|(server, tools)| {
-                tools
-                    .into_iter()
-                    .filter_map(|tool| {
-                        let note = self.note(&server, &tool.name);
-                        let shown = self.secrets.tools(vec![tool]).pop()?;
-                        Some((server.clone(), shown, note))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        Arc::new(
-            Catalog::noted(entries)
-                .functions(functions)
-                .lock_hash(self.pins.hash()),
-        )
+    /// The catalog of `listed`, each server's offered tools, redacted, each
+    /// with its function's name in its server's one naming (#404), taken
+    /// with the tool from the same naming, so no name is looked up under
+    /// another key (item 3 of the review of #416).
+    fn build_catalog(&self, listed: &[(String, Kept)]) -> Arc<Catalog> {
+        let mut entries: Vec<(String, Tool, Option<Note>, String)> = Vec::new();
+        for (server, kept) in listed {
+            for (raw, shown, function) in self.named(kept) {
+                if kept.quarantined.contains_key(raw.name.as_ref()) {
+                    continue;
+                }
+                // A note is looked up by the tool's real name, which
+                // redaction may change.
+                let note = self.note(server, &raw.name);
+                entries.push((server.clone(), shown, note, function));
+            }
+        }
+        Arc::new(Catalog::named(entries).lock_hash(self.pins.hash()))
     }
 
     /// What a script may call: the stubs of every server's offered tools
@@ -831,33 +835,26 @@ impl Listings {
                 continue;
             };
             let module = callgate_proto::python::identifier(server);
-            // The server's one naming (#404), over every tool it lists: the
-            // module's `def`s, the bare `def`s of changed tools and the run's
-            // names all read it, so no `def` shadows another, and a tool's
-            // name does not depend on which others are quarantined. Each
+            // The server's one naming (#404), over the tools that have a
+            // pin: the module's `def`s, the bare `def`s of changed tools and
+            // the run's names all read it, so no `def` shadows another. Each
             // tool is taken from it with its name, so none can be named any
-            // other way: an offered tool gets its `def`, a changed one its
-            // bare `def`, and every name that is not an offered tool's is
-            // reserved in the module.
+            // other way: an offered tool gets its `def`, and a changed one
+            // its bare `def`, under a name reserved in the module. A new
+            // tool has no name.
             let mut raw = Vec::new();
             let mut shown = Vec::new();
             let mut offered_names = Vec::new();
             let mut held_raw = Vec::new();
             let mut held_names = Vec::new();
-            let mut reserved = Vec::new();
-            for (tool, shown_tool, function) in self.named(&kept.tools) {
-                match kept.quarantined.get(tool.name.as_ref()) {
-                    None => {
-                        raw.push(tool);
-                        shown.push(shown_tool);
-                        offered_names.push(function);
-                    }
-                    Some(Pinning::Changed(_)) => {
-                        held_raw.push(tool);
-                        held_names.push(function.clone());
-                        reserved.push(function);
-                    }
-                    Some(_) => reserved.push(function),
+            for (tool, shown_tool, function) in self.named(kept) {
+                if kept.quarantined.contains_key(tool.name.as_ref()) {
+                    held_raw.push(tool);
+                    held_names.push(function);
+                } else {
+                    raw.push(tool);
+                    shown.push(shown_tool);
+                    offered_names.push(function);
                 }
             }
             // A note is looked up by the tool's real name (EXP-004).
@@ -865,14 +862,24 @@ impl Listings {
                 .iter()
                 .map(|tool| self.note(server, &tool.name))
                 .collect();
-            let module_stub = python_module_stub_named(
+            let module_stub = match python_module_stub_named(
                 server,
                 &shown,
                 &offered_names,
-                &reserved,
+                &held_names,
                 &notes,
                 hash.as_deref(),
-            );
+            ) {
+                Ok(module_stub) => module_stub,
+                // Not reached: the naming gives each tool one identifier.
+                // Were it, the server's tools are left out of the run, and
+                // nothing is named some other way (item 5 of the review of
+                // #416).
+                Err(error) => {
+                    tracing::error!(server = %server, error = %error, "a server's tool names were refused; its tools are left out of the run");
+                    continue;
+                }
+            };
             stubs.push_str(&module_stub.text);
             stubs.push('\n');
             for (tool, function) in raw

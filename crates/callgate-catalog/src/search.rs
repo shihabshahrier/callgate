@@ -27,7 +27,10 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{Note, ObservedType, python_signature_named, python_tool_stub_named};
+use crate::stubs::{
+    Note, ObservedType, function_names, name_is_free, python_signature_named,
+    python_tool_stub_named, taken_by_imports,
+};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -82,9 +85,9 @@ struct Entry {
     tool: Tool,
     /// What its stub says besides its description; not indexed.
     note: Option<Note>,
-    /// Its function's name in its server's one naming, when the catalog
-    /// was given it ([`Catalog::functions`]; #404); else it is named alone.
-    function: Option<String>,
+    /// Its function's name in its server's one naming (#404): what its
+    /// stub and `signature` line call it.
+    function: String,
     /// `server.tool`.
     full: String,
     /// The document's length, in tokens.
@@ -119,13 +122,49 @@ impl Catalog {
 
     /// Indexes `tools`, each with the name of its server and the [`Note`]
     /// its stubs and `signature` line give. A note is not indexed, so it
-    /// changes no ranking.
+    /// changes no ranking. Each server's tools are named among themselves,
+    /// in the order given, as [`crate::python_stub`] names them in a module.
     pub fn noted(tools: Vec<(String, Tool, Option<Note>)>) -> Catalog {
+        let mut by_server: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, (server, _, _)) in tools.iter().enumerate() {
+            by_server.entry(server.as_str()).or_default().push(index);
+        }
+        let mut functions = vec![String::new(); tools.len()];
+        for indexes in by_server.values() {
+            let names = function_names(indexes.iter().map(|&index| tools[index].1.name.as_ref()));
+            for (&index, name) in indexes.iter().zip(names) {
+                functions[index] = name;
+            }
+        }
+        Catalog::named(
+            tools
+                .into_iter()
+                .zip(functions)
+                .map(|((server, tool, note), function)| (server, tool, note, function))
+                .collect(),
+        )
+    }
+
+    /// [`Catalog::noted`], each tool with its function's name: its name in
+    /// its server's one naming (#404), as a run's module names it. The
+    /// names are written into stubs as they are, so each is checked: a tool
+    /// whose name is not an identifier, or is an import's or one its server
+    /// gave a tool before, is left out, never named some other way (item 5
+    /// of the review of #416).
+    pub fn named(tools: Vec<(String, Tool, Option<Note>, String)>) -> Catalog {
+        let mut taken: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        let tools: Vec<(String, Tool, Option<Note>, String)> = tools
+            .into_iter()
+            .filter(|(server, _, _, function)| {
+                let names = taken.entry(server.clone()).or_insert_with(taken_by_imports);
+                name_is_free(names, function)
+            })
+            .collect();
         let mut entries = Vec::with_capacity(tools.len());
         let mut postings: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
         let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
         let mut total = 0usize;
-        for (index, (server, tool, note)) in tools.into_iter().enumerate() {
+        for (index, (server, tool, note, function)) in tools.into_iter().enumerate() {
             let document = document(&server, &tool);
             total += document.len();
             let mut counts: HashMap<&str, f64> = HashMap::new();
@@ -149,7 +188,7 @@ impl Catalog {
                 server,
                 tool,
                 note,
-                function: None,
+                function,
                 full,
                 length: document.len() as f64,
             });
@@ -251,31 +290,33 @@ impl Catalog {
         let found = tools.iter().filter_map(|full| self.entry(full));
         match detail {
             Detail::Name => found.map(|entry| format!("{}\n", entry.full)).collect(),
+            // Every entry's name was checked when it was indexed, so none
+            // is refused here; one that were would be left out.
             Detail::Signature => found
-                .map(|entry| {
+                .filter_map(|entry| {
                     let note = entry.note_with(observed(&entry.full));
-                    format!(
-                        "{}\n",
-                        python_signature_named(
-                            &entry.server,
-                            &entry.tool,
-                            entry.function.as_deref(),
-                            note.as_ref(),
-                        )
+                    python_signature_named(
+                        &entry.server,
+                        &entry.tool,
+                        &entry.function,
+                        note.as_ref(),
                     )
+                    .ok()
+                    .map(|line| format!("{line}\n"))
                 })
                 .collect(),
             Detail::Full => found
-                .map(|entry| {
+                .filter_map(|entry| {
                     let note = entry.note_with(observed(&entry.full));
                     python_tool_stub_named(
                         &entry.server,
                         &entry.tool,
-                        entry.function.as_deref(),
+                        &entry.function,
                         note.as_ref(),
                         self.lock.as_deref(),
                     )
-                    .text
+                    .ok()
+                    .map(|stub| stub.text)
                 })
                 .collect::<Vec<_>>()
                 .join("\n\n"),
@@ -286,24 +327,15 @@ impl Catalog {
     /// `None` when there is no such tool.
     pub fn get_tool(&self, full: &str) -> Option<String> {
         self.entry(full)
-            .map(|entry| entry.stub(self.lock.as_deref()))
+            .and_then(|entry| entry.stub(self.lock.as_deref()))
     }
 
-    /// The catalog, each tool's function named as `functions` names it,
-    /// by `server.tool`: its server's one naming over every tool it lists,
-    /// as the run's module names it (#404). A tool it does not name is named
-    /// alone.
-    pub fn functions(mut self, functions: &HashMap<String, String>) -> Catalog {
-        for entry in &mut self.entries {
-            entry.function = functions.get(&entry.full).cloned();
-        }
-        self
-    }
-
-    /// The function name of the tool `server.tool`, when the catalog was
-    /// given its server's naming ([`Catalog::functions`]).
-    pub fn function(&self, full: &str) -> Option<&str> {
-        self.entry(full).and_then(|entry| entry.function.as_deref())
+    /// The indexed tool `server.tool` with its function's name in its
+    /// server's one naming (#404), from the one entry, so the two never
+    /// come from different listings.
+    pub fn named_tool(&self, full: &str) -> Option<(&str, &Tool, &str)> {
+        self.entry(full)
+            .map(|entry| (entry.server.as_str(), &entry.tool, entry.function.as_str()))
     }
 
     /// The catalog, its stubs' headers carrying `lock`, the hash of the
@@ -325,15 +357,18 @@ impl Catalog {
 impl Entry {
     /// The tool's stub, with its note (EXP-004), its header carrying `lock`
     /// (CON-004).
-    fn stub(&self, lock: Option<&str>) -> String {
+    /// `None` only for a name refused, which [`Catalog::named`] does not
+    /// index.
+    fn stub(&self, lock: Option<&str>) -> Option<String> {
         python_tool_stub_named(
             &self.server,
             &self.tool,
-            self.function.as_deref(),
+            &self.function,
             self.note.as_ref(),
             lock,
         )
-        .text
+        .ok()
+        .map(|stub| stub.text)
     }
 
     /// Its note, with `observed` as its observed return type (TYP-004).

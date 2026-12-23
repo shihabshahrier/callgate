@@ -2,6 +2,7 @@
 
 mod arguments;
 mod discovery;
+mod naming;
 mod normalize;
 mod parameter_map;
 mod schema_bounds;

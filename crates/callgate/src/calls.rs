@@ -1069,10 +1069,15 @@ impl Calls {
         self.listings.pins().hash()
     }
 
-    /// The function name of `server`'s tool `tool` in its server's one
-    /// naming, from the listing kept now ([`Listings::function`]; #404).
-    pub(crate) fn function(&self, server: &str, tool: &str) -> Option<String> {
-        self.listings.function(server, tool)
+    /// [`lookup`](Self::lookup), and for a tool offered, its shown form and
+    /// its function's name, from the same listing
+    /// ([`Listings::lookup_shown`]; #404).
+    pub(crate) async fn lookup_shown(
+        &self,
+        server: &str,
+        tool: &str,
+    ) -> Result<(Lookup, Option<(Tool, String)>), DispatchError> {
+        self.listings.lookup_shown(server, tool).await
     }
 
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
