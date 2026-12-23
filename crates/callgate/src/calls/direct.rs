@@ -354,26 +354,12 @@ impl Calls {
         {
             resumed.set_answer_journaled();
         }
-        let full = call.full_name();
-        match recorded
-            .serve(&self.journal, SEQUENCE, &full, &call.arguments)
-            .await
-        {
-            Served::Send => {}
-            Served::Stop(error) => {
-                return self.end_unsent(suspensions, &row, &error, true, from).await;
-            }
-            // A claimer that stopped after the call was sent and its result
-            // recorded, before it kept the answer: the call is not sent
-            // again, and its answer is not rebuilt from the record.
-            Served::Answer(_) => {
-                let error = sent_before(run_id, &call.name);
-                return self.end_unsent(suspensions, &row, &error, true, from).await;
-            }
-        }
         // The run goes on here, in the conversation it started in and the
         // resumer's (GAT-005, the ruling on #281), from the floor its stored
-        // run kept.
+        // run kept. It joins them before anything is served from its
+        // record, as a script's replay does (H of the architect's review of
+        // #396): a stop there is `running` first, ends in both
+        // conversations, and returns a stateless request's minted id.
         self.resume_here(
             run_id,
             from,
@@ -382,6 +368,29 @@ impl Calls {
             &call.mode,
         )
         .await;
+        let full = call.full_name();
+        match recorded
+            .serve(&self.journal, SEQUENCE, &full, &call.arguments)
+            .await
+        {
+            Served::Send => {}
+            // A claimer that stopped after the call was sent and before it
+            // kept the answer: a one-call run records no result, so the
+            // `allow` with none is `unknown_outcome` here, and nothing is
+            // sent again.
+            Served::Stop(error) => {
+                return self.end_unsent(suspensions, &row, &error, true, from).await;
+            }
+            // Never reached: a one-call run's dispatch records no result
+            // (`recorded: None`), so the journal never holds an outcome to
+            // serve. Kept as a guard: should direct results be recorded one
+            // day, a call sent before is still not sent again, and its
+            // answer is not rebuilt from the record.
+            Served::Answer(_) => {
+                let error = sent_before(run_id, &call.name);
+                return self.end_unsent(suspensions, &row, &error, true, from).await;
+            }
+        }
         // The test stage `call_claimed`: a claimer after its claim and its
         // chain's check, before the tool is looked up (B of the architect's
         // review of #396).
