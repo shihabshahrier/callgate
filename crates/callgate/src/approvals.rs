@@ -592,15 +592,21 @@ impl Approvals {
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
     /// seals do not verify is journaled as `approval_invalid` instead.
-    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
+    /// Whether the `approval` record was written: not for a broken seal,
+    /// which is no person's answer, nor without a journal (APP-008: a
+    /// plan's claimer counts its answer only when it wrote it, rule 1 of
+    /// 7987645961 on #291).
+    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) -> bool {
         let Some(journal) = &self.journal else {
-            return;
+            return false;
         };
-        if let Ok(bindings) = self.sealed(row, now_ms).await {
-            let at = row.decided_ms.unwrap_or(now_ms);
-            let failures = self.failures(&row.approval_id).await;
-            journal.approval(record(row, &bindings, at, failures)).await;
-        }
+        let Ok(bindings) = self.sealed(row, now_ms).await else {
+            return false;
+        };
+        let at = row.decided_ms.unwrap_or(now_ms);
+        let failures = self.failures(&row.approval_id).await;
+        journal.approval(record(row, &bindings, at, failures)).await;
+        true
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores

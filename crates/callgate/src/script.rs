@@ -2139,6 +2139,11 @@ impl Scripts {
     /// Once the seals hold, the plan is claimed and its answer journaled
     /// before the run ends or starts, so the journal has the person's
     /// answer however the run ends, once (ruling E of the review of #419).
+    /// The continuation that writes that record counts the answer for
+    /// APP-008, as [`end_refused`] does: a denial or an expiry is one
+    /// denial, an approval resets ([`count_plan_answer`]; rule 1 of
+    /// 7987645961 on #291). A run claimed again whose chain holds the
+    /// record counts nothing.
     #[allow(clippy::too_many_arguments)]
     async fn continue_plan(
         &self,
@@ -2222,13 +2227,16 @@ impl Scripts {
         // One claimer of the plan journals its answer, before the run ends
         // or starts. A run claimed again was claimed with its plan by the
         // claimer that stopped, whose answer may not have been stored: the
-        // chain read above tells, and the answer is journaled once (H).
-        match engine.claim_plan(&approval_id).await {
-            Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
-            Ok(false) if again => {
+        // chain read above tells, and the answer is journaled once (H). So
+        // does a plan this claimer claims first in a run claimed again: a
+        // claimer that ended the run on its expiry journaled the expiry
+        // with no claim of the plan.
+        let wrote = match engine.claim_plan(&approval_id).await {
+            Ok(_) if again => {
                 let chain = Ok(recorded.holds_approval(&approval_id));
-                journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
+                journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await
             }
+            Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
             // Another `serve` ran the script under this plan, with no
             // stored run (APP-001's retry): it ends the run there, and
             // nothing is replayed here.
@@ -2253,6 +2261,11 @@ impl Scripts {
                 calls.leave(run_id);
                 return error_result(&store_unavailable(run_id));
             }
+        };
+        // APP-008: the claimer that wrote the record counts its refusal, or
+        // resets on its approval, before the run ends or goes on.
+        if wrote {
+            count_plan_answer(calls, run_id, snapshot.conversation.as_deref(), &request).await;
         }
         approval_journaled(calls).await;
         // A person refused the plan, or nobody answered it in time.
@@ -3316,20 +3329,51 @@ async fn standing(
 /// such a chain before this. A claimer that outlived its lease, and whose
 /// queued record is stored late, can still leave a second record: the
 /// lease already counts it as stopped.
+///
+/// Whether this call wrote the record, so that its caller is the claimer
+/// that counts a plan's answer (APP-008; rule 1 of 7987645961 on #291):
+/// not when the chain holds it already, nor for a broken seal, nor over a
+/// chain that does not verify, which is no person's answer.
 async fn journal_decided_once(
     engine: &Approvals,
     run_id: &str,
     request: &ApprovalRow,
     now_ms: u64,
     chain: Result<bool, String>,
-) {
+) -> bool {
     match chain {
-        Ok(true) => {}
+        Ok(true) => false,
         Ok(false) => engine.journal_decided(request, now_ms).await,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a run's journal does not verify; its answer is journaled again");
             engine.journal_decided(request, now_ms).await;
+            false
         }
+    }
+}
+
+/// A plan wait's answer, `request`, whose `approval` record this claimer
+/// of stored run `run_id` wrote (APP-008; rule 1 of 7987645961 on #291):
+/// a denial, the person's or the request's expiry, counts one denial of
+/// the plan's first site that asks in `conversation`, the one the run
+/// started in; an approval resets the run's own conversation, which a
+/// resumed run's is too. Counted here, at the record, once: a claimer
+/// that finds the record in the run's chain counts nothing, and one that
+/// stopped between the record and this loses that one count (data.md).
+async fn count_plan_answer(
+    calls: &Calls,
+    run_id: &str,
+    conversation: Option<&str>,
+    request: &ApprovalRow,
+) {
+    match request.state {
+        ApprovalState::Approved => calls.reset_denials(run_id).await,
+        ApprovalState::Denied | ApprovalState::Expired => {
+            if let Some(tool) = plan_request_tool(request) {
+                calls.count_stored_denial(run_id, conversation, &tool).await;
+            }
+        }
+        ApprovalState::Pending => {}
     }
 }
 
@@ -3398,7 +3442,12 @@ async fn approval_journaled(calls: &Calls) {
 /// `run_finished` is recorded, and only by the call that records it first,
 /// so a retry after a failed flush, a resume and a sweep count it once
 /// between them. An approval nobody used in time is no
-/// denial.
+/// denial. A run that waited for its plan counts its plan's refusal at the
+/// request's `approval` record instead, as [`Scripts::continue_plan`]
+/// does, by the claimer that writes it ([`count_plan_answer`]; rule 1 of
+/// 7987645961 on #291): a row claimed again whose chain holds the record
+/// counts nothing, and a broken seal, which writes no record, counts
+/// nothing.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -3460,37 +3509,50 @@ async fn end_refused(
         } in waits
         {
             let id = id.as_str();
-            // The tool its refusal counts one denial of: the call's, or a
-            // plan's first site that asks (ruling 3 on the merge of #288
-            // into #291).
+            // The tool a call's refusal counts one denial of, once the run's
+            // end is recorded. A plan's counts at its record, of the plan's
+            // first site that asks ([`count_plan_answer`]; ruling 3 on the
+            // merge of #288 into #291).
             let tool = |request: &callgate_journal::ApprovalRow| {
-                if plan {
-                    plan_request_tool(request)
-                } else {
-                    request.items.first().map(|item| item.tool.clone())
-                }
+                request.items.first().map(|item| item.tool.clone())
             };
             match engine.row(id).await {
                 // Past its expiry, a plan's retry is answered how its
                 // request ended, and never runs the script: it needs no
                 // claim.
                 Ok(Some(request)) if request.state == ApprovalState::Pending => {
-                    if let Err(error) = engine.expire(id, now).await {
-                        tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+                    let expired = match engine.expire(id, now).await {
+                        Ok(expired) => expired,
+                        Err(error) => {
+                            tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+                            false
+                        }
+                    };
+                    if !plan {
+                        refused_tools.extend(tool(&request));
+                    } else if expired
+                        && engine.seals_hold_read_only(&request, now)
+                        && let Some(tool) = plan_request_tool(&request)
+                    {
+                        // The expiry this claimer journaled: it counts the
+                        // plan's one denial, at its record (APP-008).
+                        calls
+                            .count_stored_denial(run_id, conversation.as_deref(), &tool)
+                            .await;
                     }
-                    refused_tools.extend(tool(&request));
                 }
                 Ok(Some(request)) => {
                     if plan {
-                        match engine.claim_plan(id).await {
-                            Ok(true) => engine.journal_decided(&request, now).await,
+                        let wrote = match engine.claim_plan(id).await {
                             // Its earlier claimer claimed the plan and
-                            // stopped before the run's end: this one ends
-                            // it, with the answer journaled once (H).
-                            Ok(false) if row.taken => {
-                                journal_decided_once(engine, run_id, &request, now, holds(id))
-                                    .await;
+                            // stopped before the run's end, or ended the
+                            // run on its expiry, journaled with no claim:
+                            // this one ends it, with the answer journaled
+                            // once (H).
+                            Ok(_) if row.taken => {
+                                journal_decided_once(engine, run_id, &request, now, holds(id)).await
                             }
+                            Ok(true) => engine.journal_decided(&request, now).await,
                             Ok(false) => {
                                 suspensions.remove(run_id).await;
                                 return Some(error_result(&plan_claimed(run_id, id)));
@@ -3499,8 +3561,16 @@ async fn end_refused(
                                 tracing::warn!(run_id, error = %error, "a plan could not be claimed");
                                 return Some(error_result(&store_unavailable(run_id)));
                             }
+                        };
+                        // A plan's answer counts at its record, by the
+                        // claimer that wrote it (APP-008).
+                        if wrote {
+                            count_plan_answer(calls, run_id, conversation.as_deref(), &request)
+                                .await;
                         }
-                    } else if row.taken {
+                        continue;
+                    }
+                    if row.taken {
                         // A row claimed before: its claimer may have
                         // journaled the answer already (H).
                         journal_decided_once(engine, run_id, &request, now, holds(id)).await;
