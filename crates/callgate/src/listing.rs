@@ -471,20 +471,10 @@ impl Listings {
         server: &str,
         tool: &str,
     ) -> Result<(Lookup, Option<(Tool, String)>), DispatchError> {
-        self.refresh().await;
-        let fresh = {
-            let now = self.now_ms();
-            let kept = lock(&self.kept);
-            kept.get(&(LOCAL_USER.to_owned(), server.to_owned()))
-                .filter(|entry| self.fresh(server, entry, now))
-                .filter(|entry| entry.tools.iter().any(|t| t.name == tool))
-                .cloned()
-        };
-        let kept = match fresh {
-            Some(kept) => kept,
-            // Just listed: this request uses it, whatever its `ttlMs`.
-            None => self.relist(LOCAL_USER, server).await?,
-        };
+        // Taken out of the lock, so it is redacted and named outside it.
+        let kept = self
+            .with_lookup_kept(LOCAL_USER, server, tool, Kept::clone)
+            .await?;
         let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
         let shown = match &found {
             Lookup::Offered(..) => self
@@ -684,19 +674,6 @@ impl Listings {
         out
     }
 
-    /// `server`'s tool `tool` in `principal`'s listing of it, if that has
-    /// it, with its quarantine as kept with that listing: only from a fresh
-    /// listing when `fresh_only`.
-    fn known(&self, principal: &str, server: &str, tool: &str, fresh_only: bool) -> Option<Lookup> {
-        let now = self.now_ms();
-        let kept = lock(&self.kept);
-        let entry = kept.get(&(principal.to_owned(), server.to_owned()))?;
-        if fresh_only && !self.fresh(server, entry, now) {
-            return None;
-        }
-        found_in(entry, tool)
-    }
-
     /// `server`'s tool `tool`: from its fresh listing, or, when that is out
     /// of date or does not have it, from a new one, listed once.
     pub(crate) async fn lookup(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
@@ -710,15 +687,38 @@ impl Listings {
         server: &str,
         tool: &str,
     ) -> Result<Lookup, DispatchError> {
+        self.with_lookup_kept(principal, server, tool, |kept| {
+            found_in(kept, tool).unwrap_or(Lookup::NotListed)
+        })
+        .await
+    }
+
+    /// `take` of the listing of `server` a lookup of `tool` for
+    /// `principal` uses, the one rule [`lookup_as`](Self::lookup_as) and
+    /// [`lookup_shown`](Self::lookup_shown) share: the fresh listing kept,
+    /// when it has the tool, read under the lock; otherwise one listed
+    /// now, once, which this request uses whatever its `ttlMs`.
+    async fn with_lookup_kept<R>(
+        &self,
+        principal: &str,
+        server: &str,
+        tool: &str,
+        take: impl FnOnce(&Kept) -> R,
+    ) -> Result<R, DispatchError> {
         self.refresh().await;
-        if let Some(found) = self.known(principal, server, tool, true) {
-            return Ok(found);
+        {
+            let now = self.now_ms();
+            let kept = lock(&self.kept);
+            if let Some(entry) = kept
+                .get(&(principal.to_owned(), server.to_owned()))
+                .filter(|entry| self.fresh(server, entry, now))
+                .filter(|entry| entry.tools.iter().any(|t| t.name == tool))
+            {
+                return Ok(take(entry));
+            }
         }
-        self.relist(principal, server).await?;
-        // Just listed: this request uses it, whatever its `ttlMs`.
-        Ok(self
-            .known(principal, server, tool, false)
-            .unwrap_or(Lookup::NotListed))
+        let kept = self.relist(principal, server).await?;
+        Ok(take(&kept))
     }
 
     /// The catalog of every server's tools (DIS-001), built from their
