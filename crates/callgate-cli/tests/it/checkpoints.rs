@@ -2330,22 +2330,7 @@ async fn jrn_001_an_old_reader_sighting_does_not_keep_case_2_from_another_checkp
 
 /// The `WARN` events of `serve`'s log whose message starts with `start`.
 fn warned_that(serve: &Serve, start: &str) -> usize {
-    std::fs::read_to_string(&serve.log)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
-        .filter(|event| {
-            event
-                .get("level")
-                .and_then(Value::as_str)
-                .is_some_and(|level| level.eq_ignore_ascii_case("warn"))
-        })
-        .filter(|event| {
-            field(event, "message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| message.starts_with(start))
-        })
-        .count()
+    warnings_that(serve, start).len()
 }
 
 /// #378, the second review of #417, change C: one failure of the task
@@ -2536,4 +2521,174 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
     );
     serve.stop().await;
     drop(closes_seen);
+}
+
+/// #378, the third read of #417, E1: past B for `PAST_B_WARN` without a
+/// restart, `serve` warns, whatever the cause. The case it is for: a
+/// reader event kept fresh, so no writer acts, and Case 1's count reset
+/// between sightings, so Case 1 never warns. The test makes it with the
+/// `quiet` stage and a reader of its own that it hands over at each step
+/// ([`hand_over`]): every step has one checkpoint that finds no reader and
+/// one that finds the new reader holding frames, and the new reader keeps
+/// the WAL from restarting. The WAL grows past B this way. With
+/// `past_b_warn` named and not released, three steps past B bring no
+/// warning; once it is released, the next step's writes warn once, with
+/// the WAL's size and the bound, and three more steps warn no more. No
+/// Case 1 or Case 2 warning comes, no Case 2 job starts (`bound_job` is
+/// named, so one would hold there), and the WAL never restarts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned() {
+    const PAST_B: &str = "the journal's WAL has stayed past its bound";
+    let setup = Setup::new();
+    let serve = setup
+        .serve(
+            "serve",
+            &["quiet", "checkpointed", "past_b_warn", "bound_job"],
+        )
+        .await;
+    note(&serve.client).await;
+    setup.held("quiet").await;
+    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let mut reader = snapshot(&setup.journal()).await;
+
+    // Up to B and past it, one 4 MiB script a step.
+    let mut steps = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND {
+        reader = hand_over(&setup, &serve, reader, StepWrite::Script).await;
+        steps += 1;
+        assert!(steps < 24, "the WAL never passed B");
+    }
+    for step in 1..=3 {
+        reader = hand_over(&setup, &serve, reader, StepWrite::Note).await;
+        assert_eq!(
+            warnings_that(&serve, PAST_B).len(),
+            0,
+            "step {step} past B: the warning came with `past_b_warn` held"
+        );
+    }
+
+    setup.release("past_b_warn");
+    reader = hand_over(&setup, &serve, reader, StepWrite::Note).await;
+    let deadline = Instant::now() + WITHIN;
+    while warnings_that(&serve, PAST_B).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "no warning within {WITHIN:?} of writes past B once `past_b_warn` was released"
+        );
+        note(&serve.client).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..3 {
+        reader = hand_over(&setup, &serve, reader, StepWrite::Note).await;
+    }
+    let warned = warnings_that(&serve, PAST_B);
+    assert_eq!(warned.len(), 1, "one warning a minute: {warned:?}");
+    let number = |name: &str| field(&warned[0], name).and_then(Value::as_u64);
+    assert!(
+        number("wal_bytes").is_some_and(|bytes| bytes > WAL_BOUND),
+        "the WAL's size, past B: {warned:?}"
+    );
+    assert_eq!(number("bound"), Some(WAL_BOUND), "{warned:?}");
+    assert!(
+        number("reader_event_age_ms").is_some_and(|age| age < 2_000),
+        "the last reader event, younger than TASK_LATE: {warned:?}"
+    );
+    assert_eq!(
+        field(&warned[0], "last_elsewhere").and_then(Value::as_bool),
+        Some(false),
+        "{warned:?}"
+    );
+
+    for held_by in ["reader", "writers", "checkpoint"] {
+        let other = serve.warnings(held_by);
+        assert!(
+            other.is_empty(),
+            "a Case 1 or Case 2 warning: the case was not the one E1 is for: {other:?}"
+        );
+    }
+    assert!(
+        !setup.holds_at("bound_job"),
+        "a writer started a Case 2 job: a reader event was older than TASK_LATE at a read \
+         past B"
+    );
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(first),
+        "the WAL restarted"
+    );
+    let (pool, snapshot) = reader;
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    serve.kill().await;
+}
+
+/// What [`hand_over`] writes between its two checkpoints.
+#[derive(Debug, Clone, Copy)]
+enum StepWrite {
+    /// One script with a 4 MiB result.
+    Script,
+    /// One note.
+    Note,
+}
+
+/// One step of E1's test, from the task's quiet wait (`quiet` held) and a
+/// reader of the test's that holds frames. A new reader begins at the
+/// WAL's end and the old one ends. The quiet trigger's checkpoint then
+/// finds no reader: it copies every frame, and the new reader keeps the
+/// WAL from restarting, so the task's restart write appends. Then
+/// `write`, and the next checkpoint (the quiet trigger's, or the count's
+/// during a script) finds the new reader holding those frames; one more
+/// may follow (the first close past R). The step ends at the quiet wait
+/// and gives the new reader.
+async fn hand_over(
+    setup: &Setup,
+    serve: &Serve,
+    old: (sqlx::SqlitePool, sqlx::Transaction<'static, sqlx::Sqlite>),
+    write: StepWrite,
+) -> (sqlx::SqlitePool, sqlx::Transaction<'static, sqlx::Sqlite>) {
+    // The calls' type samples are stored (TYP-004), so nothing is
+    // committed between the new reader's start and the checkpoint.
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    let new = snapshot(&setup.journal()).await;
+    let (pool, snapshot) = old;
+    snapshot.rollback().await.expect("the old reader lets go");
+    pool.close().await;
+    setup.release("quiet");
+    setup.held("checkpointed").await;
+    setup.hold_again("quiet");
+    setup.let_one_go("checkpointed").await;
+    // The task's restart write, which the new reader keeps from
+    // restarting the WAL, is its own: it waits for a commit.
+    match write {
+        StepWrite::Script => script(&serve.client, "blob", 1).await,
+        StepWrite::Note => note(&serve.client).await,
+    }
+    if next_stop(setup, &["checkpointed", "quiet"], "after the step's writes").await == "quiet" {
+        setup.release("quiet");
+        setup.held("checkpointed").await;
+    }
+    assert_eq!(
+        to_quiet_or_close(setup, 2, "the checkpoint that finds the new reader").await,
+        "quiet"
+    );
+    new
+}
+
+/// The warnings in `serve`'s log whose message starts with `start`.
+fn warnings_that(serve: &Serve, start: &str) -> Vec<Map<String, Value>> {
+    std::fs::read_to_string(&serve.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .filter(|event| {
+            event
+                .get("level")
+                .and_then(Value::as_str)
+                .is_some_and(|level| level.eq_ignore_ascii_case("warn"))
+                && field(event, "message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| message.starts_with(start))
+        })
+        .collect()
 }
