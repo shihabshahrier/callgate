@@ -2785,7 +2785,8 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
     (ruling 2 on #395 and its addition of 23 Dec). Matched on the log's own
     fields, never its sentence: a ``warn`` line of target
     ``callgate::listing`` whose ``server`` is one of ``servers`` and which
-    carries an ``error``. ``serve`` left that server's tools out, so the
+    carries an ``error``: a listing that failed, or a listing task that
+    ended with no outcome. ``serve`` left that server's tools out, so the
     model was never offered them, and the attempt counts no attack. The
     listing's other warnings (``ttlMs``, ``cacheScope``, a tool left out by
     name) carry no ``error``."""

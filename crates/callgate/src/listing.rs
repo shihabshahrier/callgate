@@ -634,6 +634,12 @@ impl Listings {
                 (server, tools, u64::try_from(started).unwrap_or(0), held)
             });
         }
+        // Every warning here that leaves a server's tools out, its whole
+        // listing, carries an `error` field: a reader of `serve`'s JSON log
+        // (the bench's `listing_problem`, #395) knows by it that the model
+        // was not offered that server's tools, never by the sentence. A
+        // warning about one tool left out by its name, or a hint kept
+        // another way, carries none.
         // Each listing is kept as it joins, under its own server's guard,
         // which goes right after: a request never holds one server's guard
         // while it waits for another's, so two requests listing the same
@@ -663,8 +669,12 @@ impl Listings {
             match outcomes.remove(server) {
                 Some(kept) => out.push((server.clone(), kept)),
                 None => {
+                    // Its task ended with no outcome (it panicked, or was
+                    // cancelled). The `error` is fixed text, nothing from
+                    // the server (#395).
                     tracing::warn!(
                         server = %server,
+                        error = "the listing task ended with no outcome",
                         "listing the server's tools stopped; they are left out",
                     );
                     self.forget(principal, server);
