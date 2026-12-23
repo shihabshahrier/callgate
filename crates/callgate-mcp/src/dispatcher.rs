@@ -370,18 +370,23 @@ impl Dispatcher {
         };
 
         // A stored one-call run's claim has this long left before its send
-        // (B of the review of #396): past it, the call is not sent.
+        // (B of the review of #396): past it, the call is not sent. With
+        // none left, it is not sent even to a free server (N1 of the review
+        // of `7f02e192`): a timeout polls its future once before its
+        // deadline.
+        let not_in_time = || {
+            DispatchError::new(
+                "not_sent_in_time",
+                Some(server_name),
+                "the server was busy or still starting when the call's time to be sent \
+                 ran out, so it was not sent",
+            )
+        };
         let lease = match call.send_wait() {
+            Some(wait) if wait.is_zero() => return Err(not_in_time()),
             Some(wait) => tokio::time::timeout(wait, self.lease(server))
                 .await
-                .map_err(|_| {
-                    DispatchError::new(
-                        "not_sent_in_time",
-                        Some(server_name),
-                        "the server was busy or still starting when the call's time to be sent \
-                         ran out, so it was not sent",
-                    )
-                })??,
+                .map_err(|_| not_in_time())??,
             None => self.lease(server).await?,
         };
         // C2 of the review of #275: its tool was checked at a listing epoch.

@@ -153,6 +153,12 @@ pub const LEASE_GRACE_MS: u64 = 30_000;
 const KEEP_UNDER_CLAIM: &str = "UPDATE suspended SET answer = ?1
      WHERE run_id = ?2 AND taken = 1 AND claimer = ?3 AND lease_until_ms = ?4";
 
+/// A claim given back by its claimer, by compare-and-set on it, while the
+/// row keeps no answer (N4 of the architect's review of #396).
+const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_until_ms = 0
+     WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
+       AND answer IS NULL";
+
 /// Who claims a stored run, and until when (A2 of the review of #280).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -273,6 +279,14 @@ pub trait SuspendedStore: Send + Sync {
     /// no run time, so the run's wall-time limit (which a row that does not
     /// decode may not even hold) is not added.
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
+
+    /// Gives run `run_id`'s row back, untaken, from the claim `held`, by
+    /// compare-and-set: only while the row is taken under that claim and
+    /// keeps no answer. `true` when it was given back. A claimer that
+    /// stops with nothing journaled for its call and nothing kept (its time
+    /// to send ran out) gives its row back, so the next claimer need not
+    /// wait out its lease (N4 of the architect's review of #396).
+    async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
     /// later `resume_run` of the run gets. Kept by compare-and-set on the
@@ -511,6 +525,18 @@ impl SuspendedStore for MemoryStore {
         };
         self.suspended_rows().insert(row.run_id.clone(), row);
         Ok(())
+    }
+
+    async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        Ok(match self.suspended_rows().get_mut(run_id) {
+            Some(row) if holds(row, held) && row.answer.is_none() => {
+                row.taken = false;
+                row.claimer = None;
+                row.lease_until_ms = 0;
+                true
+            }
+            _ => false,
+        })
     }
 
     async fn put_answer(
@@ -1030,6 +1056,20 @@ impl SuspendedStore for SqliteStore {
         }
         transaction.commit().await.map_err(sql)?;
         Ok(())
+    }
+
+    async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let given = sqlx::query(GIVE_BACK)
+            .bind(run_id)
+            .bind(&held.claimer)
+            .bind(int(held.lease_until_ms))
+            .execute(self.pool())
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        Ok(given)
     }
 
     async fn put_answer(

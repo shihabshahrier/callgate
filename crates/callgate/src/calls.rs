@@ -536,7 +536,13 @@ impl Calls {
                 keys,
                 returned,
                 floor,
-                joined_read,
+                // Only a direct run's own start read is its call's decision
+                // read (#373). A resumed run, a one-call run's too, reads
+                // again right before its call is decided: its lookup, which
+                // may start a server, can take tens of seconds, and taint
+                // its conversations gained meanwhile is decided with (N5 of
+                // the architect's review of #396 at `7f02e192`).
+                joined_read: direct && joined_read,
                 start_rows: if direct { rows } else { Vec::new() },
             },
         );
@@ -1858,6 +1864,25 @@ impl Calls {
                 // batch's asking calls each asked a request of their own
                 // already (EXE-006, `Approver::ask_each`); a lone one asks
                 // here, and its run can suspend.
+                //
+                // A resume decides only within its claim's time to send
+                // (rule 2 of B of the architect's review of #396), and
+                // checks it before it asks, since its ask spends the
+                // request's approval (N2 of the review of `7f02e192`):
+                // past it, nothing is spent here, and the next claimer
+                // sends. A live run claims its row in its ask, so it
+                // starts with its whole time.
+                if resume.is_some()
+                    && let Some(suspend) = &suspend
+                    && let Err(lease_until_ms) = suspend.send_window()
+                {
+                    span.end(SpanEnd {
+                        verdict: Some("ask"),
+                        rules: ticket.decision().rules.clone(),
+                        ..SpanEnd::default()
+                    });
+                    return ended(CallEnd::Unheld { lease_until_ms });
+                }
                 let waited = match (planned, answered, &self.approver) {
                     (Some(approval), _, _) => Waited::Answered(Answered::Planned(approval)),
                     (None, Some(waited), _) => waited,
@@ -1923,20 +1948,13 @@ impl Calls {
                         return ended(CallEnd::Stopped(error));
                     }
                 };
-                // The answer is decided only within a one-call run's claim's
-                // time to send (rule 2 of B of the architect's review of
-                // #396), whoever claimed it: the live run within the short
-                // wait, or a resume.
-                if let Some(suspend) = &suspend
-                    && let Err(lease_until_ms) = suspend.send_window()
-                {
-                    span.end(SpanEnd {
-                        verdict: Some("ask"),
-                        rules: ticket.decision().rules.clone(),
-                        ..SpanEnd::default()
-                    });
-                    return ended(CallEnd::Unheld { lease_until_ms });
-                }
+                // Past here the answer may have spent the approval, so the
+                // call is decided and journaled whatever its time to send
+                // has left: a call whose time ran out is not sent (the
+                // dispatcher's bound below), and its `not_sent_in_time`
+                // result is what the next claimer finds (N2 of the review
+                // of `7f02e192`). The lease still has the server's timeout
+                // and the grace left for its records.
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
@@ -1984,10 +2002,20 @@ impl Calls {
         }
         // The dispatcher waits for the server's slot, and for it to start,
         // only as long as the claim's time to send has left (rule 1 of B).
-        if let Some(suspend) = &suspend
-            && let Ok(Some(left_ms)) = suspend.send_window()
-        {
-            call = call.send_within(std::time::Duration::from_millis(left_ms));
+        // A time that ran out since the check above (during the `allow`'s
+        // write, say) leaves none: the call is not sent, and ends
+        // `not_sent_in_time` (N1 of the review of `7f02e192`).
+        if let Some(suspend) = &suspend {
+            if suspend.snapshot.call.is_some() {
+                crate::approvals::terminal::hold_if_asked("call_allowed").await;
+            }
+            match suspend.send_window() {
+                Ok(Some(left_ms)) => {
+                    call = call.send_within(std::time::Duration::from_millis(left_ms));
+                }
+                Ok(None) => {}
+                Err(_) => call = call.send_within(std::time::Duration::ZERO),
+            }
         }
         Resolved::Ready(Box::new(Ready {
             run_id,

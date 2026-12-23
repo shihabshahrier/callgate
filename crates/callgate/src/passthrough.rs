@@ -115,14 +115,16 @@ impl Surface for Passthrough {
         match self.calls.approver() {
             Some(approver) => {
                 let direct = self.clone();
+                let retried = from.retry().map(|_| request.clone());
                 approver
                     // No call here is a script: a plan's `requestState`
                     // on it is refused (criterion 8b of #397), and so is a
                     // script's. A retry resumes the call's own stored run
-                    // (A of the review of #396).
+                    // (A of the review of #396), and only that (N7).
                     .respond(
                         from,
                         None,
+                        retried.as_ref(),
                         Some(self),
                         &*self.calls,
                         move |from| async move {
@@ -145,8 +147,25 @@ impl Surface for Passthrough {
 /// The answer is redacted as every answer here is.
 #[async_trait]
 impl Resume for Passthrough {
-    async fn refused(&self, run_id: &str, approval_id: &str) -> Option<CallToolResult> {
-        self.calls.script_state(run_id, approval_id).await
+    async fn refused(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
+        let tool = retried
+            .name
+            .split_once(SEPARATOR)
+            .map(|(server, tool)| format!("{server}.{tool}"));
+        let arguments = Value::Object(retried.arguments.clone().unwrap_or_default());
+        self.calls
+            .retry_refused(
+                run_id,
+                approval_id,
+                tool.as_deref().map(|tool| (tool, &arguments)),
+                false,
+            )
+            .await
     }
 
     /// A one-call run waits on one request.

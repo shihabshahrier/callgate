@@ -317,10 +317,12 @@ impl Surface for CodeMode {
                     None => None,
                 };
                 let mode = self.clone();
+                let retried = from.retry().map(|_| request.clone());
                 approver
                     .respond(
                         from,
                         script.as_deref(),
+                        retried.as_ref(),
                         Some(self),
                         &*self.calls,
                         move |from| async move { Ok(mode.answer(request, &from).await) },
@@ -374,6 +376,34 @@ impl Shaper for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    /// A one-call run's state opens only `call_tool` of its own call (N7 of
+    /// the architect's review of #396 at `7f02e192`); a script's goes on.
+    async fn refused(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
+        let arguments = retried.arguments.clone().unwrap_or_default();
+        let called = match MetaToolCall::parse(retried.name.as_ref(), &arguments) {
+            Ok(MetaToolCall::CallTool { tool, arguments }) => Some((
+                tool.to_owned(),
+                Value::Object(arguments.cloned().unwrap_or_default()),
+            )),
+            _ => None,
+        };
+        self.calls
+            .retry_refused(
+                run_id,
+                approval_id,
+                called
+                    .as_ref()
+                    .map(|(tool, arguments)| (tool.as_str(), arguments)),
+                true,
+            )
+            .await
+    }
+
     async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
         self.scripts
             .next_open(&self.calls, run_id, approval_id)

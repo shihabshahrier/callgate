@@ -160,11 +160,10 @@ impl Recorded {
     pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
         let entries = match verified(journal, run_id).await {
             Ok(entries) => entries,
+            // The run's end is its caller's, once it checked that its claim
+            // still holds the row ([`refuse`](Self::refuse)).
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
-                journal
-                    .run_finished(RunFinished::new(run_id, RunEnd::Failed).code("journal_error"))
-                    .await;
                 return Err(unresumable(run_id));
             }
         };
@@ -438,6 +437,17 @@ fn unresumable(run_id: &str) -> ModelError {
 }
 
 impl Recorded {
+    /// Ends run `run_id`, whose journal [`read`](Self::read) refused, with
+    /// `journal_error`. Its caller journals it once it checked that its
+    /// claim still holds the row, as every claimer checks right before it
+    /// journals an end (N8 of the architect's review of #396 at
+    /// `7f02e192`).
+    pub(crate) async fn refuse(journal: &Journal, run_id: &str) {
+        journal
+            .run_finished(RunFinished::new(run_id, RunEnd::Failed).code("journal_error"))
+            .await;
+    }
+
     /// The run stopped at call `seq`, the call that asked, which the
     /// replay ended before it reached (E2 of the re-review of #280): a
     /// divergence, never a success, since the approved call was never made.

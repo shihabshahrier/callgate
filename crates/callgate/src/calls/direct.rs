@@ -35,8 +35,9 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ending, hand_over, joined, journal_decided_once,
-    kept_refusal, lost_claim, retried_row, take, take_retried, waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, hand_over, joined,
+    journal_decided_once, kept_refusal, let_go, lost_claim, retried_row, take, take_retried,
+    waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -94,7 +95,7 @@ impl Calls {
     /// `approval_id`, for a `requestState` retry on a surface whose calls
     /// are one-call runs (A of the review of #396): as a script's run is
     /// claimed for one ([`retried_row`]), with no worker. A script's run is
-    /// not claimed here ([`Calls::script_state`] refused its retry first);
+    /// not claimed here ([`Calls::retry_refused`] refused its retry first);
     /// a row that does not open is, and [`send_claimed`](Self::send_claimed)
     /// ends it with `journal_error`.
     pub(crate) async fn claim_call(
@@ -113,19 +114,34 @@ impl Calls {
         take_retried(suspensions, &row).await
     }
 
-    /// The refusal of a `requestState` retry on a direct tool whose state
-    /// names run `run_id`, a script's (A of the review of #396): its
-    /// request is answered by the script's own retry, so this one is
-    /// refused before its answer is taken, as a plan's state is on a call
-    /// that is not its script (criterion 8b of #397). The request stays as
-    /// it was, nothing is journaled, and a stored run stays stored. A store
-    /// that cannot be read refuses it with `journal_error`, nothing taken.
-    /// `None` for a one-call run's state, a run that is not stored or not
-    /// the caller's, and a row that does not open.
-    pub(crate) async fn script_state(
+    /// The refusal of a `requestState` retry whose state names run
+    /// `run_id`, before the answer to `approval_id` is taken, as a plan's
+    /// state is refused on a call that is not its script (criterion 8b of
+    /// #397): the request stays as it was, nothing is journaled, and a
+    /// stored run stays stored. A store that cannot be read refuses it with
+    /// `journal_error`, nothing taken. `None`, and the retry goes on, for a
+    /// run that is not stored or not the caller's, and a row that does not
+    /// open.
+    ///
+    /// A script's state is refused on a surface that does not resume
+    /// scripts, a direct tool (A of the review of #396): a script's request
+    /// is answered by the script's own retry.
+    ///
+    /// A retry carrying a one-call run's state must name the stored call:
+    /// the same tool and the same canonical arguments, as a join compares
+    /// them, on every surface (N7 of the architect's review of #396 at
+    /// `7f02e192`). `called` is the tool (`server.tool`) and the arguments
+    /// the retry calls, `None` for a retry that calls no tool (a meta-tool
+    /// other than `call_tool`). Anything else is refused the same way, so
+    /// a state opens only the call it was issued for. `scripts` is whether
+    /// the surface resumes a script's run (code mode); a direct tool does
+    /// not.
+    pub(crate) async fn retry_refused(
         &self,
         run_id: &str,
         approval_id: &str,
+        called: Option<(&str, &Value)>,
+        scripts: bool,
     ) -> Option<CallToolResult> {
         let suspensions = self.suspensions.as_deref()?;
         let row = match suspensions.peek(run_id).await {
@@ -139,11 +155,17 @@ impl Calls {
             return None;
         }
         let stored = suspensions.open(&row).ok()?;
-        stored
-            .snapshot
-            .call
-            .is_none()
-            .then(|| error_result(&not_a_call(run_id, approval_id)))
+        match &stored.snapshot.call {
+            None => (!scripts).then(|| error_result(&not_a_call(run_id, approval_id))),
+            Some(call) => {
+                let same = called.is_some_and(|(tool, arguments)| {
+                    tool == call.full_name()
+                        && callgate_gate::canonical_json(arguments)
+                            == callgate_gate::canonical_json(&call.arguments)
+                });
+                (!same).then(|| error_result(&not_the_same_call(run_id, approval_id)))
+            }
+        }
     }
 
     /// One call to `server`'s `tool`, as a run of its own (`mode` is
@@ -269,7 +291,8 @@ impl Calls {
                     && callgate_gate::canonical_json(&stored.arguments) == canonical
             })
         };
-        let run_id = match waiting_run(self, suspensions, &conversation, &key, &matches).await {
+        let run_id = match waiting_run(self, suspensions, &conversation, &key, &matches, true).await
+        {
             Ok(Some(run_id)) => run_id,
             Ok(None) => {
                 return kept_refusal(self, suspensions, &conversation, &key, &matches, from).await;
@@ -340,6 +363,11 @@ impl Calls {
         let recorded = match Recorded::read(&self.journal, run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // An end only under a claim that still holds the row (N8).
+                if !ending(suspensions, &row).await {
+                    return lost_claim(self, suspensions, run_id, from).await;
+                }
+                Recorded::refuse(&self.journal, run_id).await;
                 let kept = Kept {
                     answer: error_result(&error),
                     taint: Vec::new(),
@@ -386,8 +414,15 @@ impl Calls {
             // A claimer that stopped after the call was sent and before it
             // kept the answer: a one-call run records no result, so the
             // `allow` with none is `unknown_outcome` here, and nothing is
-            // sent again.
+            // sent again. The replay's stops are worded for a script's run;
+            // a one-call run's are its own (N6 of the architect's review of
+            // #396 at `7f02e192`).
             Served::Stop(error) => {
+                let error = match error.code() {
+                    ErrorCode::UnknownOutcome => sent_before(run_id, &call.name, &full),
+                    ErrorCode::InternalError => call_diverged(run_id, &call.name),
+                    _ => error,
+                };
                 return self.end_unsent(suspensions, &row, &error, true, from).await;
             }
             // Never reached: a one-call run's dispatch records no result
@@ -396,7 +431,7 @@ impl Calls {
             // day, a call sent before is still not sent again, and its
             // answer is not rebuilt from the record.
             Served::Answer(_) => {
-                let error = sent_before(run_id, &call.name);
+                let error = sent_before(run_id, &call.name, &full);
                 return self.end_unsent(suspensions, &row, &error, true, from).await;
             }
         }
@@ -491,11 +526,28 @@ impl Calls {
             }
             // Its claim had no time left to decide and send it (rule 2 of
             // B of the architect's review of #396): nothing was journaled
-            // for the call or kept on the row, and the next claimer, once
-            // this claim's lease passed, sends it.
+            // for the call past the request's answer and the run's
+            // `running` state, and nothing kept on the row. What this
+            // process keeps for the run goes, and the claimer gives the row
+            // back, so the next claimer sends the call at once, not once
+            // this claim's lease passed (N4 of the review of `7f02e192`).
             CallEnd::Unheld { lease_until_ms } => {
-                let now = storing.map_or(0, |storing| storing.suspensions.now_ms());
-                return error_result(&resuming_call(run_id, lease_until_ms.saturating_sub(now)));
+                let_go(self, run_id);
+                let Some(storing) = storing else {
+                    // Not reached: only a call with a store holds a claim.
+                    return error_result(&resuming_call(run_id, 0));
+                };
+                let now = storing.suspensions.now_ms();
+                let given = match storing.stored.held() {
+                    Some(held) => storing.suspensions.give_back(run_id, &held).await,
+                    None => false,
+                };
+                let left = if given {
+                    0
+                } else {
+                    lease_until_ms.saturating_sub(now)
+                };
+                return error_result(&resuming_call(run_id, left));
             }
             CallEnd::Suspended {
                 approval_id,
@@ -516,9 +568,21 @@ impl Calls {
                 // What this process keeps for the run goes with it only when
                 // its claimer is another process ([`hand_over`]), as for a
                 // script's run (F of the architect's review of #396).
-                if let AtStop::Claimed(row) = suspensions.at_stop(run_id).await {
-                    hand_over(self, suspensions, &row);
-                    return claimed(self, suspensions, &row, suspensions.now_ms(), from).await;
+                match suspensions.at_stop(run_id).await {
+                    AtStop::Claimed(row) => {
+                        hand_over(self, suspensions, &row);
+                        return claimed(self, suspensions, &row, suspensions.now_ms(), from).await;
+                    }
+                    // A join ended it meanwhile: what it ended with, never
+                    // `approval_pending` for a run that ended (N10 of the
+                    // architect's review of #396 at `7f02e192`).
+                    AtStop::Ended => {
+                        let_go(self, run_id);
+                        return ended_answer(self, run_id)
+                            .await
+                            .unwrap_or_else(|| error_result(&call_run_gone()));
+                    }
+                    AtStop::Waiting => {}
                 }
                 let answer = error_result(&pending_call(
                     run_id,
@@ -570,10 +634,10 @@ impl Calls {
     /// once, when it is decided (E of the architect's review of #396):
     /// unless the run's chain holds its record, an earlier claimer having
     /// got it stored. `recorded` is the chain already read and verified;
-    /// with none it is read here. Whether the answer is in the chain now,
-    /// so the call decided again journals it no second time. A request
-    /// still pending past its expiry is not: the call's decision expires
-    /// it, and the expiry is journaled there.
+    /// with none it is read here. Whether the call decided again must not
+    /// journal it: the answer is in the chain now, or the request could
+    /// not be read (N11). A request still pending past its expiry is not:
+    /// the call's decision expires it, and the expiry is journaled there.
     async fn journal_answer_once(
         &self,
         run_id: &str,
@@ -587,9 +651,13 @@ impl Calls {
         let request = match engine.row(approval_id).await {
             Ok(Some(request)) if request.state != ApprovalState::Pending => request,
             Ok(_) => return false,
+            // A failed read journals nothing, here or when the call is
+            // decided again (N11 of the architect's review of #396 at
+            // `7f02e192`): an earlier claimer may have stored the record,
+            // and a second `approval` record would then be in the chain.
             Err(error) => {
                 tracing::warn!(run_id, approval_id, error = %error, "an approval request cannot be read");
-                return false;
+                return true;
             }
         };
         let chain = match recorded {
@@ -660,10 +728,30 @@ fn not_a_call(run_id: &str, approval_id: &str) -> ModelError {
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
 
-/// `unknown_outcome`: one-call run `run_id`'s call, to the tool the model
-/// named `name`, was sent by a resume that stopped before it kept the
-/// answer, so it is not sent again (#390).
-fn sent_before(run_id: &str, name: &str) -> ModelError {
+/// `invalid_answer`: a retry carried one-call run `run_id`'s state, for
+/// request `approval_id`, on a call that is not the run's own (N7 of the
+/// architect's review of #396 at `7f02e192`): its answer was not taken.
+pub(crate) fn not_the_same_call(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InvalidAnswer,
+        "The requestState is for a request of another call, so its answer was not taken.",
+        "A call's request is answered by retrying that same call: the same tool with the same \
+         arguments.",
+        "Retry that call with the requestState, or make this call without it.",
+    )
+    .details(json!({
+        "run_id": run_id,
+        "approval_id": approval_id,
+        "cause": "not_the_same_call",
+    }))
+}
+
+/// `unknown_outcome`: one-call run `run_id`'s call, to `tool`
+/// (`server.tool`), which the model named `name`, was sent by a resume that
+/// stopped before it kept the answer, so it is not sent again (#390). Its
+/// result may be in the journal: a one-call run's result is journaled, not
+/// kept for a replay (N6 of the architect's review of #396 at `7f02e192`).
+pub(crate) fn sent_before(run_id: &str, name: &str, tool: &str) -> ModelError {
     let named = if super::quotable(name) {
         format!("`{name}`")
     } else {
@@ -675,12 +763,84 @@ fn sent_before(run_id: &str, name: &str) -> ModelError {
             "The call to {named} (run {run_id}) was sent before callgate stopped, so it is not \
              sent again."
         ),
-        "callgate never sends a call twice; its result is in the journal, but this answer \
-         does not carry it.",
+        "callgate never sends a call twice; its result, if one came, is in the journal, but \
+         this answer does not carry it.",
         format!(
             "Ask the user to check whether the call took effect (`callgate runs show {run_id}`) \
              before you make it again."
         ),
     )
-    .details(json!({"run_id": run_id, "seq": SEQUENCE}))
+    .details(json!({"run_id": run_id, "seq": SEQUENCE, "tool": tool}))
+}
+
+/// `internal_error`, cause `replay_diverged`: one-call run `run_id`'s call,
+/// as its sealed state holds it, is not the call its journal recorded, so
+/// it is not sent (N6 of the architect's review of #396 at `7f02e192`).
+/// The chain is checked first, so only a sealed state and a journal that
+/// disagree with no break in either get here.
+pub(crate) fn call_diverged(run_id: &str, name: &str) -> ModelError {
+    let named = if super::quotable(name) {
+        format!("`{name}`")
+    } else {
+        "the tool".to_owned()
+    };
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!(
+            "The resumed call to {named} (run {run_id}) is not the call its run recorded, so it \
+             was not sent."
+        ),
+        "A call that waited for approval is sent only as the call that asked.",
+        "Tell the user; making the call again starts a new run.",
+    )
+    .details(json!({"run_id": run_id, "seq": SEQUENCE, "cause": "replay_diverged"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suspend::errors_md_example;
+
+    const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+
+    /// N6 of the architect's review of #396 at `7f02e192`: a one-call run's
+    /// three replay and join texts are its own, as errors.md shows them.
+    #[test]
+    fn app_002_n6_one_call_texts_are_errors_md_golden() {
+        let sent = sent_before(RUN, "svc__refund", "svc.refund");
+        eprintln!("GOLDEN unknown_outcome (one call)\n{}", sent.text());
+        assert_eq!(sent.text(), errors_md_example("unknown_outcome", 2));
+        assert_eq!(
+            sent.details_value().expect("details"),
+            &json!({"run_id": RUN, "seq": SEQUENCE, "tool": "svc.refund"})
+        );
+        let diverged = call_diverged(RUN, "svc__refund");
+        eprintln!("GOLDEN internal_error (one call)\n{}", diverged.text());
+        assert_eq!(diverged.text(), errors_md_example("internal_error", 2));
+        assert_eq!(
+            diverged.details_value().expect("details")["cause"],
+            "replay_diverged"
+        );
+        let join = crate::script::join_unavailable(true);
+        eprintln!("GOLDEN journal_error (one call)\n{}", join.text());
+        assert_eq!(join.text(), errors_md_example("journal_error", 3));
+        assert!(!join.text().contains("resume_run"), "{}", join.text());
+    }
+
+    /// N7 of the architect's review of #396 at `7f02e192`: a one-call
+    /// run's `requestState` on any call but its own answers errors.md's
+    /// second `invalid_answer` example, to the byte, with its cause.
+    #[test]
+    fn app_002_n7_not_the_same_call_is_errors_md_golden() {
+        let error = not_the_same_call("run_01", "apr_1");
+        eprintln!(
+            "GOLDEN invalid_answer (not_the_same_call)\n{}",
+            error.text()
+        );
+        assert_eq!(error.text(), errors_md_example("invalid_answer", 2));
+        assert_eq!(
+            error.details_value().expect("details")["cause"],
+            "not_the_same_call"
+        );
+    }
 }

@@ -184,6 +184,12 @@ A stored run whose journal cannot be read, or whose chain does not verify, is no
 journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
 ```
 
+A call made again in its conversation (a direct or passthrough call, #390), when the stored runs it would join cannot be read, is not made, as a script sent again does not run (N6 of the architect's review of #396):
+
+```text
+journal_error: callgate could not read the stored runs of this conversation, so this call was not made: a run of it may be waiting already, and making it again could repeat what it did. The same call joins its waiting run once the store can be read. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
 ### unknown_outcome
 
 A resumed run's call was sent before callgate stopped, and its result was never recorded (a crash in between). What the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.
@@ -192,16 +198,26 @@ A resumed run's call was sent before callgate stopped, and its result was never 
 unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
 ```
 
+A one-call run's call (a direct or passthrough call that waited, #390) that a resume sent before it stopped gets it in the call's own words, naming the tool as the model called it. A one-call run's result is journaled, not kept for a replay, so it may be in the journal (N6 of the architect's review of #396):
+
+```text
+unknown_outcome: The call to `svc__refund` (run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8) was sent before callgate stopped, so it is not sent again. callgate never sends a call twice; its result, if one came, is in the journal, but this answer does not carry it. Ask the user to check whether the call took effect (`callgate runs show run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`) before you make it again.
+```
+
 ## Approval answers
 
 The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what happened to an answer to an approval request has one name in every channel. The MCP channel returns these as tool results, the local callback's listener in its `{"code", "message"}` body, and `callgate approvals` as its CLI codes.
 
 ### invalid_answer
 
-An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). So is a script's `requestState` retried on a direct tool (a passthrough tool, or one of hybrid's `[expose] direct` tools): a script's request is answered by retrying its `execute_code` (#390). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). So is a script's `requestState` retried on a direct tool (a passthrough tool, or one of hybrid's `[expose] direct` tools): a script's request is answered by retrying its `execute_code` (#390). And the reverse: a one-call run's `requestState` opens only its own call, the same tool with the same canonical arguments, compared as a join compares them, on every surface (on a direct tool, that tool; in code mode, `call_tool` of it). Any other call, another tool, other arguments or another meta-tool, is refused the same way, with the cause `not_the_same_call`, and its answer is not taken (the second example; N7 of the architect's review of #396). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
 
 ```text
 invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
+```
+
+```text
+invalid_answer: The requestState is for a request of another call, so its answer was not taken. A call's request is answered by retrying that same call: the same tool with the same arguments. Retry that call with the requestState, or make this call without it.
 ```
 
 ### approval_decided
@@ -391,10 +407,14 @@ unknown_run: The run this call waited in is gone, so it was not resumed. It ende
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
 ```
 
-A one-call run (#390, a direct or passthrough call that waited) says to make the same call again, which resumes it on every surface, passthrough included, where there is no `resume_run`. It gets this code also when its own resume ran out of time to send the call: a resumed call is decided and sent only within 60 seconds of its claim, so it is never sent after its claim's lease could pass, and the next resume, once the lease passes, sends it (data.md, "Suspended runs"):
+A one-call run (#390, a direct or passthrough call that waited) says to make the same call again, which resumes it on every surface, passthrough included, where there is no `resume_run`. A client that names no conversation (a passthrough client with no conversation id, say) cannot join that way, since a call with no conversation of its own joins nothing: its way back is its `requestState` retry, the same call with the same state. A one-call run gets this code also when its own resume ran out of time: a resume takes the request's answer only within 60 seconds of its claim, and a call decided after them is not sent (`server_unavailable`, cause `not_sent_in_time`), so no call is sent after its claim's lease could pass (data.md, "Suspended runs"). A resume that ran out of time before it took the answer journals nothing more for the call and gives the run back at once (N4 of the architect's review of #396): `retry_after_ms` is 0, and the next resume sends the call.
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again in 31 seconds to get its result.
+```
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again to get its result.
 ```
 
 ## Downstream servers
@@ -477,6 +497,12 @@ For `execute_code`, it also covers a worker that stopped while running the scrip
 
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.
+```
+
+A resumed one-call run (#390) whose call, as its sealed state holds it, is not the call its journal recorded is not sent, with the cause `replay_diverged` (N6 of the architect's review of #396). The journal's chain is checked first, so only a sealed state and a journal that disagree, with neither broken, get it:
+
+```text
+internal_error: The resumed call to `svc__refund` (run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8) is not the call its run recorded, so it was not sent. A call that waited for approval is sent only as the call that asked. Tell the user; making the call again starts a new run.
 ```
 
 ## Phase 2 (planned)

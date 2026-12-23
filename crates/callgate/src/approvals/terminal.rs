@@ -306,6 +306,11 @@ fn unknown(id: &str) -> Refusal {
 ///   `requestState` retry or the identical call), after its claim and its
 ///   chain's check, before the tool is looked up. So a test can make the
 ///   claimer slow past its time to send (B of the review of #396).
+/// - `call_allowed`: a stored one-call run's call, once it is decided and
+///   allowed and the journal is found writable, right before its time to
+///   send is read for the dispatcher. So a test can let that time run out
+///   between the decision and the send (N1 of the architect's review of
+///   #396 at `7f02e192`).
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds

@@ -666,6 +666,23 @@ impl Suspensions {
         }))
     }
 
+    /// Gives run `run_id`'s row back from the claim `held`, untaken, while
+    /// that claim holds it and it keeps no answer (N4 of the architect's
+    /// review of #396): its claimer stopped with nothing journaled for its
+    /// call and nothing kept, so the next claimer takes it at once, not
+    /// once its lease passed. A row another claim took, or the store
+    /// failing, is left as it is: the lease then frees it. `true` when it
+    /// was given back.
+    pub(crate) async fn give_back(&self, run_id: &str, held: &Held) -> bool {
+        match self.store.give_back(run_id, held).await {
+            Ok(given) => given,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run's claim could not be given back");
+                false
+            }
+        }
+    }
+
     /// What `row` holds, if it opens for its run and user under the key.
     pub(crate) fn open(&self, row: &SuspendedRow) -> Result<Stored, String> {
         let bytes = self
@@ -1299,10 +1316,16 @@ pub(crate) fn resuming_call(run_id: &str, retry_after_ms: u64) -> ModelError {
         ),
         "A call that waited for approval is sent by one resume at a time, and only within a \
          bounded time of being claimed, so it is never sent twice.",
-        format!(
-            "Make the same call again in {} seconds to get its result.",
-            retry_after_ms.div_ceil(1000)
-        ),
+        // A claim given back frees the run at once (N4 of the architect's
+        // review of #396).
+        if retry_after_ms == 0 {
+            "Make the same call again to get its result.".to_owned()
+        } else {
+            format!(
+                "Make the same call again in {} seconds to get its result.",
+                retry_after_ms.div_ceil(1000)
+            )
+        },
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
@@ -1603,6 +1626,10 @@ impl SuspendedStore for FailingPut {
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
         self.0.claim_to_end(run_id, claim).await
+    }
+
+    async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        self.0.give_back(run_id, held).await
     }
 
     async fn put_answer(
@@ -2154,6 +2181,7 @@ mod tests {
                 "conv-1",
                 key.as_deref().expect("keyed"),
                 &matches,
+                true,
             )
             .await
             .unwrap_or_else(|answer| panic!("{user}: {answer:?}"));
@@ -2592,6 +2620,18 @@ mod tests {
         clock.at(1_060_000);
         suspensions.sweep_kept_refusals(1_000).await;
         assert!(suspensions.peek("run_a").await.expect("read").is_none());
+    }
+
+    /// N4 of the architect's review of #396 at `7f02e192`: a resume that
+    /// ran out of time gave its run back, so its `run_resuming` says to
+    /// make the same call again now, as errors.md's third example shows.
+    #[test]
+    fn app_002_n4_a_given_back_runs_resuming_call_is_errors_md_golden() {
+        let error = resuming_call("run_01JDA8Z0J5V3Q2F6K9M4N7P1R8", 0);
+        let text = error.text();
+        eprintln!("GOLDEN run_resuming (given back)\n{text}");
+        assert_eq!(text, errors_md_example("run_resuming", 3));
+        assert_eq!(error.details_value().expect("details")["retry_after_ms"], 0);
     }
 
     /// N3 of the architect's review of #396 at `7f02e192`: a script's

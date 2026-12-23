@@ -450,22 +450,30 @@ impl Scripts {
         let conversation = calls.own_conversation_key(from)?;
         let script_mac = suspensions.script_mac(code)?;
         let matches = |snapshot: &Snapshot| snapshot.call.is_none() && snapshot.code == code;
-        let run_id =
-            match waiting_run(calls, suspensions, &conversation, &script_mac, &matches).await {
-                Ok(Some(run_id)) => run_id,
-                Ok(None) => {
-                    return kept_refusal(
-                        calls,
-                        suspensions,
-                        &conversation,
-                        &script_mac,
-                        &matches,
-                        from,
-                    )
-                    .await;
-                }
-                Err(answer) => return Some(answer),
-            };
+        let run_id = match waiting_run(
+            calls,
+            suspensions,
+            &conversation,
+            &script_mac,
+            &matches,
+            false,
+        )
+        .await
+        {
+            Ok(Some(run_id)) => run_id,
+            Ok(None) => {
+                return kept_refusal(
+                    calls,
+                    suspensions,
+                    &conversation,
+                    &script_mac,
+                    &matches,
+                    from,
+                )
+                .await;
+            }
+            Err(answer) => return Some(answer),
+        };
         tracing::info!(
             run_id,
             "a script sent again in its conversation joined its waiting run"
@@ -1040,6 +1048,11 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // An end only under a claim that still holds the row (N8).
+                if !ending(suspensions, &row).await {
+                    return lost_claim(calls, suspensions, run_id, from).await;
+                }
+                Recorded::refuse(calls.journal(), run_id).await;
                 // Nothing ran: the answer carries no output, and no taint.
                 let kept = Kept {
                     answer: error_result(&error),
@@ -1175,6 +1188,11 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // An end only under a claim that still holds the row (N8).
+                if !ending(suspensions, row).await {
+                    return lost_claim(calls, suspensions, run_id, from).await;
+                }
+                Recorded::refuse(calls.journal(), run_id).await;
                 let kept = Kept {
                     answer: error_result(&error),
                     taint: Vec::new(),
@@ -1595,8 +1613,8 @@ impl Scripts {
                     // #368): a run a join ended meanwhile is not journaled
                     // `suspended` after its end.
                     match self.suspensions.as_deref() {
-                        Some(suspensions) => {
-                            if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
+                        Some(suspensions) => match suspensions.at_stop(&run_id).await {
+                            AtStop::Claimed(row) => {
                                 hand_over(calls, suspensions, &row);
                                 return claimed(
                                     calls,
@@ -1607,7 +1625,18 @@ impl Scripts {
                                 )
                                 .await;
                             }
-                        }
+                            // A join ended it meanwhile: what it ended
+                            // with, never `approval_pending` for a run that
+                            // ended (N10 of the architect's review of #396
+                            // at `7f02e192`).
+                            AtStop::Ended => {
+                                let_go(calls, &run_id);
+                                return ended_answer(calls, &run_id)
+                                    .await
+                                    .unwrap_or_else(|| error_result(&unknown_run()));
+                            }
+                            AtStop::Waiting => {}
+                        },
                         None => {
                             calls
                                 .journal()
@@ -1855,13 +1884,14 @@ pub(crate) async fn waiting_run(
     conversation: &str,
     key: &str,
     matches: &(dyn Fn(&Snapshot) -> bool + Sync),
+    one_call: bool,
 ) -> Result<Option<String>, CallToolResult> {
     // A store that cannot be read answers `journal_error`, and nothing
     // runs (F2 of the review of #368): a run of this script may wait
     // already, and a second would send its calls again.
     let unavailable = |error: &(dyn std::fmt::Display + Sync)| {
         tracing::warn!(error = %error, "the waiting runs of a conversation cannot be read; nothing runs");
-        error_result(&join_unavailable())
+        error_result(&join_unavailable(one_call))
     };
     let found = suspensions
         .waiting_scripts(LOCAL_USER, conversation, key)
@@ -1880,7 +1910,7 @@ pub(crate) async fn waiting_run(
             // the re-check of #368): the run ends, named, and the next
             // resubmission starts a run.
             Err(error) if error.is_undecodable() => {
-                return Err(unjoinable(calls, suspensions, &run_id, &error).await);
+                return Err(unjoinable(calls, suspensions, &run_id, &error, one_call).await);
             }
             Err(error) => return Err(unavailable(&error)),
         };
@@ -1929,6 +1959,7 @@ pub(crate) async fn waiting_run(
                         suspensions,
                         &run_id,
                         &"its request is not in the store",
+                        one_call,
                     )
                     .await);
                 }
@@ -2367,7 +2398,7 @@ fn waiting_call(
 /// The answer of run `run_id` of the caller that ended on its request's
 /// refusal, from its journal (A8 of the review of #280): its row is
 /// gone. `None` for any other run.
-async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallToolResult> {
+pub(crate) async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallToolResult> {
     if !is_run_id(run_id) {
         return None;
     }
@@ -2538,12 +2569,13 @@ async fn unjoinable(
     suspensions: &Suspensions,
     run_id: &str,
     why: &(dyn std::fmt::Display + Sync),
+    one_call: bool,
 ) -> CallToolResult {
     // The run id is the clear script row's: one that is not a run id ends
     // nothing (a nit of the re-check of #368 at `4cf7ae16`).
     if !is_run_id(run_id) {
         tracing::warn!(run_id, "a stored script row names no run id");
-        return error_result(&join_unavailable());
+        return error_result(&join_unavailable(one_call));
     }
     // Claimed first, as `end_refused` claims (M2 of the re-check of #368
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
@@ -2551,16 +2583,16 @@ async fn unjoinable(
     // is not ended again.
     let held = match suspensions.claim_to_end(run_id).await {
         Ok(Some(held)) => held,
-        Ok(None) => return error_result(&join_unavailable()),
+        Ok(None) => return error_result(&join_unavailable(one_call)),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
-            return error_result(&join_unavailable());
+            return error_result(&join_unavailable(one_call));
         }
     };
     tracing::warn!(run_id, error = %why, "a stored run a resubmission found can never be joined; it ends");
     crate::approvals::terminal::hold_if_asked("run_ending").await;
     if !suspensions.still_holds(run_id, &held).await {
-        return error_result(&join_unavailable());
+        return error_result(&join_unavailable(one_call));
     }
     let answer = error_result(&state_unreadable(run_id));
     let ended = calls
@@ -2573,8 +2605,21 @@ async fn unjoinable(
 }
 
 /// `journal_error`: a script sent again could not be matched against the
-/// runs of it that wait (F2 of the review of #368), so it did not run.
-fn join_unavailable() -> ModelError {
+/// runs of it that wait (F2 of the review of #368), so it did not run. For
+/// the same call again, `one_call`, a one-call run's words: a passthrough
+/// surface offers no `resume_run` (N6 of the architect's review of #396 at
+/// `7f02e192`).
+pub(crate) fn join_unavailable(one_call: bool) -> ModelError {
+    if one_call {
+        return ModelError::new(
+            ErrorCode::JournalError,
+            "callgate could not read the stored runs of this conversation, so this call was not \
+             made: a run of it may be waiting already, and making it again could repeat what it \
+             did.",
+            "The same call joins its waiting run once the store can be read.",
+            "Try again later; if it keeps failing, tell the user the journal is unavailable.",
+        );
+    }
     ModelError::new(
         ErrorCode::JournalError,
         "callgate could not read the stored runs of this conversation, so this script did not \
@@ -3061,8 +3106,18 @@ pub(crate) fn hand_over(calls: &Calls, suspensions: &Suspensions, row: &Suspende
     if suspensions.claimed_here(row) {
         return;
     }
-    calls.journal().forget(&row.run_id);
-    calls.leave(&row.run_id);
+    let_go(calls, &row.run_id);
+}
+
+/// Drops what this process keeps for run `run_id`, which stops running
+/// here with no record that says so: its journal's chain state, call
+/// records and asks (once what is queued is written), the conversations it
+/// joined, and its taint and plan (F and N4 of the architect's reviews of
+/// #396). Journals nothing.
+pub(crate) fn let_go(calls: &Calls, run_id: &str) {
+    calls.journal().forget(run_id);
+    calls.leave(run_id);
+    calls.forget_run(run_id);
 }
 
 /// Whether the claimer of `row`, as its claim returned it, may journal its
@@ -3088,9 +3143,22 @@ pub(crate) async fn lost_claim(
         run_id,
         "another claim took the run before its end; this claimer ends nothing"
     );
+    // It stops running here, and what this process keeps for it goes,
+    // unless the claim that took it is this process's (N4 of the review
+    // of `7f02e192`).
     match suspensions.peek(run_id).await {
-        Ok(Some(row)) => claimed(calls, suspensions, &row, suspensions.now_ms(), from).await,
-        _ => ended_answer(calls, run_id)
+        Ok(Some(row)) => {
+            hand_over(calls, suspensions, &row);
+            claimed(calls, suspensions, &row, suspensions.now_ms(), from).await
+        }
+        Ok(None) => {
+            let_go(calls, run_id);
+            ended_answer(calls, run_id)
+                .await
+                .unwrap_or_else(|| error_result(&unknown_run()))
+        }
+        // Whose claim holds it cannot be told: what is kept here stays.
+        Err(_) => ended_answer(calls, run_id)
             .await
             .unwrap_or_else(|| error_result(&unknown_run())),
     }

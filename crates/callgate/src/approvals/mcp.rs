@@ -52,7 +52,9 @@ use callgate_journal::{ApprovalRow, ApprovalState};
 use callgate_mcp::{CallContext, ClientAsk, Retry, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::ErrorData;
-use rmcp::model::{CallToolResponse, CallToolResult, InputRequest, InputRequiredResult};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, InputRequest, InputRequiredResult,
+};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -338,11 +340,17 @@ pub(crate) trait Joins: Send + Sync {
 /// one-call runs (#390; A of the review of #396).
 #[async_trait::async_trait]
 pub(crate) trait Resume: Send + Sync {
-    /// The refusal of a retry whose state names run `run_id`, which this
-    /// surface does not resume, before the answer to `approval_id` is
-    /// taken: a script's run, on a surface whose calls are one-call runs
-    /// (A of the review of #396). `None` when the retry goes on.
-    async fn refused(&self, _run_id: &str, _approval_id: &str) -> Option<CallToolResult> {
+    /// The refusal of a retry, the call `retried`, whose state names run
+    /// `run_id`, before the answer to `approval_id` is taken: a script's
+    /// run, on a surface whose calls are one-call runs (A of the review of
+    /// #396); a one-call run, on any call but its own (N7 of the review of
+    /// `7f02e192`). `None` when the retry goes on.
+    async fn refused(
+        &self,
+        _run_id: &str,
+        _approval_id: &str,
+        _retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
         None
     }
 
@@ -375,11 +383,15 @@ impl Approver {
     /// call as a task, which returns `input_required` when it asks; any
     /// other call is made as it is. `script` is the call's script, for an
     /// `execute_code`: a plan's retry is the plan's only if it is (criterion
-    /// 8b of #397).
+    /// 8b of #397). `retried` is the call itself, for a retry: a one-call
+    /// run's state opens only its own call (N7 of the architect's review
+    /// of #396 at `7f02e192`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,
         from: &CallContext,
         script: Option<&str>,
+        retried: Option<&CallToolRequestParams>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -393,7 +405,7 @@ impl Approver {
         };
         if let Some(retry) = from.retry() {
             return self
-                .retry(mcp, retry, from, script, resume, joins, call)
+                .retry(mcp, retry, from, script, retried, resume, joins, call)
                 .await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
@@ -446,6 +458,7 @@ impl Approver {
         retry: &Retry,
         from: &CallContext,
         script: Option<&str>,
+        retried: Option<&CallToolRequestParams>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -463,10 +476,12 @@ impl Approver {
             return Ok(refused.into());
         }
         // A state of a run this surface does not resume (a script's, on a
-        // direct tool) is refused the same way, before its answer is taken
-        // (A of the review of #396).
-        if let (Some(resume), Some(run_id)) = (resume, state.run_id.as_deref())
-            && let Some(refused) = resume.refused(run_id, &state.approval_id).await
+        // direct tool), or of a one-call run on any call but its own, is
+        // refused the same way, before its answer is taken (A and N7 of the
+        // review of #396).
+        if let (Some(resume), Some(run_id), Some(retried)) =
+            (resume, state.run_id.as_deref(), retried)
+            && let Some(refused) = resume.refused(run_id, &state.approval_id, retried).await
         {
             return Ok(refused.into());
         }
@@ -1427,7 +1442,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
-            .respond(&from, None, None, &NoRun, move |context| async move {
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
                 input.send_replace(Some(asked));
                 let _ = released.await;
@@ -1534,7 +1549,7 @@ mod tests {
                 .with_ask(ClientAsk::InputRequired)
                 .with_retry(retry);
             let response = approver
-                .respond(&from, None, None, &NoRun, |_| async {
+                .respond(&from, None, None, None, &NoRun, |_| async {
                     panic!("no call is made")
                 })
                 .await
