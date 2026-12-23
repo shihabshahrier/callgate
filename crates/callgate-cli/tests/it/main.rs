@@ -66,6 +66,7 @@ mod repeated_keys;
 mod replay;
 mod resubmission;
 mod resume_key;
+mod retry_past_wait;
 mod run_taint;
 mod runs;
 mod runtime_ask;

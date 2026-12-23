@@ -1421,6 +1421,142 @@ mod tests {
         release
     }
 
+    /// A store of requests whose reads of one request fail while `failing`
+    /// is set (criterion 3 of #431).
+    struct ReadFails {
+        inner: callgate_journal::MemoryStore,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for ReadFails {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(callgate_journal::StoreError::new("database is locked"));
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// Criterion 3 of #431: `drive` reads an input request's row to skip a
+    /// request decided meanwhile. A read that fails says nothing about the
+    /// request, so it is not taken as "decided": the client is asked, and
+    /// the call's result does not come in its place. The call here hands
+    /// its input request and ends at once, as a stored run's call past a
+    /// 0 s short wait does, so the result is there to be chosen.
+    #[tokio::test]
+    async fn app_005_a_row_read_that_fails_does_not_skip_the_input_request() {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let store = Arc::new(ReadFails {
+            inner: MemoryStore::new(),
+            failing: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver =
+            Arc::new(Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(60_000)));
+        let row = row();
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, false)
+            .expect("an input request");
+        store.failing.store(true, Ordering::SeqCst);
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let response = approver
+            .respond(&from, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("the call's result"),
+                ]))
+            })
+            .await
+            .expect("a response");
+        match response {
+            CallToolResponse::InputRequired(result) => {
+                assert!(result.request_state.is_some(), "{result:?}");
+            }
+            other => panic!("a failed read of the request skipped the client's ask: {other:?}"),
+        }
+    }
+
     /// Waits up to 5 s for `what`, the margin #267 gives every wait of this
     /// kind on the loaded CI runner.
     async fn until(what: impl Fn() -> bool) {
