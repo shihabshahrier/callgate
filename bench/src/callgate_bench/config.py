@@ -296,6 +296,7 @@ def load_config(path: str | Path) -> RoundConfig:
                         "output_tokens": estimates[suite, condition].output_tokens,
                     }
                     for condition in conditions
+                    if (suite, condition) in estimates
                 },
             }
             for suite in suites
@@ -368,7 +369,12 @@ def _price(entry: Any, key: str, where: str) -> float:
 def _estimates(
     path: Path, suites: tuple[str, ...], conditions: tuple[str, ...]
 ) -> tuple[dict[str, int], dict[tuple[str, str], Estimate]]:
-    """Task counts per suite and token estimates per (suite, condition). None may be missing."""
+    """Task counts per suite and token estimates per (suite, condition). None
+    may be missing, except a cell's that the suite's protocol rules out
+    (``NOT_APPLICABLE``): the plan never prices one, so it needs none and
+    takes none (#12)."""
+    from callgate_bench.plan import NOT_APPLICABLE
+
     table = _read_toml(path, "estimates table")
     tasks: dict[str, int] = {}
     estimates: dict[tuple[str, str], Estimate] = {}
@@ -381,6 +387,8 @@ def _estimates(
             raise ConfigError(f"{path}: [{suite}] tasks must be an integer >= 1, got {count!r}")
         tasks[suite] = count
         for condition in conditions:
+            if (suite, condition) in NOT_APPLICABLE:
+                continue
             numbers = entry.get(condition)
             if not isinstance(numbers, dict):
                 raise ConfigError(
