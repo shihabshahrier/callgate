@@ -11,9 +11,10 @@
 
 /// The checkpoint task's stages (#378; the tester's plan, 7968537907, its
 /// two more for criterion 10a, 7968829162, and `counted` for criterion 18,
-/// as the architect accepted them, 7968555238, 7968878575 and 7969335522).
-/// All eight are in the task that checkpoints the WAL of the store `serve`
-/// opens.
+/// as the architect accepted them, 7968555238, 7968878575 and 7969335522;
+/// and four for the review of #417's changes 6 and 7). All are in the task
+/// that checkpoints the WAL of the store `serve` opens, its supervisor, or
+/// the writers' Case 2 job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointStage {
     /// Right before the task runs `PRAGMA wal_checkpoint(PASSIVE)` on its
@@ -53,6 +54,21 @@ pub enum CheckpointStage {
     /// everything (criterion 10b): while this stage is named, the task
     /// attempts no close until `quiet-release` exists ([`wait_over`]).
     Quiet,
+    /// At each trigger, after [`Trigger`](Self::Trigger): held and released,
+    /// the task panics (change 7). It holds at every hit
+    /// ([`hold_each_time`]), so a task the supervisor started again holds
+    /// here at its first trigger, which shows that it runs.
+    Panic,
+    /// The supervisor's wait before it starts an ended task again: while
+    /// this stage is named, the wait is for `task_restart-release` instead
+    /// of a minute. It holds at every hit ([`hold_each_time`]).
+    TaskRestart,
+    /// A Case 2 job, begun by a turn's end that found `-wal` past B, before
+    /// it waits for the write turn.
+    BoundJob,
+    /// A Case 2 job that holds the write turn and the bound's connection,
+    /// before its checkpoint: the store's close waits for it here.
+    BoundCheckpoint,
 }
 
 impl CheckpointStage {
@@ -67,6 +83,10 @@ impl CheckpointStage {
             Self::RestartCommit => "restart_commit",
             Self::Trigger => "trigger",
             Self::Quiet => "quiet",
+            Self::Panic => "panic",
+            Self::TaskRestart => "task_restart",
+            Self::BoundJob => "bound_job",
+            Self::BoundCheckpoint => "bound_checkpoint",
         }
     }
 }

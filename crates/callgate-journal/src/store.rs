@@ -13,7 +13,7 @@ use sqlx::sqlite::{
 };
 
 use crate::approvals::MemoryApprovals;
-use crate::checkpoint::{Checkpointer, Shared, WAL_BOUND, WalCounts};
+use crate::checkpoint::{Checkpointer, Shared, WalCounts};
 use crate::results::SealedResult;
 use crate::{Entry, EntryKind};
 
@@ -400,17 +400,20 @@ pub(crate) struct WriteTurn {
     checkpoints: Option<Arc<Shared>>,
 }
 
-/// One holder's write turn: given back when dropped, and then counted
-/// toward the checkpoint task's triggers (#378).
+/// One holder's write turn: given back when dropped. Its end is counted
+/// toward the checkpoint task's triggers and reads the WAL's bound (#378),
+/// whatever was written under it.
 pub(crate) struct Turn<'a> {
     _held: tokio::sync::MutexGuard<'a, ()>,
-    ended: Option<&'a Shared>,
+    ended: Option<&'a WriteTurn>,
 }
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        if let Some(shared) = self.ended {
-            shared.turn_ended();
+        if let Some(turn) = self.ended
+            && let Some(shared) = &turn.checkpoints
+        {
+            shared.turn_ended(turn);
         }
     }
 }
@@ -433,13 +436,14 @@ impl WriteTurn {
         let held = self.held().await?;
         Ok(Turn {
             _held: held,
-            ended: self.checkpoints.as_deref(),
+            ended: Some(self),
         })
     }
 
-    /// The turn for the checkpoint task's own writes, which do not count
-    /// toward its triggers: its restart write would otherwise arm the next
-    /// checkpoint, and that one the next restart write, for ever.
+    /// The turn for the checkpoint task's own writes and the writers' Case
+    /// 2 job's, which do not count toward the task's triggers or read the
+    /// bound: a restart write would otherwise arm the next checkpoint, and
+    /// that one the next restart write, for ever.
     pub(crate) async fn take_unsignalled(&self) -> Result<Turn<'_>, StoreError> {
         let held = self.held().await?;
         Ok(Turn {
@@ -682,22 +686,14 @@ impl SqliteStore {
         self.writes.take().await
     }
 
-    /// After a commit of the journal's records, with the write turn still
-    /// held (`_turn`), in a store `serve` opened: every
-    /// [`BOUND_EVERY`](crate::checkpoint::BOUND_EVERY)th commit reads the
-    /// size of `-wal`, and every one while the last read found it past
-    /// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT). Past [`WAL_BOUND`] this
-    /// writer keeps the bound itself (Case 2, #378), since the checkpoint
-    /// task is then stopped or behind, so the commit that took the WAL past
-    /// B is the one that brings it back. The journal's records are the
-    /// writes that grow the WAL; the store's other writers read nothing.
-    async fn keep_bound_after(&self, _turn: &Turn<'_>) {
-        if let Some(shared) = self.writes.checkpoints.as_deref()
-            && shared.bound_due()
-            && let Some(bytes) = shared.wal_file_bytes()
-            && bytes > WAL_BOUND
-        {
-            shared.keep_bound(bytes).await;
+    /// The `busy_timeout`, in ms, of the bound's connection and of the
+    /// checkpoint task's (the task's as read when it last opened one), in a
+    /// store `serve` opened; `None` for one that is not open or not read.
+    #[cfg(test)]
+    pub(crate) async fn checkpoint_busy_timeouts(&self) -> (Option<i64>, Option<i64>) {
+        match self.writes.checkpoints.as_deref() {
+            Some(shared) => shared.busy_timeouts().await,
+            None => (None, None),
         }
     }
 
@@ -716,9 +712,13 @@ pub(crate) fn serving_options(options: SqliteConnectOptions) -> SqliteConnectOpt
         .pragma("journal_size_limit", crate::WAL_FILE_LIMIT.to_string())
 }
 
-/// `<path>-wal`, where SQLite keeps the WAL of the database at `path`.
-fn wal_path(path: &Path) -> PathBuf {
-    let mut wal = path.as_os_str().to_owned();
+/// `<path>-wal`, where SQLite keeps the WAL of the database at `path`:
+/// beside the file `path` resolves to, since SQLite follows symbolic links
+/// to the database (#378, review change 10). `path` as given when it does
+/// not resolve (no such file yet).
+pub fn wal_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut wal = resolved.into_os_string();
     wal.push("-wal");
     PathBuf::from(wal)
 }
@@ -1479,7 +1479,7 @@ impl Store for SqliteStore {
             .map_err(sql)?;
         }
         transaction.commit().await.map_err(sql)?;
-        self.keep_bound_after(&turn).await;
+        drop(turn);
         Ok(())
     }
 

@@ -378,10 +378,10 @@ fn warn_interrupted(check: &mut Check, count: u64) {
 const WAL_EVENT_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The journal's WAL as `doctor` reads it: the size of `-wal` on disk and
-/// `wal_restart`'s row (#378).
+/// `wal_restart`'s row (#378); `None` when the row could not be read.
 struct WalState {
     file_bytes: u64,
-    counts: callgate_journal::WalCounts,
+    counts: Option<callgate_journal::WalCounts>,
 }
 
 /// The journal's WAL, read without changing it; `None` when the journal
@@ -391,12 +391,13 @@ async fn wal_state(loaded: &Loaded) -> Option<WalState> {
     if !path.exists() {
         return None;
     }
-    let mut wal = path.as_os_str().to_owned();
-    wal.push("-wal");
-    // Read before the store is opened, so the size is the one `serve` left.
-    let file_bytes = std::fs::metadata(&wal).map_or(0, |m| m.len());
-    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
-    let counts = reader.wal_counts().await.ok()?;
+    // The size alone says whether `-wal` is past its bound now, so it does
+    // not depend on the row being readable.
+    let file_bytes = std::fs::metadata(callgate_journal::wal_path(path)).map_or(0, |m| m.len());
+    let counts = match callgate_journal::JournalReader::open(path).await {
+        Ok(reader) => reader.wal_counts().await.ok(),
+        Err(_) => None,
+    };
     Some(WalState { file_bytes, counts })
 }
 
@@ -407,8 +408,14 @@ fn mib(bytes: u64) -> String {
     format!("{mib:.1} MiB")
 }
 
-/// How long before `now_ms` the time `at_ms` was, in whole minutes or hours.
+/// How long before `now_ms` the time `at_ms` was, in whole minutes or hours;
+/// an event dated after `now_ms` (the clock was set back) says so, with its
+/// time.
 fn ago(now_ms: u64, at_ms: u64) -> String {
+    if at_ms > now_ms {
+        let at = crate::runs::rfc3339(at_ms).unwrap_or_else(|| format!("{at_ms} ms"));
+        return format!("at {at}, an event dated in the future of this host's clock");
+    }
     let minutes = now_ms.saturating_sub(at_ms) / 60_000;
     if minutes < 60 {
         format!("{minutes} min ago")
@@ -420,21 +427,33 @@ fn ago(now_ms: u64, at_ms: u64) -> String {
 /// `check`, the config check, with the journal's WAL at `now_ms`: its size
 /// and totals in the message and in `details.wal`, and a warning (a failure
 /// stays one) with the cause's fix when `-wal` is past the bound now, or
-/// when a Case 1 or Case 2 event is under [`WAL_EVENT_RECENT_MS`] old. A
-/// close at R is never a warning.
+/// when a Case 1 or Case 2 event is under [`WAL_EVENT_RECENT_MS`] old or
+/// dated in the future. A close at R is never a warning. The size alone
+/// decides "past its bound now": a row that cannot be read leaves out the
+/// totals, not that warning.
 fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
-    let counts = &wal.counts;
-    let _ = write!(
-        check.message,
-        "; journal WAL {}: {} restarts, {} closes at {}, {} bound checkpoints, {} reader \
-         warnings",
-        mib(wal.file_bytes),
-        counts.restarts,
-        counts.closes,
-        mib(callgate_journal::WAL_CLOSE_AT),
-        counts.bound_checkpoints,
-        counts.reader_warnings,
-    );
+    let read = wal.counts.is_some();
+    let counts = wal.counts.unwrap_or_default();
+    if read {
+        let _ = write!(
+            check.message,
+            "; journal WAL {}: {} restart writes, {} closes at {} tried ({} fell short), {} \
+             bound checkpoints, {} reader warnings",
+            mib(wal.file_bytes),
+            counts.restarts,
+            counts.closes,
+            mib(callgate_journal::WAL_CLOSE_AT),
+            counts.short_closes,
+            counts.bound_checkpoints,
+            counts.reader_warnings,
+        );
+    } else {
+        let _ = write!(
+            check.message,
+            "; journal WAL {}: its totals could not be read",
+            mib(wal.file_bytes),
+        );
+    }
     let recent = |at: Option<u64>| at.filter(|&at| now_ms.saturating_sub(at) < WAL_EVENT_RECENT_MS);
     let mut causes: Vec<(String, &str)> = Vec::new();
     if wal.file_bytes > callgate_journal::WAL_BOUND {
@@ -482,10 +501,12 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
                 "file_bytes": wal.file_bytes,
                 "bound_bytes": callgate_journal::WAL_BOUND,
                 "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
-                "restarts": counts.restarts,
-                "closes": counts.closes,
-                "bound_checkpoints": counts.bound_checkpoints,
-                "reader_warnings": counts.reader_warnings,
+                "totals_read": read,
+                "restarts": wal.counts.map(|c| c.restarts),
+                "closes": wal.counts.map(|c| c.closes),
+                "short_closes": wal.counts.map(|c| c.short_closes),
+                "bound_checkpoints": wal.counts.map(|c| c.bound_checkpoints),
+                "reader_warnings": wal.counts.map(|c| c.reader_warnings),
                 "last_bound_ms": counts.last_bound_ms,
                 "last_reader_ms": counts.last_reader_ms,
             }),
