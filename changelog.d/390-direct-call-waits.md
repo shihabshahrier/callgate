@@ -34,11 +34,14 @@
 
 - A stored run's end is kept only by the claim that took its row: a resume that outlived its
   claim, script or one call, journals no second end and does not overwrite the answer. A
-  claimer that lost its claim drops what its process keeps for the run.
+  one-call resume whose send returns after another resume took the run journals no result
+  either. A claimer that lost its claim drops what its process keeps for it, and only that.
 - A live call whose stored run the same call ended meanwhile answers how the run ended, not
   `approval_pending`.
-- A call's result queued for a run after its `run_finished` is not journaled: the run ended
-  without it.
+- A direct call stored past its short wait ends its telemetry span when it is stored, so a
+  `serve` with telemetry no longer keeps one open span per stored call.
+- A call whose time to answer is zero is not sent: it fails with `server_unavailable`, cause
+  `not_sent_in_time`. Before, it could be sent and then reported as `timeout`.
 
 ### Security
 
@@ -49,8 +52,11 @@
   run's `requestState` likewise opens only `execute_code` of that same script.
 - Two claimers of one stored run in one `serve`: a claimer that ran out of time no longer drops
   the run's conversations while another claimer of the same process holds the run, which let
-  that claimer decide its call with no conversation taint. A resumed run whose conversations
-  are not known fails its calls with `taint_unavailable` and withholds its answer.
+  that claimer decide its call with no conversation taint. What a process keeps for a run now
+  belongs to the claim that runs it: a resume taken over after its time ran out adds, removes,
+  decides and delivers nothing more, and its calls and its answer get `taint_unavailable`. A
+  resumed run whose conversations are not known fails its calls with `taint_unavailable` and
+  withholds its answer.
 - A resumed one-call run is decided on its conversation's taint as it is right before the
   decision, not as it was before the tool's lookup, which may take tens of seconds.
 
