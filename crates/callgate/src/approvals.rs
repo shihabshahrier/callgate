@@ -3199,6 +3199,37 @@ mod tests {
                 body.len(),
                 pending.text.len()
             );
+            // G of the review of #419: a plan stored with its run (#397)
+            // also says what to give the assistant once answered, so its
+            // text is the longest a plan's request has. Run ids are of one
+            // length, so any is the longest.
+            const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+            let stored = fixture
+                .engine
+                .prepare_plan(RUN, items.clone(), summary, "code", NOW_MS, true)
+                .expect("prepared");
+            assert!(
+                stored
+                    .text
+                    .contains(&format!("then tell the assistant: resume_run {RUN}")),
+                "{name}: no resume line"
+            );
+            let stored_body = body::request_body(&stored.row).to_string();
+            assert!(
+                stored_body.len() > body.len(),
+                "{name}: the resume line is not in the body"
+            );
+            assert!(
+                stored_body.len() <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest stored plan's body is {} bytes, its text {}",
+                stored_body.len(),
+                stored.text.len()
+            );
+            println!(
+                "{name}: stored: body {} bytes, text {} bytes",
+                stored_body.len(),
+                stored.text.len()
+            );
         }
     }
 

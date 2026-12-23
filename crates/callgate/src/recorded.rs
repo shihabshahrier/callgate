@@ -99,10 +99,42 @@ pub(crate) struct Recorded {
     taint: Vec<(usize, Taint)>,
     /// Per sequence, the position in the journal of its first decision.
     decided_at: BTreeMap<u64, usize>,
+    /// The requests whose `approval` record the chain holds (H of the
+    /// architect's read of #419's `c361954f`).
+    approvals: BTreeSet<String>,
 }
 
 /// The function a script reads its kept outputs with.
 const READ_OUTPUT: &str = "callgate.read_output";
+
+/// Run `run_id`'s entries, once its chain verifies; else the reason.
+async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
+    journal
+        .entries(run_id)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|entries| {
+            verify_chain(&entries)
+                .map(|()| entries)
+                .map_err(|error| error.to_string())
+        })
+}
+
+/// Whether run `run_id`'s chain holds an `approval` record of request
+/// `approval_id`, once the chain verifies (H of the architect's read of
+/// #419's `c361954f`): a claimer that stopped after it claimed a run may
+/// or may not have got its record stored. `Err` with the reason when the
+/// journal cannot be read or does not verify; nothing is journaled here.
+pub(crate) async fn approval_recorded(
+    journal: &Journal,
+    run_id: &str,
+    approval_id: &str,
+) -> Result<bool, String> {
+    Ok(verified(journal, run_id)
+        .await?
+        .iter()
+        .any(|entry| entry.kind == EntryKind::Approval && entry.data["approval_id"] == approval_id))
+}
 
 /// How [`Recorded::serve`] answers a call.
 #[derive(Debug)]
@@ -125,16 +157,7 @@ impl Recorded {
     /// that code. (A chain cut at its end still verifies; threat-model B5
     /// records it, and APP-007's receipts close it.)
     pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let checked = journal
-            .entries(run_id)
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|entries| {
-                verify_chain(&entries)
-                    .map(|()| entries)
-                    .map_err(|error| error.to_string())
-            });
-        let entries = match checked {
+        let entries = match verified(journal, run_id).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
@@ -150,12 +173,18 @@ impl Recorded {
         let mut sizes = BTreeMap::new();
         let mut decided_at = BTreeMap::new();
         let mut taint: Vec<(usize, Taint)> = Vec::new();
+        let mut approvals = BTreeSet::new();
         let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|(_, had)| had.label == label) {
                 taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
             }
         };
         for (at, entry) in entries.into_iter().enumerate() {
+            if entry.kind == EntryKind::Approval
+                && let Some(approval_id) = entry.data["approval_id"].as_str()
+            {
+                approvals.insert(approval_id.to_owned());
+            }
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -212,7 +241,14 @@ impl Recorded {
             sizes,
             taint,
             decided_at,
+            approvals,
         })
+    }
+
+    /// Whether the run's chain holds an `approval` record of request
+    /// `approval_id` (H of the architect's read of #419's `c361954f`).
+    pub(crate) fn holds_approval(&self, approval_id: &str) -> bool {
+        self.approvals.contains(approval_id)
     }
 
     /// The size of call `seq`'s result as its record holds it, when the
