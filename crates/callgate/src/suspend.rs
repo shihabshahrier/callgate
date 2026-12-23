@@ -1598,6 +1598,23 @@ pub(crate) fn still_runs(run_id: &str, retry_after_ms: u64) -> ModelError {
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
 
+/// [`still_runs`] for one-call run `run_id` (D of the architect's review of
+/// #396): the same call again resumes it on every surface, so the text
+/// names that, and not `resume_run`, which passthrough does not offer.
+pub(crate) fn still_runs_call(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!("Run {run_id}'s call is still running in a callgate process."),
+        "A call that still runs is not resumed or ended from here; nothing more was sent from \
+         here.",
+        format!(
+            "Make the same call again in {} seconds to get its result.",
+            retry_after_ms.div_ceil(1000)
+        ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
 /// `approval_pending`: the answer to a run that waits for a person past the
 /// short wait (APP-006). It is an error in the standard shape on every
 /// path (#214's ruling, confirmed for `execute_code` on #280): `details`

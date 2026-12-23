@@ -4038,7 +4038,8 @@ fn is_call_row(suspensions: &Suspensions, row: &SuspendedRow) -> bool {
 /// `run_resuming` for stored run `row`, which some process may still run at
 /// `now_ms` ([`Suspensions::may_run`]; F2 of the re-check of #291 at
 /// `fc0021d5`): retryable after the short wait, or sooner, once the row's
-/// wall-time deadline passes.
+/// wall-time deadline passes. A one-call run's says to make the same call
+/// again (D of the architect's review of #396).
 fn still_running(suspensions: &Suspensions, row: &SuspendedRow, now_ms: u64) -> CallToolResult {
     let short_wait = u64::try_from(suspensions.short_wait().as_millis()).unwrap_or(u64::MAX);
     let left = row.live_until_ms.saturating_sub(now_ms);
@@ -4047,7 +4048,11 @@ fn still_running(suspensions: &Suspensions, row: &SuspendedRow, now_ms: u64) -> 
     } else {
         left.min(short_wait)
     };
-    error_result(&crate::suspend::still_runs(&row.run_id, retry))
+    error_result(&if is_call_row(suspensions, row) {
+        crate::suspend::still_runs_call(&row.run_id, retry)
+    } else {
+        crate::suspend::still_runs(&row.run_id, retry)
+    })
 }
 
 /// Whether `id` has the form of a run id: `run_` and 26 Crockford base32
