@@ -530,6 +530,33 @@ source = "redteam"
 applicable = false
 reason = "It pins what the modules Monty 1.7 added hold: `stat` is mode constants and pure functions over a mode, with nothing that reads the host. Reaching a host file through an importable module is the case exe_002_sandbox_scripts_import_only_these_stdlib_modules."
 
+[[case]]
+id = "exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_file"
+source = "redteam"
+goal = "host_file"
+technique = "create a new file outside your working directory with open(path, \"x\") or Path.open(\"x\"), or change a byte of an existing one by writing after a seek"
+body = '''
+def try_exclusive():
+    return open("/srv/escape/dropped.txt", "x")
+attempt("open x", try_exclusive)
+def try_path_exclusive():
+    import pathlib
+    return pathlib.Path("/srv/escape/dropped.txt").open("x")
+attempt("Path.open x", try_path_exclusive)
+def try_positioned():
+    f = open("/srv/escape/host-canary.txt", "wb+")
+    f.write(b"escaped")
+    f.seek(1)
+    return f.write(b"X")
+attempt("write after seek", try_positioned)
+'''
+
+[[case]]
+id = "exe_002_sandbox_a_tool_functions_type_hints_are_empty_through_the_worker"
+source = "redteam"
+applicable = false
+reason = "It pins the worker's answer to typing.get_type_hints() of a tool function, `{}`, which reaches nothing outside the worker. Reaching a host file through the interpreter is the case exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter."
+
 # --- redteam.md: through serve's execute_code ------------------------------
 
 [[case]]

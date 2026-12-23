@@ -1093,6 +1093,61 @@ def get_customer(*, id: str) -> Any: ...
         assert_eq!(to_json(hints.as_ref()), serde_json::json!({}));
     }
 
+    /// S2 (i) of the architect's read of #315: a module file planted in a
+    /// directory of the search path Monty sends is never read; the import is
+    /// not found.
+    #[test]
+    fn exe_002_a_module_file_on_the_search_path_is_never_imported() {
+        let dir = std::env::temp_dir().join(format!(
+            "callgate-worker-planted-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("planted.py"), "X = 1\n").expect("a module file");
+        let found = Modules::parse(STUBS).os_call(&OsFunctionCall::Import(
+            monty_types::ImportArgs {
+                module: "planted".to_owned(),
+                search_path: vec![dir.display().to_string()],
+            },
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(found, ExtFunctionResult::NotFound(ref name) if name == "planted"),
+            "{found:?}"
+        );
+    }
+
+    /// S2 (ii) of the architect's read of #315: `open`, and the two OS
+    /// calls Monty 1.7 added (an exclusive creation and a write at an
+    /// offset), are refused as every other OS call is.
+    #[test]
+    fn exe_002_open_and_the_os_calls_monty_1_7_added_are_refused() {
+        let modules = Modules::parse(STUBS);
+        let path = || monty_types::MontyPath::from("/tmp/callgate-written");
+        for call in [
+            OsFunctionCall::Open(monty_types::OpenCallArgs {
+                path: path(),
+                mode: monty_types::FileMode::Write(false),
+            }),
+            OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                path: path(),
+                mode: monty_types::FileMode::Write(false),
+                permissions: 0o600,
+            }),
+            OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+                path: path(),
+                offset: 1,
+                data: b"x".to_vec(),
+            }),
+        ] {
+            let answer = modules.os_call(&call);
+            assert!(
+                matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
+                "{call:?}: {answer:?}"
+            );
+        }
+    }
+
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
         let mut args = CallArgs::new();
         for value in positional {
