@@ -8,11 +8,13 @@
 //! 4. Otherwise text, with images and other binary content as references,
 //!    never inline bytes.
 
-use callgate_catalog::{Normalized, normalize};
+use callgate_catalog::Normalized;
 use proptest::prelude::*;
 use rmcp::model::CallToolResult;
 use rstest::rstest;
 use serde_json::{Value, json};
+
+use crate::in_process::normalize;
 
 /// A `tools/call` result as it arrives on the wire.
 fn result(wire: Value) -> CallToolResult {

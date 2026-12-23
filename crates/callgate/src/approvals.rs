@@ -1017,7 +1017,13 @@ impl Approvals {
                 {
                     break;
                 }
-                // The price was short: one offer fewer.
+                // The price was short: one offer fewer. A guard that no test
+                // reaches: `app_004_an_offers_price_is_at_least_what_it_adds_to_the_body`
+                // holds every offer's price at or above what it adds to the
+                // body, so the prefix the prices pick always fits (the
+                // tester's `size_no_correction`, accepted as equivalent on
+                // #289). If that test goes red, this step is what still keeps
+                // the request under the bound.
                 keep -= 1;
             }
         }

@@ -19,11 +19,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use callgate_catalog::{
-    ArgumentsError, InputSchemas, MAX_SCHEMA_CONTAINERS, MAX_SCHEMA_IDS, MAX_VALIDATION_COST,
-    Normalized, OverBound, check_bounds, normalize, python_tool_stub,
+    ArgumentsError, MAX_SCHEMA_CONTAINERS, MAX_SCHEMA_IDS, MAX_VALIDATION_COST, Normalized,
+    OverBound, check_bounds, python_tool_stub,
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
+
+use crate::in_process::{check_args, normalize};
 
 /// tokio's worker threads have 2 MiB.
 const WORKER_STACK: usize = 2 * 1024 * 1024;
@@ -53,7 +55,7 @@ fn object(schema: &Value) -> Map<String, Value> {
 /// The arguments check of `arguments` against `schema`, on a 2 MiB thread.
 fn check(schema: &Value, arguments: &Value) -> Result<(), ArgumentsError> {
     let (schema, arguments) = (object(schema), arguments.clone());
-    on_worker(move || InputSchemas::new().check(&schema, &arguments))
+    on_worker(move || check_args(&schema, &arguments))
         .expect("the arguments check did not return in time")
 }
 

@@ -166,7 +166,10 @@ pub(crate) fn script_output(answer: &Value) -> Result<String, String> {
 pub(crate) fn install(root: &Path) -> ExitCode {
     match install_check(root) {
         Ok(()) => {
-            println!("install-check: ok: both binaries installed, and execute_code runs");
+            println!(
+                "install-check: ok: callgate, callgate-worker and callgate-schema-worker \
+                 installed, and execute_code runs"
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -180,24 +183,22 @@ fn install_check(root: &Path) -> Result<(), String> {
     let work = root.join("target/install-check");
     let _ = std::fs::remove_dir_all(&work);
     let prefix = work.join("root");
-    let status = Command::new(env!("CARGO"))
-        .args([
-            "install",
-            "--locked",
-            "--debug",
-            "--path",
-            "crates/callgate-cli",
-            "--root",
-        ])
-        .arg(&prefix)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cargo install: {e}"))?;
-    if !status.success() {
-        return Err(format!("cargo install failed ({status})"));
+    // `callgate-cli` ships `callgate` and `callgate-worker`; the schema
+    // worker is `callgate-schema`'s, the only crate that links `jsonschema`
+    // (#347, ADR-019), so a crates.io install takes both crates.
+    for path in ["crates/callgate-cli", "crates/callgate-schema"] {
+        let status = Command::new(env!("CARGO"))
+            .args(["install", "--locked", "--debug", "--path", path, "--root"])
+            .arg(&prefix)
+            .current_dir(root)
+            .status()
+            .map_err(|e| format!("cargo install {path}: {e}"))?;
+        if !status.success() {
+            return Err(format!("cargo install {path} failed ({status})"));
+        }
     }
     let bin = prefix.join("bin");
-    for name in ["callgate", "callgate-worker"] {
+    for name in ["callgate", "callgate-worker", "callgate-schema-worker"] {
         let path = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if !path.is_file() {
             return Err(format!(

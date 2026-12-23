@@ -70,6 +70,15 @@ pub trait ToolHost: Send + Sync {
     /// A chunk the script printed. The worker bounds the run's output.
     fn output(&self, stream: Stream, chunk: &str);
 
+    /// Call `seq` was answered by the executor itself, with the script's
+    /// `TypeError` (two keywords on one property, #399): the host never gets
+    /// it, so it is no decision and is recorded nowhere, but its `seq` is
+    /// settled, so a later call that waits for every earlier one goes on. The
+    /// default does nothing.
+    fn refused(&self, seq: u64) {
+        let _ = seq;
+    }
+
     /// Answers `callgate.read_output` (EXE-004): a page of an output an
     /// earlier run stored. It is a host function, not a tool call: `seq`
     /// counts it with the run's calls, but nothing is gated or sent
@@ -193,6 +202,11 @@ pub struct RunRequest {
     /// For each function in `stubs`, as the script calls it
     /// (`module.function`), the tool it is (`server.tool`).
     pub names: BTreeMap<String, String>,
+    /// For each function in `stubs` (`module.function`), its parameters'
+    /// names in the stub and the property each is (#399; the catalog's
+    /// `Parameters`). A call's keywords are mapped back with it before the
+    /// host gets the call; a function with none maps nothing.
+    pub parameters: BTreeMap<String, Vec<(String, String)>>,
     /// Resource limits (runtime.md, "Limits").
     pub limits: Limits,
     /// Seed for the interpreter's randomness, so a replayed run takes the
@@ -235,6 +249,7 @@ impl RunRequest {
             code: code.into(),
             stubs: String::new(),
             names: BTreeMap::new(),
+            parameters: BTreeMap::new(),
             limits: DEFAULT_LIMITS,
             seed: 0,
             clock_ms: 0,
@@ -267,6 +282,15 @@ impl RunRequest {
     ) -> Self {
         self.stubs = stubs.into();
         self.names = names.into_iter().collect();
+        self
+    }
+
+    /// For each function in the stubs, its parameters' names in the stub and
+    /// the property each is: the renaming the stubs were written with
+    /// (#399).
+    #[must_use]
+    pub fn parameters(mut self, parameters: BTreeMap<String, Vec<(String, String)>>) -> Self {
+        self.parameters = parameters;
         self
     }
 
@@ -306,6 +330,11 @@ pub enum ToolOutcome {
     /// the run fails with kind `limit`, this message and no [`LimitKind`]:
     /// the host knows which of its own limits it was.
     Stop(String),
+    /// No result; the script sees a `TypeError` with this message, and the
+    /// host never got the call: two of its keywords landed on one property
+    /// once mapped back (#399). The executor answers it itself, so it is no
+    /// gate decision and is recorded nowhere; a replay refuses it the same.
+    TypeError(String),
     /// No answer at all: the run halts at this call, before the worker gets
     /// anything, and ends [`RunOutcome::Stopped`]. The worker is killed,
     /// since its interpreter waits mid-call, and the pool starts another.

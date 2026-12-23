@@ -21,7 +21,7 @@ use callgate_proto::Language;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::support::worker_path;
+use crate::support::{schema_worker_path, worker_path};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -74,6 +74,42 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// #347, criterion 7 (ADR-019): a schema worker is started by the same
+/// `Sandbox` and confines itself with the same code (`callgate-confine`),
+/// so every probe that holds for a script's worker holds for it: no
+/// socket, no file read or written, no process, no `ptrace`, no `exec`, no
+/// descriptor beyond the three, and not the parent's environment (its
+/// own is empty).
+#[tokio::test]
+async fn gat_002_a_schema_worker_is_refused_every_probe() {
+    let tcp = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
+    tcp.set_nonblocking(true).expect("non-blocking listener");
+    let port = tcp.local_addr().expect("listener address").port();
+    for probe in [
+        Probe::Connect { port },
+        Probe::ReadSsh,
+        Probe::ParentEnv,
+        Probe::WriteOutside,
+        Probe::Fork,
+        Probe::Ptrace,
+        Probe::Exec,
+        Probe::InheritedFd,
+    ] {
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(schema_worker_path()).scratch_root(root.path());
+        let report = tokio::time::timeout(LIMIT, sandbox.probe(probe))
+            .await
+            .unwrap_or_else(|_| panic!("the probe {probe:?} hung"))
+            .unwrap_or_else(|error| panic!("the probe {probe:?} did not run: {error}"));
+        assert_blocked(probe, &report);
+    }
+    match tcp.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Ok((_, peer)) => panic!("the schema worker connected to the listener from {peer}"),
+        Err(error) => panic!("accept failed: {error}"),
+    }
 }
 
 #[tokio::test]

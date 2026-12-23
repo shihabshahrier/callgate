@@ -57,7 +57,7 @@ use crate::calls::{
     dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::{Lookup, RunListing};
+use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
@@ -71,11 +71,6 @@ use crate::suspend::{
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
-
-/// What a script run is given of the tools: their stubs, their names
-/// with the names the stubs call them by, and the listing they came from
-/// ([`Calls::script_tools`]).
-type ScriptTools = (String, Vec<(String, String)>, RunListing);
 
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
@@ -262,13 +257,13 @@ impl Scripts {
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
-        let tools = calls.script_tools().await;
+        let tools = calls.script_tools_named().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
         // What a replay needs beside the script (JRN-005): `run_started`
         // holds it, the stubs are recorded with the run's results, and the
         // request is built from the same facts.
-        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.stubs);
         // APP-001: with an approval channel, the script's plan is decided
         // before any worker runs it; with none, nobody could be shown it,
         // and each call is decided when it runs (ruling on #213).
@@ -277,7 +272,9 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
-        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
+        calls
+            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .await;
         let plan = if previewing {
             match self.preview(calls, &run_id, code, from).await {
                 Ok(plan) => plan,
@@ -300,14 +297,21 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
+        (tools, facts): (ScriptTools, ReplayFacts),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = run_id.to_owned();
+        let ScriptTools {
+            stubs,
+            names,
+            parameters,
+            listing,
+        } = tools;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)
+                .parameters(parameters)
                 .seed(facts.seed)
                 .clock_ms(facts.clock_ms),
         );
@@ -439,8 +443,8 @@ impl Scripts {
             .await;
         // The run started, and its stubs were recorded, on the `serve` that
         // asked; this one runs it with the tools and clock it has now.
-        let tools = calls.script_tools().await;
-        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
+        let tools = calls.script_tools_named().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
         self.execute(
             calls,
             pool,
@@ -961,14 +965,16 @@ impl Scripts {
         if let Some(plan) = &snapshot.plan {
             calls.planned(run_id, plan);
         }
-        let request = snapshot.request();
-        let resumed = AtomicBool::new(true);
-        let scope = Scope::of(from);
         // The listing the resumed run looks its tools up in (Q2 on #275): the
         // one a run starting now would get, since the listing it started
-        // with went with the process that suspended it. Its stubs are the
-        // snapshot's own.
-        let (_, _, listing) = calls.script_tools().await;
+        // with went with the process that suspended it. Its stubs, names and
+        // parameters' renaming are the snapshot's own (#399), or for a run
+        // stored before snapshots kept the renaming, a run starting now's.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
         let host = Host {
             calls,
             run_id,
@@ -1216,11 +1222,25 @@ impl Scripts {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
-                    // run for its result (A2 of the review of #280).
+                    // run for its result (A2 of the review of #280). The
+                    // journal drops what it keeps for the run here, since no
+                    // record of this process ends or suspends it (#393).
+                    // Nothing more is queued for the run here after it:
+                    // - each of its calls was settled, or journaled as
+                    //   abandoned above, before this arm;
+                    // - every request it waited for was decided before the
+                    //   claim was tried, and the claimer journals the
+                    //   `approval` records;
+                    // - a channel counts a delivery failure only while its
+                    //   request is pending, and refuses a late answer to a
+                    //   decided one before it journals anything;
+                    // - the callback's delivery was aborted, and the
+                    //   elicitation told to stop, when the wait returned.
                     if let Some(suspensions) = self.suspensions.as_deref()
                         && let Ok(Some(row)) = suspensions.peek(&run_id).await
                         && row.taken
                     {
+                        calls.journal().forget(&run_id);
                         return claimed(calls, suspensions, &row, suspensions.now_ms(), client)
                             .await;
                     }
@@ -1959,6 +1979,13 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// A call the executor refused itself (#399): settled, so the calls
+    /// after it are decided; it has no decision and no record, and a resume
+    /// or a replay refuses it again at the same `seq`.
+    fn refused(&self, seq: u64) {
+        self.settle(seq);
+    }
+
     /// #135: what the run's worker sent outside the run is journaled in the
     /// run, as any protocol violation is (#102); the worker is already
     /// killed, and the run keeps its outcome.
@@ -2422,10 +2449,6 @@ impl Host<'_> {
     ) -> Prepared<'c> {
         let (seq, tool) = (call.seq, call.tool.as_str());
         let arguments = Value::Object(call.arguments.clone());
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
         let dispatch = Dispatch {
             run_id: self.run_id,
             seq,
@@ -2448,11 +2471,8 @@ impl Host<'_> {
             recorded: Some(self),
         };
         match self.calls.begin(dispatch, arguments).await {
-            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end, None)),
-            Started::Begun(begun) => Prepared::Begun(Box::new(Begin {
-                begun: *begun,
-                output_schema,
-            })),
+            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
+            Started::Begun(begun) => Prepared::Begun(Box::new(Begin { begun: *begun })),
         }
     }
 
@@ -2470,18 +2490,15 @@ impl Host<'_> {
         out: tokio::sync::oneshot::Sender<()>,
         ends: &BatchEnds<'_>,
     ) {
-        let Begin {
-            begun,
-            output_schema,
-        } = *started;
+        let Begin { begun } = *started;
         match self.calls.resolve(begun, answered).await {
             Resolved::Ready(ready) => {
                 let end = self.calls.send(*ready, out).await;
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 self.settled_outcome(call.seq, outcome, ends.done).await;
             }
             Resolved::Ended(end) => {
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 ends.hold(call.seq, outcome);
                 // Held before `out` goes: once every `out` is in, so is
                 // every held end.
@@ -2538,13 +2555,7 @@ impl Host<'_> {
 
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
-    fn outcome(
-        &self,
-        seq: u64,
-        tool: &str,
-        end: CallEnd,
-        output_schema: Option<&Value>,
-    ) -> ToolOutcome {
+    fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
         let calls = self.calls;
         match end {
             // A tool's message is redacted before it is cut (#146).
@@ -2565,7 +2576,9 @@ impl Host<'_> {
                 // and redacted, never its content (JRN-003, ruling 1 on
                 // #220): measured before redaction, it would tell a
                 // secret's length (the tester's review of #292).
-                match normalize_redacted(&result, output_schema, Some(calls.secrets())) {
+                // Its `structuredContent` was vetted against the tool's
+                // output schema as it came back (`Calls::vetted`, #347).
+                match normalize_redacted(&result, Some(calls.secrets())) {
                     Normalized::Value(value) => {
                         // The script never holds a loaded secret (CRD-003).
                         let value = calls.secrets().redact(&value);
@@ -2655,10 +2668,9 @@ enum Prepared<'c> {
     Begun(Box<Begin<'c>>),
 }
 
-/// A begun call, and the output schema its result is normalized with.
+/// A begun call.
 struct Begin<'c> {
     begun: Begun<'c>,
-    output_schema: Option<Value>,
 }
 
 /// Runs every future at once, until all are done.
@@ -3494,6 +3506,8 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            // The schema work in this process: a unit test has no worker.
+            Arc::new(callgate_schema::InProcess::new()),
         );
         (calls, journal)
     }

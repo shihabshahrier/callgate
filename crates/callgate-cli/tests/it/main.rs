@@ -57,14 +57,17 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod renamed_parameters;
 mod repeated_key_paths;
 mod repeated_keys;
 mod replay;
 mod resume_key;
 mod run_taint;
 mod runs;
+mod runtime_ask;
 mod schema;
 mod schema_serve;
+mod schema_worker;
 mod scoped_grants;
 mod secrets;
 mod serve;

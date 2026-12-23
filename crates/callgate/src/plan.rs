@@ -79,7 +79,8 @@ struct Decision {
 /// The plan of script `code`, run `run_id`, decided: what happens before it
 /// runs. `Err` for a script with no plan, which is a `script_error`.
 pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
-    let (_, names, _) = calls.script_tools().await;
+    let named = calls.script_tools_named().await;
+    let (names, parameters) = (named.names, named.parameters);
     // The worker's names, `module.function`, and the tool each is.
     let mut tools = Tools::new();
     let mut real: HashMap<String, String> = HashMap::new();
@@ -108,10 +109,25 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     // Each site's tool, as its server lists it now.
     let mut found: HashMap<String, Option<rmcp::model::Tool>> = HashMap::new();
     let mut kept = Vec::new();
-    for site in plan.sites {
+    for mut site in plan.sites {
         let Some(name) = real.get(&site.tool).cloned() else {
             continue;
         };
+        // Its keywords under the tool's property names, as the executor
+        // maps the call's when it runs (#399): what the policy, the request
+        // and the plan's binding read. A position or `**` is no keyword, and
+        // a keyword the stub does not have stays as written. The table is
+        // the one this analysis read; the run reads the listing again, so
+        // if it changed between the two, a site and its call may be mapped
+        // with different tables: the call then does not match the site's
+        // binding, and is decided when it runs (item 6 of the review of
+        // `ca192107` on #401; the same holds of `names`).
+        if let Some(table) = parameters.get(&site.tool) {
+            for (key, _) in &mut site.arguments {
+                let property = callgate_proto::python::property_of(table, key).to_owned();
+                *key = property;
+            }
+        }
         if !found.contains_key(&name) {
             let offered = match name.split_once('.') {
                 Some((server, tool)) => match calls.lookup(server, tool).await {

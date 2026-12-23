@@ -558,8 +558,10 @@ pub struct Decision {
     /// Every budget that applied to the call, sorted by id, with the count
     /// it had before the call (GAT-007); empty when none did.
     pub budgets: Vec<BudgetUse>,
-    /// What allowed an allow that was not a rule's own: `approval` for an
-    /// answered ask (APP-005; data.md, "Phase 2 records").
+    /// What allowed an allow (data.md, "Phase 2 records"; ruling 3 on
+    /// #214): `rule` when the policy's rules did ([`Gate::check`]), `plan`
+    /// or `approval` for an answered ask ([`Gate::answer`]; APP-001,
+    /// APP-005). `None` on every other verdict.
     pub allowed_by: Option<String>,
     /// The approval that answered this call's ask: approved, denied or
     /// expired.
@@ -1185,6 +1187,13 @@ impl Gate {
         if matches!(decision.verdict, Verdict::Allow | Verdict::Ask) {
             self.budgets(&mut decision).await;
         }
+        // An allow here that no grant answered needed nobody: the policy's
+        // rules allowed it (`allowed_by: "rule"`, ruling 3 on #214;
+        // APP-002). A grant's allow keeps `"grant"` (APP-004, #289). A
+        // plan's or a person's approval allows only through `answer`.
+        if decision.verdict == Verdict::Allow && decision.allowed_by.is_none() {
+            decision.allowed_by = Some("rule".to_owned());
+        }
 
         // A call that still asks, which the run's approved plan did not
         // answer: its decision says why (APP-001).
@@ -1192,8 +1201,9 @@ impl Gate {
             decision.plan = call.plan.clone();
         }
         if self.log.record(&decision).await.is_err() {
-            // I1: no record, no permit.
+            // I1: no record, no permit, and nothing allowed it.
             decision.code = Some("decision_log_unavailable".to_owned());
+            decision.allowed_by = None;
             decision.plan = None;
             return Outcome::Denied(decision);
         }

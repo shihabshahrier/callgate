@@ -102,7 +102,7 @@ pub fn fixture_with(
     .expect("write the lock");
     let loaded = load();
     let bench = runtime
-        .block_on(Bench::open(loaded, worker()))
+        .block_on(Bench::open(loaded, worker(), schema_worker()))
         .expect("callgate's calls");
     Fixture {
         bench,
@@ -128,6 +128,29 @@ pub fn worker() -> PathBuf {
         .find(|path| path.is_file())
         .expect(
             "callgate-worker is built: cargo build --release -p callgate-cli --bin callgate-worker",
+        )
+}
+
+/// The `callgate-schema-worker` binary (#347): `CALLGATE_SCHEMA_WORKER` if
+/// set, else the one built beside this bench.
+pub fn schema_worker() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_SCHEMA_WORKER") {
+        return PathBuf::from(path);
+    }
+    let exe = std::env::current_exe().expect("the bench executable");
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .map(|dir| {
+            dir.join(format!(
+                "callgate-schema-worker{}",
+                std::env::consts::EXE_SUFFIX
+            ))
+        })
+        .find(|path| path.is_file())
+        .expect(
+            "callgate-schema-worker is built: cargo build --release -p callgate-schema --bin \
+             callgate-schema-worker",
         )
 }
 

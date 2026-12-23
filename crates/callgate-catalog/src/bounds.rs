@@ -25,8 +25,8 @@
 //! - **patterns:** every string under a key named `pattern`, and every key
 //!   of an object under a key named `patternProperties`; at most
 //!   [`MAX_SCHEMA_PATTERNS`]. Each compiles within 256 KiB
-//!   (`MAX_PATTERN_BYTES`), so the worst schema within both bounds
-//!   compiles in about 0.3 s and 125 MiB;
+//!   ([`callgate_schema::MAX_PATTERN_BYTES`]), so the worst schema within
+//!   both bounds compiles in about 0.3 s and 125 MiB;
 //! - **embedded ids:** every string under a key named `$id` or `id`; at
 //!   most [`MAX_SCHEMA_IDS`]. The library resolves them in time and memory
 //!   quadratic in their number. A property named `id` has an object under
