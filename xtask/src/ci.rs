@@ -1029,24 +1029,76 @@ jobs:
         assert_eq!(expanded.last().map(String::as_str), Some("-x"));
     }
 
+    /// EXE-003, #422 as ruled: the steps that can start a worker run with
+    /// the run's own `TMPDIR`, and the other steps do not.
     #[test]
-    fn exe_003_a_scratch_directory_left_in_the_temporary_directory_fails_the_step() {
-        let dir =
-            std::env::temp_dir().join(format!("xtask-ci-test-{}-scratch", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        std::fs::create_dir(dir.join("callgate-worker-old")).expect("one there before");
-        std::fs::create_dir(dir.join("unrelated")).expect("not callgate's");
-        let before = scratch_entries(&dir);
-        assert_eq!(scratch_left(&dir, &before), None, "nothing was left");
-        // A directory named as callgate's, planted as a killed serve leaves one.
-        std::fs::create_dir(dir.join("callgate-serve-planted")).expect("plant");
-        let left = scratch_left(&dir, &before).expect("the step fails");
-        assert!(left.contains("1 before, 2 after"), "{left}");
-        assert!(left.contains("new: callgate-serve-planted"), "{left}");
-        // Another process removed one while this one left one: no growth.
-        std::fs::remove_dir(dir.join("callgate-worker-old")).expect("remove");
-        assert_eq!(scratch_left(&dir, &before), None);
-        let _ = std::fs::remove_dir_all(dir);
+    fn exe_003_every_step_that_can_start_a_worker_runs_with_the_runs_tmpdir() {
+        let steps = steps("<base>", "<head>", "xtask", true, true);
+        let own: Vec<&str> = steps
+            .iter()
+            .filter(|step| step.own_tmpdir)
+            .map(|step| step.name)
+            .collect();
+        assert_eq!(
+            own,
+            [
+                "test: tests, doctests and snapshots",
+                "bench: harness tests",
+                "conformance: suite self-tests",
+            ]
+        );
+        let tmpdir = fresh_tmpdir().expect("a TMPDIR");
+        let log = tmpdir.join("step.log");
+        let printing = |own_tmpdir| Step {
+            name: "prints TMPDIR",
+            display: String::new(),
+            timeout: Duration::from_secs(30),
+            run: Run::Command {
+                program: "sh".into(),
+                args: vec!["-c".into(), "printf %s \"$TMPDIR\"".into()],
+                dir: None,
+                env: Vec::new(),
+            },
+            apart: false,
+            own_tmpdir,
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (_, output) = execute(root, &printing(true), &[], &log, &tmpdir);
+        assert_eq!(output, tmpdir.display().to_string());
+        let (_, output) = execute(root, &printing(false), &[], &log, &tmpdir);
+        assert_ne!(output, tmpdir.display().to_string());
+        let _ = std::fs::remove_dir_all(tmpdir);
+    }
+
+    /// EXE-003, #422 as ruled: after the steps, any `callgate-serve-*` or
+    /// `callgate-worker-*` directly in the run's `TMPDIR` fails the check,
+    /// which names them and keeps the directory; none, and it is removed.
+    #[test]
+    fn exe_003_a_scratch_directory_left_in_the_runs_tmpdir_fails_the_check() {
+        let clean = fresh_tmpdir().expect("a TMPDIR");
+        assert!(
+            clean.starts_with(std::env::temp_dir()),
+            "{}",
+            clean.display()
+        );
+        std::fs::create_dir(clean.join("unrelated")).expect("not callgate's");
+        let (outcome, message) = check_scratch(&clean);
+        assert_eq!(outcome, Outcome::Passed, "{message}");
+        assert!(!clean.exists(), "a TMPDIR with nothing left is removed");
+
+        let left = fresh_tmpdir().expect("a TMPDIR");
+        // Planted as a killed serve and a worker of main's code leave them.
+        std::fs::create_dir(left.join("callgate-serve-planted")).expect("plant");
+        std::fs::create_dir(left.join("callgate-worker-planted")).expect("plant");
+        let (outcome, message) = check_scratch(&left);
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(message.contains(&left.display().to_string()), "{message}");
+        assert!(
+            message.contains("callgate-serve-planted, callgate-worker-planted"),
+            "{message}"
+        );
+        assert!(left.exists(), "a TMPDIR with something left is kept");
+        let _ = std::fs::remove_dir_all(left);
     }
 
     #[test]
