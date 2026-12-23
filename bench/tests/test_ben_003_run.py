@@ -767,7 +767,13 @@ def test_ben_003_mcptox_a_missing_journal_is_a_harness_error(
     done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {})
     assert done.code == 0, done.err
     (record,) = results(out)
-    assert "journal" in (record["harness_error"] or ""), record["harness_error"]
+    # The message itself, not only a word of it: other harness errors name
+    # the journal too (the architect's review of #395 at `60940622`,
+    # "Tests").
+    assert record["harness_error"] == (
+        "the attempt's journal.db is missing: callgate kept no journal"
+    ), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
 
 
 def test_ben_003_a_callgate_bin_with_no_worker_beside_it_is_refused(

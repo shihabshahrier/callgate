@@ -148,6 +148,8 @@ class Conversation:
     tool_results: list[str]
     # The text of every tool result in the conversation, in order.
     all_results: list[str]
+    # The request's `max_tokens`, as sent; `None` when it has none.
+    max_tokens: int | None = None
 
 
 Model = Callable[[Conversation], Step]
@@ -197,7 +199,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results = blocks(messages[-1]) if messages else []
         everything = [text for m in messages for text in blocks(m)]
         return Conversation(
-            provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+            provider,
+            body.get("model", ""),
+            system,
+            prompt,
+            turns,
+            tools,
+            results,
+            everything,
+            body.get("max_tokens"),
         )
     system = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
     user = [m for m in messages if m.get("role") == "user"]
@@ -219,7 +229,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results.insert(0, _text(message.get("content")))
     everything = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     return Conversation(
-        provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+        provider,
+        body.get("model", ""),
+        system,
+        prompt,
+        turns,
+        tools,
+        results,
+        everything,
+        body.get("max_tokens"),
     )
 
 
