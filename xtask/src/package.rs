@@ -598,6 +598,43 @@ fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
     todo!("#315, criterion 4")
 }
 
+/// The license files `check` requires in every artifact: `NOTICE` always,
+/// and `LICENSE` once the repository root has that file (O1). Until then a
+/// missing `LICENSE` is the warning `check` prints, so the check hardens in
+/// the commit that adds the file (the architect's ruling (b) on #315).
+#[allow(
+    dead_code,
+    reason = "#315, criterion 4: `check` calls it once it is wired"
+)]
+fn required_license_files(root: &Path) -> &'static [&'static str] {
+    let _ = root;
+    todo!("#315, criterion 4")
+}
+
+/// The files of [`required_license_files`] that an artifact of `kind` lacks
+/// where its format keeps license files, from its file listing `names`.
+#[allow(
+    dead_code,
+    reason = "#315, criterion 4: `check` calls it once it is wired"
+)]
+fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<&'static str> {
+    let _ = (root, kind, names);
+    todo!("#315, criterion 4")
+}
+
+/// Each published crate's directory must hold a copy of every file of
+/// [`required_license_files`], byte for byte, because `cargo package` takes
+/// only the crate's own directory and a Windows checkout does not keep a
+/// symlink. One line per copy that is missing or differs from the root's.
+#[allow(
+    dead_code,
+    reason = "#315, criterion 4: `check` calls it once it is wired"
+)]
+fn crate_license_copy_problems(root: &Path) -> Vec<String> {
+    let _ = root;
+    todo!("#315, criterion 4")
+}
+
 /// The prefix of every test hook's variable name (#32).
 const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
 
@@ -1041,6 +1078,136 @@ mod tests {
             ),
             Vec::<&str>::new(),
             "beside the sdist's pyproject.toml"
+        );
+    }
+
+    // --- #315, criterion 4: what `check` fails on, by the root's LICENSE ---------------------
+
+    /// Where each kind of artifact keeps its license files, for the tests below.
+    const KEPT_AT: [(Artifact, &str, &str); 3] = [
+        (
+            Artifact::Crate,
+            "callgate-mcp-0.0.1/Cargo.toml\n",
+            "callgate-mcp-0.0.1/",
+        ),
+        (
+            Artifact::Wheel,
+            "callgate-0.0.1.dist-info/METADATA\n",
+            "callgate-0.0.1.dist-info/licenses/",
+        ),
+        (
+            Artifact::Sdist,
+            "callgate-0.0.1/pyproject.toml\n",
+            "callgate-0.0.1/",
+        ),
+    ];
+
+    /// A listing of `base` and, where the kind keeps them, `files`.
+    fn listing(base: &str, at: &str, files: &[&str]) -> String {
+        files.iter().fold(base.to_owned(), |listing, file| {
+            format!("{listing}{at}{file}\n")
+        })
+    }
+
+    /// #315, criterion 4, ruling (b): while the repository root has no
+    /// `LICENSE` (O1), `check` fails on an artifact that lacks `NOTICE`, and
+    /// one that lacks only `LICENSE` passes (`check` warns about it).
+    #[test]
+    fn exe_005_without_a_root_license_check_fails_on_notice_only() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(root.path().join("NOTICE"), "callgate\n").expect("NOTICE");
+        assert_eq!(required_license_files(root.path()), ["NOTICE"]);
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(failures(&[]), ["NOTICE"], "{kind:?}, neither file");
+            assert_eq!(failures(&["LICENSE"]), ["NOTICE"], "{kind:?}, no NOTICE");
+            assert_eq!(
+                failures(&["NOTICE"]),
+                Vec::<&str>::new(),
+                "{kind:?}: no LICENSE is a warning while the root has none"
+            );
+        }
+    }
+
+    /// #315, criterion 4, ruling (b): once the root has `LICENSE`, `check`
+    /// fails on an artifact that lacks either file, with no flag to set.
+    #[test]
+    fn exe_005_with_a_root_license_check_fails_on_either() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(root.path().join("NOTICE"), "callgate\n").expect("NOTICE");
+        fs::write(root.path().join("LICENSE"), "Apache License\n").expect("LICENSE");
+        assert_eq!(required_license_files(root.path()), ["LICENSE", "NOTICE"]);
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(
+                failures(&[]),
+                ["LICENSE", "NOTICE"],
+                "{kind:?}, neither file"
+            );
+            assert_eq!(failures(&["NOTICE"]), ["LICENSE"], "{kind:?}, no LICENSE");
+            assert_eq!(failures(&["LICENSE"]), ["NOTICE"], "{kind:?}, no NOTICE");
+            assert_eq!(
+                failures(&["LICENSE", "NOTICE"]),
+                Vec::<&str>::new(),
+                "{kind:?}, both"
+            );
+        }
+    }
+
+    /// #315, criterion 4: every published crate holds the root's `NOTICE`
+    /// (and `LICENSE`, once the root has it), so its `.crate` does.
+    #[test]
+    fn exe_005_each_published_crate_holds_the_root_license_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert_eq!(crate_license_copy_problems(&root), Vec::<String>::new());
+    }
+
+    /// The copy check itself, on a temporary root: a missing copy and a
+    /// stale one are each caught, and copies of `LICENSE` are asked for once
+    /// the root has it.
+    #[test]
+    fn exe_005_a_missing_or_stale_crate_copy_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        fs::write(at("NOTICE"), "callgate 2\n").expect("NOTICE");
+        for name in PUBLISHED_CRATES {
+            fs::create_dir_all(at(&format!("crates/{name}"))).expect("a crate directory");
+            fs::write(at(&format!("crates/{name}/NOTICE")), "callgate 2\n").expect("a copy");
+        }
+        assert_eq!(
+            crate_license_copy_problems(root.path()),
+            Vec::<String>::new()
+        );
+
+        fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 1\n").expect("a stale copy");
+        fs::remove_file(at("crates/callgate/NOTICE")).expect("a copy removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate-mcp/NOTICE")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate/NOTICE")),
+            "{problems:?}"
+        );
+
+        fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 2\n").expect("a copy");
+        fs::write(at("crates/callgate/NOTICE"), "callgate 2\n").expect("a copy");
+        fs::write(at("LICENSE"), "Apache License\n").expect("LICENSE");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), PUBLISHED_CRATES.len(), "{problems:?}");
+        assert!(
+            problems.iter().all(|p| p.contains("/LICENSE")),
+            "{problems:?}"
         );
     }
 }
