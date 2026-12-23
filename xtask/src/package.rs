@@ -1595,6 +1595,37 @@ mod tests {
         );
     }
 
+    /// N2 of the architect's read of #315: the real root NOTICE, while
+    /// Cargo.lock has `monty` (whose embedded CPython modules are under the
+    /// PSF License Agreement), has its entry and names
+    /// `licenses/Python-2.0.1.txt`, and that file is at the root.
+    #[test]
+    fn exe_005_the_root_notice_names_the_python_license_while_monty_is_locked() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        let monty = lock.contains("\nname = \"monty\"\n");
+        let notice = fs::read_to_string(root.join("NOTICE")).expect("NOTICE");
+        let texts = notice_license_texts(&notice);
+        assert_eq!(
+            texts.contains(&"licenses/Python-2.0.1.txt".to_owned()),
+            monty,
+            "Cargo.lock has monty: {monty}; NOTICE names {texts:?}"
+        );
+        if monty {
+            assert!(
+                notice.contains("Python-2.0.1 (PSF License Agreement), in the `monty` crate"),
+                "NOTICE has no entry for monty"
+            );
+            assert!(
+                root.join("licenses/Python-2.0.1.txt").is_file(),
+                "licenses/Python-2.0.1.txt is not at the root"
+            );
+        }
+        for text in &texts {
+            assert!(root.join(text).is_file(), "NOTICE names {text}, which is not at the root");
+        }
+    }
+
     // --- #315, answer 2: the npm packages carry NOTICE and licenses/ too ---------------------
 
     /// Every directory that holds copies of the root's license files, for
