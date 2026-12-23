@@ -148,6 +148,162 @@ async fn exe_003_planted_entries_are_left_alone_and_fail_nothing() {
     );
 }
 
+/// A dead home `callgate-serve-<name>` under `root` (as [`home`] makes it,
+/// its lock not held) whose `lock` is replaced by what `plant` makes at the
+/// path it is given.
+fn home_with_lock(root: &Path, name: &str, plant: impl FnOnce(&Path)) -> PathBuf {
+    let (dir, _) = home(root, name, false);
+    std::fs::remove_file(dir.join("lock")).expect("remove its lock");
+    plant(&dir.join("lock"));
+    dir
+}
+
+/// Sweeps `root` by starting one worker there, as the next process after a
+/// kill does, within a bound: nothing the sweep meets may make it wait. A
+/// dead home of its own, `callgate-serve-control`, shows the sweep ran: it
+/// is removed.
+async fn sweep_by_a_start(root: &Path) {
+    let (control, _) = home(root, "control", false);
+    tokio::time::timeout(std::time::Duration::from_secs(60), start_one(root))
+        .await
+        .expect("the start waited on something the sweep met");
+    assert!(
+        !control.exists(),
+        "the sweep did not run: a dead home was left: {:?}",
+        names(root)
+    );
+}
+
+/// The planted home is as it was planted: its two empty workers'
+/// directories and its `lock`, and nothing was removed.
+fn left_whole(home: &Path) {
+    assert_eq!(
+        names(home),
+        ["callgate-worker-a1", "callgate-worker-b2", "lock"],
+        "the sweep removed something from a home whose lock is not a regular file of this user's"
+    );
+}
+
+/// #426, the architect's list after `de9e736e`: a dead home whose `lock` is
+/// a symbolic link, here to a regular file of this user's that no process
+/// holds, is not this user's lock. The sweep does not follow the link: the
+/// home, its workers' directories and the link stay, and the link's target
+/// is whole.
+#[tokio::test]
+async fn exe_003_a_home_whose_lock_is_a_link_is_left_alone() {
+    let root = tempfile::tempdir().expect("a root");
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+    let target = elsewhere.path().join("lock");
+    std::fs::write(&target, "kept").expect("the link's target");
+    let linked = home_with_lock(root.path(), "linked", |lock| {
+        std::os::unix::fs::symlink(&target, lock).expect("plant a link as the lock");
+    });
+
+    sweep_by_a_start(root.path()).await;
+
+    left_whole(&linked);
+    assert_eq!(
+        std::fs::read_link(linked.join("lock")).expect("the lock is still a link"),
+        target,
+        "the link changed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the link's target"),
+        "kept",
+        "the link's target changed"
+    );
+}
+
+/// #426: a dead home whose `lock` is a FIFO. The sweep's open does not wait
+/// on it (the start is bounded), and a FIFO is not a lock: the home, its
+/// workers' directories and the FIFO stay.
+#[tokio::test]
+async fn exe_003_a_home_whose_lock_is_a_fifo_is_left_alone() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let root = tempfile::tempdir().expect("a root");
+    let fifo = home_with_lock(root.path(), "fifo", |lock| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(lock)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo {}: {made}", lock.display());
+    });
+
+    sweep_by_a_start(root.path()).await;
+
+    left_whole(&fifo);
+    assert!(
+        std::fs::symlink_metadata(fifo.join("lock"))
+            .expect("the FIFO")
+            .file_type()
+            .is_fifo(),
+        "the FIFO is no longer one"
+    );
+}
+
+/// #426: a dead home whose `lock` is a directory of this user's, empty. It
+/// is not a lock: the home, its workers' directories and that directory
+/// stay.
+#[tokio::test]
+async fn exe_003_a_home_whose_lock_is_a_directory_is_left_alone() {
+    let root = tempfile::tempdir().expect("a root");
+    let dir = home_with_lock(root.path(), "dir", |lock| {
+        std::fs::create_dir(lock).expect("plant a directory as the lock");
+    });
+
+    sweep_by_a_start(root.path()).await;
+
+    left_whole(&dir);
+    assert!(
+        std::fs::symlink_metadata(dir.join("lock"))
+            .expect("the directory")
+            .is_dir(),
+        "the directory is no longer one"
+    );
+}
+
+/// #426: inside a dead home (its lock a regular file no process holds), a
+/// `callgate-worker-*` that is a symbolic link out of the home, to an empty
+/// directory of this user's named as a worker's. The sweep reaches the home
+/// (its real, empty worker's directory goes) but does not follow or remove
+/// the link: the link stays and its target is whole, so the home is not
+/// empty and is kept, with its lock.
+#[tokio::test]
+async fn exe_003_a_workers_link_out_of_a_dead_home_is_left_and_the_home_kept() {
+    let root = tempfile::tempdir().expect("a root");
+    let elsewhere = tempfile::tempdir().expect("somewhere else");
+    let target = elsewhere.path().join("callgate-worker-target");
+    std::fs::create_dir(&target).expect("the link's target");
+    let (dead, _) = home(root.path(), "dead", false);
+    std::fs::remove_dir(dead.join("callgate-worker-b2")).expect("one real worker's directory");
+    std::os::unix::fs::symlink(&target, dead.join("callgate-worker-out"))
+        .expect("plant a worker's link out of the home");
+
+    sweep_by_a_start(root.path()).await;
+
+    assert_eq!(
+        names(&dead),
+        ["callgate-worker-out", "lock"],
+        "the home should keep its lock and the link, and lose only its empty worker's directory"
+    );
+    assert_eq!(
+        std::fs::read_link(dead.join("callgate-worker-out")).expect("the link"),
+        target,
+        "the link changed"
+    );
+    assert!(
+        std::fs::symlink_metadata(&target)
+            .expect("the link's target")
+            .is_dir(),
+        "the link's target went"
+    );
+    assert_eq!(
+        names(elsewhere.path()),
+        ["callgate-worker-target"],
+        "something outside the root changed"
+    );
+}
+
 #[tokio::test]
 async fn exe_003_another_users_home_is_left_alone() {
     let root = tempfile::tempdir().expect("a root");
