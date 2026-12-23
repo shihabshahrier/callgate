@@ -337,11 +337,16 @@ impl Service {
     /// only end. `stop` says so too.
     pub fn begin_stop(&self) {
         if let Some(parts) = &self.parts {
-            parts
+            let before = parts
                 .stopping
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(tasks) = &parts.run_tasks {
                 tasks.close();
+            }
+            // Once, when the stop begins: the tests of #383's criterion 7
+            // wait for this line before a call goes on.
+            if !before {
+                tracing::info!("serve is stopping: from now on no run starts or resumes");
             }
         }
     }
@@ -366,8 +371,10 @@ impl Service {
         }
         parts.dispatcher.shutdown().await;
         // Released only now (#383, criterion 3): the front end has stopped
-        // and the dispatcher has shut down, so a run sends nothing more, and
-        // a call it had in flight has ended with its record. The live waits
+        // and the dispatcher has shut down for good, so a run sends nothing
+        // more (a call it makes from now on is refused with cause
+        // `stopping`, and no server starts again), and a call it had in
+        // flight has ended with its record. The live waits
         // end, and the stop waits for every run task of this process to end
         // (criterion 7): its end or suspension journaled, its conversation
         // written, its row released. One deadline for the whole wait, from

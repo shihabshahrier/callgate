@@ -2235,35 +2235,115 @@ async fn app_006_a_run_held_past_the_stop_bound_keeps_its_lease_and_is_named_onc
     }
 }
 
+/// What `serve` logs once its stop has begun, before it stops serving:
+/// from then on no run task starts.
+const STOP_BEGUN: &str = "serve is stopping: from now on no run starts or resumes";
+
+/// Waits up to 10 s for `serve`'s `log` to say its stop has begun.
+async fn stop_begun(log: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(log).is_ok_and(|text| text.contains(STOP_BEGUN)) {
+        assert!(
+            Instant::now() < deadline,
+            "serve did not log that its stop began in 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The answer to a script or a resume once `serve`'s stop has begun:
+/// `executor_unavailable`, with the text for `what` ("the script did not
+/// start" or "the run was not resumed").
+fn assert_stopping(answer: &Value, what: &str) {
+    assert_eq!(
+        answer["structuredContent"]["code"], "executor_unavailable",
+        "{answer}"
+    );
+    assert_eq!(
+        text(answer),
+        format!(
+            "executor_unavailable: callgate is stopping, so {what}. Nothing ran and nothing \
+             was sent. Try again once callgate is running again."
+        ),
+        "{answer}"
+    );
+}
+
+/// Stored run `run_id`'s row: whether it is taken, and whether it keeps an
+/// answer; `None` with no row.
+async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(i64, bool)> =
+        sqlx::query_as("SELECT taken, answer IS NOT NULL FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("the stored run");
+    pool.close().await;
+    row
+}
+
+/// Request `approval_id`'s state in the store.
+async fn request_state(dir: &Path, approval_id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request");
+    pool.close().await;
+    state
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_no_script_starts_once_serve_has_begun_to_stop() {
     // #383, criterion 7, condition 1 of the architect's acceptance on #388:
     // the stop waits for a set of run tasks that can only shrink. A
-    // script's call is held before it starts its run (`script_start`);
-    // `serve` gets SIGTERM, and its stop is held once it has begun
-    // (`stop_began`). The script's call goes on then: it starts no run. No
-    // run is journaled, no request is made, and nothing is sent; `serve`
-    // exits 0 once its stop goes on.
+    // script's call is held before it starts its run (`script_start`).
+    // `serve` gets SIGTERM, and once its log says the stop has begun, the
+    // call goes on, within rmcp's 2 s drain: it starts no run, and is
+    // answered `executor_unavailable`, saying the script did not start (B
+    // of the review of #388 at `52dd9d12`). No run is journaled, no request
+    // is made, and nothing is sent; `serve` exits 0.
     let setup = Setup::new("5m", false, "");
     let hold = setup.path().join("hold");
-    let hook = holding("script_start,stop_began", &hold);
-    let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let log = setup.path().join("serve-1.log");
+    let hook = holding("script_start", &hold);
+    let (mut child, client) = setup
+        .serve_logged(&[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
     held(&hold, "script_start").await;
     sigterm(&child);
-    held(&hold, "stop_began").await;
+    stop_begun(&log).await;
     release(&hold, "script_start");
-    // A run that started would ask for its plan at once.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline && setup.pending().is_empty() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let asked = setup.pending();
-    release(&hold, "stop_began");
+    let answer = tokio::time::timeout(LIMIT, started)
+        .await
+        .expect("the script's call was not answered")
+        .expect("task")
+        .expect("an answer");
+    let answer = serde_json::to_value(answer).expect("json");
     exited_in_order(&mut child, "a script as the stop began").await;
-    started.abort();
     drop(client);
+    assert_stopping(&answer, "the script did not start");
+    let asked = setup.pending();
     assert!(
         asked.is_empty(),
         "a run started as serve stopped: {asked:?}"
@@ -2275,6 +2355,78 @@ async fn app_006_no_script_starts_once_serve_has_begun_to_stop() {
         .collect();
     assert!(runs.is_empty(), "a run started as serve stopped: {runs:?}");
     assert!(setup.calls().is_empty(), "sent: {:?}", setup.calls());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_retry_as_serve_stops_keeps_its_answer_and_the_next_serve_replays_once() {
+    // #383, criterion 7 (B of the architect's review of #388 at
+    // `52dd9d12`): a `requestState` retry approves the run's refund, and
+    // its answer is taken (`answer_taken`) as `serve` gets SIGTERM. Once
+    // the stop has begun the retry goes on: the answer is stored, the
+    // request approved, but the run is not claimed and nothing is sent.
+    // The retry is answered `executor_unavailable`, saying the run was
+    // not resumed. A second `serve` takes the same retry and replays the
+    // run at once, each call sent once.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let hold = setup.path().join("hold");
+    let log = setup.path().join("serve-1.log");
+    let hook = holding("answer_taken", &hold);
+    let (mut child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    // The plan's approval is a retry too: it passes `answer_taken` freely,
+    // and the stage is held from the refund's retry on.
+    release(&hold, "answer_taken");
+    let asked = past_the_plan(&client, SEEDED).await;
+    for marker in ["answer_taken-release", "answer_taken-held"] {
+        std::fs::remove_file(hold.join(marker)).expect("the plan's retry passed the stage");
+    }
+    let (_, state) = the_request(&asked);
+    let (approval, run_id) = setup.one_pending().await;
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked,
+    )
+    .await;
+    let peer = client.peer().clone();
+    let approving = retry(execute(SEEDED), &state, approve());
+    let retrying = tokio::spawn(async move { peer.call_tool_once(approving).await });
+    held(&hold, "answer_taken").await;
+    sigterm(&child);
+    stop_begun(&log).await;
+    release(&hold, "answer_taken");
+    let refused = tokio::time::timeout(LIMIT, retrying)
+        .await
+        .expect("the retry was not answered")
+        .expect("task")
+        .expect("an answer");
+    let refused = serde_json::to_value(complete(refused)).expect("json");
+    exited_in_order(&mut child, "a retry as the stop began").await;
+    drop(client);
+    assert_stopping(&refused, "the run was not resumed");
+    assert_eq!(
+        row_of(setup.path(), &run_id).await,
+        Some((0, false)),
+        "the retry claimed the run, or its row was given an answer"
+    );
+    assert_eq!(
+        request_state(setup.path(), &approval).await,
+        "approved",
+        "the retry's answer was not stored"
+    );
+    assert_eq!(setup.received("refund"), 0, "a refund was sent");
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let resumed = serde_json::to_value(complete(
+        once(&client, retry(execute(SEEDED), &state, approve())).await,
+    ))
+    .expect("json");
+    stop(child, client).await;
+    assert_resumed_at_once(&resumed, &run_id, &expected, "a retry as the stop began");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    sent_at_most_once(&setup, &run_id, "a retry as the stop began").await;
 }
 
 // --- Q4 on #280: a run stranded without a channel ---------------------------------------------
