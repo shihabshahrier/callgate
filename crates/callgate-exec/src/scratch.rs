@@ -12,8 +12,9 @@
 //!   workers' directories, `callgate-worker-*`, are made inside it and
 //!   removed when the worker stops; the home is removed with the last of
 //!   them, and made again with the next worker.
-//! - **A stop in order** ([`release_scratch`]) removes the process's homes,
-//!   for the workers a stop does not wait for.
+//! - **A backstop** ([`release_scratch`]), which `callgate`'s `main` calls
+//!   when it returns, removes the process's homes when something still
+//!   holds a worker's directory then.
 //! - **A sweep** of the root runs once per process, before it first makes a
 //!   home there: a home whose lock no process holds (its process died) is
 //!   removed, with the empty workers' directories in it. It holds no lock of

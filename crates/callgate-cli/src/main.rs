@@ -300,9 +300,9 @@ fn cli() -> Command {
         )
 }
 
-/// Removes the process's workers' scratch homes when `main` returns, however
-/// the command ended (EXE-003, #422): a command killed instead leaves its
-/// homes to the next one's sweep.
+/// A backstop (EXE-003, #422): when `main` returns while something still
+/// holds a worker's directory, such as a task the runtime's background
+/// shutdown leaves running, the process's scratch homes are removed anyway.
 struct ReleaseScratch;
 
 impl Drop for ReleaseScratch {
