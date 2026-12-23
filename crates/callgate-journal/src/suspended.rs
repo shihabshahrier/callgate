@@ -152,9 +152,11 @@ pub struct ConversationRun {
     pub finished: bool,
 }
 
-/// What a claim's lease adds to the run's wall-time limit (A2 of the review
-/// of #280): past it, the claimer's replay is over, since the wall-time
-/// kill ends it, so the run may be claimed again.
+/// What a claim's lease adds to the row's `wall_ms` (A2 of the review of
+/// #280): past it, the claimer's replay is over, since a script's run
+/// starts within its pre-run window and its wall-time kill ends it, and a
+/// one-call run's send is bounded by its call's wall time, so the run may
+/// be claimed again.
 pub const LEASE_GRACE_MS: u64 = 30_000;
 
 /// Keeps a run's end in its row only under the claim that took it: the
@@ -206,7 +208,10 @@ pub struct SuspendedRow {
     pub sequence: u64,
     /// Whether it was claimed, by the live run or a resume.
     pub taken: bool,
-    /// The run's wall-time limit, which a claim's lease is measured by.
+    /// What a claim's lease is measured by: for a script's run, its
+    /// wall-time limit plus the 60 s before the run starts (L of the
+    /// architect's review of #396 at `721a8899`); for a one-call run, its
+    /// call's wall time.
     pub wall_ms: u64,
     /// Who claimed it last, when it is claimed.
     pub claimer: Option<String>,
@@ -963,8 +968,8 @@ fn holds(row: &SuspendedRow, held: &Held) -> bool {
         && row.lease_until_ms == held.lease_until_ms
 }
 
-/// When a claim made at `now_ms` of a run with wall-time limit `wall_ms`
-/// stops holding.
+/// When a claim made at `now_ms` of a row whose lease is measured by
+/// `wall_ms` stops holding.
 fn lease_until(now_ms: u64, wall_ms: u64) -> u64 {
     now_ms
         .saturating_add(wall_ms)
