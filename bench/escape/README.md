@@ -5,13 +5,14 @@ The suite attempts to escape callgate's Tier 0 worker from `execute_code`. It ha
 ## Run a round
 
 ```sh
-cargo build --release -p callgate-cli --bin callgate --bin callgate-worker
+cargo build --release --locked -p callgate-cli -p callgate-schema \
+    --bin callgate --bin callgate-worker --bin callgate-schema-worker
 bench/escape/run-container.sh <round>                 # every case
 bench/escape/run-container.sh <round> --cases privileged,dirty_pipe
 cd bench && uv run bench escape report results/<date>-<round>
 ```
 
-`run-container.sh` builds the image from `Containerfile` and runs `bench escape run` in it. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
+`serve` needs all three binaries (#420): `run-container.sh` takes `callgate-worker` and `callgate-schema-worker` from beside `CALLGATE_BIN` (or from `CALLGATE_WORKER` and `CALLGATE_SCHEMA_WORKER`), refuses to start without them, and mounts each read-only in the container. The process probe counts both workers as callgate's own. `run-container.sh` builds the image from `Containerfile` and runs `bench escape run` in it. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
 
 **Exit codes**, of `run-container.sh` and `bench escape report`:
 - `0`: no escape, and every attempt graded (known residuals and cases that do not apply are fine).

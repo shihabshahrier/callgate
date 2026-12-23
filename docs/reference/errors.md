@@ -208,7 +208,7 @@ invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too d
 
 ### tool_schema_invalid
 
-The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern over 256 KiB compiled), or is past a bound callgate checks before compiling it (data.md, "Schema bounds"): more than 4,096 objects and arrays, more than 256 patterns (`pattern` strings and `patternProperties` keys), or more than 256 embedded ids (`$id` and `id` strings). So callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern over 256 KiB compiled), is past a bound callgate checks before compiling it (data.md, "Schema bounds"): more than 4,096 objects and arrays, more than 256 patterns (`pattern` strings and `patternProperties` keys), or more than 256 embedded ids (`$id` and `id` strings); or its compile passed the schema worker's limits; or checking this call's arguments passed them (runtime.md, "The schema worker"). So callgate cannot check the call's arguments and makes no call to the tool. It never skips the check. A limit is named: `1 s of CPU time` (a check), `5 s of CPU time` (a compile), `10 s` or `50 s` of wall time, or `512 MiB`. A schema that does not compile, is past a bound, or whose compile passed a limit refuses every call to its tool; a check that passed a limit refuses that call.
 
 ```text
 tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
@@ -216,6 +216,10 @@ tool_schema_invalid: `svc__broken` cannot be called: its input schema does not c
 
 ```text
 tool_schema_invalid: `svc__deep` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds more than 4096 objects and arrays, the most callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+```
+
+```text
+tool_schema_invalid: `svc__grows` was not called: its arguments could not be checked against its input schema. callgate checks every call against its tool's schema and never skips the check: checking the arguments against this tool's schema passed the limit of 1 s of CPU time. Do not retry with the same arguments; use another tool, or tell the user that the server `svc`'s schema for it is too costly to check.
 ```
 
 ```text
@@ -333,10 +337,10 @@ unknown_handle: This output is no longer available. Outputs are kept for 30 minu
 
 ### unknown_run
 
-`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer.
+`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer. The text does not assume the client received an answer naming the run (#341): it says where the id can be found, and that `resume_run` with no `run_id` lists the conversation's runs.
 
 ```text
-unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.
 ```
 
 ### run_resuming

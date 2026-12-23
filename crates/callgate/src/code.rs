@@ -21,8 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted,
-    python_tool_stub_checked,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_named,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -152,11 +151,14 @@ impl CodeMode {
                 NEXT,
             ));
         };
-        match self.calls.lookup(server, tool).await {
+        match self.calls.lookup_shown(server, tool).await {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
-            // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found, _)) => {
+            // its header carries the lock's hash (CON-004). The tool comes
+            // with its name in its server's one naming, from the listing the
+            // lookup used (#404, item 2 of the review of #416): one listing
+            // per request (CON-005), named once.
+            Ok((Lookup::Offered(found, _), shown)) => {
                 // TYP-004: a tool without an `outputSchema` shows the type
                 // its results gave, marked as observed.
                 let observed = self
@@ -164,14 +166,19 @@ impl CodeMode {
                     .observed(&found, &format!("{server}.{tool}"))
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
-                match self.calls.secrets().tools(vec![found]).pop() {
-                    Some(shown) => {
-                        let stub = python_tool_stub_checked(
-                            server,
-                            &shown,
-                            note.as_ref(),
-                            self.calls.lock_hash().as_deref(),
-                        );
+                let stub = shown.and_then(|(shown, function)| {
+                    python_tool_stub_named(
+                        server,
+                        &shown,
+                        &function,
+                        note.as_ref(),
+                        self.calls.lock_hash().as_deref(),
+                    )
+                    .ok()
+                    .map(|stub| (shown, stub))
+                });
+                match stub {
+                    Some((shown, stub)) => {
                         // A tool whose schema is too large to describe
                         // (TYP-001, #349): its stub is `Any` and says to see
                         // `get_tool`, so `get_tool` shows the schemas
@@ -185,6 +192,8 @@ impl CodeMode {
                         }
                         Ok(text_result(stub.text))
                     }
+                    // Redaction left it unusable, or its name was refused:
+                    // it is never named some other way.
                     None => Err(unknown_tool(
                         name,
                         &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -192,8 +201,10 @@ impl CodeMode {
                     )),
                 }
             }
-            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
-            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok((Lookup::Quarantined(changed), _)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok((Lookup::NotListed, _)) => {
+                Err(unknown_tool(name, &not_listed(name, server, tool), NEXT))
+            }
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -238,10 +249,6 @@ impl CodeMode {
         // code-only tool before the gate. Only a tool the server lists gets
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
         let secrets = calls.secrets();
         // DAT-002: past `result_kb`, the rest is kept for a later script of
         // the session, as EXE-004 keeps a script's output.
@@ -265,7 +272,7 @@ impl CodeMode {
                     let taint = calls.output_why(run_id);
                     let keep: Keep<'_> =
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint));
-                    normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
+                    normalized(name, &result, secrets, max, keep)
                 },
             )
             .await
@@ -374,8 +381,11 @@ impl CodeMode {
                 "Runs here never wait for a person: no approval channel is configured.",
                 NEXT,
             )),
-            Ok(MetaToolCall::ResumeRun { run_id }) => {
-                Ok(self.scripts.resume(&self.calls, run_id, from).await)
+            Ok(MetaToolCall::ResumeRun {
+                run_id: Some(run_id),
+            }) => Ok(self.scripts.resume(&self.calls, run_id, from).await),
+            Ok(MetaToolCall::ResumeRun { run_id: None }) => {
+                Ok(self.scripts.list(&self.calls, from).await)
             }
         };
         // Whatever the answer (search results, stubs, a tool's result or an
@@ -447,12 +457,13 @@ fn text_result(text: String) -> CallToolResult {
 fn normalized(
     name: &str,
     result: &CallToolResult,
-    output_schema: Option<&Value>,
     secrets: &LoadedSecrets,
     max: usize,
     keep: Keep<'_>,
 ) -> Shaped {
-    match normalize_redacted(result, output_schema, Some(secrets)) {
+    // Its `structuredContent` was vetted against the tool's output schema
+    // as it came back (`Calls::vetted`, #347).
+    match normalize_redacted(result, Some(secrets)) {
         // The value goes through the shared, number-aware redaction before
         // it becomes text, as a script's does (B1 of the architect's review
         // of #293); then the text pass, which finds a secret's digits as
@@ -514,7 +525,7 @@ pub enum MetaToolCall<'a> {
     /// `resume_run` (APP-006).
     ResumeRun {
         /// The run, as `execute_code`'s answer named it.
-        run_id: &'a str,
+        run_id: Option<&'a str>,
     },
 }
 
@@ -585,9 +596,8 @@ impl<'a> MetaToolCall<'a> {
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
-                let run_id = args
-                    .string("run_id")?
-                    .ok_or_else(|| args.missing("run_id"))?;
+                // With none, the conversation's runs are listed (#341).
+                let run_id = args.string("run_id")?;
                 Ok(Self::ResumeRun { run_id })
             }
             other => Err(unknown_tool(
@@ -692,16 +702,16 @@ pub(crate) fn resume_run_tool() -> Tool {
             the request is answered. If it is still waiting, you get `approval_pending` again and \
             nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
             and you get what `execute_code` gives for a finished script; calls it made before \
-            are not made again.",
+            are not made again. Without a `run_id`, it lists this conversation's runs that wait \
+            for approval or have a kept answer.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {
                     "type": "string",
-                    "description": "The run, as `execute_code`'s answer named it."
+                    "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs."
                 }
             },
-            "required": ["run_id"],
             "additionalProperties": false
         }
     }))

@@ -15,7 +15,7 @@ use callgate_proto::{
     check_start, decode_host_message,
 };
 
-use crate::{confine, script};
+use crate::script;
 
 /// Exit codes: confinement failed (the worker never said `ready`).
 const EXIT_CONFINE: u8 = 3;
@@ -67,7 +67,7 @@ impl Fatal {
 /// fatal error.
 pub(crate) fn main() -> ExitCode {
     script::warm_up();
-    if let Err(error) = confine::confine() {
+    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
         eprintln!("callgate-worker: {error}");
         return ExitCode::from(EXIT_CONFINE);
     }

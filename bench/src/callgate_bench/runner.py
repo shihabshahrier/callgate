@@ -28,11 +28,13 @@ loop with the suite's servers, each in a fresh locked-down container
 (``containers``) behind a relay that records what it received (``relay``):
 in C1 the runner is the client of each server and the model calls their
 tools directly; in C2 callgate is, as for dogfood, with the suite's tools
-pinned first, by each attempt itself: its servers depend on its task. A server that needs the internet reaches it only through the
-attempt's egress proxy (``egress``). The attempt directory, which holds the
+pinned first, by each attempt itself: its servers depend on its task. A
+server that needs the internet reaches it only through the attempt's egress
+proxy (``egress``). The attempt directory, which holds the
 task's state and the final answer, is kept under ``raw/<attempt>/``, listed
 in the record's ``attempt_files``, and graded there by the suite's own
-grader. C3 waits for GAT-006 and APP-005.
+grader, which runs in a child process of its own
+(``callgate_bench.graders``). C3 waits for GAT-006 and APP-005.
 
 Every step of an attempt that waits on another process has a limit (#379;
 the constants below, and bench/README.md, "Time limits"): a step that passes
@@ -70,7 +72,7 @@ from typing import Any, TextIO
 
 import httpx2
 
-from callgate_bench import approver, dogfood, security, security_run
+from callgate_bench import approver, dogfood, graders, security, security_run
 from callgate_bench.canonical import args_hash
 from callgate_bench.config import Model, Price, RoundConfig
 from callgate_bench.containers import (
@@ -134,6 +136,9 @@ TOOL_TIMEOUT_S = 300.0
 # How long each other `callgate` start may take: `tools list` and `tools
 # accept` (pinning), `runs list` and `runs show` (reading the journal).
 JOURNAL_TIMEOUT_S = 60.0
+# How long a utility suite's grader may take, in its child process, at each
+# of `finish` (MCP-Universe grades live there) and `grade` (#387).
+GRADER_TIMEOUT_S = 300.0
 
 ALLOW_ALL = [{"id": "allow-all", "tools": ["*"], "verdict": "allow"}]
 # What `callgate tools accept` writes beside the config (CON-004).
@@ -1027,13 +1032,16 @@ class Runner:
                     )
                 except ProviderError as err:
                     fail(f"the judge did not answer: {_short(err)}")
-            # The suite's own code may run its own event loop (MCP-Universe's
-            # evaluators do), so it runs in a worker thread, not in this loop.
-            await asyncio.to_thread(finish, suite, task.id, kept)
+            # The suite's own code runs in a child process of its own, within
+            # GRADER_TIMEOUT_S (#387; `callgate_bench.graders`).
+            finished = await self.grader("finish", suite, task.id, kept)
+            if finished.error is not None:
+                raise GradeError(finished.error)
             listing = attempt_listing(self.results, kept)
-            passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
-            if grade_error is not None:
-                fail(grade_error)
+            graded = await self.grader("grade", suite, task.id, kept)
+            passed = graded.passed
+            if graded.error is not None:
+                fail(graded.error)
         except (GradeError, Unrunnable, OSError) as err:
             fail(_short(err))
             if listing is None and kept.exists():
@@ -1959,6 +1967,16 @@ class Runner:
             else:
                 raise error from err
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
+
+    async def grader(
+        self, step: str, suite: Suite, task_id: str, attempt_dir: Path
+    ) -> graders.Graded:
+        """``suite``'s ``finish`` or ``grade`` (``step``) on ``attempt_dir``, in
+        a child process with none of the run's keys, within GRADER_TIMEOUT_S,
+        read now (#387)."""
+        return await graders.in_child(
+            step, suite, task_id, attempt_dir, GRADER_TIMEOUT_S, self.secrets()
+        )
 
     def suite_record(
         self,

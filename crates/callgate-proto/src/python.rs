@@ -79,11 +79,54 @@ pub fn identifier(name: &str) -> String {
         .collect();
     if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
         out.insert(0, '_');
+        // Within the bound, so an identifier it gives is its own (#404:
+        // `identifier(name) == name` checks a name given to a stub).
+        out.truncate(MAX_IDENTIFIER_CHARS);
     }
     if KEYWORDS.contains(&out.as_str()) {
         out.push('_');
     }
     out
+}
+
+/// The tool property a script's keyword names, by `parameters`, the stub's
+/// own table (#399): the property of the parameter the stub names
+/// `keyword`, else `keyword` itself. The one lookup [`map_keywords`] and the
+/// plan's analysis both use (item 2 of the review of `ca192107` on #401).
+pub fn property_of<'a>(parameters: &'a [(String, String)], keyword: &'a str) -> &'a str {
+    parameters
+        .iter()
+        .find(|(name, _)| name == keyword)
+        .map_or(keyword, |(_, property)| property.as_str())
+}
+
+/// A script call's `arguments`, its keywords mapped back to the tool's
+/// property names with `parameters`, the stub's own table of each
+/// parameter's name in the stub and the property it is (#399; interface.md,
+/// "names"). A keyword that is no parameter name of the stub stays as
+/// written (`**{"pull-request": 1}`). `Err` with the property when two
+/// keywords land on it (`from_=` and `**{"from": ...}`): Python's "multiple
+/// values for argument", never one of them silently.
+///
+/// Its cost is keywords × parameters: the keywords come from one frame the
+/// worker wrote, at most `MAX_MESSAGE_BYTES`, and the parameters from one
+/// tool's stub, whose walk is bounded by the stub budget.
+pub fn map_keywords(
+    parameters: &[(String, String)],
+    arguments: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if parameters.is_empty() {
+        return Ok(arguments);
+    }
+    let mut mapped = serde_json::Map::with_capacity(arguments.len());
+    for (keyword, value) in arguments {
+        let property = property_of(parameters, &keyword).to_owned();
+        if mapped.contains_key(&property) {
+            return Err(property);
+        }
+        mapped.insert(property, value);
+    }
+    Ok(mapped)
 }
 
 #[cfg(test)]

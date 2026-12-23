@@ -13,6 +13,8 @@ readme = "README.md"
 include = ["src/**/*", "README.md"]
 
 [dependencies]
+# Start-up confinement (ADR-007), shared with the schema worker (#347).
+callgate-confine.workspace = true
 callgate-proto.workspace = true
 # The Tier 0 Python interpreter (EXE-002; runtime.md).
 monty.workspace = true
@@ -37,12 +39,6 @@ nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "si
 # Syscall numbers for the seccomp allowlist (Linux); the KERN_PROCARGS2
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
-# allowlist.
-landlock.workspace = true
-seccompiler.workspace = true
 
 [lints]
 workspace = true
