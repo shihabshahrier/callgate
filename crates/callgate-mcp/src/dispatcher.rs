@@ -534,6 +534,11 @@ impl Dispatcher {
     /// group gets SIGTERM, and SIGKILL after another grace. The groups of
     /// servers that failed to start are ended too. Returns once they are
     /// gone and what they wrote on stderr is logged.
+    ///
+    /// It is final (#383, criterion 7; A of the review of #388): from its
+    /// start, the dispatcher gives no lease and starts no server, and every
+    /// request is refused with `stopping` and sends nothing. A start under
+    /// way when it begins finishes first, and its server is stopped here.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
@@ -548,7 +553,6 @@ impl Dispatcher {
         // for a process that left its group and still holds the pipe.
         self.inner.drains.close();
         let _ = tokio::time::timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;
-        self.inner.drains.reopen();
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
@@ -1706,6 +1710,83 @@ mod tests {
             ),
         ] {
             assert_eq!(read(extra.clone()), expected, "{extra}");
+        }
+    }
+
+    /// Whether process `pid` still runs: on Linux, from `/proc/<pid>/stat`,
+    /// a zombie or a dead process not counted. Elsewhere it cannot tell,
+    /// and says no.
+    fn still_runs(pid: u32) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next());
+        !matches!(state, None | Some('Z' | 'X'))
+    }
+
+    /// #383, criterion 7 (A of the architect's review of #388 at
+    /// `52dd9d12`): once `shutdown` has begun, the dispatcher gives no
+    /// lease and starts no server. A request after it is refused with
+    /// `stopping`, and nothing is sent. A start that races the shutdown
+    /// either finishes first, and the shutdown stops what it started, or
+    /// is refused: once `shutdown` returns, no process of the server runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn app_006_no_server_starts_once_the_dispatcher_has_shut_down() {
+        let scenario = Scenario::from_json(
+            &json!({"name": "svc",
+                    "tools": [{"name": "ping", "inputSchema": {"type": "object"}}]})
+            .to_string(),
+        )
+        .expect("a valid scenario");
+        let mock = StdioMock::new(&scenario);
+        for round in 0..8 {
+            let dispatcher = Arc::new(
+                Dispatcher::new(vec![
+                    ServerConfig::stdio("svc", mock.program()).args(mock.args()),
+                ])
+                .expect("valid"),
+            );
+            let before = mock.pids().len();
+            let racing = {
+                let dispatcher = Arc::clone(&dispatcher);
+                tokio::spawn(async move { dispatcher.list_tools("svc").await.map(|_| ()) })
+            };
+            // Odd rounds let the start reach the server's state first.
+            if round % 2 == 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            dispatcher.shutdown().await;
+            let raced = racing.await.expect("the racing start");
+            // A start that took the server's state before the shutdown did
+            // finishes, and its request may fail as the shutdown stops the
+            // server; one that came after is refused and starts nothing.
+            if mock.pids().len() == before {
+                let error = raced.expect_err("served with no server started");
+                assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            }
+            let running: Vec<u32> = mock
+                .pids()
+                .into_iter()
+                .filter(|pid| still_runs(*pid))
+                .collect();
+            assert!(
+                running.is_empty(),
+                "round {round}: processes of the server run after the shutdown: {running:?}"
+            );
+            let started = mock.pids().len();
+            let after = dispatcher.list_tools("svc").await;
+            let error = after.expect_err("a request after the shutdown was served");
+            assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            assert_eq!(
+                mock.pids().len(),
+                started,
+                "round {round}: a request after the shutdown started the server"
+            );
         }
     }
 }

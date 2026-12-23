@@ -360,10 +360,21 @@ impl Resume for CodeMode {
     }
 
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        // A run task from before the claim to the replay's end; none starts
+        // once `serve`'s stop has begun, and nothing is claimed then (#383,
+        // criterion 7).
+        let Some(task) = self.scripts.begin_task(run_id) else {
+            return Some(Box::new(|_from: CallContext| {
+                Box::pin(async {
+                    error_result(&crate::script::stopping(crate::script::Stopped::Resume))
+                })
+            }));
+        };
         let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();
         Some(Box::new(move |from: CallContext| {
             Box::pin(async move {
+                let _task = task;
                 let answer = match claimed {
                     Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
                     Err(answer) => answer,
