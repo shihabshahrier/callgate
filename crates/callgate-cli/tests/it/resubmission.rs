@@ -2899,7 +2899,7 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
 
     assert_eq!(code_of(&ended), "invalid_answer", "{ended}");
     assert!(
-        output(&ended).contains("plan changed since it was approved"),
+        ended.to_string().contains("plan changed since it was approved"),
         "{ended}"
     );
     assert_eq!(
@@ -2908,7 +2908,10 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
         "the run did not end once"
     );
     assert_eq!(code_of(&by_resume), "invalid_answer", "{by_resume}");
-    assert_eq!(output(&by_resume), output(&ended), "not the kept answer");
+    assert_eq!(
+        by_resume["structuredContent"], ended["structuredContent"],
+        "not the kept answer"
+    );
     assert_eq!(code_of(&by_retry), "approval_decided", "{by_retry}");
     assert!(message.contains("Plan approval needed"), "{message}");
     assert_eq!(pending.len(), 1, "{pending:?}");
