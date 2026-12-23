@@ -84,10 +84,11 @@ A budget test asserts a requirement's wall-clock budget against the code under t
 
 - **Batches.** It takes its samples in five batches, 100 ms apart. Each batch is one whole measurement of the budget (for example, 10,000 writes on an empty queue). The test computes the budget's figure (a p50, a p99, or one run's time) for each batch.
 - **The best batch decides.** The test passes when the best batch is within the budget. Slower code is slower in every batch, so it still fails; a busy box slows some batches, not the best one.
+- **The CPU clock for a path that only computes.** A measured path that runs on the test's own thread and never waits (DIS-001's search) is timed on that thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`, through `rustix`; the wall clock where there is none). Time the thread waited for a CPU is then not counted at all. With the wall clock, a search of about 1 ms was held off its CPU in more than 1% of every batch at a load of 12 to 18. A path that waits on a queue, a lock, a process or I/O stays on the wall clock, since its waits are part of its time.
 - **Nothing else.** No retry of the whole test, no `#[ignore]`, no skip on a busy machine, no wider budget. The 100 ms pauses spread the batches over time; they are not waits for an event (rule 8).
 - **The numbers are printed.** Each batch's figure goes to stderr, best first, and into the failure message; `--success-output final` shows them for a run that passed.
 - **Optimized code where the budget is for it.** A crate whose budget would measure debug code generation is optimized in test builds with `[profile.dev.package.<crate>] opt-level = 3` in the workspace `Cargo.toml`: today `callgate-journal`, the cipher's two crates, and `callgate-catalog`.
-- **Proof that it still catches slower code.** Before a budget test lands, a mutant that adds the budget's size to the measured path (to 2% of calls for a p99, to every call for a p50 or one run) fails it on each of 20 passes.
+- **Proof that it still catches slower code.** Before a budget test lands, a mutant that adds the budget's size to the measured path (to 2% of calls for a p99, to every call for a p50 or one run) fails it on each of 20 passes. On the CPU clock a sleep costs nothing, so there the mutant does the path's work more times (DIS-001's: eight times).
 
 | Test | Where | Budget |
 |---|---|---|
