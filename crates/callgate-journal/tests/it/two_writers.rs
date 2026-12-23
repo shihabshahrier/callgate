@@ -338,3 +338,39 @@ async fn jrn_001_two_processes_appending_to_one_run_never_fork_its_chain() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_state_rebuilt_after_another_process_ended_the_run_is_dropped() {
+    // The architect on #368 (the merge `2577da3d`): no `run_state` follows
+    // a run's `run_finished`, also when another process stored the end.
+    // B has the run's chain cached; A ends the run; B's `suspended`, built
+    // on its cached head, meets the taken index, and the rebuild reads the
+    // stored chain, which now ends the run: the state is dropped, and the
+    // run stays whole and writable in B.
+    const R: &str = "run_368_end";
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("journal.db");
+    let a = journal_at(&path).await;
+    let b = journal_at(&path).await;
+
+    b.run_started(RunRecord::new(R, "python")).await;
+    b.call(CallRecord::new(R, 1, "svc.refund", json!({"order": "o-1"})))
+        .await;
+    b.flush().await.expect("B stores the run");
+
+    a.run_finished(RunFinished::new(R, RunEnd::Done)).await;
+    a.flush().await.expect("A ends the run");
+
+    b.run_state(R, RunStateKind::Suspended).await;
+    let flushed = b.flush().await;
+    assert!(flushed.is_ok(), "B's state after A's end: {flushed:?}");
+    let entries = stored(&path, R).await;
+    assert_eq!(
+        kinds(&entries).last(),
+        Some(&EntryKind::RunFinished),
+        "a state was stored after the run's end: {:?}",
+        kinds(&entries)
+    );
+    assert_whole(&entries, R);
+    assert!(b.ensure_writable(R).is_ok(), "the run failed in B");
+}
