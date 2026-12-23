@@ -2190,6 +2190,57 @@ async fn jrn_001_frames_it_cannot_copy_are_tried_once_per_quiet_interval(#[case]
     drop(checkpoints);
 }
 
+/// #378, the ruling on A's form (#417): a checkpoint that copies some
+/// frames and leaves some arms the count trigger again, as in the ordinary
+/// case of a short read that overlaps one checkpoint. A read begins after
+/// a note and before three more; the quiet trigger's checkpoint copies the
+/// first note's frames and leaves the others; the read then ends. With
+/// `quiet` held from then on, and not released again, over 1,000 frames
+/// are committed: a checkpoint must come. Only the count trigger can start
+/// it: the WAL stays under B, and `quiet` holds for two minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_checkpoint_that_copies_some_frames_and_leaves_some_arms_the_count_trigger() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "checkpointed"]).await;
+    note(&serve.client).await;
+    setup.held("quiet").await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    for _ in 0..3 {
+        note(&serve.client).await;
+    }
+    setup.release("quiet");
+    setup.held("checkpointed").await;
+    setup.hold_again("quiet");
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    setup.let_one_go("checkpointed").await;
+
+    script(&serve.client, "blob", 1).await;
+    let deadline = Instant::now() + WITHIN;
+    while !setup.holds_at("checkpointed") {
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint within {WITHIN:?} of over 1,000 frames committed with `quiet` held, \
+             after a checkpoint that copied some frames and left some: the count trigger is \
+             off"
+        );
+        note(&serve.client).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !setup.holds().join("quiet-release").exists(),
+        "the test released `quiet`"
+    );
+    assert!(
+        wal_in_use(&setup.wal()) < WAL_BOUND,
+        "the WAL passed B: a writer past B may have started the checkpoint"
+    );
+
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
+    serve.stop().await;
+    drop(checkpoints);
+}
+
 /// Waits until the task holds at one of `stages`, and gives the first of
 /// them, in their order, that it holds at.
 async fn next_stop<'a>(setup: &Setup, stages: &[&'a str], what: &str) -> &'a str {
