@@ -495,8 +495,8 @@ class Containers:
 
     - Every container: non-root, ``--cap-drop ALL``, ``no-new-privileges``,
       process and memory limits, a read-only root with bounded tmpfs (not
-      ``noexec``) where it may write, a bounded ``/dev/shm`` and a bounded
-      log, a name, and no published port, host namespace or Docker socket.
+      ``noexec``) where it may write, ``/dev/shm`` one of them, and a
+      bounded log, a name, and no published port, host namespace or Docker socket.
     - A server's container has no mount: the image holds its fixture files.
     - callgate's container has one mount, the attempt's directory, where its
       config, binary, keys' file and journal are. It is created here and run
@@ -580,8 +580,10 @@ class Containers:
             f"{workdir}:size={TMPFS_SIZE},{owner},exec",
             "--tmpfs",
             f"{home}:size={HOME_TMPFS_SIZE},{owner},exec",
-            "--shm-size",
-            SHM_SIZE,
+            # Not `--shm-size`, which mounts /dev/shm `noexec` (ruling 6 of
+            # the architect's review of #395 at `60940622`).
+            "--tmpfs",
+            f"/dev/shm:rw,exec,size={SHM_SIZE}",
             "-w",
             workdir,
             "--cap-drop",
