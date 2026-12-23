@@ -43,6 +43,15 @@ pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
 /// How long `stop` waits for observed types' queued samples to be stored
 /// (TYP-004).
 const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `stop` waits, in all, for this process's run tasks to end (#383,
+/// criterion 7), from the moment the live waits are told to end. Measured
+/// on #388 with N runs waiting live, all concluding at once at the stop,
+/// on the dev box at a load of 17 to 19: the worst wait seen was 928 ms (64
+/// runs, `durability = "fsync"`); 301 ms with `process`, and 492 ms for 16
+/// runs with `fsync`.
+const STOP_RUNS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -200,6 +209,8 @@ pub(crate) struct Parts {
     /// The sweep that ends refused stored runs while `serve` runs (R6 of
     /// the re-check of #291), stopped first.
     pub(crate) sweeper: Option<crate::script::Sweeper>,
+    /// The run tasks `stop` waits for, in code mode (#383, criterion 7).
+    pub(crate) run_tasks: Option<Arc<crate::script::RunTasks>>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -301,6 +312,7 @@ impl Service {
                 // denied, and soon after one expires (R6 of the re-check of
                 // #291).
                 parts.sweeper = scripts.sweep_refused(calls.clone());
+                parts.run_tasks = Some(scripts.run_tasks());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -330,19 +342,36 @@ impl Service {
     /// Says that `serve` is beginning its own shutdown, before it stops
     /// serving: the calls it then cancels are not clients going away, so
     /// an approval request one of them asked records no failure (#350).
-    /// [`stop`](Self::stop) says so too.
+    /// From now on no run task starts (#383, criterion 7): a script's call
+    /// that would start a run, and a `resume_run` or a `requestState`
+    /// retry that would resume one, is answered `executor_unavailable`
+    /// ("callgate is stopping"), so the runs [`stop`](Self::stop) waits for
+    /// only end. `stop` says so too.
     pub fn begin_stop(&self) {
         if let Some(parts) = &self.parts {
-            parts
+            let before = parts
                 .stopping
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tasks) = &parts.run_tasks {
+                tasks.close();
+            }
+            // Once, when the stop begins: the tests of #383's criterion 7
+            // wait for this line before a call goes on.
+            if !before {
+                tracing::info!("serve is stopping: from now on no run starts or resumes");
+            }
         }
     }
 
-    /// Stops the downstream servers, then waits until the journal has
-    /// stored every record, and closes it (its WAL checkpointed).
+    /// Stops the downstream servers. Then each stored run that waits live
+    /// for a person stops waiting, and `stop` waits for every run task of
+    /// this process to end, its records stored and its row released, up
+    /// to `STOP_RUNS`; the next `serve` resumes a stored one at once (#383,
+    /// criterion 7). Then waits until the journal has stored every record,
+    /// and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         self.begin_stop();
+        crate::script::hold_if_asked("stop_began").await;
         let Some(mut parts) = self.parts else {
             return Ok(());
         };
@@ -353,6 +382,22 @@ impl Service {
             listener.abort();
         }
         parts.dispatcher.shutdown().await;
+        // Released only now (#383, criterion 3): the front end has stopped
+        // and the dispatcher has shut down for good, so a run sends nothing
+        // more (a call it makes from now on is refused with cause
+        // `stopping`, and no server starts again), and a call it had in
+        // flight has ended with its record. The live waits
+        // end, and the stop waits for every run task of this process to end
+        // (criterion 7): its end or suspension journaled, its conversation
+        // written, its row released. One deadline for the whole wait, from
+        // the moment the live waits are told to end (condition 2).
+        let deadline = tokio::time::Instant::now() + STOP_RUNS;
+        if let Some(suspensions) = &parts.suspensions {
+            suspensions.end_live_waits();
+        }
+        if let Some(tasks) = &parts.run_tasks {
+            tasks.wait_until(deadline).await;
+        }
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
         // Samples queued before the stop are kept for the next start; a
@@ -676,6 +721,7 @@ pub(crate) async fn open(
             pending,
             suspensions,
             sweeper: None,
+            run_tasks: None,
             stopping,
         },
     ))

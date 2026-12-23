@@ -1722,6 +1722,18 @@ impl Journal {
         }
     }
 
+    /// Waits until every record queued before this call is stored, as
+    /// [`flush`](Self::flush) does, and says whether every record of run
+    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)). A store
+    /// error is left for `flush` to report: a stored run is released only
+    /// once its own records are stored (#383).
+    pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
+        self.ensure_writable(run_id)
+    }
+
     /// Stores every record queued so far ([`flush`](Self::flush)), then
     /// closes the store, so a SQLite journal is checkpointed and its `-wal`
     /// and `-shm` files are gone when this returns (#131). Dropping the
@@ -4278,6 +4290,11 @@ mod tests {
     /// outcome is sealed on the caller's task before it is queued, and
     /// recording it adds under 1 ms p99, as every hot-path write must
     /// (JRN-001). Each outcome is 4 KiB of JSON.
+    ///
+    /// A budget test (#415; testing.md, "Budget tests"): five batches of
+    /// 5,000 outcomes, each on an empty queue and 100 ms after the last,
+    /// and the best batch's p99 is held to the budget. Slower code is slower in every batch; a busy box slows
+    /// some batches, not the best one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_004_recording_an_outcome_adds_under_1_ms_p99() {
         let journal = Journal::new(
@@ -4285,20 +4302,33 @@ mod tests {
             JournalConfig::default().result_key(ResultKey::new(RESULT_KEY)),
         );
         let outcome = json!({"result": {"issues": "x".repeat(4096)}});
-        let mut samples = Vec::with_capacity(5_000);
-        for seq in 1..=5_000u64 {
-            let outcome = outcome.clone();
-            let started = Instant::now();
-            journal.record_outcome("run_1", seq, outcome).await;
-            samples.push(started.elapsed());
+        let mut p99s = Vec::with_capacity(5);
+        let mut seq = 0u64;
+        for _ in 0..5 {
+            // Each batch starts on an empty queue, as the test's one batch
+            // did before #415.
+            journal.flush().await.expect("stored");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut samples = Vec::with_capacity(5_000);
+            for _ in 0..5_000 {
+                seq += 1;
+                let outcome = outcome.clone();
+                let started = Instant::now();
+                journal.record_outcome("run_1", seq, outcome).await;
+                samples.push(started.elapsed());
+            }
+            samples.sort();
+            p99s.push(samples[samples.len() * 99 / 100]);
         }
         journal.flush().await.expect("stored");
         assert!(journal.ensure_writable("run_1").is_ok());
-        samples.sort();
-        let p99 = samples[samples.len() * 99 / 100];
+        p99s.sort();
+        // Shown with `--success-output`, for the numbers a run had.
+        eprintln!("batch p99s, best first: {p99s:?}");
         assert!(
-            p99 < Duration::from_millis(1),
-            "p99 of recording an outcome is {p99:?}"
+            p99s[0] < Duration::from_millis(1),
+            "p99 of recording an outcome is {:?} in the best of five batches ({p99s:?})",
+            p99s[0]
         );
     }
 
@@ -4344,6 +4374,30 @@ mod tests {
             );
             assert!(journal.ensure_writable("run_2").is_ok());
         }
+    }
+
+    /// #383: `flush_run` returns once every record queued before it is
+    /// stored, and reports only its own run's failure. The store error is
+    /// left for `flush` to report.
+    #[tokio::test]
+    async fn app_006_flush_run_reports_only_its_own_runs_records() {
+        let keyless = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        // Not stored: there is no result key.
+        keyless
+            .record_outcome("run_1", 1, json!({"result": 1}))
+            .await;
+        keyless.run_started(RunRecord::new("run_2", "python")).await;
+        assert!(keyless.flush_run("run_2").await.is_ok());
+        assert_eq!(
+            keyless.entries("run_2").await.expect("entries").len(),
+            1,
+            "run_2's record is stored when flush_run returns"
+        );
+        assert!(keyless.flush_run("run_1").await.is_err());
+        assert!(
+            keyless.flush().await.is_err(),
+            "the store error is left for flush"
+        );
     }
 
     /// Q6 on #280: `runs list` stays read-only, and shows a stored run
