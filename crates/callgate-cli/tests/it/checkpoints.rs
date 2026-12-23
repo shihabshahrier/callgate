@@ -840,8 +840,9 @@ impl Drop for EveryHit {
 /// before a quiet interval has passed. A reader holds frames while the WAL
 /// in use is between R and B, and writes go on. The test steps the quiet
 /// trigger (the `quiet` stage) past R, one release a script; the task's
-/// first close finds the tail not fully copied: no restart write, and the
-/// turn given back. Then:
+/// first close finds the tail not fully copied: no restart write, nothing
+/// written (its count is kept, E2 of the third read), and the turn given
+/// back. Then:
 /// - With `quiet` held, five scripts bring no checkpoint and no close: the
 ///   cycle copied nothing, so the count trigger is off (the second review
 ///   of #417, A).
@@ -850,7 +851,8 @@ impl Drop for EveryHit {
 ///   it decides on a close: the close's own quiet interval has not passed
 ///   (`wait_over` reads the same stage), so none goes to close.
 /// - Once it has (`quiet` released, and left so), the next cycle closes,
-///   and with the reader gone the close restarts the WAL.
+///   and with the reader gone the close restarts the WAL; its write
+///   carries both closes.
 ///
 /// Every call is answered throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -905,20 +907,12 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         !held("restart_write"),
         "a close whose tail did not copy everything made its restart write"
     );
-    // The close counts itself in one small write after its tail, still
-    // under the turn.
-    let deadline = Instant::now() + WITHIN;
-    while closes(&setup.journal()).await < 1 {
-        assert!(
-            Instant::now() < deadline,
-            "the close was not counted within {WITHIN:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // A close that falls short writes nothing of its own: its count is
+    // kept for the next count write (E2 of the third read of #417).
     assert_eq!(
         closes(&setup.journal()).await,
-        1,
-        "the close is counted once"
+        0,
+        "a close that fell short wrote its count"
     );
     assert_eq!(
         wal_checkpoint_sequence(&setup.wal()),
@@ -970,8 +964,9 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
     );
     assert_eq!(
         closes(&setup.journal()).await,
-        1,
-        "a second close before a quiet interval had passed"
+        0,
+        "a count written before the WAL restarted: a close that fell short wrote it, or a \
+         second close came before a quiet interval had passed"
     );
 
     // The close's quiet interval passes (`quiet` released, and left so):
@@ -995,7 +990,7 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
     assert_eq!(
         closes(&setup.journal()).await,
         2,
-        "the WAL restarted, but not by the second close"
+        "the second close's restart write carries both closes"
     );
     assert!(
         wal_in_use(&setup.wal()) < WAL_CLOSE,
