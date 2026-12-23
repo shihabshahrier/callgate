@@ -776,6 +776,9 @@ impl Approver {
         suspend: Option<Suspend<'_>>,
     ) -> Waited {
         let now = self.engine.now_ms();
+        // Its claimer journaled the answer already (E of the review of
+        // #396): it is not journaled twice.
+        let journal = !suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
         let row = match self.engine.row(approval_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Waited::Answered(Answered::Unavailable),
@@ -803,7 +806,9 @@ impl Approver {
                 }),
                 // Answered meanwhile: read as it was decided.
                 Ok(false) => match self.engine.row(approval_id).await {
-                    Ok(Some(row)) => Waited::Answered(self.act(&row, call).await),
+                    Ok(Some(row)) => {
+                        Waited::Answered(self.act_journaling(&row, call, journal).await)
+                    }
                     _ => Waited::Answered(Answered::Unavailable),
                 },
                 Err(error) => {
@@ -812,7 +817,7 @@ impl Approver {
                 }
             };
         }
-        Waited::Answered(self.act(&row, call).await)
+        Waited::Answered(self.act_journaling(&row, call, journal).await)
     }
 
     /// The person's refusal of a resumed call, from the request it asked
@@ -822,8 +827,13 @@ impl Approver {
     /// once, as [`act`](Self::act) journals a decided request. `None` while
     /// the request is pending and unexpired, or approved, or cannot be
     /// read: the gate's own verdict then decides, and an ask answers from
-    /// the request as before.
-    pub(crate) async fn refused_before(&self, approval_id: &str) -> Option<Refused> {
+    /// the request as before. A claimer that journaled the answer already
+    /// (`journaled`; E of the review of #396) does not journal it again.
+    pub(crate) async fn refused_before(
+        &self,
+        approval_id: &str,
+        journaled: bool,
+    ) -> Option<Refused> {
         let now = self.engine.now_ms();
         let mut row = self.engine.row(approval_id).await.ok()??;
         if row.state == ApprovalState::Pending && now >= row.expires_at_ms {
@@ -845,30 +855,53 @@ impl Approver {
             },
             ApprovalState::Pending | ApprovalState::Approved => return None,
         };
-        self.engine.journal_decided(&row, now).await;
+        if !journaled {
+            self.engine.journal_decided(&row, now).await;
+        }
         Some(refused)
     }
 
     /// What a decided request means for `call`, its one item: see
     /// [`act_each`](Self::act_each).
     async fn act(&self, row: &ApprovalRow, call: &Called<'_>) -> Answered {
-        self.act_each(row, std::slice::from_ref(call))
+        self.act_journaling(row, call, true).await
+    }
+
+    /// [`act`](Self::act), with the request's answer journaled only when
+    /// `journal`: a resumed call's claimer may have journaled it already
+    /// (E of the review of #396).
+    async fn act_journaling(
+        &self,
+        row: &ApprovalRow,
+        call: &Called<'_>,
+        journal: bool,
+    ) -> Answered {
+        self.act_each(row, std::slice::from_ref(call), journal)
             .await
             .pop()
             .unwrap_or(Answered::Unavailable)
     }
 
     /// What a decided request means for `calls`, its items in order:
-    /// journaled once, here, and an approval made each call's permit proof
-    /// only through the engine, which verifies and spends each item on its
-    /// own. A denial or an expiry answers every call alike.
-    async fn act_each(&self, row: &ApprovalRow, calls: &[Called<'_>]) -> Vec<Answered> {
+    /// journaled once, here (unless `journal` is false: a resumed call's
+    /// claimer journaled it already, E of the review of #396), and an
+    /// approval made each call's permit proof only through the engine,
+    /// which verifies and spends each item on its own. A denial or an
+    /// expiry answers every call alike.
+    async fn act_each(
+        &self,
+        row: &ApprovalRow,
+        calls: &[Called<'_>],
+        journal: bool,
+    ) -> Vec<Answered> {
         let now = self.engine.now_ms();
         let id = &row.approval_id;
         let all = |answered: &dyn Fn() -> Answered| calls.iter().map(|_| answered()).collect();
         match row.state {
             ApprovalState::Approved => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 let mut answers = Vec::with_capacity(calls.len());
                 for (index, call) in calls.iter().enumerate() {
                     let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -888,13 +921,17 @@ impl Approver {
                 answers
             }
             ApprovalState::Denied => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 all(&|| Answered::Denied {
                     approval_id: id.clone(),
                 })
             }
             ApprovalState::Expired => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 all(&|| Answered::Expired {
                     approval_id: id.clone(),
                 })

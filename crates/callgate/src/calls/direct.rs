@@ -22,7 +22,7 @@
 //!   its result's taint are what they would have been had it not waited.
 //!   The answer is kept on the run's row for every later resume.
 
-use callgate_journal::{RunEnd, SuspendedRow};
+use callgate_journal::{ApprovalState, RunEnd, SuspendedRow};
 use callgate_mcp::{CallContext, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
@@ -35,8 +35,8 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ending, joined, kept_refusal, lost_claim,
-    retried_row, take, take_retried, waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, ending, joined, journal_decided_once,
+    kept_refusal, lost_claim, retried_row, take, take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -342,6 +342,18 @@ impl Calls {
                 return kept.answer;
             }
         };
+        // The request's answer is in the run's chain once before its end,
+        // however the run ends from here (E of the architect's review of
+        // #396): journaled now, unless an earlier claimer of the run got it
+        // stored, which the chain just read says. The call decided again
+        // below does not journal it a second time.
+        let resumed = RowHold::claimed(&row);
+        if self
+            .journal_answer_once(run_id, &stored.approval_id, Some(&recorded))
+            .await
+        {
+            resumed.set_answer_journaled();
+        }
         let full = call.full_name();
         match recorded
             .serve(&self.journal, SEQUENCE, &full, &call.arguments)
@@ -403,7 +415,6 @@ impl Calls {
             }
         };
         let waits = stored.waits();
-        let resumed = RowHold::claimed(&row);
         let storing = Storing {
             suspensions,
             snapshot: &stored.snapshot,
@@ -534,6 +545,42 @@ impl Calls {
         ended.answer
     }
 
+    /// Journals request `approval_id`'s answer in claimed run `run_id`
+    /// once, when it is decided (E of the architect's review of #396):
+    /// unless the run's chain holds its record, an earlier claimer having
+    /// got it stored. `recorded` is the chain already read and verified;
+    /// with none it is read here. Whether the answer is in the chain now,
+    /// so the call decided again journals it no second time. A request
+    /// still pending past its expiry is not: the call's decision expires
+    /// it, and the expiry is journaled there.
+    async fn journal_answer_once(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        recorded: Option<&Recorded>,
+    ) -> bool {
+        let Some(approver) = self.approver() else {
+            return false;
+        };
+        let engine = approver.engine();
+        let request = match engine.row(approval_id).await {
+            Ok(Some(request)) if request.state != ApprovalState::Pending => request,
+            Ok(_) => return false,
+            Err(error) => {
+                tracing::warn!(run_id, approval_id, error = %error, "an approval request cannot be read");
+                return false;
+            }
+        };
+        let chain = match recorded {
+            Some(recorded) => Ok(recorded.holds_approval(approval_id)),
+            None => crate::recorded::approvals_recorded(&self.journal, run_id)
+                .await
+                .map(|recorded| recorded.contains(approval_id)),
+        };
+        journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
+        true
+    }
+
     /// Ends one-call run `row`, claimed, with `error`, its call not sent:
     /// journaled as failed with `error`'s code, at its call when `at_call`
     /// (with the cause `error` names, such as `replay_diverged`), and kept
@@ -550,6 +597,13 @@ impl Calls {
         // of the architect's review of #396).
         if !ending(suspensions, row).await {
             return lost_claim(self, suspensions, &row.run_id, from).await;
+        }
+        // A run ended before its chain was read (its state does not open)
+        // still gets its request's answer, once (E of the architect's
+        // review of #396); one ended at its call got it already.
+        if !at_call {
+            self.journal_answer_once(&row.run_id, &row.approval_id, None)
+                .await;
         }
         let answer = error_result(error);
         let cause = error

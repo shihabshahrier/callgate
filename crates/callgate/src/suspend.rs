@@ -872,6 +872,10 @@ pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
 pub(crate) struct RowHold {
     stored: AtomicBool,
     held: std::sync::Mutex<Option<Held>>,
+    /// Whether its claimer journaled the request's answer already, once
+    /// (E of the architect's review of #396): the call it decides again
+    /// then journals it no second time.
+    answer_journaled: AtomicBool,
 }
 
 impl RowHold {
@@ -885,7 +889,18 @@ impl RowHold {
         Self {
             stored: AtomicBool::new(true),
             held: std::sync::Mutex::new(Some(row.held())),
+            answer_journaled: AtomicBool::new(false),
         }
+    }
+
+    /// Whether its claimer journaled the request's answer already.
+    pub(crate) fn answer_journaled(&self) -> bool {
+        self.answer_journaled.load(Ordering::Relaxed)
+    }
+
+    /// Its claimer journaled the request's answer, once.
+    pub(crate) fn set_answer_journaled(&self) {
+        self.answer_journaled.store(true, Ordering::Relaxed);
     }
 
     /// Whether the run has a row.

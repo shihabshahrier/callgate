@@ -1700,8 +1700,9 @@ impl Calls {
         // A person's refusal of the call before its run was suspended is
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
+        let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
         if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
-            && let Some(refused) = approver.refused_before(approval_id).await
+            && let Some(refused) = approver.refused_before(approval_id, journaled).await
         {
             call = call.refused_before(refused);
         }

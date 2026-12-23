@@ -2679,11 +2679,13 @@ async fn standing(
 /// stopped may have left the claim with or without the record. A chain
 /// that cannot be read or does not verify (`Err`) gets the record all the
 /// same: only [`end_refused`] passes one, where nothing runs and a second
-/// record is better than none; [`Scripts::continue_plan`] ends a run over
-/// such a chain before this. A claimer that outlived its lease, and whose
+/// record is better than none; [`Scripts::continue_plan`] and
+/// [`Calls::send_claimed`] end a run over such a chain before this.
+/// `send_claimed` journals a one-call run's answer here, once, whatever
+/// way the run ends after (E of the review of #396). A claimer that outlived its lease, and whose
 /// queued record is stored late, can still leave a second record: the
 /// lease already counts it as stopped.
-async fn journal_decided_once(
+pub(crate) async fn journal_decided_once(
     engine: &Approvals,
     run_id: &str,
     request: &ApprovalRow,
