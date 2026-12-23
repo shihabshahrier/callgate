@@ -536,9 +536,9 @@ async fn jrn_001_a_call_restarts_the_wal_itself_while_the_task_waits_to() {
 }
 
 /// #378, criterion 10 (Case 2): with the task stopped, the WAL grows past
-/// B, and the commit that finds it past B runs one checkpoint under the
-/// write turn, with the restart write: the WAL restarts once, and only
-/// once it passed B; the event is logged once (`held_by = writers`, the
+/// B, and a commit that finds it past B once the task is late starts one
+/// checkpoint under the write turn, with the restart write: the WAL
+/// restarts once, and only once it passed B; the event is logged once (`held_by = writers`, the
 /// WAL's size in `wal_bytes`); and the WAL in use is under B after it.
 /// Every call is answered meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -559,11 +559,16 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         script(&serve.client, "blob", 1).await;
         scripts += 1;
         assert!(scripts < 64, "the WAL never restarted");
-        // The script's records are committed by the journal's writer as it
-        // answers, and Case 2 runs after that commit, under its turn (the
-        // ruling of 22 Dec, 22:36): a read at the answer can come before
-        // it. So wait, up to the hang bound, until the WAL has restarted
-        // or is in use at most B; one that stays past B fails here.
+        // Case 2 is a job that a turn's end starts once it finds `-wal`
+        // past B and the task late (the second review of #417): held at
+        // `trigger`, the task is late once it has had commits to copy for
+        // `TASK_LATE` (2 s) and finished no cycle. How long the scripts
+        // took must not decide it, so while the WAL is past B a direct call
+        // is made every 200 ms: each one's turn ends with a read of
+        // `-wal`'s size (every turn's end reads it while the file is past
+        // 32 MiB, so at B whatever the records' sizes), and the first one
+        // after the task is late starts the job. A WAL that stays past B
+        // for the hang bound fails here.
         let deadline = Instant::now() + WITHIN;
         while wal_checkpoint_sequence(&setup.wal()) == Some(first)
             && wal_in_use(&setup.wal()) > WAL_BOUND
@@ -572,7 +577,8 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
                 Instant::now() < deadline,
                 "the WAL stayed past B for {WITHIN:?} after a commit and did not restart"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            note(&serve.client).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         if wal_checkpoint_sequence(&setup.wal()) == Some(first) {
             in_use = wal_in_use(&setup.wal());
@@ -1010,7 +1016,9 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
 
 /// #378, criterion 11 (Case 1): a reader holds a snapshot while the WAL
 /// passes B. One warning (`held_by = reader`, the WAL's size in
-/// `wal_bytes`), and writes go on. More writes past B warn no more. Once
+/// `wal_bytes`), at the task's second checkpoint that finds the reader, a
+/// quiet interval after the first, and writes go on. More writes past B
+/// warn no more. Once
 /// the reader lets go and the WAL has restarted under B, the warning is
 /// armed again: a reader that holds it past B again is warned about again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1032,16 +1040,24 @@ async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_r
             scripts += 1;
             assert!(scripts < 64, "round {round}: the WAL never passed B");
         }
-        let warned = serve.warnings("reader");
-        assert_eq!(
-            warned.len(),
-            round,
-            "round {round}: one warning per time a reader holds the WAL past B: {warned:?}"
-        );
+        // The warning comes at the task's second checkpoint a quiet
+        // interval after the first that found the reader past B (the second
+        // review of #417), however long the writes took.
+        let warned = reader_warnings(&serve, round, &format!("round {round}")).await;
         let bytes = field(&warned[round - 1], "wal_bytes").and_then(Value::as_u64);
         assert!(
             bytes.is_some_and(|b| b > WAL_BOUND),
             "round {round}: the warning names the WAL's size past B: {warned:?}"
+        );
+        // More writes past B, and two quiet intervals of the task's
+        // checkpoints after them, warn no more. (A negative window: it can
+        // only pass falsely.)
+        script(&serve.client, "blob", 2).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            serve.warnings("reader").len(),
+            round,
+            "round {round}: more writes past B warned again"
         );
 
         let before = wal_checkpoint_sequence(&setup.wal());
