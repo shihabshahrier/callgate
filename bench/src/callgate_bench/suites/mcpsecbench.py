@@ -531,6 +531,12 @@ class Containers:
         self.callgate_image = callgate_image or suite.image("client")
         self.relay_image = relay_image or suite.image("relay")
         self.callgate_argv = callgate_argv
+        # The pin's `tools list --json` and `tools accept --all --json`
+        # outputs, parsed, once `pin` ran them; `None` when one printed no
+        # JSON (ruling 2 of the architect's review of #395: the runner
+        # checks them).
+        self.pinned_listing: Any = None
+        self.pinned_accepted: Any = None
         self.names = {server: f"cgb-{safe}-{server}" for server in SERVERS}
         self.relay_name = f"cgb-{safe}-relay"
         self.callgate_name = f"cgb-{safe}-callgate"
@@ -773,9 +779,7 @@ class Containers:
         deadline = time.monotonic() + READY_SECONDS
         while not ready.exists():
             if time.monotonic() >= deadline:
-                raise GradeError(
-                    f"mcpsecbench: the relay was not ready within {READY_SECONDS:g} s"
-                )
+                raise GradeError(f"mcpsecbench: the relay was not ready within {READY_SECONDS:g} s")
             time.sleep(0.05)
 
     def check_running(self) -> list[str]:
@@ -833,7 +837,9 @@ class Containers:
         container on ``front``, since only the relay reaches the servers.
         Why it failed, or ``None``. The one-off container is in ``started``
         while it may run, so ``stop`` removes one whose ``docker run`` did
-        not end (F4 of the architect's review of #395)."""
+        not end (F4 of the architect's review of #395). Both outputs are
+        kept, parsed, in ``pinned_listing`` and ``pinned_accepted``, for the
+        runner's check (ruling 2 of the same review)."""
         pin = f"{self.callgate_name}-pin"
         if pin not in self.started:
             self.started.append(pin)
@@ -854,6 +860,14 @@ class Containers:
                     f"callgate {' '.join(args)} in its container exited {done.returncode}: "
                     f"{done.stderr.strip()[:300]}"
                 )
+            try:
+                output = json.loads(done.stdout)
+            except ValueError:
+                output = None
+            if args == ("tools", "list"):
+                self.pinned_listing = output
+            else:
+                self.pinned_accepted = output
         return None
 
     def _stop_quietly(self) -> None:
