@@ -160,21 +160,60 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Starts a worker (counted in `starting` by the caller) and records
-    /// the start.
-    async fn start_worker(&self) -> Result<Worker, ExecError> {
+    /// Starts a worker, counted in `starting` by the caller under
+    /// `counted`, and records the start. The count is taken back here,
+    /// under the same lock as the start's record, and `counted` with it; a
+    /// failed start wakes a checkout waiting for a slot, as `returned`
+    /// says.
+    async fn start_worker(&self, mut counted: Starting<'_>) -> Result<Worker, ExecError> {
         let began = Instant::now();
         let started = self.sandbox.spawn().await;
         let mut state = self.state();
         state.metrics.starting -= 1;
+        counted.armed = false;
         match &started {
             Ok(_) => {
                 state.metrics.started += 1;
                 state.metrics.last_start = began.elapsed();
             }
-            Err(_) => state.metrics.start_failures += 1,
+            Err(_) => {
+                state.metrics.start_failures += 1;
+                // Its slot is free again: a checkout waiting for one starts
+                // a worker itself, or reports why it cannot.
+                drop(state);
+                self.returned.notify_one();
+            }
         }
         started
+    }
+}
+
+/// A worker start counted in `starting`, from the count until
+/// [`Inner::start_worker`] takes it back. Dropped before that, because
+/// the future that started it was dropped mid-start (a claimer's give-up,
+/// L of the architect's review of #396; a dropped request), it takes the
+/// count back itself and wakes a checkout that waits for a slot, which
+/// may have seen this one as taken (the tester's L finding on #396,
+/// ruled in 8009420316). The half-started process goes with the spawn's
+/// future (`kill_on_drop`).
+struct Starting<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl<'a> Starting<'a> {
+    /// A start the caller has just counted in `inner`'s `starting`.
+    fn counted(inner: &'a Inner) -> Self {
+        Self { inner, armed: true }
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.state().metrics.starting -= 1;
+            self.inner.returned.notify_one();
+        }
     }
 }
 
@@ -212,7 +251,7 @@ impl WorkerPool {
         let mut starting = tokio::task::JoinSet::new();
         for _ in 0..options.size {
             let inner = inner.clone();
-            starting.spawn(async move { inner.start_worker().await });
+            starting.spawn(async move { inner.start_worker(Starting::counted(&inner)).await });
         }
         while let Some(started) = starting.join_next().await {
             let worker = started_worker(started)?;
@@ -249,7 +288,10 @@ impl WorkerPool {
                 start_one
             };
             if start_one {
-                let worker = self.inner.start_worker().await?;
+                let worker = self
+                    .inner
+                    .start_worker(Starting::counted(&self.inner))
+                    .await?;
                 self.inner.state().metrics.busy += 1;
                 return Ok(PooledWorker::new(&self.inner, worker));
             }
@@ -329,7 +371,7 @@ impl Drop for PooledWorker {
         drop(state);
         let inner = self.inner.clone();
         runtime.spawn(async move {
-            if let Ok(worker) = inner.start_worker().await {
+            if let Ok(worker) = inner.start_worker(Starting::counted(&inner)).await {
                 inner.state().idle.push_back(worker);
             }
             // On a failed start, a waiting checkout starts one itself and
