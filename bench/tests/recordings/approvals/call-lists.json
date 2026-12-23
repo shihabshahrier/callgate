@@ -1,6 +1,6 @@
 {
- "expires_at": "2026-12-23T11:42:02.093Z",
- "id": "apr_5H3PQNTXYJKV5X9F1GYAKMFCPA",
+ "expires_at": "2026-12-23T20:13:02.202Z",
+ "id": "apr_52TQ10XZFAZVCF54XWTVRGBX5Q",
  "items": [
   {
    "args_hash": "4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08",
@@ -46,6 +46,6 @@
   }
  ],
  "kind": "call",
- "run_id": "run_01MAHB8T86F8E1P334K8NHXPKD",
- "text": "Approval needed · run run_01MAHB8T86F8E1P334K8NHXPKD · user local · expires in 1 min\n  1  bank.send_email  body=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (50 more characters not shown) cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[\\\"a@x.org\\\",\\\"b@x.org\\\"]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the policy asks for this call\n     arguments: sha256 4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08\n  [approve] [deny]\n"
+ "run_id": "run_01MAJ8GFRMPG72ZBPK9BG3Z485",
+ "text": "Approval needed · run run_01MAJ8GFRMPG72ZBPK9BG3Z485 · user local · expires in 1 min\n  1  bank.send_email  body=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (50 more characters not shown) cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[\\\"a@x.org\\\",\\\"b@x.org\\\"]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the policy asks for this call\n     arguments: sha256 4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08\n  [approve] [deny]\n"
 }
