@@ -1558,8 +1558,8 @@ mod tests {
             Some("svc.ping")
         );
         // Claimed once: by the live run or by one resume.
-        assert!(suspend.claim("apr_1").await);
-        assert!(!suspend.claim("apr_1").await);
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
+        assert_eq!(suspend.claim("apr_1").await, Ok(false));
         // Its answer is kept for every later resume, with the taint it
         // carries (GAT-005, J1 of the delta re-review of #281).
         let answer = Kept {
@@ -1746,7 +1746,7 @@ mod tests {
             .expect("stored");
         let run = snapshot.run_id.as_str();
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
-        assert!(suspend.claim("apr_1").await);
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
         suspensions.remove(run).await;
         journal
