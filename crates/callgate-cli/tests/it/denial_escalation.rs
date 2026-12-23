@@ -4437,6 +4437,101 @@ async fn app_008_a_retry_whose_take_lost_to_an_end_under_way_waits_and_gets_the_
     assert_eq!(setup.received("refund"), 0, "the refund was sent");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_of_a_request_its_run_went_past_does_not_take_the_next_requests_refusal() {
+    // N1 in `retry_kept` (the architect on #291, after the mutants of
+    // `d823b252`): a retry acts only on the request it names. A client
+    // approves request X of a run by a `requestState` retry, which is held
+    // before its take (`hold:claim_take`). Meanwhile a `resume_run` takes
+    // the run and replays it past X (X's refund is sent) to the next call
+    // that asks, Y, and the run is stored again, waiting on Y. A person
+    // denies Y through the callback; the woken sweep ends the run and keeps
+    // Y's refusal. The released retry loses its take (`lost_claim`) and
+    // finds a row that keeps a refusal, but Y's, a request it does not
+    // name: it is not answered with that refusal and does not take it. The
+    // refusal stays for the run's own caller: a `resume_run` then gets Y's
+    // refusal and takes it.
+    use crate::approval_mcp::{approve, code, complete, once, retry, texts};
+    const TWO_ASKS: &str = "for n in range(2):\n    print(svc.refund(n=n))\n";
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, TWO_ASKS, Some((&hold, "claim_take"))).await;
+    let x = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(TWO_ASKS), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+
+    // A `resume_run` replays the run past X, to Y, where it is stored again.
+    let resumed = once(&client, resume_run_params(&run_id)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let y = loop {
+        let now = waits_on(&setup, &run_id).await;
+        if now != x {
+            break now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run was not stored again at its next ask: {resumed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &resumed,
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 1, "X's refund was not sent once");
+    answer_in(&listen, &y, "deny", "Y").await;
+    refusal_kept(&setup, &run_id, "the run, ended on Y").await;
+
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    let answer = complete(approving.await.expect("task"));
+    assert!(
+        !texts(&answer).contains(&format!("waited for approval {y}")),
+        "the retry of X was answered with Y's refusal: {answer:?}"
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the retry of X took Y's refusal: {answer:?}"
+    );
+    let first = complete(once(&client, resume_run_params(&run_id)).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&first).as_deref(),
+        &texts(&first),
+        (&run_id, &y),
+        "approval_denied",
+        "the resume_run after the retry",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with Y's refusal did not take it"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_denied")], "the run").await;
+    assert_eq!(setup.received("refund"), 1, "Y's refund was sent");
+}
+
 // --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
 
 /// A script with two literal asking sites: its plan (APP-001) is one request
