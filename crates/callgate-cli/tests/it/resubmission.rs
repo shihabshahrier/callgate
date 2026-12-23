@@ -2989,6 +2989,32 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
     assert_ne!(pending[0]["id"], json!(request), "the old request again");
     assert_ne!(pending[0]["run_id"], json!(run), "the ended run again");
     assert_eq!(made(&setup), (0, 0), "a plan that no longer holds ran");
+    // E of the review of #419: the continuation that took the row journals
+    // the person's answer, once, before the run's end.
+    let recorded: Vec<(bool, Value)> = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| {
+            entry.run_id == run
+                && (entry.kind == callgate_journal::EntryKind::Approval
+                    || entry.kind == callgate_journal::EntryKind::RunFinished)
+        })
+        .map(|entry| {
+            (
+                entry.kind == callgate_journal::EntryKind::Approval,
+                entry.data,
+            )
+        })
+        .collect();
+    let approvals: Vec<bool> = recorded.iter().map(|(approval, _)| *approval).collect();
+    assert_eq!(
+        approvals,
+        [true, false],
+        "one `approval` record, then the run's end: {recorded:?}"
+    );
+    assert_eq!(recorded[0].1["approval_id"], json!(request), "{recorded:?}");
+    assert_eq!(recorded[0].1["kind"], "plan", "{recorded:?}");
+    assert_eq!(recorded[0].1["response"], "approved", "{recorded:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
