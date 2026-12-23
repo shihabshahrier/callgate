@@ -241,6 +241,35 @@ pub struct Retry {
 /// taken.
 pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
 
+/// Where a waiting call says that it gave up waiting for an approval
+/// request, its run stored waiting on it: the requests' ids (#431). The
+/// call notes them; the `requestState` retry that finds the call kept reads
+/// them once the call has ended, and goes on with the stored run rather
+/// than with the call's own answer. A call that went on with its run keeps
+/// its answer.
+#[derive(Clone, Debug, Default)]
+pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl StoredWaits {
+    /// The call's run was stored waiting on request `approval_id`.
+    pub fn note(&self, approval_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// Whether the call noted that its run was stored waiting on request
+    /// `approval_id`.
+    pub fn on(&self, approval_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
+    }
+}
+
 /// What the front end knows about who sent a call.
 #[derive(Clone, Default)]
 pub struct CallContext {
@@ -252,6 +281,8 @@ pub struct CallContext {
     ask: Option<ClientAsk>,
     retry: Option<Retry>,
     input: Option<InputSender>,
+    /// Where the call says its run was stored waiting (#431).
+    stored_waits: Option<StoredWaits>,
     /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
     trace: Option<callgate_proto::trace::SpanContext>,
     /// The conversation the request belongs to (GAT-005).
@@ -454,6 +485,19 @@ impl CallContext {
     /// Where the call hands an input request, when it can make one.
     pub fn input(&self) -> Option<&InputSender> {
         self.input.as_ref()
+    }
+
+    /// A call that says in `waits` when it gives up waiting with its run
+    /// stored (#431).
+    pub fn with_stored_waits(mut self, waits: StoredWaits) -> Self {
+        self.stored_waits = Some(waits);
+        self
+    }
+
+    /// Where the call says its run was stored waiting, when someone reads
+    /// it.
+    pub fn stored_waits(&self) -> Option<&StoredWaits> {
+        self.stored_waits.as_ref()
     }
 
     /// A call whose client sent `traceparent` in its `_meta` (JRN-006): kept
