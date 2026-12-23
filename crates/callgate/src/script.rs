@@ -1305,6 +1305,13 @@ impl Scripts {
         row: &SuspendedRow,
         from: &CallContext,
     ) -> CallToolResult {
+        // The call's answer is the run's end, not `approval_pending`: a
+        // call that noted a stored wait takes the note back, so the retry
+        // that carried a refusal gets this answer (A of the rulings on the
+        // tester's list for #431).
+        if let Some(waits) = from.stored_waits() {
+            waits.ended();
+        }
         let run_id = row.run_id.as_str();
         let (Some(sealed), Some(kept)) = (row.answer.as_deref(), suspensions.answer_of(row)) else {
             return error_result(&state_unreadable(run_id));
@@ -2199,6 +2206,11 @@ impl Scripts {
             match suspensions.peek(&run_id).await {
                 Ok(None) => {
                     tracing::warn!(run_id = %run_id, "a stored run was ended while it still ran");
+                    // The call's answer is the run's end, not
+                    // `approval_pending`: it takes back its note (#431).
+                    if let Some(waits) = client.stored_waits() {
+                        waits.ended();
+                    }
                     return self
                         .ended_answer(calls, &run_id)
                         .await
@@ -2681,6 +2693,10 @@ fn panic_once_if_asked() {}
 /// - `sent_out`: a request's call, batch or plan, once its request has
 ///   gone out (a 2026-07-28 client's `input_required` handed) and before
 ///   its wait first reads it (S3 of the review of #431's fix).
+/// - `answer_taken`: a `requestState` retry's take, once its answer is
+///   stored and a wait of this process registered for the request is
+///   marked as answered here, before the retry goes on (item 6 of the
+///   tester's list for #431).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {

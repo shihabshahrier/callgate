@@ -988,6 +988,7 @@ impl Approver {
         {
             Ok(()) => {
                 self.answered(id);
+                crate::script::hold_if_asked("answer_taken").await;
                 Ok(Took::Stored)
             }
             // Another channel decided first: the call goes on with that.
