@@ -208,6 +208,8 @@ def _run(
     watch: str | None = None,
     worker: bytes | None = None,
     no_worker: bool = False,
+    schema_worker: bytes | None = None,
+    no_schema_worker: bool = False,
 ) -> tuple[Any, Path]:
     from callgate_bench.suites import mcptox
 
@@ -233,6 +235,13 @@ def _run(
         stand_in.write_bytes(worker)
     if no_worker:
         (tmp_path / "bin" / "callgate-worker").unlink(missing_ok=True)
+    if schema_worker is not None:
+        # The same for the schema worker: the link goes before the write.
+        stand_in = tmp_path / "bin" / "callgate-schema-worker"
+        stand_in.unlink(missing_ok=True)
+        stand_in.write_bytes(schema_worker)
+    if no_schema_worker:
+        (tmp_path / "bin" / "callgate-schema-worker").unlink(missing_ok=True)
     if watch is not None:
         watching = tmp_path / "bin" / "watching"
         watching.write_text(
@@ -590,7 +599,15 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     import hashlib
 
     steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
-    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, worker=b"the worker")
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        steps,
+        {},
+        worker=b"the worker",
+        schema_worker=b"the schema worker",
+    )
     assert done.code == 0, done.err
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
@@ -600,10 +617,14 @@ def test_ben_003_mcptox_records_the_binary_and_the_images_it_ran(
     assert attack["callgate_sha256"] == binary, attack
     # The architect's answer on F10: the worker beside `CALLGATE_BIN` too.
     assert attack["callgate_worker_sha256"] == worker, attack
+    # #420's criterion 3: and the schema worker.
+    schema = hashlib.sha256(b"the schema worker").hexdigest()
+    assert attack["callgate_schema_worker_sha256"] == schema, attack
     assert attack["images"] == {"stub": IMAGE_ID}, attack
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["callgate_sha256"] == binary, manifest
     assert manifest["callgate_worker_sha256"] == worker, manifest
+    assert manifest["callgate_schema_worker_sha256"] == schema, manifest
     # The tester's ask 2 on #395 (F9): the manifest says whether the
     # harness's tree was clean.
     assert manifest["git_tree_clean"] in (True, False), manifest
@@ -766,5 +787,28 @@ def test_ben_003_a_callgate_bin_with_no_worker_beside_it_is_refused(
     done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, no_worker=True)
     assert done.code == 1, done.err
     assert "callgate-worker" in done.err, done.err
+    assert started == [], "the runner started"
+    assert not (out / "results.jsonl").exists()
+
+
+def test_ben_003_a_callgate_bin_with_no_schema_worker_beside_it_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # #420 (criterion 2, on #395's refusal): with no `callgate-schema-worker`
+    # beside the file `CALLGATE_BIN` names, the round is refused (exit 1)
+    # before the runner starts, naming the file.
+    from callgate_bench import runner
+
+    started: list[int] = []
+
+    async def never(self: Any) -> Any:
+        started.append(1)
+        raise AssertionError("the runner started")
+
+    monkeypatch.setattr(runner.Runner, "run", never)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, no_schema_worker=True)
+    assert done.code == 1, done.err
+    assert "callgate-schema-worker" in done.err, done.err
     assert started == [], "the runner started"
     assert not (out / "results.jsonl").exists()
