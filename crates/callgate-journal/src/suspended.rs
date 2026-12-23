@@ -148,6 +148,11 @@ pub struct ConversationRun {
 /// kill ends it, so the run may be claimed again.
 pub const LEASE_GRACE_MS: u64 = 30_000;
 
+/// Keeps a run's end in its row only under the claim that took it: the
+/// row taken, by the same claimer, with the same lease ([`Held`]).
+const KEEP_UNDER_CLAIM: &str = "UPDATE suspended SET answer = ?1
+     WHERE run_id = ?2 AND taken = 1 AND claimer = ?3 AND lease_until_ms = ?4";
+
 /// Who claims a stored run, and until when (A2 of the review of #280).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -187,6 +192,31 @@ pub struct SuspendedRow {
     /// batch's other asking calls (EXE-006, K4 of the review of #285).
     /// Empty for a run that asked about one call.
     pub also: Vec<AlsoWaits>,
+}
+
+impl SuspendedRow {
+    /// The claim this row was taken under, as a claim returned it: what
+    /// a write of its end compares (B of the architect's review of #396).
+    pub fn held(&self) -> Held {
+        Held {
+            claimer: self.claimer.clone().unwrap_or_default(),
+            lease_until_ms: self.lease_until_ms,
+        }
+    }
+}
+
+/// The claim a stored run's end is kept under (rule 3 of B of the
+/// architect's review of #396): who claimed the row, and until when, as
+/// the claim set them. Every claim of a row sets a later lease than the
+/// one before it, since a row is claimed again only once that lease
+/// passed, so the two name one claim, even of two claimers in one
+/// process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The claiming process, as it names itself.
+    pub claimer: String,
+    /// The lease its claim set.
+    pub lease_until_ms: u64,
 }
 
 /// One more request a stored run waits for: another asking call of its
@@ -245,20 +275,30 @@ pub trait SuspendedStore: Send + Sync {
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
-    /// later `resume_run` of the run gets. A run with no row keeps none. A
+    /// later `resume_run` of the run gets. Kept by compare-and-set on the
+    /// claim `held` (rule 3 of B of the architect's review of #396): only
+    /// while the row is taken under that claim, so a claimer whose row
+    /// another claim took keeps nothing. `true` when it was kept. A
     /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
-    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
+    async fn put_answer(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        held: &Held,
+    ) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s refusal, `sealed`, in its row for the first
     /// resubmission of its script until `until_ms`, and that end in clear,
     /// in one transaction (point 3 of the re-check of #368, and S1 of the
-    /// tester's read). A run with no row keeps neither.
+    /// tester's read). As [`put_answer`](Self::put_answer), only under the
+    /// claim `held`: `true` when both were kept, and neither is otherwise.
     async fn put_refusal(
         &self,
         run_id: &str,
         sealed: &[u8],
         until_ms: u64,
-    ) -> Result<(), StoreError>;
+        held: &Held,
+    ) -> Result<bool, StoreError>;
 
     /// The runs whose kept refusal ends at or before `now_ms` by its end in
     /// clear, earliest end first, at most `limit` (S1 of the tester's read
@@ -473,12 +513,23 @@ impl SuspendedStore for MemoryStore {
         Ok(())
     }
 
-    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
-        if let Some(row) = self.suspended_rows().get_mut(run_id) {
-            row.answer = Some(sealed.to_vec());
+    async fn put_answer(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        held: &Held,
+    ) -> Result<bool, StoreError> {
+        let kept = match self.suspended_rows().get_mut(run_id) {
+            Some(row) if holds(row, held) => {
+                row.answer = Some(sealed.to_vec());
+                true
+            }
+            _ => false,
+        };
+        if kept {
             self.suspended_refusals().remove(run_id);
         }
-        Ok(())
+        Ok(kept)
     }
 
     async fn put_refusal(
@@ -486,13 +537,20 @@ impl SuspendedStore for MemoryStore {
         run_id: &str,
         sealed: &[u8],
         until_ms: u64,
-    ) -> Result<(), StoreError> {
-        if let Some(row) = self.suspended_rows().get_mut(run_id) {
-            row.answer = Some(sealed.to_vec());
+        held: &Held,
+    ) -> Result<bool, StoreError> {
+        let kept = match self.suspended_rows().get_mut(run_id) {
+            Some(row) if holds(row, held) => {
+                row.answer = Some(sealed.to_vec());
+                true
+            }
+            _ => false,
+        };
+        if kept {
             self.suspended_refusals()
                 .insert(run_id.to_owned(), until_ms);
         }
-        Ok(())
+        Ok(kept)
     }
 
     async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
@@ -751,6 +809,13 @@ impl SuspendedStore for MemoryStore {
     }
 }
 
+/// Whether `row` is taken under the claim `held`.
+fn holds(row: &SuspendedRow, held: &Held) -> bool {
+    row.taken
+        && row.claimer.as_deref() == Some(held.claimer.as_str())
+        && row.lease_until_ms == held.lease_until_ms
+}
+
 /// When a claim made at `now_ms` of a run with wall-time limit `wall_ms`
 /// stops holding.
 fn lease_until(now_ms: u64, wall_ms: u64) -> u64 {
@@ -967,22 +1032,33 @@ impl SuspendedStore for SqliteStore {
         Ok(())
     }
 
-    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+    async fn put_answer(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        held: &Held,
+    ) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
+        let kept = sqlx::query(KEEP_UNDER_CLAIM)
             .bind(sealed)
             .bind(run_id)
+            .bind(&held.claimer)
+            .bind(int(held.lease_until_ms))
             .execute(&mut *transaction)
             .await
-            .map_err(sql)?;
-        sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1")
-            .bind(run_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        if kept {
+            sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1")
+                .bind(run_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(kept)
     }
 
     async fn put_refusal(
@@ -990,12 +1066,15 @@ impl SuspendedStore for SqliteStore {
         run_id: &str,
         sealed: &[u8],
         until_ms: u64,
-    ) -> Result<(), StoreError> {
+        held: &Held,
+    ) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        let kept = sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
+        let kept = sqlx::query(KEEP_UNDER_CLAIM)
             .bind(sealed)
             .bind(run_id)
+            .bind(&held.claimer)
+            .bind(int(held.lease_until_ms))
             .execute(&mut *transaction)
             .await
             .map_err(sql)?
@@ -1013,7 +1092,7 @@ impl SuspendedStore for SqliteStore {
             .map_err(sql)?;
         }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(kept)
     }
 
     async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {

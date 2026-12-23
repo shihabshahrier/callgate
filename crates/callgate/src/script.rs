@@ -28,7 +28,6 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,8 +63,9 @@ use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    AtStop, Kept, Open, Snapshot, Stored, StoredCall, Suspend, Suspensions, Waits, pending_call,
-    plan_waiting, resuming, state_unreadable, store_unavailable, unknown_run, waiting_all,
+    AtStop, Kept, Open, RowHold, Snapshot, Stored, StoredCall, Suspend, Suspensions, Waits,
+    pending_call, plan_waiting, resuming, state_unreadable, store_unavailable, unknown_run,
+    waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
@@ -290,7 +290,7 @@ impl Scripts {
         let mut snapshot = self.snapshot(calls, &request, code, from);
         // A run stored while it waited for its plan (#397) keeps its row,
         // and its answer is kept on it.
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let plan = if previewing {
             match self
                 .preview(calls, &run_id, code, from, snapshot.as_ref(), &stored)
@@ -384,7 +384,7 @@ impl Scripts {
             request,
             snapshot,
             listing,
-            stored: AtomicBool::new(false),
+            stored: RowHold::new(),
         };
         self.execute_prepared(calls, pool, run_id, prepared, from)
             .await
@@ -686,7 +686,7 @@ impl Scripts {
         code: &str,
         from: &CallContext,
         snapshot: Option<&Snapshot>,
-        stored: &AtomicBool,
+        stored: &RowHold,
     ) -> Result<Option<String>, CallToolResult> {
         let journal = calls.journal();
         journal.run_state(run_id, RunStateKind::Analyzing).await;
@@ -695,6 +695,13 @@ impl Scripts {
         let keeps = self.suspend(snapshot, stored, &[]);
         let keeps = keeps.as_ref();
         let refuse = |error: ModelError, end: RunEnd| async move {
+            // A claimer whose claim was taken journals no end (rule 3 of B
+            // of the architect's review of #396).
+            if let Some(suspend) = keeps
+                && !suspend.ending().await
+            {
+                return Err(lost_claim(calls, suspend.suspensions, run_id, from).await);
+            }
             let answer = error_result(&error);
             let ended = calls.refuse_script_kept(run_id, end, &answer).await;
             if let Some(suspend) = keeps {
@@ -812,7 +819,7 @@ impl Scripts {
     fn suspend<'a>(
         &'a self,
         snapshot: Option<&'a Snapshot>,
-        stored: &'a AtomicBool,
+        stored: &'a RowHold,
         waited: &'a [Waits],
     ) -> Option<Suspend<'a>> {
         Some(Suspend {
@@ -1006,12 +1013,15 @@ impl Scripts {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run does not open; it is not resumed");
+                if !ending(suspensions, &row).await {
+                    return lost_claim(calls, suspensions, run_id, from).await;
+                }
                 let answer = error_result(&state_unreadable(run_id));
                 let ended = calls
                     .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
                     .await;
                 suspensions
-                    .keep_answer(run_id, &row.user, &ended.kept)
+                    .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                     .await;
                 return ended.answer;
             }
@@ -1035,7 +1045,9 @@ impl Scripts {
                     taint: Vec::new(),
                     refused_until_ms: None,
                 };
-                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                suspensions
+                    .keep_answer(run_id, &row.user, &row.held(), &kept)
+                    .await;
                 return kept.answer;
             }
         };
@@ -1089,7 +1101,7 @@ impl Scripts {
         let current = calls.script_tools_named().await;
         let listing = current.listing;
         let request = snapshot.request_with(&current.parameters);
-        let resumed = AtomicBool::new(true);
+        let resumed = RowHold::claimed(&row);
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -1167,7 +1179,9 @@ impl Scripts {
                     taint: Vec::new(),
                     refused_until_ms: None,
                 };
-                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                suspensions
+                    .keep_answer(run_id, &row.user, &row.held(), &kept)
+                    .await;
                 return kept.answer;
             }
         };
@@ -1182,14 +1196,19 @@ impl Scripts {
                 &snapshot.floor,
             )
             .await;
-        // The run ends here, refused, its answer kept on its row.
+        // The run ends here, refused, its answer kept on its row; by this
+        // claimer only while its claim holds the row (rule 3 of B of the
+        // architect's review of #396).
         let end = |error: ModelError| async move {
+            if !ending(suspensions, row).await {
+                return lost_claim(calls, suspensions, run_id, from).await;
+            }
             let answer = error_result(&error);
             let ended = calls
                 .refuse_script_kept(run_id, RunEnd::Denied, &answer)
                 .await;
             suspensions
-                .keep_answer(run_id, &row.user, &ended.kept)
+                .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                 .await;
             ended.answer
         };
@@ -1238,6 +1257,7 @@ impl Scripts {
                     .keep_answer(
                         run_id,
                         &row.user,
+                        &row.held(),
                         &Kept {
                             answer: answer.clone(),
                             taint: Vec::new(),
@@ -1293,7 +1313,7 @@ impl Scripts {
         let current = calls.script_tools_named().await;
         let listing = current.listing;
         let request = snapshot.request_with(&current.parameters);
-        let resumed = AtomicBool::new(true);
+        let resumed = RowHold::claimed(row);
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -1408,6 +1428,13 @@ impl Scripts {
         summary.sort_by_key(|call| call.seq);
         if let Some((seq, error)) = ended_early {
             tracing::warn!(run_id = %run_id, seq, "a resumed run ended before the call that asked");
+            // A claimer whose claim was taken journals no end and keeps nothing
+            // (rule 3 of B of the architect's review of #396).
+            if let Some(suspend) = suspend
+                && !suspend.ending().await
+            {
+                return lost_claim(calls, suspend.suspensions, &run_id, client).await;
+            }
             let answer = error_result(&error);
             let ended = calls
                 .stop_script(
@@ -1507,6 +1534,11 @@ impl Scripts {
                     .map(LimitKind::as_str)
                     .or((kind == FailureKind::Limit && results_passed).then_some(RESULTS_LIMIT));
                 if let Some(limit) = limit {
+                    if let Some(suspend) = suspend
+                        && !suspend.ending().await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, client).await;
+                    }
                     // The answer as its conversation took it (GAT-005), then
                     // kept for a retry of a suspended run (APP-006).
                     let ended = calls
@@ -1590,6 +1622,11 @@ impl Scripts {
                         .await;
                 }
                 Some(Stop::Failed(error)) => {
+                    if let Some(suspend) = suspend
+                        && !suspend.ending().await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, client).await;
+                    }
                     let answer = error_result(&error);
                     let cause = error
                         .details_value()
@@ -1632,6 +1669,11 @@ impl Scripts {
                 )
             }
         };
+        if let Some(suspend) = suspend
+            && !suspend.ending().await
+        {
+            return lost_claim(calls, suspend.suspensions, &run_id, client).await;
+        }
         let ended = calls
             .finish_script(
                 &run_id,
@@ -1658,7 +1700,7 @@ struct PreparedRun {
     request: RunRequest,
     snapshot: Option<Snapshot>,
     listing: RunListing,
-    stored: AtomicBool,
+    stored: RowHold,
 }
 
 /// A run being resumed (APP-006): what its journal holds, and the call that
@@ -2504,21 +2546,25 @@ async fn unjoinable(
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
     // is not ended again.
-    match suspensions.claim_to_end(run_id).await {
-        Ok(true) => {}
-        Ok(false) => return error_result(&join_unavailable()),
+    let held = match suspensions.claim_to_end(run_id).await {
+        Ok(Some(held)) => held,
+        Ok(None) => return error_result(&join_unavailable()),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
             return error_result(&join_unavailable());
         }
-    }
+    };
     tracing::warn!(run_id, error = %why, "a stored run a resubmission found can never be joined; it ends");
+    crate::approvals::terminal::hold_if_asked("run_ending").await;
+    if !suspensions.still_holds(run_id, &held).await {
+        return error_result(&join_unavailable());
+    }
     let answer = error_result(&state_unreadable(run_id));
     let ended = calls
         .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
         .await;
     suspensions
-        .keep_answer(run_id, LOCAL_USER, &ended.kept)
+        .keep_answer(run_id, LOCAL_USER, &held, &ended.kept)
         .await;
     ended.answer
 }
@@ -2711,8 +2757,9 @@ async fn end_refused(
     answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
-    match suspensions.take(run_id, &row.approval_id).await {
-        Ok(taken) => taken?,
+    // Its end is kept under this claim (rule 3 of B of the review of #396).
+    let held = match suspensions.take(run_id, &row.approval_id).await {
+        Ok(taken) => taken?.held(),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
             return None;
@@ -2775,6 +2822,16 @@ async fn end_refused(
     } else {
         run_refused(run_id, approval_id, refusal, waits.len() > 1)
     });
+    // Its earlier claimer may hold the row again by now: this claimer then
+    // ends nothing (rule 3 of B of the architect's review of #396).
+    crate::approvals::terminal::hold_if_asked("run_ending").await;
+    if !suspensions.still_holds(run_id, &held).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        return None;
+    }
     let code = refusal.code().as_str();
     calls
         .journal()
@@ -2805,7 +2862,9 @@ async fn end_refused(
                     .saturating_add(calls.conversation_ttl_ms()),
             ),
         };
-        suspensions.keep_answer(run_id, &row.user, &kept).await;
+        suspensions
+            .keep_answer(run_id, &row.user, &held, &kept)
+            .await;
     }
     Some(answer)
 }
@@ -2927,6 +2986,37 @@ pub(crate) async fn claimed(
         return calls.deliver_kept(&row.run_id, from, &kept).await;
     }
     still_resuming(row, now_ms)
+}
+
+/// Whether the claimer of `row`, as its claim returned it, may journal its
+/// run's end now (rule 3 of B of the architect's review of #396):
+/// [`Suspensions::still_holds`], after the test stage `run_ending`.
+pub(crate) async fn ending(suspensions: &Suspensions, row: &SuspendedRow) -> bool {
+    crate::approvals::terminal::hold_if_asked("run_ending").await;
+    suspensions.still_holds(&row.run_id, &row.held()).await
+}
+
+/// The answer of a claimer of run `run_id` whose claim another claim took
+/// before its end (rule 3 of B of the architect's review of #396): it
+/// journaled no end and keeps nothing, so it answers as a resume from
+/// `from` is answered while that claim runs the run: its end once kept,
+/// or `run_resuming`.
+pub(crate) async fn lost_claim(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    from: &CallContext,
+) -> CallToolResult {
+    tracing::warn!(
+        run_id,
+        "another claim took the run before its end; this claimer ends nothing"
+    );
+    match suspensions.peek(run_id).await {
+        Ok(Some(row)) => claimed(calls, suspensions, &row, suspensions.now_ms(), from).await,
+        _ => ended_answer(calls, run_id)
+            .await
+            .unwrap_or_else(|| error_result(&unknown_run())),
+    }
 }
 
 /// `run_resuming` for run `row`, claimed and not yet answered, at
@@ -3911,6 +4001,14 @@ impl Host<'_> {
                 }],
             }),
             CallEnd::Stopped(error) => {
+                self.record(seq, tool, "failed", Some(&error));
+                self.stop_with(Stop::Failed(error))
+            }
+            // Only a one-call run's claim has a time to send (B of the
+            // review of #396); a script's run never gets here.
+            CallEnd::Unheld { lease_until_ms } => {
+                let left = lease_until_ms.saturating_sub(self.calls.now_ms());
+                let error = resuming(self.run_id, left);
                 self.record(seq, tool, "failed", Some(&error));
                 self.stop_with(Stop::Failed(error))
             }

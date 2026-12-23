@@ -22,8 +22,6 @@
 //!   its result's taint are what they would have been had it not waited.
 //!   The answer is kept on the run's row for every later resume.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use callgate_journal::{RunEnd, SuspendedRow};
 use callgate_mcp::{CallContext, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -37,12 +35,13 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, joined, kept_refusal, retried_row, take,
-    take_retried, waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, ending, joined, kept_refusal, lost_claim,
+    retried_row, take, take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
-    AtStop, Kept, Snapshot, StoredCall, Suspend, Suspensions, pending_call, state_unreadable,
+    AtStop, CALL_PRE_SEND_MS, Kept, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
+    pending_call, resuming, state_unreadable,
 };
 
 /// What a surface makes of a direct call's result, and how it says a
@@ -65,8 +64,8 @@ pub(crate) trait Shaper: Send + Sync {
     fn offers_resume_run(&self) -> bool;
 }
 
-/// How long a claim on a one-call run lasts when its server names no
-/// timeout: what a claim's lease is measured by.
+/// A one-call run's server's request timeout when its server names none:
+/// with [`CALL_PRE_SEND_MS`], what a claim's lease is measured by.
 const DEFAULT_WALL_MS: u64 = 60_000;
 
 /// The stored-run parts a one-call run is decided with, when runs are kept.
@@ -75,7 +74,7 @@ struct Storing<'a> {
     snapshot: &'a Snapshot,
     /// Whether the run has a row: set once it is stored, or from the start
     /// for a resumed run.
-    stored: &'a AtomicBool,
+    stored: &'a RowHold,
 }
 
 impl Calls {
@@ -185,9 +184,13 @@ impl Calls {
         // What a resume needs to send the same call (#390), when runs that
         // ask can be stored: the call itself, sealed, and its key.
         let snapshot = self.suspensions.as_deref().map(|suspensions| {
-            let wall_ms = wall.map_or(DEFAULT_WALL_MS, |wall| {
-                u64::try_from(wall.as_millis()).unwrap_or(u64::MAX)
-            });
+            // A claim's lease is measured by it: the time before the send,
+            // then the send (rule 1 of B of the architect's review of #396).
+            let wall_ms = wall
+                .map_or(DEFAULT_WALL_MS, |wall| {
+                    u64::try_from(wall.as_millis()).unwrap_or(u64::MAX)
+                })
+                .saturating_add(CALL_PRE_SEND_MS);
             let key = suspensions.call_mac(&call.full_name(), &call.arguments);
             let conversation = self.run_conversation_key(run_id);
             Snapshot::of_call(
@@ -199,7 +202,7 @@ impl Calls {
             )
             .script(key, self.minted(from))
         });
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let storing = match (self.suspensions.as_deref(), &snapshot) {
             (Some(suspensions), Some(snapshot)) => Some(Storing {
                 suspensions,
@@ -310,7 +313,7 @@ impl Calls {
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored call does not open; it is not sent");
                 return self
-                    .end_unsent(suspensions, &row, &state_unreadable(run_id), false)
+                    .end_unsent(suspensions, &row, &state_unreadable(run_id), false, from)
                     .await;
             }
         };
@@ -320,7 +323,7 @@ impl Calls {
                 "a stored run claimed as a call is a script's; it is not sent"
             );
             return self
-                .end_unsent(suspensions, &row, &state_unreadable(run_id), false)
+                .end_unsent(suspensions, &row, &state_unreadable(run_id), false, from)
                 .await;
         };
         // What was sent is decided from the journal, so its chain is checked
@@ -333,7 +336,9 @@ impl Calls {
                     taint: Vec::new(),
                     refused_until_ms: None,
                 };
-                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                suspensions
+                    .keep_answer(run_id, &row.user, &row.held(), &kept)
+                    .await;
                 return kept.answer;
             }
         };
@@ -344,14 +349,14 @@ impl Calls {
         {
             Served::Send => {}
             Served::Stop(error) => {
-                return self.end_unsent(suspensions, &row, &error, true).await;
+                return self.end_unsent(suspensions, &row, &error, true, from).await;
             }
             // A claimer that stopped after the call was sent and its result
             // recorded, before it kept the answer: the call is not sent
             // again, and its answer is not rebuilt from the record.
             Served::Answer(_) => {
                 let error = sent_before(run_id, &call.name);
-                return self.end_unsent(suspensions, &row, &error, true).await;
+                return self.end_unsent(suspensions, &row, &error, true, from).await;
             }
         }
         // The run goes on here, in the conversation it started in and the
@@ -365,6 +370,10 @@ impl Calls {
             &call.mode,
         )
         .await;
+        // The test stage `call_claimed`: a claimer after its claim and its
+        // chain's check, before the tool is looked up (B of the architect's
+        // review of #396).
+        crate::approvals::terminal::hold_if_asked("call_claimed").await;
         // The tool as its server lists it now: the listing the call was
         // decided with went with the process that stored it (Q2 on #275).
         let looked_up = match self.lookup(&call.server, &call.tool).await {
@@ -382,16 +391,19 @@ impl Calls {
         let (found, epoch) = match looked_up {
             Ok(found) => found,
             Err(error) => {
+                if !ending(suspensions, &row).await {
+                    return lost_claim(self, suspensions, run_id, from).await;
+                }
                 let answer = error_result(&error);
                 let ended = self.finish_ended(run_id, RunEnd::Failed, &answer).await;
                 suspensions
-                    .keep_answer(run_id, &row.user, &ended.kept)
+                    .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                     .await;
                 return ended.answer;
             }
         };
         let waits = stored.waits();
-        let resumed = AtomicBool::new(true);
+        let resumed = RowHold::claimed(&row);
         let storing = Storing {
             suspensions,
             snapshot: &stored.snapshot,
@@ -447,6 +459,14 @@ impl Calls {
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
                 (error_result(&error), RunEnd::Failed)
             }
+            // Its claim had no time left to decide and send it (rule 2 of
+            // B of the architect's review of #396): nothing was journaled
+            // for the call or kept on the row, and the next claimer, once
+            // this claim's lease passed, sends it.
+            CallEnd::Unheld { lease_until_ms } => {
+                let now = storing.map_or(0, |storing| storing.suspensions.now_ms());
+                return error_result(&resuming(run_id, lease_until_ms.saturating_sub(now)));
+            }
             CallEnd::Suspended {
                 approval_id,
                 expires_at_ms,
@@ -480,6 +500,13 @@ impl Calls {
                 return self.suspend_script(run_id, &answer).await;
             }
         };
+        // A claimer whose claim another claim took journals no end and keeps
+        // nothing (rule 3 of B of the architect's review of #396).
+        if let Some(storing) = storing
+            && !storing.stored.ending(storing.suspensions, run_id).await
+        {
+            return lost_claim(self, storing.suspensions, run_id, from).await;
+        }
         let rejected = end == RunEnd::Rejected;
         let ended = self.finish_ended(run_id, end, &shown).await;
         if rejected {
@@ -493,12 +520,15 @@ impl Calls {
         // A run that was stored keeps its answer for every later resume, so
         // the same call after it is a new call (an approval permits once,
         // I3).
-        if let Some(storing) = storing
-            && storing.stored.load(Ordering::Relaxed)
-        {
+        if let Some(storing) = storing {
             storing
-                .suspensions
-                .keep_answer(run_id, &storing.snapshot.user, &ended.kept)
+                .stored
+                .keep(
+                    storing.suspensions,
+                    run_id,
+                    &storing.snapshot.user,
+                    &ended.kept,
+                )
                 .await;
         }
         ended.answer
@@ -514,7 +544,13 @@ impl Calls {
         row: &SuspendedRow,
         error: &ModelError,
         at_call: bool,
+        from: &CallContext,
     ) -> CallToolResult {
+        // By this claimer only while its claim holds the row (rule 3 of B
+        // of the architect's review of #396).
+        if !ending(suspensions, row).await {
+            return lost_claim(self, suspensions, &row.run_id, from).await;
+        }
         let answer = error_result(error);
         let cause = error
             .details_value()
@@ -529,7 +565,7 @@ impl Calls {
             )
             .await;
         suspensions
-            .keep_answer(&row.run_id, &row.user, &ended.kept)
+            .keep_answer(&row.run_id, &row.user, &row.held(), &ended.kept)
             .await;
         ended.answer
     }

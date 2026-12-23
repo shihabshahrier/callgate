@@ -1749,6 +1749,15 @@ impl Calls {
                 Err(None) => {}
             }
         }
+        // A stored one-call run's claimer decides its call only within its
+        // claim's time to send (rule 2 of B of the architect's review of
+        // #396): past it, nothing is journaled for the call, and nothing
+        // is sent.
+        if let Some(suspend) = &suspend
+            && let Err(lease_until_ms) = suspend.send_window()
+        {
+            return Started::Ended(CallEnd::Unheld { lease_until_ms });
+        }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
         // the gate decided with (ruling 5 on #215).
@@ -1811,7 +1820,7 @@ impl Calls {
             seq,
             name,
             namespaced,
-            call,
+            mut call,
             mut span,
             begun,
             argument_bytes,
@@ -1913,6 +1922,20 @@ impl Calls {
                         return ended(CallEnd::Stopped(error));
                     }
                 };
+                // The answer is decided only within a one-call run's claim's
+                // time to send (rule 2 of B of the architect's review of
+                // #396), whoever claimed it: the live run within the short
+                // wait, or a resume.
+                if let Some(suspend) = &suspend
+                    && let Err(lease_until_ms) = suspend.send_window()
+                {
+                    span.end(SpanEnd {
+                        verdict: Some("ask"),
+                        rules: ticket.decision().rules.clone(),
+                        ..SpanEnd::default()
+                    });
+                    return ended(CallEnd::Unheld { lease_until_ms });
+                }
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
@@ -1957,6 +1980,13 @@ impl Calls {
                 "No call is made without its record in the journal.",
                 "Try again later; if it keeps failing, tell the user the journal is unavailable.",
             )));
+        }
+        // The dispatcher waits for the server's slot, and for it to start,
+        // only as long as the claim's time to send has left (rule 1 of B).
+        if let Some(suspend) = &suspend
+            && let Ok(Some(left_ms)) = suspend.send_window()
+        {
+            call = call.send_within(std::time::Duration::from_millis(left_ms));
         }
         Resolved::Ready(Box::new(Ready {
             run_id,
@@ -2804,6 +2834,14 @@ pub(crate) enum CallEnd {
     /// Its run stops here with this error, the call not made: the run could
     /// not be stored before its request (`journal_error`).
     Stopped(ModelError),
+    /// A stored one-call run's claim no longer has the time to decide and
+    /// send the call (rule 2 of B of the architect's review of #396):
+    /// nothing was journaled for it, and the next claimer, after this
+    /// claim's lease, sends it.
+    Unheld {
+        /// When this claim's lease ends, in ms since the Unix epoch.
+        lease_until_ms: u64,
+    },
 }
 
 /// `internal_error`: the call to the tool the model named `name` failed
@@ -3045,6 +3083,23 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
             "Call it again; callgate checks the server's new tools first.",
         )
         .details(json!({"server": server, "cause": "listing_changed"}));
+    }
+    if error.code() == "not_sent_in_time" {
+        // A stored one-call run's claim ran out of time before the send (B
+        // of the review of #396).
+        let server = error.server().unwrap_or("?");
+        return ModelError::new(
+            ErrorCode::ServerUnavailable,
+            format!(
+                "{} was not made: server `{server}` was busy or still starting when its time to \
+                 be sent ran out.",
+                the_call(name)
+            ),
+            "A resumed call is sent within a bounded time after it is claimed, so that no other \
+             claimer can take its run while it is still being sent.",
+            "Make the call again; it asks for approval again if the policy asks.",
+        )
+        .details(json!({"server": server, "cause": "not_sent_in_time"}));
     }
     if error.code() == "not_allowed" {
         // The URL is the server's, so it is not quoted to the model.

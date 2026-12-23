@@ -369,7 +369,21 @@ impl Dispatcher {
             }
         };
 
-        let lease = self.lease(server).await?;
+        // A stored one-call run's claim has this long left before its send
+        // (B of the review of #396): past it, the call is not sent.
+        let lease = match call.send_wait() {
+            Some(wait) => tokio::time::timeout(wait, self.lease(server))
+                .await
+                .map_err(|_| {
+                    DispatchError::new(
+                        "not_sent_in_time",
+                        Some(server_name),
+                        "the server was busy or still starting when the call's time to be sent \
+                         ran out, so it was not sent",
+                    )
+                })??,
+            None => self.lease(server).await?,
+        };
         // C2 of the review of #275: its tool was checked at a listing epoch.
         // A reconnect in this lease, or a `list_changed` since, moved it,
         // and the call is not sent on a listing that is out of date.

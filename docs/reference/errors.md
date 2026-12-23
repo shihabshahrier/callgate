@@ -375,6 +375,8 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another cal
 
 The tool's server could not be started or reached, or its connection closed during the call.
 
+A resumed direct call (a stored one-call run, #390) that its server's concurrency slot, or its start, held past the claim's time to send gets it too, with the cause `not_sent_in_time`: the call was not sent (data.md, "Suspended runs").
+
 ```text
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
 ```

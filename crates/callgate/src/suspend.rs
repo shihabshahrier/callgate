@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, ApprovalRow, Claim, ConversationRun, Journal, ResultKey, RunStateKind, StoreError,
-    SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
+    AlsoWaits, ApprovalRow, Claim, ConversationRun, Held, Journal, LEASE_GRACE_MS, ResultKey,
+    RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use crate::clock::Clock;
@@ -616,14 +616,39 @@ impl Suspensions {
         self.store.take_suspended(run_id, approval_id, &claim).await
     }
 
+    /// Whether the claim `held` still holds run `run_id`'s row (rule 3 of
+    /// B of the architect's review of #396): within its lease no other
+    /// claim can take the row; past it, the row says, as it is read now. A
+    /// row that cannot be read is taken as held: the end is journaled, and
+    /// keeping it compares the claim.
+    pub(crate) async fn still_holds(&self, run_id: &str, held: &Held) -> bool {
+        if self.now_ms() < held.lease_until_ms {
+            return true;
+        }
+        match self.peek(run_id).await {
+            Ok(Some(row)) => row.taken && row.answer.is_none() && row.held() == *held,
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read before its end");
+                true
+            }
+        }
+    }
+
     /// Claims run `run_id`'s row to end it, reading none of its columns:
-    /// `true` for the one caller that did (M2 of the re-check of #368).
-    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<bool, StoreError> {
+    /// the claim, for the one caller that did (M2 of the re-check of
+    /// #368), which its end is kept under (B of the review of #396). Its
+    /// lease is [`LEASE_GRACE_MS`] from now, as every store sets it.
+    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<Option<Held>, StoreError> {
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
         };
-        self.store.claim_to_end(run_id, &claim).await
+        let claimed = self.store.claim_to_end(run_id, &claim).await?;
+        Ok(claimed.then(|| Held {
+            claimer: claim.claimer,
+            lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
+        }))
     }
 
     /// What `row` holds, if it opens for its run and user under the key.
@@ -656,8 +681,17 @@ impl Suspensions {
 
     /// Keeps `kept`, the final answer of the run `row` holds and the taint
     /// it carries, in its row: what every later `resume_run` of the run
-    /// gets (ruling 8).
-    pub(crate) async fn keep_answer(&self, run_id: &str, user: &str, kept: &Kept) {
+    /// gets (ruling 8). Only under the claim `held`, the one that took the
+    /// row (rule 3 of B of the architect's review of #396): `false` when
+    /// another claim holds it now, or the store failed, and nothing was
+    /// kept.
+    pub(crate) async fn keep_answer(
+        &self,
+        run_id: &str,
+        user: &str,
+        held: &Held,
+        kept: &Kept,
+    ) -> bool {
         let refused_until_ms = kept.refused_until_ms;
         let kept = serde_json::to_vec(kept)
             .map_err(|error| error.to_string())
@@ -671,18 +705,29 @@ impl Suspensions {
         let result = match (kept, refused_until_ms) {
             (Ok(sealed), Some(until)) => self
                 .store
-                .put_refusal(run_id, &sealed, until)
+                .put_refusal(run_id, &sealed, until, held)
                 .await
                 .map_err(|error| error.to_string()),
             (Ok(sealed), None) => self
                 .store
-                .put_answer(run_id, &sealed)
+                .put_answer(run_id, &sealed, held)
                 .await
                 .map_err(|error| error.to_string()),
             (Err(error), _) => Err(error),
         };
-        if let Err(error) = result {
-            tracing::warn!(run_id, error = %error, "a resumed run's answer could not be kept");
+        match result {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(
+                    run_id,
+                    "a stored run's claim was taken again; its end is not kept"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a resumed run's answer could not be kept");
+                false
+            }
         }
     }
 
@@ -803,15 +848,132 @@ pub(crate) fn script_key(result_key: &[u8; 32]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// How long a one-call run's claimer has, from its claim, for everything
+/// before its call is sent (rule 1 of B of the architect's review of #396):
+/// the tool's lookup, which may start its server, the schema check, the
+/// decision, and the wait for the server's concurrency slot. A one-call
+/// run's lease is this, plus its server's request timeout, plus
+/// [`LEASE_GRACE_MS`] (data.md, "Suspended runs").
+pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
+
+/// A run's hold on its row (B of the architect's review of #396): whether
+/// it has one, and the claim it took the row under once it took it. The
+/// run and the [`Suspend`] its calls store it with share it, so the claim
+/// a call makes is the one the run's end is kept under.
+#[derive(Debug, Default)]
+pub(crate) struct RowHold {
+    stored: AtomicBool,
+    held: std::sync::Mutex<Option<Held>>,
+}
+
+impl RowHold {
+    /// A run with no row yet.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// A run resumed from `row`, as its claim returned it.
+    pub(crate) fn claimed(row: &SuspendedRow) -> Self {
+        Self {
+            stored: AtomicBool::new(true),
+            held: std::sync::Mutex::new(Some(row.held())),
+        }
+    }
+
+    /// Whether the run has a row.
+    pub(crate) fn is_stored(&self) -> bool {
+        self.stored.load(Ordering::Relaxed)
+    }
+
+    fn set_stored(&self) {
+        self.stored.store(true, Ordering::Relaxed);
+    }
+
+    fn hold(&self, held: Held) {
+        *self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held);
+    }
+
+    /// The claim the run took its row under, once it took it.
+    pub(crate) fn held(&self) -> Option<Held> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the run may journal its end now and keep it (rule 3 of B of
+    /// the architect's review of #396), asked right before its end is
+    /// journaled: a run with no row may; a run that claimed its row may
+    /// while that claim holds it ([`Suspensions::still_holds`]); a run
+    /// with a row it never claimed claims it to end it now. `false` when
+    /// another claim holds the row: the run then journals no end and keeps
+    /// nothing. The test stage `run_ending` holds here.
+    pub(crate) async fn ending(&self, suspensions: &Suspensions, run_id: &str) -> bool {
+        crate::approvals::terminal::hold_if_asked("run_ending").await;
+        if !self.is_stored() {
+            return true;
+        }
+        match self.held() {
+            Some(held) => suspensions.still_holds(run_id, &held).await,
+            None => match suspensions.claim_to_end(run_id).await {
+                Ok(Some(held)) => {
+                    self.hold(held);
+                    true
+                }
+                Ok(None) => false,
+                // The store cannot tell: the end is journaled, and keeping
+                // it compares the claim.
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
+                    true
+                }
+            },
+        }
+    }
+
+    /// Keeps `kept`, run `run_id`'s end, on its row when it has one, under
+    /// the claim it took the row with: `false` when nothing was kept,
+    /// because another claim took the row (rule 3). A run that has a row
+    /// it never claimed (its request could not be asked, say) claims it to
+    /// end it first, as any end does.
+    pub(crate) async fn keep(
+        &self,
+        suspensions: &Suspensions,
+        run_id: &str,
+        user: &str,
+        kept: &Kept,
+    ) -> bool {
+        if !self.is_stored() {
+            return false;
+        }
+        let held = match self.held() {
+            Some(held) => held,
+            None => match suspensions.claim_to_end(run_id).await {
+                Ok(Some(held)) => held,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a stored run could not be claimed to keep its end");
+                    return false;
+                }
+            },
+        };
+        suspensions.keep_answer(run_id, user, &held, kept).await
+    }
+}
+
 /// One run's way to be stored and claimed while it asks (see the module's
 /// docs).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Suspend<'a> {
     pub(crate) suspensions: &'a Suspensions,
     pub(crate) snapshot: &'a Snapshot,
-    /// Whether the run has a row: set once it is stored (or, resumed, from
-    /// the start), so only such a run keeps its answer.
-    pub(crate) stored: &'a AtomicBool,
+    /// Whether the run has a row, set once it is stored (or, resumed, from
+    /// the start), so only such a run keeps its answer; and the claim it
+    /// keeps it under.
+    pub(crate) stored: &'a RowHold,
     /// A resumed run's requests, as its sealed state lists them; empty for
     /// a run not resumed. One still open when its call is decided again
     /// stores the run waiting on all of them again ([`Suspend::store_again`]).
@@ -822,6 +984,35 @@ pub(crate) struct Suspend<'a> {
 }
 
 impl<'a> Suspend<'a> {
+    /// A one-call run's claim's time to decide and send its call (rules 1
+    /// and 2 of B of the architect's review of #396): `Ok(Some(ms))` while
+    /// it has `ms` left, `Err` with the claim's lease end once it has none.
+    /// Its claim's lease then still has the server's timeout and
+    /// [`LEASE_GRACE_MS`] left, so the send, its record and the kept
+    /// answer all fit in the lease, and no other claimer can take the run
+    /// meanwhile. `Ok(None)` for a script's run, which a wall-time kill
+    /// ends within its lease, and for a run that holds no claim.
+    pub(crate) fn send_window(&self) -> Result<Option<u64>, u64> {
+        if self.snapshot.call.is_none() {
+            return Ok(None);
+        }
+        let Some(held) = self.stored.held() else {
+            return Ok(None);
+        };
+        // The claim's time, plus the time before the send: the lease less
+        // the server's timeout and the grace.
+        let send_by = held
+            .lease_until_ms
+            .saturating_sub(self.snapshot.limits.duration_ms)
+            .saturating_sub(LEASE_GRACE_MS)
+            .saturating_add(CALL_PRE_SEND_MS);
+        let now = self.suspensions.now_ms();
+        if now > send_by {
+            return Err(held.lease_until_ms);
+        }
+        Ok(Some(send_by - now))
+    }
+
     /// This way to store the run, with `floor`, the run's floor at the call
     /// that asks (J2 of the delta re-review of #281).
     pub(crate) fn with_floor(self, floor: &'a [String]) -> Self {
@@ -914,18 +1105,29 @@ impl<'a> Suspend<'a> {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
                 not_stored(&self.snapshot.run_id)
             })?;
-        self.stored.store(true, Ordering::Relaxed);
+        self.stored.set_stored();
         Ok(())
+    }
+
+    /// Whether the run may journal its end now (rule 3 of B of the
+    /// architect's review of #396): [`RowHold::ending`].
+    pub(crate) async fn ending(&self) -> bool {
+        self.stored
+            .ending(self.suspensions, &self.snapshot.run_id)
+            .await
     }
 
     /// Keeps the run's final answer and the taint it carries for every
     /// later `resume_run`, when the run has a row.
     pub(crate) async fn answered(&self, kept: &Kept) {
-        if self.stored.load(Ordering::Relaxed) {
-            self.suspensions
-                .keep_answer(&self.snapshot.run_id, &self.snapshot.user, kept)
-                .await;
-        }
+        self.stored
+            .keep(
+                self.suspensions,
+                &self.snapshot.run_id,
+                &self.snapshot.user,
+                kept,
+            )
+            .await;
     }
 
     /// Claims the stored run for `approval_id`: `Ok(true)` once, for the
@@ -938,7 +1140,10 @@ impl<'a> Suspend<'a> {
         self.suspensions
             .take(&self.snapshot.run_id, approval_id)
             .await
-            .map(|taken| taken.is_some())
+            .map(|taken| {
+                // The run's end is kept under this claim (rule 3 of B).
+                taken.map(|row| self.stored.hold(row.held())).is_some()
+            })
             .inspect_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a stored run could not be claimed");
             })
@@ -1317,8 +1522,13 @@ impl SuspendedStore for FailingPut {
         self.0.claim_to_end(run_id, claim).await
     }
 
-    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
-        self.0.put_answer(run_id, sealed).await
+    async fn put_answer(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        held: &Held,
+    ) -> Result<bool, StoreError> {
+        self.0.put_answer(run_id, sealed, held).await
     }
 
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
@@ -1352,8 +1562,9 @@ impl SuspendedStore for FailingPut {
         run_id: &str,
         sealed: &[u8],
         until_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.0.put_refusal(run_id, sealed, until_ms).await
+        held: &Held,
+    ) -> Result<bool, StoreError> {
+        self.0.put_refusal(run_id, sealed, until_ms, held).await
     }
 
     async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {

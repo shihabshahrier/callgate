@@ -302,6 +302,15 @@ fn unknown(id: &str) -> Refusal {
 ///   journaled a request's `approval` record, once the record is in the
 ///   store and before the run goes on or ends. So a test can stop a
 ///   claimer after its record was stored (H of the review of #419).
+/// - `call_claimed`: a stored one-call run's claimer (a `resume_run`, a
+///   `requestState` retry or the identical call), after its claim and its
+///   chain's check, before the tool is looked up. So a test can make the
+///   claimer slow past its time to send (B of the review of #396).
+/// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
+///   continuation, a one-call send, an end of a refused run), and a live
+///   run that has a row, right before it checks that its claim still holds
+///   the row and journals `run_finished`. So a test can release a claimer
+///   after its lease (B of the review of #396).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in
