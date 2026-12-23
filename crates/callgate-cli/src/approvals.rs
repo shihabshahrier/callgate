@@ -275,6 +275,30 @@ async fn new_requests(
         .collect())
 }
 
+/// What `watch --json` returns once the reader of its stdin has ended:
+/// `None` when the input ended, else an `io_error` refusal. A `JoinError`
+/// is shown only as `join_error_text` (#43): its own text carries a
+/// panicked task's payload, which may hold a secret, and the refusal goes
+/// to stdout in the `--json` error document.
+fn reader_ended(
+    ended: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<Option<crate::Stop>, Refusal> {
+    match ended {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(error)) => Err(refusal(
+            code::IO_ERROR,
+            format!("cannot read the answers on stdin: {error}"),
+        )),
+        Err(joined) => Err(refusal(
+            code::IO_ERROR,
+            format!(
+                "the reader of stdin failed: {}",
+                callgate_proto::text::join_error_text(joined.is_panic())
+            ),
+        )),
+    }
+}
+
 /// `watch --json`: requests out, answers in, until stdin ends (`None`) or
 /// Ctrl-C or SIGTERM stops it (#412). Either is taken only between answers,
 /// so an answer being applied is finished first, whole.
@@ -296,17 +320,7 @@ async fn watch_json(terminal: &Terminal) -> Result<Option<crate::Stop>, Refusal>
                 let Some(line) = line else {
                     // Every line read is answered, in order, and the input
                     // is done: ended (exit 0) or failed.
-                    return match reader.await {
-                        Ok(Ok(())) => Ok(None),
-                        Ok(Err(error)) => Err(refusal(
-                            code::IO_ERROR,
-                            format!("cannot read the answers on stdin: {error}"),
-                        )),
-                        Err(error) => Err(refusal(
-                            code::IO_ERROR,
-                            format!("the reader of stdin failed: {error}"),
-                        )),
-                    };
+                    return reader_ended(reader.await);
                 };
                 if let Err(refused) = answer_line(terminal, line).await {
                     let document = json!({"code": refused.code, "message": refused.message});
@@ -444,5 +458,58 @@ async fn watch(terminal: &Terminal) -> Result<(), Refusal> {
             }
         }
         tokio::time::sleep(WATCH_EVERY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #414: a reader of stdin that panics ends `watch --json` with
+    /// `io_error` and `join_error_text`, never with the panic's payload,
+    /// which may hold a secret (#43). The CLI gives no way to make the
+    /// reader panic, so this gives `reader_ended` a real `JoinError`.
+    #[tokio::test]
+    async fn app_005_a_reader_that_panics_is_an_io_error_without_its_payload() {
+        let payload = "the-panic-payload-7f3a";
+        let joined = tokio::spawn(async move {
+            let fail = !payload.is_empty();
+            if fail {
+                panic!("{payload}");
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        assert!(joined.as_ref().is_err_and(tokio::task::JoinError::is_panic));
+        let Err(refused) = reader_ended(joined) else {
+            panic!("a reader that panicked is refused");
+        };
+        assert_eq!(refused.code, code::IO_ERROR);
+        assert_eq!(
+            refused.message,
+            "the reader of stdin failed: the task panicked"
+        );
+        assert!(!refused.message.contains(payload));
+    }
+
+    /// #414: a reader whose read failed is `io_error`, with the I/O error.
+    #[test]
+    fn app_005_a_reader_whose_read_failed_is_an_io_error() {
+        let failed = std::io::Error::other("the read failed");
+        let Err(refused) = reader_ended(Ok(Err(failed))) else {
+            panic!("a failed read is refused");
+        };
+        assert_eq!(refused.code, code::IO_ERROR);
+        assert_eq!(
+            refused.message,
+            "cannot read the answers on stdin: the read failed"
+        );
+    }
+
+    /// #414: a reader that read to the end of its input ends `watch` with
+    /// no stop, so exit 0.
+    #[test]
+    fn app_005_a_reader_at_the_end_of_its_input_ends_watch() {
+        assert!(matches!(reader_ended(Ok(Ok(()))), Ok(None)));
     }
 }
