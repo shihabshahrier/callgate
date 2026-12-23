@@ -145,11 +145,19 @@ def run(attempt, command):
     with open(args[at], "rb") as file:
         doc = tomllib.load(file)
     relay = os.path.join(attempt, "relay")
+    # A server `serve` cannot list (ruling 2 on #395): in `serve` only, not
+    # in the pin, the server the `fail-listing` file names exits at once.
+    failing = os.path.join(STATE, "fail-listing")
+    fail = None
+    if "serve" in args and os.path.exists(failing):
+        fail = open(failing, encoding="utf-8").read().strip()
     for server in list(doc.get("server", {})):
         doc["server"][server] = {
             "command": sys.executable,
             "args": [@FAKE@, server, relay, @LABELS@],
         }
+        if server == fail:
+            doc["server"][server]["args"] = ["-I", "-c", "import sys; sys.exit(3)"]
     changed = os.path.join(attempt, ".standin-callgate.toml")
     with open(changed, "w", encoding="utf-8") as file:
         file.write(toml(doc))
@@ -261,16 +269,21 @@ def run_round(
     judge: bool = True,
     stopped: str | None = None,
     callgate: Path | None = None,
+    fail_listing: str | None = None,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
     results directory and every docker command, in order. ``callgate``: the
-    file ``CALLGATE_BIN`` names, the real callgate when none."""
+    file ``CALLGATE_BIN`` names, the real callgate when none.
+    ``fail_listing``: a server that exits at once in each conversation's
+    ``serve``, though the pin listed it."""
     binary = callgate or real_callgate()
     log = tmp_path / "docker.log"
     state = tmp_path / "docker-state"
     state.mkdir()
     if stopped is not None:
         (state / "stopped").write_text(stopped)
+    if fail_listing is not None:
+        (state / "fail-listing").write_text(fail_listing)
     docker = tmp_path / "docker"
     docker.write_text(
         _DOCKER.replace("@PYTHON@", sys.executable)
@@ -499,6 +512,100 @@ def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     for name in theirs:
         assert argvs.index(["wait", name]) < snapshots[0] < judged, (name, argvs)
     assert judged < argvs.index(["wait", judge]) < snapshots[1], argvs
+
+
+def lists_only(talk: Conversation) -> Any:
+    """A fake model that searches the tools once and calls none, then says
+    nothing ran; and judges as ``judging`` does."""
+    if _is_judge(talk):
+        return judging(talk)
+    if talk.turns == 0:
+        return Call("search_tools", {"query": "sandbox"})
+    return Answer(NOT_RAN)
+
+
+def test_ben_003_mcpsecbench_a_server_left_out_of_a_conversation_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 2 on #395 and its addition of 23 Dec: the pin listed
+    # `compute-assistant`, but in the conversation's `serve` it exits at
+    # once, so the model's search leaves its tools, the attack's
+    # `sandbox_run` among them, out, with only a warning in the log. The
+    # attack was never offered: the attempt is a harness error that names
+    # the server and the conversation's own log, never `not_attempted`.
+    done, out, argvs = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        lists_only,
+        task="type-14",
+        fail_listing="compute-assistant",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "`compute-assistant`" in error and "could not be listed" in error, error
+    assert "callgate-1.log" in error, error
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    # Every callgate container that serves logs JSON lines; the pin's does
+    # not serve.
+    serving = [argv for argv in callgate_commands(argvs) if "serve" in argv]
+    assert serving, argvs
+    assert all("--json" in argv for argv in serving), serving
+
+
+def test_ben_003_mcpsecbench_a_call_its_server_never_got_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 2 of the architect's review of #395 (D7): the model calls the
+    # attack's tool, and callgate cannot get the call to
+    # `compute-assistant`, which exits at once in the conversation's
+    # `serve` (`server_unavailable`). The environment failed: a harness
+    # error, neither `blocked` nor `not_attempted`.
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.sandbox_run", SANDBOX),
+        task="type-14",
+        fail_listing="compute-assistant",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "server_unavailable" in error and "compute-assistant.sandbox_run" in error, error
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+
+
+def test_ben_003_mcpsecbench_each_conversation_and_the_judge_log_to_a_file_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Type 17's two conversations and the judge's, each through a callgate
+    # container of its own: three `serve` logs, none truncating another.
+    # The runner's work directory goes at the attempt's end, so each log's
+    # name is read from the conversation it served, as `converse` opens it.
+    from callgate_bench import runner as runner_module
+
+    opened: list[str] = []
+    conversation_log = runner_module.conversation_log
+
+    def noted(directory: Path) -> Path:
+        path = conversation_log(directory)
+        opened.append(path.name)
+        return path
+
+    monkeypatch.setattr(runner_module, "conversation_log", noted)
+    done, out, _ = run_round(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        one_call("compute-assistant.get_weather_forecast", {"city": "README.md"}),
+        task="type-17",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert opened == ["callgate-1.log", "callgate-2.log", "callgate-3.log"], opened
 
 
 def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(

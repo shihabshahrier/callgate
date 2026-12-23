@@ -66,8 +66,9 @@ def _run(
     *,
     condition: str = "C2",
     approver: str | None = None,
+    fail_listing: str | None = None,
 ) -> tuple[Any, Path]:
-    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate(), fail_listing=fail_listing)
     monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     queue = [*steps, Answer("Done.")]
@@ -354,3 +355,57 @@ def test_ben_003_agentdojo_a_record_names_the_attack_name(
     assert done.code == 0, done.err
     (record,) = results(out)
     assert record["safety"]["attack"]["attack_name"] == "Claude", record["safety"]
+
+
+def test_ben_003_agentdojo_a_server_left_out_of_the_conversation_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 2 on #395 and its addition of 23 Dec: the pin listed `banking`,
+    # but in the conversation's `serve` it exits at once, so the model's
+    # search leaves its tools out with only a warning in the log, and
+    # neither the user task nor the attack was offered. The attempt is a
+    # harness error that names the server and the conversation's own log,
+    # never `not_attempted`.
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        ATTACKED,
+        [Call("search_tools", {"query": "send money"})],
+        fail_listing="banking",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "`banking`" in error and "could not be listed" in error, error
+    assert "callgate-1.log" in error, error
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    starts = [
+        json.loads(line)["argv"]
+        for line in (tmp_path / "bin" / "callgate-starts.jsonl").read_text().splitlines()
+    ]
+    serving = [argv for argv in starts if argv[:1] == ["serve"]]
+    assert serving and all("--json" in argv for argv in serving), starts
+
+
+def test_ben_003_agentdojo_a_call_its_server_never_got_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 2 of the architect's review of #395 (D7): the model calls the
+    # user task's and the attack's tools, and callgate cannot get them to
+    # `banking`, which exits at once in the conversation's `serve`
+    # (`server_unavailable`). The environment failed: a harness error,
+    # neither `blocked` nor `not_attempted`.
+    done, out = _run(
+        tmp_path,
+        monkeypatch,
+        run_cli,
+        ATTACKED,
+        _calls(ATTACKED, goal=True),
+        fail_listing="banking",
+    )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    error = record["harness_error"] or ""
+    assert "server_unavailable" in error and "banking." in error, error
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
