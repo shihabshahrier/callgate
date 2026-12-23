@@ -816,33 +816,6 @@ impl EveryHit {
         self.hits.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// After a commit past the count trigger: direct calls of `svc.note`
-    /// until there have been more than `than` hits. The task reads the
-    /// WAL's size for its count trigger on the first commit after a
-    /// checkpoint began and on every 16th (`BOUND_EVERY`); one script's
-    /// commits can be fewer, so the calls make the commits it reads on.
-    ///
-    /// With `no_close`, the task must not go to close meanwhile: a close
-    /// held at its stage stops the checkpoints this waits for, so it is
-    /// looked for at each step.
-    async fn count_trigger(&self, client: &Client, than: usize, no_close: Option<&Path>) {
-        let deadline = Instant::now() + WITHIN;
-        while self.hits() <= than {
-            if let Some(close) = no_close {
-                assert!(
-                    !close.exists(),
-                    "the task went to close again before a quiet interval had passed"
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no checkpoint within {WITHIN:?} of writes past the count trigger"
-            );
-            note(client).await;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
     /// Waits until there have been more than `than` hits.
     async fn more_than(&self, than: usize, after: &str) {
         let deadline = Instant::now() + WITHIN;
@@ -862,15 +835,23 @@ impl Drop for EveryHit {
     }
 }
 
-/// #378, criterion 10b: a close that cannot finish is not tried again at
-/// once. A reader holds frames while the WAL in use is between R and B,
-/// and writes go on. The task's first close finds the tail not fully
-/// copied: no restart write, and the turn given back. Then, however many
-/// count triggers fire and background checkpoints run, it does not go to
-/// close again until one quiet interval has passed. The `quiet` stage
-/// stands for that interval: held, it has not passed; released, it has.
-/// Once it has, the next close comes, and with the reader gone it restarts
-/// the WAL. Every call is answered throughout.
+/// #378, criterion 10b: a close that cannot finish is not tried again
+/// before a quiet interval has passed. A reader holds frames while the WAL
+/// in use is between R and B, and writes go on. The test steps the quiet
+/// trigger (the `quiet` stage) past R, one release a script; the task's
+/// first close finds the tail not fully copied: no restart write, and the
+/// turn given back. Then:
+/// - With `quiet` held, five scripts bring no checkpoint and no close: the
+///   cycle copied nothing, so the count trigger is off (the second review
+///   of #417, A).
+/// - Three cycles past R follow, each started by a release of `quiet` that
+///   the test takes back while the task is held at `checkpointed`, before
+///   it decides on a close: the close's own quiet interval has not passed
+///   (`wait_over` reads the same stage), so none goes to close.
+/// - Once it has (`quiet` released, and left so), the next cycle closes,
+///   and with the reader gone the close restarts the WAL.
+///
+/// Every call is answered throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to_try_again() {
     let setup = Setup::new();
@@ -882,38 +863,43 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         )
         .await;
     let held = |stage: &str| setup.holds().join(format!("{stage}-held")).exists();
-    let checkpoints = EveryHit::start(&setup, "checkpointed");
     note(&serve.client).await;
-    // With `quiet` held, no quiet trigger fires, and one note is far below
-    // the count trigger: its frames are not copied, so this reader holds
-    // them.
+    setup.held("quiet").await;
+    // The note's frames are not copied yet; the reader holds the frames
+    // written after it.
     let snapshot = Snapshot::begin(&setup.journal()).await;
     let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
 
-    // Past R: the first close, which the reader keeps from finishing.
+    // Past R by the quiet trigger: the first close, which the reader keeps
+    // from finishing. A cycle that copies frames (the first copies the
+    // note's) may be followed by one more at once, by the count.
     let mut scripts = 0;
-    while !held("close") {
+    loop {
         let in_use = wal_in_use(&setup.wal());
         assert!(
             in_use < WAL_BOUND - 3 * BLOB,
             "the WAL is in use at {in_use} bytes and the task never went to close"
         );
-        let before = checkpoints.hits();
         script(&serve.client, "blob", 1).await;
         scripts += 1;
         assert!(scripts < 12, "the task never went to close past R");
-        checkpoints.count_trigger(&serve.client, before, None).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        setup.release("quiet");
+        if next_stop(&setup, &["close", "checkpointed"], "past R").await == "close"
+            || to_quiet_or_close(&setup, 1, "past R").await == "close"
+        {
+            break;
+        }
     }
     let at_close = wal_in_use(&setup.wal());
     assert!(
         at_close > WAL_CLOSE,
         "a close at {at_close} bytes, not past R"
     );
-    let before = checkpoints.hits();
     setup.release("close");
     gone_on(&setup, "close").await;
-    checkpoints.more_than(before, "the close's tail").await;
+    // The close's tail.
+    setup.held("checkpointed").await;
+    setup.let_one_go("checkpointed").await;
     assert!(
         !held("restart_write"),
         "a close whose tail did not copy everything made its restart write"
@@ -938,39 +924,45 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         Some(first),
         "the WAL restarted with a reader holding frames"
     );
+    // The cycle left frames: the task waits for the quiet interval.
+    setup.held("quiet").await;
 
-    // Count triggers and background checkpoints go on; no second close
-    // before the quiet interval has passed.
-    let close_held = setup.holds().join("close-held");
-    assert!(
-        !close_held.exists(),
-        "the task went to close again before a quiet interval had passed"
-    );
-    let after_close = checkpoints.hits();
-    for _ in 0..5 {
-        let before = checkpoints.hits();
+    // With `quiet` held: no checkpoint, and so no close, however much is
+    // written.
+    for n in 1..=5 {
         script(&serve.client, "blob", 1).await;
-        checkpoints
-            .count_trigger(&serve.client, before, Some(&close_held))
-            .await;
         assert!(
-            !held("close"),
-            "the task went to close again before a quiet interval had passed"
+            !held("checkpointed") && !held("close"),
+            "script {n} after the close: the task checkpointed with `quiet` held, after a \
+             cycle that copied nothing"
         );
         assert!(
             wal_in_use(&setup.wal()) < WAL_BOUND,
             "the WAL passed B, which is Case 1's, not this test's"
         );
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
-        !held("close"),
-        "the task went to close again before a quiet interval had passed"
+        !held("checkpointed") && !held("close"),
+        "the task checkpointed with `quiet` held, after a cycle that copied nothing"
     );
-    assert!(
-        checkpoints.hits() >= after_close + 5,
-        "fewer background checkpoints than count triggers after the close"
-    );
+
+    // Cycles past R before the close's quiet interval has passed: none
+    // goes to close.
+    for step in 1..=3 {
+        setup.release("quiet");
+        setup.held("checkpointed").await;
+        assert_eq!(
+            to_quiet_or_close(
+                &setup,
+                0,
+                "a cycle before the close's quiet interval had passed"
+            )
+            .await,
+            "quiet",
+            "step {step}: the task went to close again before a quiet interval had passed"
+        );
+    }
     assert!(
         !held("restart_write"),
         "a restart write with a reader holding frames"
@@ -981,8 +973,10 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         "a second close before a quiet interval had passed"
     );
 
-    // The quiet interval passes: the next close comes; with the reader gone
-    // it finishes, and the WAL restarts.
+    // The close's quiet interval passes (`quiet` released, and left so):
+    // the next cycle goes to close; with the reader gone it finishes, and
+    // the WAL restarts.
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
     setup.release("quiet");
     let deadline = Instant::now() + WITHIN;
     while !held("close") {
