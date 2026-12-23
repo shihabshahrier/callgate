@@ -1512,14 +1512,16 @@ impl Store for SqliteStore {
     }
 
     /// Stops the WAL's checkpoint task, if `serve` opened the store, letting
-    /// a checkpoint in flight finish and closing its connection, and closes
-    /// the bound's connection; then closes every other. The last one to
-    /// close checkpoints the WAL and removes `-wal` and `-shm` (#131).
+    /// a checkpoint in flight finish and closing its connection, writes the
+    /// WAL counts kept for a later write, once, and closes the bound's
+    /// connection; then closes every other. The last one to close
+    /// checkpoints the WAL and removes `-wal` and `-shm` (#131).
     async fn close(&self) {
         if let Some(checkpoints) = &self.checkpoints {
             checkpoints.stop().await;
         }
         if let Some(shared) = self.writes.checkpoints.as_deref() {
+            shared.flush_pending(&self.writes).await;
             shared.close_bound().await;
         }
         self.pool.close().await;

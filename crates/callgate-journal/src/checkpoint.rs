@@ -254,7 +254,7 @@ pub(crate) async fn wal_counts(pool: &SqlitePool) -> Result<WalCounts, StoreErro
 /// What one write to `wal_restart`'s row adds: its own event, and any
 /// count an earlier write could not make, kept in [`Shared`] until one
 /// does.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Count {
     /// Restart writes.
     restarts: u64,
@@ -914,6 +914,42 @@ impl Shared {
     fn task_checkpoint_seen(&self) -> (u64, bool) {
         let running = self.task_checkpointing.load(Ordering::Acquire);
         (self.task_checkpoints.load(Ordering::Acquire), running)
+    }
+
+    /// Writes the counts kept for a later count write, once, as the store
+    /// closes: after the task has stopped and before the bound's connection
+    /// closes, on that connection, under the write turn. With none kept it
+    /// writes nothing. One it cannot write (another process holds the write
+    /// lock, or the write fails) is lost with the process, and said once.
+    pub(crate) async fn flush_pending(&self, turn: &WriteTurn) {
+        let kept = *self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept == Count::default() {
+            return;
+        }
+        let written = async {
+            let _turn = turn.take_unsignalled().await?;
+            let mut bound = self.bound.lock().await;
+            let Some(conn) = bound.as_mut() else {
+                return Ok(false);
+            };
+            count_write(conn, Count::default(), &self.pending, false).await
+        }
+        .await;
+        match written {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                "the journal's WAL counts kept for a later write were not written as the store \
+                 closed: another process held the write lock; doctor's totals miss them",
+            ),
+            Err(error) => tracing::warn!(
+                error = %error,
+                "the journal's WAL counts kept for a later write could not be written as the \
+                 store closed; doctor's totals miss them",
+            ),
+        }
     }
 
     /// Closes the bound's connection, as the store closes: after a Case 2
