@@ -899,6 +899,180 @@ async fn app_002_resume_run_of_a_denied_call_tool_run_answers_the_denial() {
     assert_eq!(setup.called("refund"), 0);
 }
 
+/// N1 of the architect's review of #396 at `7f02e192`: a resumed one-call
+/// run whose claim's time to send runs out after its call is decided and
+/// allowed (here, held at `call_allowed` while the test clock passes the
+/// claim's 60 s) does not send the call: it ends `server_unavailable`, cause
+/// `not_sent_in_time`. Before, only a time left set the dispatcher's bound,
+/// so a time that ran out left the wait unbounded and the call was sent,
+/// possibly after the claim's lease, once another claimer had journaled
+/// `unknown_outcome`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n1_a_call_whose_time_to_send_ran_out_after_its_allow_is_not_sent() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_allowed:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let resumed = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        let held = holds.join("call_allowed-held");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                answer = &mut resume => panic!("the call was not held at call_allowed: {answer}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if held.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "call_allowed was never reached"
+            );
+        }
+        // The claim was taken at 0 s: its time to send ends at 60 s.
+        set_clock(&clock, 61);
+        std::fs::write(holds.join("call_allowed-release"), b"").expect("release");
+        resume.await
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "server_unavailable", "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "not_sent_in_time",
+        "{resumed}"
+    );
+    assert_eq!(setup.called("refund"), 0, "the call was sent past its time");
+}
+
+/// N4 of the architect's review of #396 at `7f02e192`: a claimer whose
+/// time to send ran out before it decided its call (held at `call_claimed`
+/// while the test clock passes the claim's 60 s) answers `run_resuming`
+/// and gives its row back by compare-and-set: the next `resume_run`, at
+/// once and on the same clock, claims the run and sends the call. Before,
+/// the row stayed taken for the whole lease (60 s, the server's timeout
+/// and 30 s), and every resume meanwhile got `run_resuming`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n4_a_claimer_out_of_time_gives_its_row_back() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let unheld = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        let held = holds.join("call_claimed-held");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                answer = &mut resume => panic!("the claimer was not held at call_claimed: {answer}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if held.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "call_claimed was never reached"
+            );
+        }
+        set_clock(&clock, 61);
+        // The stage holds every claimer from now on: the next one goes at
+        // once.
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        resume.await
+    };
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        unheld["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the row was not given back: {unheld}"
+    );
+    assert!(
+        refunded(&resumed),
+        "the next claimer did not send it: {resumed}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+}
+
+/// N5 of the architect's review of #396 at `7f02e192`: a resumed one-call
+/// run's call is decided on its conversation's taint as it is right before
+/// the decision, not as the resume read it when it joined, before the
+/// tool's lookup. Here the resume holds at `call_claimed` (after its join,
+/// before the lookup) while another call in the same conversation reads
+/// `untrusted` data, and refunds are denied once the conversation has seen
+/// it: the resumed refund is denied and not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n5_a_resumed_call_is_decided_on_its_conversations_taint_now() {
+    let setup = Setup::with(
+        "code",
+        "0s",
+        "[[label]]\ntools = [\"svc.ping\"]\nadd = [\"untrusted\"]\n\n\
+         [[rule]]\nid = \"no-refund-after-untrusted\"\ntools = [\"svc.refund\"]\n\
+         when = 'conv.seen(\"untrusted\")'\nverdict = \"deny\"\n",
+    );
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed:{}", holds.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let resumed = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        let held = holds.join("call_claimed-held");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            tokio::select! {
+                answer = &mut resume => panic!("the claimer was not held at call_claimed: {answer}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if held.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "call_claimed was never reached"
+            );
+        }
+        // Meanwhile the conversation reads untrusted data.
+        let pinged = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
+        assert!(code_of(&pinged).is_empty(), "the ping failed: {pinged}");
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        resume.await
+    };
+    stop(child, client).await;
+    assert_eq!(setup.called("ping"), 1);
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "the refund was decided on the taint read before its lookup: {resumed}"
+    );
+    assert!(!refunded(&resumed), "{resumed}");
+    assert_eq!(code_of(&resumed), "denied", "{resumed}");
+}
+
 // --- criterion 5: the three details on every path --------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -999,6 +1173,76 @@ async fn app_002_a_call_a_stopped_resume_sent_is_not_sent_again() {
     assert_eq!(code_of(&again), "unknown_outcome", "{again}");
     // The answer is kept now: the same call is a new call.
     waiting(&retry);
+}
+
+/// N6 of the architect's review of #396 at `7f02e192`: a one-call run's
+/// `unknown_outcome` is in the call's own words, not a script's: "make it
+/// again", never "run the script again", and never "its result was never
+/// recorded", since a one-call run's result is journaled (here it was).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n6_a_one_call_runs_unknown_outcome_is_in_its_own_words() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(refunded(&first), "{first}");
+    assert_eq!(
+        unkeep(setup.path(), &run).await,
+        1,
+        "no kept answer to clear"
+    );
+    let (child, client) = setup.serve().await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "unknown_outcome", "{again}");
+    let text = again["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("before you make it again"), "{text}");
+    assert!(!text.contains("script"), "{text}");
+    assert!(!text.contains("never recorded"), "{text}");
+    assert_eq!(setup.called("refund"), 1);
+}
+
+/// N6 of the architect's review of #396 at `7f02e192`: the same passthrough
+/// call again, when the stored runs it would join cannot be read, is not
+/// made, and its `journal_error` is a call's: it names no script and no
+/// `resume_run`, which passthrough does not offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n6_a_join_the_store_cannot_read_is_in_a_calls_words() {
+    let setup = Setup::new("passthrough", "0s");
+    let (child, client) = setup.serve().await;
+    let call = || {
+        call_within(
+            PAST_THE_SHORT_WAIT,
+            &client,
+            Some("c1"),
+            "svc__refund",
+            json!({"order": "o-1"}),
+        )
+    };
+    waiting(&call().await);
+    // The stored runs' keys can no longer be read.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("ALTER TABLE suspended_scripts RENAME TO suspended_scripts_gone")
+        .execute(&pool)
+        .await
+        .expect("hide the stored runs' keys");
+    pool.close().await;
+    let again = call().await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    let text = again["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("this call was not made"), "{text}");
+    assert!(!text.contains("script"), "{text}");
+    assert!(!text.contains("resume_run"), "{text}");
+    assert_eq!(setup.called("refund"), 0);
 }
 
 /// Every row of every table of the store whose name is like `like`, each
@@ -1344,6 +1588,108 @@ async fn app_002_a_scripts_request_state_on_a_direct_tool_is_refused_before_its_
     let still = setup.pending().await;
     assert_eq!(still.len(), 1, "the request was answered: {still:?}");
     assert_eq!(still[0]["run_id"], json!(run_id), "{still:?}");
+}
+
+/// `call_tool` of `svc.refund` for `order`, code mode's call of the tool.
+fn call_tool_refund(order: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("call_tool").with_arguments(object(
+        json!({"tool": "svc.refund", "arguments": {"order": order}}),
+    ))
+}
+
+/// N7 of the architect's review of #396 at `7f02e192` (ruling): a retry
+/// that carries a one-call run's `requestState` must be the stored call,
+/// the same tool with the same canonical arguments, on every surface: on
+/// a direct tool, that tool; in code mode, `call_tool` of it. Any other
+/// call, another tool, other arguments, or a meta-tool, is refused with
+/// `invalid_answer`, cause `not_the_same_call`, before its answer is
+/// taken: nothing is sent or journaled, and the request stays pending.
+/// Before, the retry sent the stored call and answered the other tool with
+/// its result. The stored call, retried as the ruling has it, still goes
+/// on: in hybrid as code mode's `call_tool`, on a run a direct tool stored.
+#[rstest::rstest]
+#[case::passthrough("passthrough")]
+#[case::hybrid("hybrid")]
+#[case::code("code")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_n7_a_one_call_runs_request_state_opens_only_its_own_call(#[case] mode: &str) {
+    let setup = Setup::mcp(mode, "0s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = if mode == "code" {
+        call_tool_refund("o-1")
+    } else {
+        direct_refund("o-1")
+    };
+    let (_, state) = the_request(&input_required(once(&client, asked).await));
+    let pending = setup.wait_pending(1).await;
+    let run_id = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run_id).await;
+    let entries = journal_entries(setup.path()).await.len();
+
+    let ping = CallToolRequestParams::new("svc__ping").with_arguments(object(json!({})));
+    let execute = CallToolRequestParams::new("execute_code")
+        .with_arguments(object(json!({"code": "print('done')\n"})));
+    let search = CallToolRequestParams::new("search_tools")
+        .with_arguments(object(json!({"query": "refund"})));
+    let others: Vec<(&str, CallToolRequestParams)> = match mode {
+        "passthrough" => vec![
+            ("another tool", ping),
+            ("other arguments", direct_refund("o-2")),
+        ],
+        "hybrid" => vec![
+            ("another tool", ping),
+            ("other arguments", direct_refund("o-2")),
+            ("call_tool with other arguments", call_tool_refund("o-2")),
+            ("execute_code", execute),
+            ("search_tools", search),
+        ],
+        _ => vec![
+            ("call_tool with other arguments", call_tool_refund("o-2")),
+            ("execute_code", execute),
+            ("search_tools", search),
+        ],
+    };
+    for (what, other) in others {
+        let refused = complete(once(&client, retry(other, &state, approve())).await);
+        let refused = serde_json::to_value(refused).expect("json");
+        assert_eq!(
+            code_of(&refused),
+            "invalid_answer",
+            "{mode}, {what}: {refused}"
+        );
+        assert_eq!(
+            refused["structuredContent"]["details"]["cause"], "not_the_same_call",
+            "{mode}, {what}: {refused}"
+        );
+    }
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "{mode}: the stored call was sent"
+    );
+    assert_eq!(setup.called("ping"), 0, "{mode}: the other tool was called");
+    let still = setup.pending().await;
+    assert_eq!(
+        still.len(),
+        1,
+        "{mode}: the request was answered: {still:?}"
+    );
+    assert_eq!(
+        journal_entries(setup.path()).await.len(),
+        entries,
+        "{mode}: a refused retry journaled something"
+    );
+
+    let same = if mode == "passthrough" {
+        direct_refund("o-1")
+    } else {
+        call_tool_refund("o-1")
+    };
+    let resumed = complete(once(&client, retry(same, &state, approve())).await);
+    stop_answering(child, client).await;
+    assert_ne!(resumed.is_error, Some(true), "{mode}: {resumed:?}");
+    assert!(texts(&resumed).contains("refunded"), "{mode}: {resumed:?}");
+    assert_eq!(setup.called("refund"), 1, "{mode}: not sent once");
 }
 
 // --- criterion 9: docs ----------------------------------------------------------------------
