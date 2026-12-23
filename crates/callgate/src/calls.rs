@@ -4102,6 +4102,9 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         )
         .details(json!({"server": server, "cause": "listing_changed"}));
     }
+    if error.code() == "stopping" {
+        return stopping_servers(name, error.server().unwrap_or("?"));
+    }
     if error.code() == "not_allowed" {
         // The URL is the server's, so it is not quoted to the model.
         return not_allowed(
@@ -4121,6 +4124,20 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call made once `serve`'s stop has shut the dispatcher down (#383,
+/// criterion 7; A of the review of #388): the server is not started again
+/// and nothing is sent. To the model, the server is unavailable, with the
+/// cause `stopping`.
+fn stopping_servers(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!("{} was not made: callgate is stopping.", the_call(name)),
+        "Its servers are stopped, so nothing was sent.",
+        "Try again once callgate is running again.",
+    )
+    .details(json!({"server": server, "cause": "stopping"}))
 }
 
 /// A call to a tool of `server`, which `[servers]` in the config excludes
