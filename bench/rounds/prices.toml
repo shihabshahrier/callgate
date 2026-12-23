@@ -1,26 +1,17 @@
 # List prices in USD per million tokens, for the models this directory's
 # rounds use. Source: Anthropic's pricing page
-# (https://platform.claude.com/docs/en/about-claude/pricing), 2026-11-03.
+# (https://platform.claude.com/docs/en/about-claude/pricing), 2026-11-03;
+# checked again 2026-12-23, unchanged.
 [anthropic.claude-sonnet-5-5]
 input_usd_per_mtok = 2.0
 output_usd_per_mtok = 10.0
 
-# The second frontier model of the 2+2 shape (#12). Same source, checked
-# again 2026-12-23: Sonnet 5.5 above is unchanged.
-[anthropic.claude-opus-5-5]
-input_usd_per_mtok = 4.0
-output_usd_per_mtok = 20.0
-
-# Open-weight models through OpenRouter (provider openai-compatible, base_url
-# https://openrouter.ai/api/v1). Source: OpenRouter's model list
-# (https://openrouter.ai/api/v1/models, each model's pricing.prompt and
-# pricing.completion, per token, here per million), 2026-12-23. What a
-# request is billed can depend on the host OpenRouter sends it to; these are
-# the list's prices.
+# The open model (ruled on #12), through OpenRouter (provider
+# openai-compatible, base_url https://openrouter.ai/api/v1). Source:
+# OpenRouter's model list (https://openrouter.ai/api/v1/models, each model's
+# pricing.prompt and pricing.completion, per token, here per million),
+# 2026-12-23. What a request is billed can depend on the host OpenRouter
+# sends it to; these are the list's prices.
 ["openai-compatible"."qwen/qwen4-35b-a3b"]
 input_usd_per_mtok = 0.02
 output_usd_per_mtok = 0.15
-
-["openai-compatible"."openai/gpt-oss-20b"]
-input_usd_per_mtok = 0.03
-output_usd_per_mtok = 0.13

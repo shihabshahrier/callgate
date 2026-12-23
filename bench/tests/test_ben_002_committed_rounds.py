@@ -84,3 +84,28 @@ def test_ben_002_the_estimates_count_each_suites_own_tasks() -> None:
     table = tomllib.loads((ROUNDS / "estimates.toml").read_text())
     for suite, size in _sizes().items():
         assert table[suite]["tasks"] == size, (suite, table[suite]["tasks"], size)
+
+
+# The owner's limits for every benchmark run together (8008107000 on #12),
+# per key: a round's budget is its real cap.
+LIMITS = {"ANTHROPIC_API_KEY": 200.0, "OPENROUTER_API_KEY": 4.0}
+
+
+def _keys(config) -> set[str]:
+    models = [*config.models, *([config.judge] if config.judge is not None else [])]
+    return {m.key for m in models}
+
+
+def test_ben_002_the_committed_caps_fit_the_owners_budget() -> None:
+    """The sum of every committed round's cap, per key, is within the
+    owner's limit. A round whose one cap covers more than one key counts it
+    against each of them, since it could spend it on either."""
+    spent = dict.fromkeys(LIMITS, 0.0)
+    for path in COMMITTED:
+        config = load_config(path)
+        keys = _keys(config)
+        assert keys <= set(LIMITS), (path.name, keys)
+        for key in keys:
+            spent[key] += config.budget_usd
+    for key, limit in LIMITS.items():
+        assert spent[key] <= limit, (key, spent[key], limit)

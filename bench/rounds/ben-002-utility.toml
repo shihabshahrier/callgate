@@ -12,9 +12,10 @@
 name = "ben-002-utility"
 seed = 7
 repetitions = 3
-# Twice the dry-run estimate, rounded up to 10 USD (the rule of #142);
-# the owner confirms it on #12.
-budget_usd = 970.0
+# Sized after the pilot (ruling of 8008107000 on #12): the tester proposes
+# the tasks, repetitions and cap that fit the owner's budget, and the
+# architect reads them. Until then a real run refuses this round.
+budget_usd = 0.0
 suites = ["mcpmark", "mcp-universe"]
 conditions = ["C1", "C2", "C3"]
 approver = "approve_all"

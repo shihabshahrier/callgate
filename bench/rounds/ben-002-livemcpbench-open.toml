@@ -4,10 +4,9 @@
 name = "ben-002-livemcpbench-open"
 seed = 7
 repetitions = 3
-# None of OpenRouter's 4 USD is given to this round yet: at these counts the
-# open rounds together do not fit it (#12). Until the owner decides, a real
-# run refuses it as over budget. The budget counts the judge's cost too, so
-# it cannot cap what OpenRouter's key spends on its own.
+# Sized after the pilot (ruling of 8008107000 on #12): the tester proposes
+# the tasks, repetitions and cap that fit the owner's budget, and the
+# architect reads them. Until then a real run refuses this round.
 budget_usd = 0.0
 suites = ["livemcpbench"]
 conditions = ["C2", "C3"]
