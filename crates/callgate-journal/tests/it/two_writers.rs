@@ -339,6 +339,15 @@ async fn jrn_001_two_processes_appending_to_one_run_never_fork_its_chain() {
     }
 }
 
+/// The entries of `entries` after the first `run_finished`.
+fn after_the_end(entries: &[Entry]) -> Vec<EntryKind> {
+    let end = entries
+        .iter()
+        .position(|entry| entry.kind == EntryKind::RunFinished)
+        .expect("the run has its end");
+    kinds(&entries[end + 1..])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_006_a_state_rebuilt_after_another_process_ended_the_run_is_dropped() {
     // The architect on #368 (the merge `2577da3d`): no `run_state` follows
@@ -370,6 +379,40 @@ async fn app_006_a_state_rebuilt_after_another_process_ended_the_run_is_dropped(
         Some(&EntryKind::RunFinished),
         "a state was stored after the run's end: {:?}",
         kinds(&entries)
+    );
+    assert_whole(&entries, R);
+    assert!(b.ensure_writable(R).is_ok(), "the run failed in B");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_group_rebuilt_after_another_process_ended_the_run_keeps_its_other_records() {
+    // The mixed case (the architect on #368): B's group holds a `call`
+    // record and a `run_state` when A's end arrives. The state is dropped;
+    // the call is built on the head after the end, as #394 rules for a
+    // record of another process; the chain is whole.
+    const R: &str = "run_368_mixed";
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("journal.db");
+    let a = journal_at(&path).await;
+    let b = journal_at(&path).await;
+
+    b.run_started(RunRecord::new(R, "python")).await;
+    b.call(CallRecord::new(R, 1, "svc.refund", json!({"order": "o-1"})))
+        .await;
+    b.flush().await.expect("B stores the run");
+
+    a.run_finished(RunFinished::new(R, RunEnd::Done)).await;
+    a.flush().await.expect("A ends the run");
+
+    b.call(CallRecord::new(R, 2, "svc.fetch", json!({}))).await;
+    b.run_state(R, RunStateKind::Suspended).await;
+    let flushed = b.flush().await;
+    assert!(flushed.is_ok(), "B's group after A's end: {flushed:?}");
+    let entries = stored(&path, R).await;
+    assert_eq!(
+        after_the_end(&entries),
+        vec![EntryKind::Call],
+        "after the end: the call, and no state"
     );
     assert_whole(&entries, R);
     assert!(b.ensure_writable(R).is_ok(), "the run failed in B");
