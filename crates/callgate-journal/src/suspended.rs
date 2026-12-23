@@ -836,6 +836,7 @@ impl SqliteStore {
 #[async_trait]
 impl SuspendedStore for SqliteStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
@@ -893,6 +894,7 @@ impl SuspendedStore for SqliteStore {
         approval_id: &str,
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
+        let _turn = self.write_turn().await?;
         // One statement: only one claim finds the row free, unclaimed or
         // past its lease, and never one that keeps its answer (M2 of the
         // re-check of #368 at `4cf7ae16`).
@@ -919,6 +921,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         let claimed = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?2,
                  lease_until_ms = ?3 + ?4
@@ -937,6 +940,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
@@ -955,6 +959,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
@@ -977,6 +982,7 @@ impl SuspendedStore for SqliteStore {
         sealed: &[u8],
         until_ms: u64,
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         let kept = sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
@@ -1014,6 +1020,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let query = match until_ms {
             Some(until) => sqlx::query(
                 "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, ?2)
@@ -1028,6 +1035,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut connection = self.pool().acquire().await.map_err(sql)?;
         put_script_on(&mut connection, script).await
     }
@@ -1038,6 +1046,7 @@ impl SuspendedStore for SqliteStore {
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
     ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -1100,6 +1109,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
@@ -1168,6 +1178,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         // At most `MAX_JOINS_SHOWN` rows a run, what `runs show` reads: past
         // them a join is counted on the run's last row (F7 of the review of
         // #368). `BEGIN IMMEDIATE`: the count and the write are one.
@@ -2083,5 +2094,103 @@ mod tests {
             .await
             .expect("store");
         ends_under_the_grace(&store).await;
+    }
+
+    /// #373 x #368 (the architect on #368, the read of `3c99b4ba`): the
+    /// SQLite writes #368 adds took the store's write turn in a merge
+    /// resolution, where it is easiest to lose again. With the turn held,
+    /// each fails within the busy time; with it free, each goes through.
+    #[tokio::test]
+    async fn gat_005_the_suspended_runs_writes_take_the_stores_write_turn() {
+        use std::future::Future;
+        use std::time::{Duration, Instant};
+
+        /// The most a refused write may take: the busy time (250 ms) with
+        /// room for a loaded runner. `is_err()` is what catches a write
+        /// that does not take the turn; this only catches one that waits
+        /// with no bound (the architect on #368, the read of `f5072f43`).
+        const REFUSED_WITHIN: Duration = Duration::from_secs(10);
+
+        /// `write`'s result, its value dropped, and how long it took.
+        async fn timed<T>(
+            write: impl Future<Output = Result<T, StoreError>>,
+        ) -> (Result<(), StoreError>, Duration) {
+            let begun = Instant::now();
+            let written = write.await.map(drop);
+            (written, begun.elapsed())
+        }
+
+        /// Each write once, in the order that lets the next go through.
+        async fn each(
+            store: &SqliteStore,
+            join: &SuspendedJoin,
+        ) -> Vec<(&'static str, (Result<(), StoreError>, Duration))> {
+            let waiting = row("run_1", "apr_1");
+            let first = script("run_1", "c1", "m1");
+            vec![
+                (
+                    "store_waiting",
+                    timed(store.store_waiting(&waiting, Some(&first), &[])).await,
+                ),
+                (
+                    "put_script",
+                    timed(store.put_script(&script("run_1", "c1", "m2"))).await,
+                ),
+                (
+                    "claim_to_end",
+                    timed(store.claim_to_end("run_1", &claim("w", 0))).await,
+                ),
+                (
+                    "put_refusal",
+                    timed(store.put_refusal("run_1", b"refused", 1_000)).await,
+                ),
+                (
+                    "set_refusal_end",
+                    timed(store.set_refusal_end("run_1", Some(2_000))).await,
+                ),
+                (
+                    "take_kept",
+                    timed(store.take_kept("run_1", b"refused")).await,
+                ),
+                ("put_join", timed(store.put_join(join)).await),
+            ]
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let busy = Duration::from_millis(250);
+        let store = SqliteStore::open_busy(
+            dir.path().join("journal.db"),
+            crate::store::Durability::Process,
+            busy,
+        )
+        .await
+        .expect("open");
+        let join = SuspendedJoin {
+            run_id: "run_1".to_owned(),
+            at_ms: 5,
+            conversation: "c1".to_owned(),
+            count: 1,
+        };
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            for (name, (written, took)) in each(&store, &join).await {
+                assert!(
+                    written.is_err(),
+                    "{name} wrote while the store's writer held the turn"
+                );
+                assert!(
+                    took < REFUSED_WITHIN,
+                    "{name} waited past {REFUSED_WITHIN:?}: {took:?}"
+                );
+            }
+        }
+        for (name, (written, _)) in each(&store, &join).await {
+            written.unwrap_or_else(|error| panic!("{name}, with the turn free: {error}"));
+        }
+        assert!(
+            store.suspended("run_1").await.expect("read").is_none(),
+            "take_kept took the run"
+        );
+        assert_eq!(store.joins("run_1").await.expect("read").len(), 1);
     }
 }

@@ -1306,6 +1306,64 @@ async fn jrn_002_every_journal_value_is_printed_escaped() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exe_003_a_recorded_limit_reaches_runs_show_json_escaped() {
+    // #409, criterion 4: `serve` records a limit's name from a fixed set
+    // (`LimitKind::as_str`), but `runs show` reads whatever the journal
+    // file holds. A crafted `limit` with an escape sequence, a bidi
+    // override, a zero-width space, C1's CSI and a newline reaches
+    // `runs show --json` escaped as every other field is, and parses back
+    // to the recorded value; the text view escapes it on its one line.
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01LIMITESCAPED0000000000";
+    let crafted = "wall_time\u{1b}[2J\u{202E}\u{200B}\u{9B}\nFORGED-limit ok";
+    let store = SqliteStore::open(&setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    journal
+        .run_started(
+            RunRecord::new(id, "python")
+                .mode("code")
+                .client("c")
+                .script("s")
+                .tier(0),
+        )
+        .await;
+    journal
+        .run_finished(
+            RunFinished::new(id, RunEnd::Failed)
+                .failure("limit")
+                .limit(crafted),
+        )
+        .await;
+    journal.close().await.expect("close");
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    let document = document("runs show --json", &shown);
+    assert_eq!(
+        raw_chars(&shown.stdout),
+        Vec::<String>::new(),
+        "raw characters reached the terminal: {}",
+        shown.stdout
+    );
+    assert_eq!(document["run"]["limit"], crafted, "{}", document["run"]);
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(
+        raw_chars(&text.stdout),
+        Vec::<String>::new(),
+        "{}",
+        text.stdout
+    );
+    assert_eq!(
+        forged_lines(&text.stdout),
+        Vec::<&str>::new(),
+        "{}",
+        text.stdout
+    );
+}
+
 /// Runs `callgate <args>` in `setup`'s project and returns its stdout and
 /// the largest resident set it reached (Linux: `VmHWM`, read until it
 /// exits).

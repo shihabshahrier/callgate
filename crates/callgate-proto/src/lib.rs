@@ -17,6 +17,7 @@
 pub mod clock;
 pub mod errors;
 pub mod python;
+pub mod schema;
 pub mod text;
 pub mod trace;
 
@@ -30,8 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 /// The protocol version both sides must agree on. Version 2 added the
-/// `calls` message (EXE-006).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// `calls` message (EXE-006); version 3 the `type_error` call error kind
+/// (#399).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
 /// the worker refuses a gather of more before it sends anything, and the
@@ -369,16 +371,22 @@ pub enum CallErrorKind {
     Timeout,
     /// The approval the call needed expired.
     ApprovalExpired,
+    /// The call's arguments are not a call Python would make: two keywords
+    /// name one argument once the host maps them back to the tool's
+    /// property names (#399). The script sees a `TypeError`, and the call is
+    /// not made.
+    TypeError,
 }
 
 /// A frame or message the protocol does not allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    /// The frame's length is over [`MAX_MESSAGE_BYTES`].
+    /// The frame's length is over its bound: [`MAX_MESSAGE_BYTES`], or
+    /// [`schema::MAX_SCHEMA_ANSWER_BYTES`] for a schema worker's answer.
     TooLarge {
         /// The length the frame claims (or the encoded size).
         length: usize,
-        /// [`MAX_MESSAGE_BYTES`].
+        /// The bound.
         max: usize,
     },
     /// Arrays and objects nest deeper than [`MAX_NESTING_DEPTH`].
@@ -585,11 +593,17 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+    encode_bounded(message, MAX_MESSAGE_BYTES)
+}
+
+/// [`encode`], with frames of at most `max` bytes (the schema worker's
+/// answers have a bound of their own).
+fn encode_bounded<T: Serialize>(message: &T, max: usize) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_vec(message).map_err(malformed)?;
-    if payload.len() > MAX_MESSAGE_BYTES {
+    if payload.len() > max {
         return Err(ProtocolError::TooLarge {
             length: payload.len(),
-            max: MAX_MESSAGE_BYTES,
+            max,
         });
     }
     let length = u32::try_from(payload.len()).expect("MAX_MESSAGE_BYTES fits in a u32");
@@ -600,16 +614,21 @@ fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
 }
 
 fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+    decode_bounded(buf, MAX_MESSAGE_BYTES)
+}
+
+/// [`decode`], with frames of at most `max` bytes.
+fn decode_bounded<T: DeserializeOwned>(
+    buf: &[u8],
+    max: usize,
+) -> Result<Option<(T, usize)>, ProtocolError> {
     let Some(header) = buf.first_chunk::<HEADER_BYTES>() else {
         return Ok(None);
     };
     // Decided from the header alone: nothing is read or allocated for the body first.
     let length = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
-    if length > MAX_MESSAGE_BYTES {
-        return Err(ProtocolError::TooLarge {
-            length,
-            max: MAX_MESSAGE_BYTES,
-        });
+    if length > max {
+        return Err(ProtocolError::TooLarge { length, max });
     }
     if length == 0 {
         return Err(ProtocolError::EmptyFrame);

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 mod advisories;
 mod bench;
+mod bench_ab;
 mod changelog;
 mod check_fuzz;
 mod ci;
@@ -16,6 +17,7 @@ mod oracle;
 mod package;
 mod protected_diff;
 mod reconcile;
+mod schema_deps;
 mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -75,8 +77,15 @@ commands:
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
-  install-check                          cargo install callgate-cli into a temporary root,
-                                         check both binaries are there and execute_code runs";
+  schema-deps                            check that neither callgate nor callgate-cli links
+                                         jsonschema: only the schema worker does (ADR-019)
+  bench-ab-build <dir>                   build this checkout's bench binaries and workers in
+                                         release into <dir> (#347, criterion 10)
+  bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
+                                         rounds under load 4: a checked call's added cost
+  install-check                          cargo install callgate-cli and callgate-schema into a
+                                         temporary root, check the three binaries are there
+                                         and execute_code runs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -117,6 +126,9 @@ fn main() -> ExitCode {
         ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
+        ["schema-deps"] => schema_deps::run(&workspace_root()),
+        ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
+        ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
         ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);

@@ -386,7 +386,55 @@ async fn planned(
         .expect("task")
         .expect("an answer in time")
         .expect("execute_code");
-    serde_json::to_value(answer).expect("json")
+    let answer = serde_json::to_value(answer).expect("json");
+    past_stored_plans(setup, client, conversation, answer, answered).await
+}
+
+/// `answer`, once its run went past a plan whose wait was stored (#397).
+/// Under `"0s"` a plan not answered at once is stored with its run, and
+/// the call answers `approval_pending` for it before any worker ran the
+/// script. That plan approved (here, when it is still pending),
+/// `resume_run` in the same conversation starts the script under it, and
+/// its answer is the one the call gave when the plan waited live. Each
+/// plan of `approved` is gone past once.
+async fn past_stored_plans(
+    setup: &Setup,
+    client: &Client,
+    conversation: Option<&str>,
+    mut answer: Value,
+    mut approved: std::collections::BTreeSet<String>,
+) -> Value {
+    while waits(&answer) {
+        let details = &answer["structuredContent"]["details"];
+        let (Some(id), Some(run_id)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        let listed = approvals(setup, &["list", "--json"]);
+        let pending: Value = serde_json::from_str(&listed.stdout).unwrap_or(Value::Null);
+        if pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|one| one["kind"] == "plan" && one["id"] == json!(id))
+        {
+            approve(setup, &id);
+            approved.insert(id.clone());
+        }
+        if !approved.remove(&id) {
+            break;
+        }
+        answer = call(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await;
+    }
+    answer
 }
 
 /// [`planned`]'s script output.
@@ -699,14 +747,15 @@ async fn gat_005_conversation_taint_expires_after_its_ttl_without_activity() {
     let _ = call(&client, Some("ttl-1"), "svc__read", json!({})).await;
     set_clock(&clock, 59);
     let within = call(&client, Some("ttl-1"), "svc__send", json!({"to": "at-59s"})).await;
-    // The refused send at 59 s was activity: 61 s after it, the taint is
-    // gone.
-    set_clock(&clock, 59 + 61);
+    // The refused send at 59 s was activity: 67 s after it, the TTL and the
+    // touch margin (`min(60 s, ttl / 10)`, 6 s here) and a second more, the
+    // taint is gone (criterion 5 of #373).
+    set_clock(&clock, 59 + 67);
     let after = call(
         &client,
         Some("ttl-1"),
         "svc__send",
-        json!({"to": "61s-later"}),
+        json!({"to": "67s-later"}),
     )
     .await;
     stop(child, client).await;
@@ -721,9 +770,9 @@ async fn gat_005_conversation_taint_expires_after_its_ttl_without_activity() {
     assert_allowed(&decision_in(
         &entries,
         "svc.send",
-        &json!({"to": "61s-later"}),
+        &json!({"to": "67s-later"}),
     ));
-    assert_eq!(setup.received("send", "61s-later"), 1);
+    assert_eq!(setup.received("send", "67s-later"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

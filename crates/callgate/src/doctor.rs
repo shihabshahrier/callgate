@@ -533,7 +533,10 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             &details,
         );
     }
-    let worker = crate::serve::worker_path();
+    let worker = match crate::serve::worker_path() {
+        Ok(worker) => worker,
+        Err(error) => return fail(error, "set CALLGATE_WORKER to the worker's path", &details),
+    };
     details.insert("worker".into(), json!(worker.display().to_string()));
     let sandbox = Sandbox::new(&worker);
     // The connect probe needs a port that would answer.
@@ -599,6 +602,58 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
                 &details,
             );
         }
+    }
+    // Every mode needs the schema worker (#347, ADR-019, point 6): it is
+    // started as `serve` starts it, and checks a trivial schema.
+    let schema_worker = match crate::serve::schema_worker_path() {
+        Ok(schema_worker) => schema_worker,
+        Err(error) => {
+            return fail(
+                error,
+                "set CALLGATE_SCHEMA_WORKER to the schema worker's path",
+                &details,
+            );
+        }
+    };
+    details.insert(
+        "schema_worker".into(),
+        json!(schema_worker.display().to_string()),
+    );
+    // Both versions: a worker of another release is refused (#347).
+    let version = callgate_exec::SCHEMA_WORKER_VERSION;
+    details.insert("schema_worker_version_needed".into(), json!(version));
+    let schemas = callgate_exec::SchemaPool::new(Sandbox::new(&schema_worker), 1);
+    if let Err(error) = schemas.start().await {
+        return fail(
+            format!("the schema worker, callgate-schema-worker, did not start: {error}"),
+            &format!(
+                "check that callgate-schema-worker {version} sits next to callgate (or set \
+                 CALLGATE_SCHEMA_WORKER); from crates.io, `cargo install callgate-schema \
+                 --version {version}`"
+            ),
+            &details,
+        );
+    }
+    details.insert("schema_worker_version".into(), json!(version));
+    let schema = json!({"type": "object"});
+    let checked = schemas
+        .check(
+            &callgate_catalog::schema_hash(&schema),
+            &schema.to_string(),
+            false,
+            "{}",
+            callgate_catalog::CheckPath::Arguments,
+        )
+        .await;
+    if checked != callgate_catalog::SchemaOutcome::Valid {
+        return fail(
+            format!(
+                "the schema worker, callgate-schema-worker, started but did not check a \
+                 trivial schema: {checked:?}"
+            ),
+            "report it, with the output of `callgate doctor --json`",
+            &details,
+        );
     }
     let message = format!(
         "a worker started in {} and ran a script in {}",

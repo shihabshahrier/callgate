@@ -93,3 +93,16 @@ pub fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(base);
     (value, peak)
 }
+
+/// `future`'s output, which must be ready at once: the in-process schema
+/// checks (`callgate_schema::InProcess`, #347) answer without waiting.
+pub fn now<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("an in-process check was not ready at once"),
+    }
+}

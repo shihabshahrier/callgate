@@ -12,3 +12,5 @@ __pycache__/
 .venv/
 node_modules/
 /fuzz/target/
+# The schema worker staged for the wheel (#347).
+/crates/callgate-cli/wheel-data/

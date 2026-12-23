@@ -245,10 +245,6 @@ impl Service {
     /// [`start`](Self::start), recording every secret value it loads in
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
-        // Every schema is compiled and checked on these threads, with their
-        // fixed stack (R2 of the review of #338): `serve` does not start
-        // without them.
-        callgate_catalog::start_schema_threads().map_err(ServeError)?;
         let expose = loaded.expose;
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
@@ -259,7 +255,11 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let (calls, parts) = open(loaded, redaction).await?;
+        // Both workers' paths, or `serve` does not start (F10 of the review
+        // of #372).
+        let schema_worker = schema_worker_path().map_err(ServeError)?;
+        let worker = worker_path().map_err(ServeError)?;
+        let (calls, parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => {
                 // Stored one-call runs whose request was refused meanwhile
@@ -273,8 +273,8 @@ impl Service {
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts = Scripts::new(worker_path(), size, limits, outputs)
-                    .redacting(calls.shared_secrets());
+                let mut scripts =
+                    Scripts::new(worker, size, limits, outputs).redacting(calls.shared_secrets());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
@@ -399,6 +399,7 @@ pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
 pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
+    schema_worker: PathBuf,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
@@ -556,12 +557,15 @@ pub(crate) async fn open(
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open(path).await.map_err(|error| {
-        ServeError(format!(
-            "cannot open the journal at {}: {error}",
-            path.display()
-        ))
-    })?;
+    let pending = PendingTools::open(path)
+        .await
+        .map_err(|error| {
+            ServeError(format!(
+                "cannot open the journal at {}: {error}",
+                path.display()
+            ))
+        })?
+        .taking_turns(&store);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
@@ -601,6 +605,7 @@ pub(crate) async fn open(
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
+    let schemas = start_schema_workers(schema_worker, secrets_loaded.clone()).await?;
     let calls = Calls::new(
         dispatcher.clone(),
         gate,
@@ -609,6 +614,7 @@ pub(crate) async fn open(
         run_ids,
         secrets_loaded,
         pins,
+        schemas,
     )
     .telemetry(telemetry.clone())
     .calling_modes(loaded.calling_modes)
@@ -773,17 +779,72 @@ pub(crate) fn dispatcher(
     ))
 }
 
+/// The schema workers every compile and check of a server's schema runs in
+/// (#347, ADR-019): one started now, so `serve` does not start without
+/// one (criterion 11), and up to one per CPU, at most
+/// [`MAX_SCHEMA_WORKERS`](callgate_exec::MAX_SCHEMA_WORKERS), as calls need
+/// them. A worker's stderr is redacted before an error quotes it.
+pub(crate) async fn start_schema_workers(
+    schema_worker: PathBuf,
+    secrets: Arc<LoadedSecrets>,
+) -> Result<Arc<dyn callgate_catalog::SchemaCheck>, ServeError> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(callgate_exec::MAX_SCHEMA_WORKERS);
+    let sandbox = callgate_exec::Sandbox::new(schema_worker).redacting(secrets);
+    let pool = callgate_exec::SchemaPool::new(sandbox, workers);
+    pool.start().await.map_err(|error| {
+        ServeError(format!(
+            "the schema worker, callgate-schema-worker, cannot start: {error}. Every tool \
+             schema is checked in it, so callgate does not start without it: check that \
+             callgate-schema-worker {version} sits next to callgate (or set \
+             CALLGATE_SCHEMA_WORKER); from crates.io, `cargo install callgate-schema --version \
+             {version}`",
+            version = callgate_exec::SCHEMA_WORKER_VERSION
+        ))
+    })?;
+    Ok(Arc::new(pool))
+}
+
+/// The `callgate-schema-worker` binary schemas are compiled and checked in
+/// (#347): `CALLGATE_SCHEMA_WORKER` when it is set, otherwise the one next
+/// to this executable.
+pub fn schema_worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-schema-worker", "CALLGATE_SCHEMA_WORKER")
+}
+
+/// `env` when it is set, else the binary `name` next to this executable.
+/// When callgate cannot find its own executable it says so (F10 of the
+/// review of #372): a bare name would resolve in the working directory,
+/// where anyone who can write a file there chooses what runs.
+fn beside_this_binary(name: &str, env: &str) -> Result<PathBuf, String> {
+    beside(std::env::var_os(env), std::env::current_exe(), name, env)
+}
+
+/// The path `set` (the variable `env`'s value), else the binary `name` in
+/// the directory of `exe`, this executable: an `Err` when `exe` is.
+fn beside(
+    set: Option<std::ffi::OsString>,
+    exe: std::io::Result<PathBuf>,
+    name: &str,
+    env: &str,
+) -> Result<PathBuf, String> {
+    if let Some(path) = set {
+        return Ok(PathBuf::from(path));
+    }
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let exe = exe.map_err(|error| {
+        format!("cannot find callgate's own binary, so not {name} beside it: {error}; set {env}")
+    })?;
+    exe.parent().map(|dir| dir.join(&file)).ok_or_else(|| {
+        format!("callgate's own binary has no directory to find {name} in; set {env}")
+    })
+}
+
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
 /// is set, otherwise the one next to this executable.
-pub fn worker_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
-        return PathBuf::from(path);
-    }
-    let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+pub fn worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-worker", "CALLGATE_WORKER")
 }
 
 /// Opens the journal database at `path`, the default one moved to its new
@@ -1208,5 +1269,30 @@ mod tests {
         let error = decode_mac_key(&short).expect_err("16 bytes");
         assert!(!error.to_string().contains(&short), "{error}");
         assert!(decode_mac_key("not base64!").is_err());
+    }
+
+    /// F10 of the review of #372: a worker's path is the variable's, else
+    /// the binary beside callgate's own; when callgate cannot find its own,
+    /// it is an error naming the variable, never a bare name the working
+    /// directory would resolve.
+    #[test]
+    fn gat_002_a_worker_is_never_found_by_a_bare_name() {
+        let name = "callgate-schema-worker";
+        let env = "CALLGATE_SCHEMA_WORKER";
+        assert_eq!(
+            beside(
+                Some("/opt/w".into()),
+                Err(std::io::Error::other("gone")),
+                name,
+                env
+            ),
+            Ok(PathBuf::from("/opt/w"))
+        );
+        let found =
+            beside(None, Ok(PathBuf::from("/usr/bin/callgate")), name, env).expect("beside");
+        assert_eq!(found.parent(), Some(std::path::Path::new("/usr/bin")));
+        let lost =
+            beside(None, Err(std::io::Error::other("gone")), name, env).expect_err("no bare name");
+        assert!(lost.contains(env), "{lost}");
     }
 }

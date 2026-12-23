@@ -57,7 +57,7 @@ use crate::calls::{
     Started, dispatch_error, quarantined_tool, unknown_tool,
 };
 use crate::config::ExecuteLimits;
-use crate::listing::{Lookup, RunListing};
+use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::plan::Decided;
 use crate::recorded::{Recorded, Served};
@@ -65,17 +65,12 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, Open, Snapshot, Stored, StoredCall, Suspend, Suspensions, Waits, pending_call,
-    resuming, state_unreadable, store_unavailable, unknown_run, waiting_all,
+    plan_waiting, resuming, state_unreadable, store_unavailable, unknown_run, waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
 const SEED: u64 = 0;
-
-/// What a script run is given of the tools: their stubs, their names
-/// with the names the stubs call them by, and the listing they came from
-/// ([`Calls::script_tools`]).
-type ScriptTools = (String, Vec<(String, String)>, RunListing);
 
 /// The SHA-256 of a run's stubs, as `run_started` records it (JRN-005,
 /// OQ1 on #222).
@@ -250,6 +245,22 @@ impl Scripts {
         from: &CallContext,
         shaper: &dyn Shaper,
     ) -> CallToolResult {
+        // A 2026-07-28 client's retry with a plan's `requestState`, where no
+        // call waits for it and no stored run does: the script runs here
+        // under that plan, if it is the plan's (APP-001, ruling on #288).
+        // It names its run, so it joins no other.
+        if let Some((run_id, approval_id)) = calls
+            .approver()
+            .and_then(|approver| approver.plan_retry(from))
+        {
+            let pool = match self.pool().await {
+                Ok(pool) => pool,
+                Err(error) => return error_result(&error),
+            };
+            return self
+                .run_planned(calls, pool, &run_id, &approval_id, code, from)
+                .await;
+        }
         if let Some(answer) = self.join(calls, code, from, shaper).await {
             return answer;
         }
@@ -257,24 +268,13 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        // A 2026-07-28 client's retry with a plan's `requestState`, where no
-        // call waits for it: the script runs here under that plan, if it is
-        // the plan's (APP-001, ruling on #288).
-        if let Some((run_id, approval_id)) = calls
-            .approver()
-            .and_then(|approver| approver.plan_retry(from))
-        {
-            return self
-                .run_planned(calls, pool, &run_id, &approval_id, code, from)
-                .await;
-        }
-        let tools = calls.script_tools().await;
+        let tools = calls.script_tools_named().await;
         // The worker's clock is serve's (#266).
         let clock_ms = calls.now_ms();
         // What a replay needs beside the script (JRN-005): `run_started`
         // holds it, the stubs are recorded with the run's results, and the
         // request is built from the same facts.
-        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.0);
+        let facts = self.limits.replay_facts(SEED, clock_ms, &tools.stubs);
         // APP-001: with an approval channel, the script's plan is decided
         // before any worker runs it; with none, nobody could be shown it,
         // and each call is decided when it runs (ruling on #213).
@@ -283,17 +283,83 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
-        calls.record_stubs(&run_id, &tools.0, &tools.1).await;
+        calls
+            .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
+            .await;
+        let (request, listing) = self.request(&run_id, code, tools, facts);
+        let mut snapshot = self.snapshot(calls, &request, code, from);
+        // A run stored while it waited for its plan (#397) keeps its row,
+        // and its answer is kept on it.
+        let stored = AtomicBool::new(false);
         let plan = if previewing {
-            match self.preview(calls, &run_id, code, from).await {
+            match self
+                .preview(calls, &run_id, code, from, snapshot.as_ref(), &stored)
+                .await
+            {
                 Ok(plan) => plan,
                 Err(answer) => return answer,
             }
         } else {
             None
         };
-        self.execute(calls, pool, &run_id, code, (tools, facts), plan, from)
+        if let Some(snapshot) = &mut snapshot {
+            snapshot.plan.clone_from(&plan);
+        }
+        let prepared = PreparedRun {
+            request,
+            snapshot,
+            listing,
+            stored,
+        };
+        self.execute_prepared(calls, pool, &run_id, prepared, from)
             .await
+    }
+
+    /// The request that runs script `code` as run `run_id` with `tools`
+    /// (its stubs, their functions' tools and their parameters' renaming,
+    /// #399) and the replay facts `facts`, within the limits; and the
+    /// listing the run looks its tools up in.
+    fn request(
+        &self,
+        run_id: &str,
+        code: &str,
+        tools: ScriptTools,
+        facts: ReplayFacts,
+    ) -> (RunRequest, RunListing) {
+        let ScriptTools {
+            stubs,
+            names,
+            parameters,
+            listing,
+        } = tools;
+        let request = self.limits.apply(
+            RunRequest::new(run_id, Language::Python, code)
+                .tools(stubs, names)
+                .parameters(parameters)
+                .seed(facts.seed)
+                .clock_ms(facts.clock_ms),
+        );
+        (request, listing)
+    }
+
+    /// What a resume needs to start the run of `request` again, when runs
+    /// that ask can be stored (APP-006): the clock included, so a replay
+    /// reads the time the run started with, and the conversation as the
+    /// journal keeps it (GAT-005).
+    fn snapshot(
+        &self,
+        calls: &Calls,
+        request: &RunRequest,
+        code: &str,
+        from: &CallContext,
+    ) -> Option<Snapshot> {
+        let conversation = calls.run_conversation_key(&request.run_id);
+        self.suspensions.as_ref().map(|suspensions| {
+            Snapshot::of(request, LOCAL_USER, conversation.as_deref())
+                .run_results_mb(self.limits.run_results_mb)
+                // What a resubmission of it is matched by (#341).
+                .script(suspensions.script_mac(code), calls.minted(from))
+        })
     }
 
     /// Runs script `code` as run `run_id`, started and past its plan
@@ -306,30 +372,41 @@ impl Scripts {
         pool: WorkerPool,
         run_id: &str,
         code: &str,
-        ((stubs, names, listing), facts): (ScriptTools, ReplayFacts),
+        (tools, facts): (ScriptTools, ReplayFacts),
         plan: Option<String>,
         from: &CallContext,
     ) -> CallToolResult {
+        let (request, listing) = self.request(run_id, code, tools, facts);
+        let snapshot = self
+            .snapshot(calls, &request, code, from)
+            .map(|snapshot| snapshot.planned(plan.as_deref()));
+        let prepared = PreparedRun {
+            request,
+            snapshot,
+            listing,
+            stored: AtomicBool::new(false),
+        };
+        self.execute_prepared(calls, pool, run_id, prepared, from)
+            .await
+    }
+
+    /// Runs `prepared`, run `run_id`, started and past its plan preview,
+    /// in a worker of `pool` for `from`.
+    async fn execute_prepared(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        prepared: PreparedRun,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let PreparedRun {
+            request,
+            snapshot,
+            listing,
+            stored,
+        } = prepared;
         let run_id = run_id.to_owned();
-        let request = self.limits.apply(
-            RunRequest::new(&run_id, Language::Python, code)
-                .tools(stubs, names)
-                .seed(facts.seed)
-                .clock_ms(facts.clock_ms),
-        );
-        // What a resume needs to start the same run, when runs that ask can
-        // be stored (APP-006): the clock included, so a replay reads the
-        // time the run started with.
-        // The conversation as the journal keeps it (GAT-005).
-        let conversation = calls.run_conversation_key(&run_id);
-        let snapshot = self.suspensions.as_ref().map(|suspensions| {
-            Snapshot::of(&request, LOCAL_USER, conversation.as_deref())
-                .planned(plan.as_deref())
-                .run_results_mb(self.limits.run_results_mb)
-                // What a resubmission of it is matched by (#341).
-                .script(suspensions.script_mac(code), calls.minted(from))
-        });
-        let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -350,178 +427,6 @@ impl Scripts {
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, &run_id, host, outcome).await
-    }
-
-    /// The retry, on this `serve`, of run `run_id` whose script waited for
-    /// the plan of request `approval_id` on another (APP-001, ruling on
-    /// #288): the retry's answer has decided the request. Plan waits are
-    /// not stored, so the script is analyzed again: it runs only if it is
-    /// the script the request was made for (its MAC) and its plan is the
-    /// request's, and only if this retry claims the plan first. A denied or
-    /// expired plan ends the run here instead.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_planned(
-        &self,
-        calls: &Calls,
-        pool: WorkerPool,
-        run_id: &str,
-        approval_id: &str,
-        code: &str,
-        from: &CallContext,
-    ) -> CallToolResult {
-        let Some(approver) = calls.approver() else {
-            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
-        };
-        let engine = approver.engine();
-        let now = engine.now_ms();
-        let row = match engine.row(approval_id).await {
-            Ok(Some(row)) if row.run_id == run_id && row.user == LOCAL_USER => row,
-            Ok(_) => return error_result(&not_the_plan(run_id, approval_id)),
-            Err(error) => {
-                tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
-                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
-            }
-        };
-        if row.state == ApprovalState::Pending {
-            return error_result(&not_the_plan(run_id, approval_id));
-        }
-        // Nothing of the plan is read before every item's seal holds (N3 of
-        // the re-check of #288): a row changed in the store is journaled as
-        // `approval_invalid` and refused, as a call's is, and no script runs
-        // over it.
-        if !engine.seals_hold(&row, now).await {
-            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
-        }
-        if !engine.plan_script_is(&row, code, now) {
-            return error_result(&not_the_plan(run_id, approval_id));
-        }
-        // GAT-005: the run started on another `serve`, in the conversation
-        // its start names; it goes on here for the retry's too, as a resume
-        // does, before it is analyzed again with their taint.
-        if calls.join_planned(run_id, from).await.is_err() {
-            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
-        }
-        // The same script, analyzed again with the catalog and policy now,
-        // must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, code).await {
-            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
-            _ => false,
-        };
-        if !same {
-            calls.leave(run_id);
-            return error_result(&not_the_plan(run_id, approval_id));
-        }
-        match engine.claim_plan(approval_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                calls.leave(run_id);
-                return error_result(&plan_claimed(run_id, approval_id));
-            }
-            Err(error) => {
-                tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
-                calls.leave(run_id);
-                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
-            }
-        }
-        // This process goes on with the run now: it journals the answer.
-        engine.journal_decided(&row, engine.now_ms()).await;
-        let refused = match row.state {
-            ApprovalState::Approved => None,
-            ApprovalState::Denied => Some(PlanAnswer::Denied {
-                approval_id: approval_id.to_owned(),
-            }),
-            ApprovalState::Expired | ApprovalState::Pending => Some(PlanAnswer::Expired {
-                approval_id: approval_id.to_owned(),
-            }),
-        };
-        if let Some(refused) = refused {
-            let answer = error_result(&plan_refused(run_id, &refused));
-            return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
-        }
-        calls.planned(run_id, approval_id);
-        calls
-            .journal()
-            .run_state(run_id, RunStateKind::Running)
-            .await;
-        // The run started, and its stubs were recorded, on the `serve` that
-        // asked; this one runs it with the tools and clock it has now.
-        let tools = calls.script_tools().await;
-        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.0);
-        self.execute(
-            calls,
-            pool,
-            run_id,
-            code,
-            (tools, facts),
-            Some(approval_id.to_owned()),
-            from,
-        )
-        .await
-    }
-
-    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
-    /// `run_id` `analyzing`, before any worker: the run is rejected for a
-    /// certain deny or a script with no plan, asks once for its plan, or
-    /// goes on `running`. `Ok` with the approved plan's request, when there
-    /// was one; `Err` with the answer of a run that ended here.
-    async fn preview(
-        &self,
-        calls: &Calls,
-        run_id: &str,
-        code: &str,
-        from: &CallContext,
-    ) -> Result<Option<String>, CallToolResult> {
-        let journal = calls.journal();
-        journal.run_state(run_id, RunStateKind::Analyzing).await;
-        let refuse = |error: ModelError, end: RunEnd| async move {
-            let answer = error_result(&error);
-            Err::<Option<String>, CallToolResult>(calls.refuse_script(run_id, end, &answer).await)
-        };
-        let mut approved = None;
-        match crate::plan::analyze(calls, run_id, code).await {
-            Err(error) => {
-                return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
-            }
-            Ok(Decided::Rejected(error)) => return refuse(error, RunEnd::Denied).await,
-            Ok(Decided::Run) => {}
-            Ok(Decided::Ask { items, summary }) => {
-                let Some(approver) = calls.approver() else {
-                    return refuse(
-                        plan_refused(run_id, &PlanAnswer::Unavailable),
-                        RunEnd::Denied,
-                    )
-                    .await;
-                };
-                journal
-                    .run_state(run_id, RunStateKind::AwaitingPlanApproval)
-                    .await;
-                let answer = approver
-                    .ask_plan(PlanAsk {
-                        run_id,
-                        items,
-                        summary,
-                        script: code,
-                        client: Some(from),
-                    })
-                    .await;
-                match answer {
-                    PlanAnswer::Approved { approval_id } => {
-                        calls.planned(run_id, &approval_id);
-                        approved = Some(approval_id);
-                    }
-                    // A retry on another `serve` claimed the plan, and the
-                    // run goes on there: nothing more is written here.
-                    PlanAnswer::Elsewhere { approval_id } => {
-                        return Err(error_result(&plan_claimed(run_id, &approval_id)));
-                    }
-                    refused => {
-                        return refuse(plan_refused(run_id, &refused), RunEnd::Denied).await;
-                    }
-                }
-            }
-        }
-        journal.run_state(run_id, RunStateKind::Running).await;
-        Ok(approved)
     }
 
     /// The answer to script `code` sent again from `from`'s conversation
@@ -651,6 +556,254 @@ impl Scripts {
         listed(runs)
     }
 
+    /// The retry, on this `serve`, of run `run_id` whose script waited for
+    /// the plan of request `approval_id` on another (APP-001, ruling on
+    /// #288): the retry's answer has decided the request. Plan waits are
+    /// not stored, so the script is analyzed again: it runs only if it is
+    /// the script the request was made for (its MAC) and its plan is the
+    /// request's, and only if this retry claims the plan first. A denied or
+    /// expired plan ends the run here instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_planned(
+        &self,
+        calls: &Calls,
+        pool: WorkerPool,
+        run_id: &str,
+        approval_id: &str,
+        code: &str,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let Some(approver) = calls.approver() else {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        };
+        let engine = approver.engine();
+        let now = engine.now_ms();
+        let row = match engine.row(approval_id).await {
+            Ok(Some(row)) if row.run_id == run_id && row.user == LOCAL_USER => row,
+            Ok(_) => return error_result(&not_the_plan(run_id, approval_id)),
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
+                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+            }
+        };
+        if row.state == ApprovalState::Pending {
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        // Nothing of the plan is read before every item's seal holds (N3 of
+        // the re-check of #288): a row changed in the store is journaled as
+        // `approval_invalid` and refused, as a call's is, and no script runs
+        // over it.
+        if !engine.seals_hold(&row, now).await {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
+        if !engine.plan_script_is(&row, code, now) {
+            return error_result(&not_the_plan(run_id, approval_id));
+        }
+        // GAT-005: the run started on another `serve`, in the conversation
+        // its start names; it goes on here for the retry's too, as a resume
+        // does, before it is analyzed again with their taint.
+        if calls.join_planned(run_id, from).await.is_err() {
+            return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+        }
+        // The same script, analyzed again with the catalog and policy now,
+        // must give the plan the person answered.
+        let same = match crate::plan::analyze(calls, run_id, code).await {
+            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
+            _ => false,
+        };
+        if !same {
+            calls.leave(run_id);
+            return error_result(&plan_changed(run_id, approval_id));
+        }
+        match engine.claim_plan(approval_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                calls.leave(run_id);
+                return error_result(&plan_claimed(run_id, approval_id));
+            }
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan could not be claimed");
+                calls.leave(run_id);
+                return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable));
+            }
+        }
+        // This process goes on with the run now: it journals the answer.
+        engine.journal_decided(&row, engine.now_ms()).await;
+        let refused = match row.state {
+            ApprovalState::Approved => None,
+            ApprovalState::Denied => Some(PlanAnswer::Denied {
+                approval_id: approval_id.to_owned(),
+            }),
+            ApprovalState::Expired | ApprovalState::Pending => Some(PlanAnswer::Expired {
+                approval_id: approval_id.to_owned(),
+            }),
+        };
+        if let Some(refused) = refused {
+            let answer = error_result(&plan_refused(run_id, &refused));
+            return calls.refuse_script(run_id, RunEnd::Denied, &answer).await;
+        }
+        calls.planned(run_id, approval_id);
+        calls
+            .journal()
+            .run_state(run_id, RunStateKind::Running)
+            .await;
+        // The run started, and its stubs were recorded, on the `serve` that
+        // asked; this one runs it with the tools and clock it has now.
+        let tools = calls.script_tools_named().await;
+        let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
+        self.execute(
+            calls,
+            pool,
+            run_id,
+            code,
+            (tools, facts),
+            Some(approval_id.to_owned()),
+            from,
+        )
+        .await
+    }
+
+    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
+    /// `run_id` `analyzing`, before any worker: the run is rejected for a
+    /// certain deny or a script with no plan, asks once for its plan, or
+    /// goes on `running`. `Ok` with the approved plan's request, when there
+    /// was one; `Err` with the answer of a run that ended here, or that
+    /// waits for its plan, stored (#397).
+    ///
+    /// When runs can be stored (`snapshot`), the run is stored with its
+    /// plan's request before the request goes out, and `stored` is set: a
+    /// plan not answered within the short wait leaves the run stored,
+    /// waiting, and the call answers `approval_pending`; an answer within
+    /// it goes on here once this call claims the run, whose end is then
+    /// kept on its row, as a stored run's is.
+    async fn preview(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        code: &str,
+        from: &CallContext,
+        snapshot: Option<&Snapshot>,
+        stored: &AtomicBool,
+    ) -> Result<Option<String>, CallToolResult> {
+        let journal = calls.journal();
+        journal.run_state(run_id, RunStateKind::Analyzing).await;
+        // An end kept on the run's row once it was stored and claimed here,
+        // as a stored run's is (#397).
+        let keeps = self.suspend(snapshot, stored, &[]);
+        let keeps = keeps.as_ref();
+        let refuse = |error: ModelError, end: RunEnd| async move {
+            let answer = error_result(&error);
+            let ended = calls.refuse_script_kept(run_id, end, &answer).await;
+            if let Some(suspend) = keeps {
+                suspend.answered(&ended.kept).await;
+            }
+            Err::<Option<String>, CallToolResult>(ended.answer)
+        };
+        let mut approved = None;
+        match crate::plan::analyze(calls, run_id, code).await {
+            Err(error) => {
+                return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
+            }
+            Ok(Decided::Rejected(error)) => return refuse(error, RunEnd::Denied).await,
+            Ok(Decided::Run) => {}
+            Ok(Decided::Ask { items, summary }) => {
+                let Some(approver) = calls.approver() else {
+                    return refuse(
+                        plan_refused(run_id, &PlanAnswer::Unavailable),
+                        RunEnd::Denied,
+                    )
+                    .await;
+                };
+                // The conversation's taint the plan was decided with
+                // (GAT-005): the floor the stored run keeps, so a wait past
+                // `conversation_ttl` clears none of it before the plan is
+                // analyzed again (J2 of the delta re-review of #281).
+                let floor = match keeps {
+                    Some(_) => match calls.analysis_taint(run_id).await {
+                        Ok(floor) => floor,
+                        Err(()) => {
+                            return refuse(
+                                crate::calls::taint_unavailable_answer(),
+                                RunEnd::Failed,
+                            )
+                            .await;
+                        }
+                    },
+                    None => Vec::new(),
+                };
+                journal
+                    .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                    .await;
+                let answer = approver
+                    .ask_plan(PlanAsk {
+                        run_id,
+                        items,
+                        summary,
+                        script: code,
+                        client: Some(from),
+                        suspend: self
+                            .suspend(snapshot, stored, &[])
+                            .map(|suspend| suspend.with_floor(&floor)),
+                    })
+                    .await;
+                match answer {
+                    PlanAnswer::Approved { approval_id } => {
+                        calls.planned(run_id, &approval_id);
+                        approved = Some(approval_id);
+                    }
+                    // A retry or a resume claimed the plan, or the stored
+                    // run, and the run goes on there: nothing more is
+                    // written here.
+                    PlanAnswer::Elsewhere { approval_id } => {
+                        return Err(error_result(&plan_claimed(run_id, &approval_id)));
+                    }
+                    PlanAnswer::Stored {
+                        approval_id,
+                        expires_at_ms,
+                    } => {
+                        return Err(self
+                            .plan_waits(calls, run_id, &approval_id, expires_at_ms, from)
+                            .await);
+                    }
+                    PlanAnswer::Failed(error) => {
+                        return refuse(error, RunEnd::Failed).await;
+                    }
+                    refused => {
+                        return refuse(plan_refused(run_id, &refused), RunEnd::Denied).await;
+                    }
+                }
+            }
+        }
+        journal.run_state(run_id, RunStateKind::Running).await;
+        Ok(approved)
+    }
+
+    /// The answer to the call whose script waits, stored, for its plan's
+    /// request `approval_id`, which expires at `expires_at_ms` (#397):
+    /// `approval_pending`, once the run's taint (its floor: nothing ran)
+    /// joined its conversation, as a stored run's (GAT-005). A run a
+    /// continuation claimed meanwhile answers as a claimed run does. No
+    /// `suspended` state is journaled: the run stays
+    /// `awaiting_plan_approval`, since no worker ran it.
+    async fn plan_waits(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        approval_id: &str,
+        expires_at_ms: u64,
+        from: &CallContext,
+    ) -> CallToolResult {
+        if let Some(suspensions) = self.suspensions.as_deref()
+            && let Ok(Some(row)) = suspensions.peek(run_id).await
+            && row.taken
+        {
+            return claimed(calls, suspensions, &row, suspensions.now_ms(), from).await;
+        }
+        calls
+            .suspend_script(run_id, &plan_waiting(run_id, approval_id, expires_at_ms))
+            .await
+    }
+
     /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
     /// asks, when runs can be stored.
     fn suspend<'a>(
@@ -708,11 +861,12 @@ impl Scripts {
         // Claimed on one replica at a time (A2 of the review of #280): a
         // second resume gets the answer, or `run_resuming` while this
         // replay runs.
+        let again = row.taken;
         let row = match take(calls, suspensions, &row, from).await {
             Ok(row) => row,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed { row, pool }, from, shaper)
+        self.replay(calls, Claimed { row, pool, again }, from, shaper)
             .await
     }
 
@@ -813,8 +967,9 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return Some(Err(error_result(&error))),
         };
+        let again = row.taken;
         match suspensions.take(run_id, &row.approval_id).await {
-            Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
+            Ok(Some(row)) => Some(Ok(Claimed { row, pool, again })),
             // Another claimer took it between the peek and the take: it is
             // being resumed there.
             Ok(None) => match suspensions.peek(run_id).await {
@@ -828,6 +983,47 @@ impl Scripts {
                 Some(Err(error_result(&store_unavailable(run_id))))
             }
         }
+    }
+
+    /// Whether run `run_id` of the caller is stored ([`Resume::stores`]):
+    /// a row that cannot be read is no stored run.
+    ///
+    /// [`Resume::stores`]: crate::approvals::Resume::stores
+    pub(crate) async fn stores(&self, run_id: &str) -> bool {
+        let Some(suspensions) = self.suspensions.as_deref() else {
+            return false;
+        };
+        is_run_id(run_id)
+            && matches!(suspensions.peek(run_id).await, Ok(Some(row)) if row.user == LOCAL_USER)
+    }
+
+    /// The refusal of a plan's `requestState` retry from `from` whose call
+    /// is not the plan's script, `code` (criterion 8b of #397):
+    /// `invalid_answer`, before its answer is taken, so the request stays
+    /// as it was, nothing is journaled and a stored run stays stored. The
+    /// script's MAC is checked first, and reads none of the plan's items
+    /// (N3 of the re-check of #288). `None` when the retry carries no
+    /// plan's state, or one past its request's expiry, or its call is the
+    /// plan's script, or the request cannot be read: the retry goes on,
+    /// and is answered where its request is read.
+    pub(crate) async fn plan_retry_refused(
+        &self,
+        calls: &Calls,
+        code: Option<&str>,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let approver = calls.approver()?;
+        let (run_id, approval_id) = approver.plan_retry(from)?;
+        let engine = approver.engine();
+        let now = engine.now_ms();
+        let row = engine.row(&approval_id).await.ok()??;
+        if row.expires_at_ms <= now {
+            return None;
+        }
+        let ours = row.run_id == run_id
+            && row.user == LOCAL_USER
+            && code.is_some_and(|code| engine.plan_script_is(&row, code, now));
+        (!ours).then(|| error_result(&not_the_plan(&run_id, &approval_id)))
     }
 
     /// The first request besides `approval_id` that run `run_id`, stored
@@ -876,7 +1072,7 @@ impl Scripts {
         from: &CallContext,
         shaper: &dyn Shaper,
     ) -> CallToolResult {
-        let Claimed { row, pool } = claimed;
+        let Claimed { row, pool, again } = claimed;
         let run_id = row.run_id.clone();
         let run_id = run_id.as_str();
         let Some(suspensions) = self.suspensions.as_deref() else {
@@ -901,6 +1097,13 @@ impl Scripts {
         if stored.snapshot.call.is_some() {
             return calls
                 .send_claimed(suspensions, row, from, None, shaper)
+                .await;
+        }
+        // A run stored while it waited for its plan starts under it, once
+        // the plan still holds (#397).
+        if stored.plan {
+            return self
+                .continue_plan(calls, suspensions, &row, stored, pool, again, from)
                 .await;
         }
         // What was sent is decided from the journal, so its chain is checked
@@ -961,14 +1164,16 @@ impl Scripts {
         if let Some(plan) = &snapshot.plan {
             calls.planned(run_id, plan);
         }
-        let request = snapshot.request();
-        let resumed = AtomicBool::new(true);
-        let scope = Scope::of(from);
         // The listing the resumed run looks its tools up in (Q2 on #275): the
         // one a run starting now would get, since the listing it started
-        // with went with the process that suspended it. Its stubs are the
-        // snapshot's own.
-        let (_, _, listing) = calls.script_tools().await;
+        // with went with the process that suspended it. Its stubs, names and
+        // parameters' renaming are the snapshot's own (#399), or for a run
+        // stored before snapshots kept the renaming, a run starting now's.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
         let host = Host {
             calls,
             run_id,
@@ -990,6 +1195,178 @@ impl Scripts {
             }),
             stop: Mutex::new(None),
             // The limit the run started with (M1 of the review of #323).
+            results: Results::new(snapshot.run_results_mb),
+        };
+        let outcome = pool.run(request, &host).await;
+        self.conclude(calls, run_id, host, outcome).await
+    }
+
+    /// Starts `stored`, run `row` claimed from the store while it waited
+    /// for its script's plan (#397), for `from`, once its plan, decided,
+    /// still holds: in a fresh worker, under the plan, with the stubs,
+    /// seed and clock it started with. A run claimed `again` (its claimer
+    /// stopped mid-way) has its recorded calls served, as a replay's are.
+    ///
+    /// The plan no longer holds when an item's seal is broken, when its
+    /// script MAC does not name this script, run and request, or when the
+    /// script analyzed again with the catalog and policy now gives another
+    /// plan (the policy or the listing changed): the run ends there, and
+    /// nothing runs (criterion 8a). Its answer is kept on its row and given
+    /// once: `approval_unavailable` for the seal, as a live wait's is, and
+    /// `invalid_answer` for the changed plan.
+    #[allow(clippy::too_many_arguments)]
+    async fn continue_plan(
+        &self,
+        calls: &Calls,
+        suspensions: &Suspensions,
+        row: &SuspendedRow,
+        stored: Stored,
+        pool: WorkerPool,
+        again: bool,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let run_id = row.run_id.as_str();
+        let approval_id = stored.approval_id.clone();
+        let snapshot = stored.snapshot;
+        // The run belongs to the conversation it started in and to the one
+        // that continues it (GAT-005), from the floor it kept: an end here
+        // reaches both.
+        calls
+            .join_script(
+                run_id,
+                from,
+                snapshot.conversation.as_deref(),
+                &snapshot.floor,
+            )
+            .await;
+        // The run ends here, refused, its answer kept on its row.
+        let end = |error: ModelError| async move {
+            let answer = error_result(&error);
+            let ended = calls
+                .refuse_script_kept(run_id, RunEnd::Denied, &answer)
+                .await;
+            suspensions
+                .keep_answer(run_id, &row.user, &ended.kept)
+                .await;
+            ended.answer
+        };
+        let Some(approver) = calls.approver() else {
+            return end(plan_refused(run_id, &PlanAnswer::Unavailable)).await;
+        };
+        let engine = approver.engine();
+        let now = engine.now_ms();
+        let request = match engine.row(&approval_id).await {
+            Ok(Some(request)) if request.run_id == run_id && request.user == row.user => request,
+            // The request its sealed state names is not this run's, or is
+            // gone: the store was changed, and the plan cannot be read.
+            Ok(_) => return end(plan_refused(run_id, &PlanAnswer::Unavailable)).await,
+            // Not read: nothing ends, and the claim's lease lets a later
+            // continuation try again.
+            Err(error) => {
+                tracing::warn!(run_id, approval_id, error = %error, "a plan's request cannot be read");
+                calls.leave(run_id);
+                return error_result(&store_unavailable(run_id));
+            }
+        };
+        // Nothing of the plan is read before every item's seal holds (N3 of
+        // the re-check of #288): a broken one is journaled as
+        // `approval_invalid`.
+        if request.state != ApprovalState::Approved
+            || !engine.seals_hold(&request, now).await
+            || !engine.plan_script_is(&request, &snapshot.code, now)
+        {
+            return end(plan_refused(run_id, &PlanAnswer::Unavailable)).await;
+        }
+        // The same script, analyzed again with the catalog and policy now,
+        // must give the plan the person answered.
+        let same = match crate::plan::analyze(calls, run_id, &snapshot.code).await {
+            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
+            _ => false,
+        };
+        if !same {
+            return end(plan_changed(run_id, &approval_id)).await;
+        }
+        // One claimer of the plan journals its answer. A run claimed again
+        // was claimed with its plan by the claimer that stopped.
+        match engine.claim_plan(&approval_id).await {
+            Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
+            Ok(false) if again => {}
+            // Another `serve` ran the script under this plan, with no
+            // stored run (APP-001's retry): it ends the run there, and
+            // nothing is replayed here.
+            Ok(false) => {
+                calls.leave(run_id);
+                let answer = error_result(&plan_claimed(run_id, &approval_id));
+                suspensions
+                    .keep_answer(
+                        run_id,
+                        &row.user,
+                        &Kept {
+                            answer: answer.clone(),
+                            taint: Vec::new(),
+                            refused_until_ms: None,
+                        },
+                    )
+                    .await;
+                return answer;
+            }
+            Err(error) => {
+                tracing::warn!(run_id, approval_id, error = %error, "a plan could not be claimed");
+                calls.leave(run_id);
+                return error_result(&store_unavailable(run_id));
+            }
+        }
+        // What it sent before a claimer stopped is served from its journal,
+        // whose chain is checked first (forward note 3).
+        let recorded = match Recorded::read(calls.journal(), run_id).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                calls.leave(run_id);
+                let kept = Kept {
+                    answer: error_result(&error),
+                    taint: Vec::new(),
+                    refused_until_ms: None,
+                };
+                suspensions.keep_answer(run_id, &row.user, &kept).await;
+                return kept.answer;
+            }
+        };
+        calls.running_again(run_id, from).await;
+        calls.planned(run_id, &approval_id);
+        // Its taint so far: none for a run no worker ran, and what its
+        // recorded calls read for one claimed again (GAT-004).
+        calls.taint(run_id, recorded.taint(&[]));
+        let snapshot = snapshot.planned(Some(approval_id.as_str()));
+        // The listing its tools are looked up in: the one a run starting
+        // now would get (Q2 on #275). Its stubs, names and parameters'
+        // renaming are the snapshot's own (#399), as a resumed run's are.
+        let current = calls.script_tools_named().await;
+        let listing = current.listing;
+        let request = snapshot.request_with(&current.parameters);
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
+        let host = Host {
+            calls,
+            run_id,
+            listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            outputs: &self.outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: from,
+            settled: Mutex::new(std::collections::BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: self.suspend(Some(&snapshot), &resumed, &[]),
+            // No call asked before it was stored: every recorded call is
+            // served, and the rest are decided and sent.
+            replay: Some(Replay {
+                recorded,
+                pending: BTreeMap::new(),
+                reached: std::sync::atomic::AtomicBool::new(true),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
             results: Results::new(snapshot.run_results_mb),
         };
         let outcome = pool.run(request, &host).await;
@@ -1216,7 +1593,20 @@ impl Scripts {
                     // A live run whose answer came, and that lost the claim
                     // to a resume elsewhere: the run goes on there. Nothing
                     // is journaled here, and the client is told to ask that
-                    // run for its result (A2 of the review of #280).
+                    // run for its result (A2 of the review of #280). The
+                    // journal drops what it keeps for the run here, since no
+                    // record of this process ends or suspends it (#393).
+                    // Nothing more is queued for the run here after it:
+                    // - each of its calls was settled, or journaled as
+                    //   abandoned above, before this arm;
+                    // - every request it waited for was decided before the
+                    //   claim was tried, and the claimer journals the
+                    //   `approval` records;
+                    // - a channel counts a delivery failure only while its
+                    //   request is pending, and refuses a late answer to a
+                    //   decided one before it journals anything;
+                    // - the callback's delivery was aborted, and the
+                    //   elicitation told to stop, when the wait returned.
                     // The decision is the store's and the journal's
                     // (`Suspensions::at_stop`, point 2 of the re-check of
                     // #368): a run a join ended meanwhile is not journaled
@@ -1224,6 +1614,7 @@ impl Scripts {
                     match self.suspensions.as_deref() {
                         Some(suspensions) => {
                             if let AtStop::Claimed(row) = suspensions.at_stop(&run_id).await {
+                                calls.journal().forget(&run_id);
                                 return claimed(
                                     calls,
                                     suspensions,
@@ -1308,6 +1699,16 @@ impl Scripts {
         }
         ended.answer
     }
+}
+
+/// A run to start, past its plan preview: its request, its snapshot when
+/// runs can be stored, the listing its tools came from, and whether it is
+/// stored already (a run stored while it waited for its plan, #397).
+struct PreparedRun {
+    request: RunRequest,
+    snapshot: Option<Snapshot>,
+    listing: RunListing,
+    stored: AtomicBool,
 }
 
 /// A run being resumed (APP-006): what its journal holds, and the call that
@@ -2180,7 +2581,14 @@ async fn end_refused(
             }
         }
     }
-    let answer = error_result(&run_refused(run_id, approval_id, refusal, waits.len() > 1));
+    // A run that waited for its plan ran nothing: its refusal says the
+    // script was not run (#397).
+    let plan = suspensions.open(row).is_ok_and(|stored| stored.plan);
+    let answer = error_result(&if plan {
+        plan_wait_refused(run_id, approval_id, refusal)
+    } else {
+        run_refused(run_id, approval_id, refusal, waits.len() > 1)
+    });
     let code = refusal.code().as_str();
     calls
         .journal()
@@ -2273,10 +2681,39 @@ fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal, several: bool)
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
 
+/// `approval_denied` or `approval_expired`, for a run stored while it
+/// waited for its plan (#397), whose plan request `approval_id` refused it:
+/// the script was not run.
+fn plan_wait_refused(run_id: &str, approval_id: &str, refusal: Refusal) -> ModelError {
+    let answer = match refusal {
+        Refusal::Denied => PlanAnswer::Denied {
+            approval_id: approval_id.to_owned(),
+        },
+        Refusal::Expired => PlanAnswer::Expired {
+            approval_id: approval_id.to_owned(),
+        },
+        Refusal::Unused => {
+            return ModelError::new(
+                ErrorCode::ApprovalExpired,
+                "The script was not run: its plan was approved, but the run was not continued \
+                 before the approval expired.",
+                "An approval is used only when the run goes on, and this one expired first.",
+                "Do not run it again on your own; ask the user, and call `resume_run` as soon as \
+                 a new plan is approved.",
+            )
+            .details(json!({"run_id": run_id, "approval_id": approval_id}));
+        }
+    };
+    plan_refused(run_id, &answer)
+}
+
 /// A run claimed from the store, and the pool it replays in.
 pub(crate) struct Claimed {
     row: SuspendedRow,
     pool: WorkerPool,
+    /// Whether it was claimed before, and that claim's lease passed with
+    /// no answer: its claimer stopped mid-way (A2 of the review of #280).
+    again: bool,
 }
 
 /// The answer to a resume of run `row` from `from`, claimed by its live run
@@ -2633,6 +3070,13 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// A call the executor refused itself (#399): settled, so the calls
+    /// after it are decided; it has no decision and no record, and a resume
+    /// or a replay refuses it again at the same `seq`.
+    fn refused(&self, seq: u64) {
+        self.settle(seq);
+    }
+
     /// #135: what the run's worker sent outside the run is journaled in the
     /// run, as any protocol violation is (#102); the worker is already
     /// killed, and the run keeps its outcome.
@@ -3096,10 +3540,6 @@ impl Host<'_> {
     ) -> Prepared<'c> {
         let (seq, tool) = (call.seq, call.tool.as_str());
         let arguments = Value::Object(call.arguments.clone());
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
         let dispatch = Dispatch {
             run_id: self.run_id,
             seq,
@@ -3122,11 +3562,8 @@ impl Host<'_> {
             recorded: Some(self),
         };
         match self.calls.begin(dispatch, arguments).await {
-            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end, None)),
-            Started::Begun(begun) => Prepared::Begun(Box::new(Begin {
-                begun: *begun,
-                output_schema,
-            })),
+            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
+            Started::Begun(begun) => Prepared::Begun(Box::new(Begin { begun: *begun })),
         }
     }
 
@@ -3144,18 +3581,15 @@ impl Host<'_> {
         out: tokio::sync::oneshot::Sender<()>,
         ends: &BatchEnds<'_>,
     ) {
-        let Begin {
-            begun,
-            output_schema,
-        } = *started;
+        let Begin { begun } = *started;
         match self.calls.resolve(begun, answered).await {
             Resolved::Ready(ready) => {
                 let end = self.calls.send(*ready, out).await;
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 self.settled_outcome(call.seq, outcome, ends.done).await;
             }
             Resolved::Ended(end) => {
-                let outcome = self.outcome(call.seq, &call.tool, end, output_schema.as_ref());
+                let outcome = self.outcome(call.seq, &call.tool, end);
                 ends.hold(call.seq, outcome);
                 // Held before `out` goes: once every `out` is in, so is
                 // every held end.
@@ -3212,13 +3646,7 @@ impl Host<'_> {
 
     /// What the script gets of call `seq`'s end: the tool's result
     /// normalized and redacted, or an error, and the call's summary line.
-    fn outcome(
-        &self,
-        seq: u64,
-        tool: &str,
-        end: CallEnd,
-        output_schema: Option<&Value>,
-    ) -> ToolOutcome {
+    fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
         let calls = self.calls;
         match end {
             // A tool's message is redacted before it is cut (#146).
@@ -3239,7 +3667,9 @@ impl Host<'_> {
                 // and redacted, never its content (JRN-003, ruling 1 on
                 // #220): measured before redaction, it would tell a
                 // secret's length (the tester's review of #292).
-                match normalize_redacted(&result, output_schema, Some(calls.secrets())) {
+                // Its `structuredContent` was vetted against the tool's
+                // output schema as it came back (`Calls::vetted`, #347).
+                match normalize_redacted(&result, Some(calls.secrets())) {
                     Normalized::Value(value) => {
                         // The script never holds a loaded secret (CRD-003).
                         let value = calls.secrets().redact(&value);
@@ -3329,10 +3759,9 @@ enum Prepared<'c> {
     Begun(Box<Begin<'c>>),
 }
 
-/// A begun call, and the output schema its result is normalized with.
+/// A begun call.
 struct Begin<'c> {
     begun: Begun<'c>,
-    output_schema: Option<Value>,
 }
 
 /// Runs every future at once, until all are done.
@@ -3365,7 +3794,11 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
             "Nobody answered the approval request for its tool calls before it expired.",
             Some(approval_id),
         ),
-        PlanAnswer::Approved { .. } | PlanAnswer::Elsewhere { .. } | PlanAnswer::Unavailable => (
+        PlanAnswer::Approved { .. }
+        | PlanAnswer::Elsewhere { .. }
+        | PlanAnswer::Unavailable
+        | PlanAnswer::Stored { .. }
+        | PlanAnswer::Failed(_) => (
             ErrorCode::ApprovalUnavailable,
             "The script was not run: its plan needs a person's approval, and the request could \
              not be made.",
@@ -3395,6 +3828,22 @@ fn not_the_plan(run_id: &str, approval_id: &str) -> ModelError {
         "The retried script is not the one whose plan was asked about, so it was not run.",
         "A plan's approval holds only for the script it was made for, with the same tool calls.",
         "Retry with the same `execute_code` arguments, or run the script again for a new plan.",
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
+}
+
+/// The error of a run whose plan was approved, and whose script, analyzed
+/// again, no longer gives that plan (APP-001; criterion 8a of #397): the
+/// policy or the listing changed since. Nothing ran, and the script is the
+/// same: it must be run again for a new plan.
+fn plan_changed(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InvalidAnswer,
+        "The script was not run: its plan changed since it was approved, so that approval no \
+         longer holds.",
+        "The policy or the tools changed after the person approved the plan, and the script's \
+         tool calls are no longer the ones they were shown.",
+        "Run the script again: it asks for a new plan.",
     )
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
@@ -4190,6 +4639,8 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            // The schema work in this process: a unit test has no worker.
+            Arc::new(callgate_schema::InProcess::new()),
         );
         (calls, journal)
     }
