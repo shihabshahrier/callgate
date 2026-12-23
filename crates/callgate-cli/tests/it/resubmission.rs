@@ -3206,3 +3206,133 @@ async fn app_001_a_plan_denial_whose_claimer_stopped_is_ended_by_the_next_resume
     assert_eq!(ends_of(setup.path(), &run).await, 1, "ended not once");
     assert_eq!(made(&setup), (0, 0), "a worker ran the script");
 }
+
+// G of the review of #419 (ruling 3 on #397): a stored plan wait's own row,
+// edited in the store. The older `..._edited_...` tests reach call-wait
+// rows, since their helpers go past the plan.
+
+/// Changes one byte in the middle of run `run_id`'s sealed state in the
+/// store `serve` left in `dir`, and gives the row's sequence (0 for a plan
+/// wait's).
+async fn change_sealed(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let (sequence, mut sealed): (i64, Vec<u8>) =
+        sqlx::query_as("SELECT sequence, sealed FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the run's row");
+    let at = sealed.len() / 2;
+    sealed[at] ^= 0x01;
+    let changed = sqlx::query("UPDATE suspended SET sealed = ?1 WHERE run_id = ?2")
+        .bind(sealed)
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .expect("change the sealed state")
+        .rows_affected();
+    assert_eq!(changed, 1);
+    pool.close().await;
+    sequence
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing() {
+    // c1's script waits for its plan, stored. One byte of the row's sealed
+    // state is then changed, and the plan approved. The identical script
+    // in c1 does not join a row that does not open: it is a new run with a
+    // plan request of its own. The run's `resume_run` gets what a stored
+    // run whose state does not open gets today, `journal_error`, and the
+    // run ends once. Nothing runs, under either request.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    assert_eq!(
+        change_sealed(setup.path(), &run).await,
+        0,
+        "not a plan wait's row"
+    );
+    setup.approve(&requests[0]).await;
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c1"), PLANNED).await;
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "a row that does not open was joined: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(code_of(&resumed), "journal_error", "{resumed}");
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(made(&setup), (0, 0), "a changed plan wait ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_conversation_was_edited_is_not_joined() {
+    // A writer to the store points c1's waiting plan run at c2 in
+    // `suspended_scripts`. The run's sealed state still names c1, so c2's
+    // identical script is not joined to it: it is a run of its own, with
+    // its own plan request, and c1's request still waits. Nothing runs.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET conversation = 'c2' WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c2"), PLANNED).await;
+    stop(child, client).await;
+    let (second, second_requests) = pending_run(&again);
+    assert_ne!(second, run, "an edited row was joined: {again}");
+    assert_ne!(second_requests, requests, "{again}");
+    assert_eq!(setup.runs().await.len(), 2);
+    assert_eq!(setup.pending().await.len(), 2, "c1's request and c2's");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
+    // A writer to the store copies the MAC of another script into c1's
+    // waiting plan run's `suspended_scripts` row. The run's sealed state
+    // still holds its own MAC and script, so that other script, sent in
+    // c1, is not joined to it, nor to the run it came from: a third run,
+    // with its own plan request. Nothing runs.
+    let other = format!("# other\n{PLANNED}");
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, _) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    let (source, _) = pending_run(&send(&client, Some("c3"), &other).await);
+    stop(child, client).await;
+    let changed = edit_store(
+        setup.path(),
+        "UPDATE suspended_scripts SET script_mac =
+             (SELECT script_mac FROM suspended_scripts WHERE run_id = ?2)
+         WHERE run_id = ?1",
+        &[&run, &source],
+    )
+    .await;
+    assert_eq!(changed, 1, "no script key for {run}");
+
+    let (child, client) = setup.serve().await;
+    let again = send(&client, Some("c1"), &other).await;
+    stop(child, client).await;
+    let (third, _) = pending_run(&again);
+    assert_ne!(third, run, "an edited row was joined: {again}");
+    assert_ne!(third, source, "another conversation's run was joined");
+    assert_eq!(setup.runs().await.len(), 3);
+    assert_eq!(setup.pending().await.len(), 3, "one plan request a run");
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
