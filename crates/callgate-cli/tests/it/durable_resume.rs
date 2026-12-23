@@ -1609,7 +1609,9 @@ async fn app_006_a_request_state_retry_resumes_at_once_after_serve_stops_in_orde
         let what = format!("{how:?}");
         let setup = Setup::with_channels(MCP, "5m", false, "");
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
-        let asked = input_required(once(&client, execute(SEEDED)).await);
+        // The plan (APP-001) first, approved by the client's retry: the
+        // run then waits live for its refund (#288, #397).
+        let asked = past_the_plan(&client, SEEDED).await;
         let (_, state) = the_request(&asked);
         let (_, run_id) = setup.one_pending().await;
         stop_in_order(child, client, how).await;
@@ -1644,6 +1646,11 @@ async fn app_006_resume_run_resumes_at_once_after_serve_stops_in_order() {
         let (child, client) = setup.serve(&[]).await;
         let peer = client.peer().clone();
         let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+        // The plan (APP-001) is approved first: since #288 and #397 the script's
+        // plan is asked before it runs, and a script waiting for its plan is
+        // stored free. The refund's argument is dynamic, so its site binds
+        // nothing and it asks when it runs: the run waits live for that call.
+        setup.approve_plan().await;
         let (approval, run_id) = setup.one_pending().await;
         stop_in_order(child, client, how).await;
         started.abort();
@@ -1685,7 +1692,7 @@ fn slow_fetch(delay_ms: u64) -> Scenario {
 /// A read and a refund at once: the read can be in flight while the
 /// refund waits for its approval.
 const IN_FLIGHT: &str = "import asyncio\n\
-                         print(await asyncio.gather(svc.fetch(), svc.refund(order='o-1')))\n";
+                         print(await asyncio.gather(svc.fetch(), svc.refund(order='o-' + '1')))\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_run_stopped_with_a_call_in_flight_is_released_after_that_calls_record() {
@@ -1700,6 +1707,11 @@ async fn app_006_a_run_stopped_with_a_call_in_flight_is_released_after_that_call
     let (child, client) = setup.serve(&[]).await;
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(IN_FLIGHT)).await });
+    // The plan (APP-001) is approved first: since #288 and #397 the script's
+    // plan is asked before it runs, and a script waiting for its plan is
+    // stored free. The refund's argument is dynamic, so its site binds
+    // nothing and it asks when it runs: the run waits live for that call.
+    setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     wait_for("fetch sent", || setup.received("fetch") == 1).await;
     stop_in_order(child, client, Stop::Sigterm).await;
@@ -1742,6 +1754,11 @@ async fn app_006_resume_run_resumes_at_once_after_an_http_serve_stops_in_order()
         .expect("connect over HTTP");
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    // The plan (APP-001) is approved first: since #288 and #397 the script's
+    // plan is asked before it runs, and a script waiting for its plan is
+    // stored free. The refund's argument is dynamic, so its site binds
+    // nothing and it asks when it runs: the run waits live for that call.
+    setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     let pid = child.id().expect("pid");
     let _ = std::process::Command::new("kill")
@@ -1774,7 +1791,7 @@ const HUNG_AND_REFUND: &str = "import asyncio\n\
                                \x20       return await svc.fetch()\n\
                                \x20   except Exception as error:\n\
                                \x20       return 'fetch ' + str(error).split(':')[0]\n\
-                               print(await asyncio.gather(fetch(), svc.refund(order='o-1')))\n";
+                               print(await asyncio.gather(fetch(), svc.refund(order='o-' + '1')))\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_run_is_released_only_after_the_dispatcher_ended_its_hung_call() {
@@ -1793,6 +1810,11 @@ async fn app_006_a_run_is_released_only_after_the_dispatcher_ended_its_hung_call
     let (child, client) = setup.serve(&[]).await;
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(HUNG_AND_REFUND)).await });
+    // The plan (APP-001) is approved first: since #288 and #397 the script's
+    // plan is asked before it runs, and a script waiting for its plan is
+    // stored free. The refund's argument is dynamic, so its site binds
+    // nothing and it asks when it runs: the run waits live for that call.
+    setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     wait_for("fetch sent", || setup.received("fetch") == 1).await;
     stop_in_order(child, client, Stop::Sigterm).await;
@@ -1872,6 +1894,11 @@ async fn app_006_a_release_that_fails_leaves_the_run_to_its_deadline_and_is_logg
         .await;
     let peer = client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    // The plan (APP-001) is approved first: since #288 and #397 the script's
+    // plan is asked before it runs, and a script waiting for its plan is
+    // stored free. The refund's argument is dynamic, so its site binds
+    // nothing and it asks when it runs: the run waits live for that call.
+    setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     stop_in_order(child, client, Stop::Sigterm).await;
     started.abort();
