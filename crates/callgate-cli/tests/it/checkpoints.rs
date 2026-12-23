@@ -2314,3 +2314,74 @@ async fn jrn_001_a_task_that_ends_starts_again_at_once_and_a_second_end_within_a
     // The task is held at its trigger; a stop would wait for it.
     serve.kill().await;
 }
+
+/// #378, the mirror of change 3 (the architect's answer on #417): with the
+/// task ended, a writer keeps B at once, and its warning says why. The
+/// task panics at its triggers (the `panic` stage) until the supervisor
+/// waits to start it again (at `task_restart`, so after one end or two,
+/// as change C has it). Then the WAL is written past B: the turn's end that
+/// first reads it past B starts a Case 2 job, with no further commit and
+/// no wait for `TASK_LATE`; the job restarts the WAL and warns with
+/// `held_by = "writers"` and `cause = "task_ended"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_with_the_task_ended_a_writer_keeps_b_at_once_and_says_the_task_ended() {
+    let setup = Setup::new();
+    let serve = setup
+        .serve("serve", &["panic", "task_restart", "bound_job"])
+        .await;
+    note(&serve.client).await;
+    let mut ends = 0;
+    while !setup.holds_at("task_restart") {
+        setup.held("panic").await;
+        setup.let_one_go("panic").await;
+        ends += 1;
+        assert!(ends <= 2, "the supervisor did not wait after two ends");
+        let deadline = Instant::now() + WITHIN;
+        while !setup.holds_at("task_restart") && !setup.holds_at("panic") {
+            assert!(
+                Instant::now() < deadline,
+                "after the task's end {ends}, neither a new task nor the supervisor's wait"
+            );
+            note(&serve.client).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let first = wal_checkpoint_sequence(&setup.wal());
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never passed B");
+    }
+    let deadline = Instant::now() + WITHIN;
+    while !setup.holds_at("bound_job") {
+        assert!(
+            Instant::now() < deadline,
+            "no Case 2 job started from the commits that took the WAL past B, with the task \
+             ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setup.release("bound_job");
+    restarted(&setup, first, None, "the Case 2 job was let go").await;
+    let deadline = Instant::now() + WITHIN;
+    while serve.warnings("writers").is_empty() {
+        assert!(Instant::now() < deadline, "the Case 2 job gave no warning");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let warned = serve.warnings("writers");
+    assert_eq!(
+        field(&warned[0], "cause").and_then(Value::as_str),
+        Some("task_ended"),
+        "{warned:?}"
+    );
+    assert!(
+        field(&warned[0], "message")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.contains("the checkpoint task has ended")),
+        "the warning says the task has ended: {warned:?}"
+    );
+    // The supervisor still waits at `task_restart`; a stop would wait too.
+    serve.kill().await;
+}
