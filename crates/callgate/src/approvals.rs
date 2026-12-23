@@ -663,6 +663,25 @@ impl Approvals {
         script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        let pending = self.prepare_plan(run_id, items, summary, script, now_ms, false)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// [`request_plan`](Self::request_plan)'s request, made and sealed but
+    /// not stored: a run stored while it waits for its plan is stored with
+    /// it, in one transaction (#397; N1 of the re-check of #368). Its text
+    /// then also says what to give the assistant, `resume_run <run_id>`,
+    /// when `resumable`, as a stored call's does (#341, criterion 9).
+    pub(crate) fn prepare_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
         let mut asked = Vec::with_capacity(items.len());
         let mut sites = Vec::with_capacity(items.len());
         for item in items {
@@ -678,9 +697,7 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, false)?;
-        self.insert(&pending).await?;
-        Ok(pending)
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resumable)
     }
 
     fn prepare_with(
@@ -3183,6 +3200,37 @@ mod tests {
                 "{name}: body {} bytes, text {} bytes",
                 body.len(),
                 pending.text.len()
+            );
+            // G of the review of #419: a plan stored with its run (#397)
+            // also says what to give the assistant once answered, so its
+            // text is the longest a plan's request has. Run ids are of one
+            // length, so any is the longest.
+            const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+            let stored = fixture
+                .engine
+                .prepare_plan(RUN, items.clone(), summary, "code", NOW_MS, true)
+                .expect("prepared");
+            assert!(
+                stored
+                    .text
+                    .contains(&format!("then tell the assistant: resume_run {RUN}")),
+                "{name}: no resume line"
+            );
+            let stored_body = body::request_body(&stored.row).to_string();
+            assert!(
+                stored_body.len() > body.len(),
+                "{name}: the resume line is not in the body"
+            );
+            assert!(
+                stored_body.len() <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest stored plan's body is {} bytes, its text {}",
+                stored_body.len(),
+                stored.text.len()
+            );
+            println!(
+                "{name}: stored: body {} bytes, text {} bytes",
+                stored_body.len(),
+                stored.text.len()
             );
         }
     }

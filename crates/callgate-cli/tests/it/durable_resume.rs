@@ -37,6 +37,7 @@
 //!   clock, at `T1`, so two runs print the same `time.time()`; the clock
 //!   moves to `T2` before a resume, whose output must still print `T1`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -320,7 +321,8 @@ async fn stop<H: ClientHandler>(mut child: Child, client: RunningService<RoleCli
 }
 
 /// `execute_code` with `code`, whose plan comes first (APP-001, ruling on
-/// #288): the plan approved, then the call's answer.
+/// #288): the plan approved, then the call's answer, past the plan
+/// ([`on_past_plans`]).
 async fn planned(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Value {
     let peer = client.peer().clone();
     let arguments = object(json!({"code": code.as_ref()}));
@@ -331,17 +333,56 @@ async fn planned(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Value
         )
         .await
     });
-    setup.approve_plan().await;
+    let (plan, _) = setup.approve_plan().await;
     let answer = call
         .await
         .expect("task")
         .expect("execute_code: no answer in time")
         .expect("execute_code");
-    serde_json::to_value(answer).expect("json")
+    let answer = serde_json::to_value(answer).expect("json");
+    on_past_plans(setup, client, answer, BTreeSet::from([plan])).await
+}
+
+/// `answer`, an `execute_code`'s or a `resume_run`'s, once its run went past
+/// its plan (#397). A plan's wait is stored past the short wait, so under
+/// `"0s"` the call answers `approval_pending` for its plan's request at
+/// once, before any worker ran the script. That request approved (here,
+/// when it is still pending), `resume_run` starts the script under the
+/// plan, and its answer is the one the call gave when the plan waited
+/// live: the run's call that asks, or its result. Each plan of `approved`
+/// is gone past once; an answer that waits for no plan is returned as it is.
+async fn on_past_plans(
+    setup: &Setup,
+    client: &Client,
+    mut answer: Value,
+    mut approved: BTreeSet<String>,
+) -> Value {
+    while let Some(details) = pending_details(&answer) {
+        let (Some(id), Some(run_id)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        if setup
+            .pending()
+            .iter()
+            .any(|request| request["kind"] == "plan" && request["id"] == json!(id))
+        {
+            setup.approve(&id);
+            approved.insert(id.clone());
+        }
+        if !approved.remove(&id) {
+            break;
+        }
+        answer = resume(client, &run_id).await;
+    }
+    answer
 }
 
 /// `execute_code` with `code`, each plan request it raises approved
-/// (APP-001, ruling on #288), whether or not it raises one: its answer.
+/// (APP-001, ruling on #288), whether or not it raises one: its answer,
+/// past its plans ([`on_past_plans`]).
 async fn past_plans(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Value {
     let peer = client.peer().clone();
     let arguments = object(json!({"code": code.as_ref()}));
@@ -352,18 +393,22 @@ async fn past_plans(setup: &Setup, client: &Client, code: impl AsRef<str>) -> Va
         )
         .await
     });
-    approve_plans_until(setup, &run).await;
+    let approved = approve_plans_until(setup, &run).await;
     let answer = run
         .await
         .expect("task")
         .expect("execute_code: no answer in time")
         .expect("execute_code");
-    serde_json::to_value(answer).expect("json")
+    let answer = serde_json::to_value(answer).expect("json");
+    on_past_plans(setup, client, answer, approved).await
 }
 
-/// Approves each plan request pending while `run` runs (APP-001).
-async fn approve_plans_until<T>(setup: &Setup, run: &tokio::task::JoinHandle<T>) {
-    let mut answered = std::collections::BTreeSet::new();
+/// Approves each plan request pending while `run` runs (APP-001): their ids.
+async fn approve_plans_until<T>(
+    setup: &Setup,
+    run: &tokio::task::JoinHandle<T>,
+) -> BTreeSet<String> {
+    let mut answered = BTreeSet::new();
     while !run.is_finished() {
         for request in setup.pending() {
             if request["kind"] == "plan"
@@ -375,6 +420,7 @@ async fn approve_plans_until<T>(setup: &Setup, run: &tokio::task::JoinHandle<T>)
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    answered
 }
 
 /// For a client that answers `input_required` (APP-005): the plan's request
@@ -496,13 +542,17 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
             peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments))
                 .await
         });
-        setup.approve_plan().await;
-        let (approval, run_id) = setup.one_pending().await;
+        let (plan, _) = setup.approve_plan().await;
         if short_wait == "0s" {
+            // #397: past a `0s` short wait the plan's wait is stored too, so
+            // the call answers `approval_pending` for the plan, and the run
+            // goes on to its call that asks once it is resumed under it.
             let waiting = serde_json::to_value(started.await.expect("task").expect("execute_code"))
                 .expect("json");
+            let waiting = on_past_plans(&setup, &client, waiting, BTreeSet::from([plan])).await;
             assert!(awaits_approval(&waiting), "{waiting}");
         }
+        let (approval, run_id) = setup.one_pending().await;
         kill(child, client).await;
         assert_eq!(
             setup.received("refund"),
@@ -898,7 +948,9 @@ async fn app_006_a_store_failure_while_suspending_fails_closed() {
     let (child, client) = setup
         .serve(&[("CALLGATE_TEST_STORE", "fail:put_suspended")])
         .await;
-    let answer = planned(&setup, &client, SCRIPT).await;
+    // #397: the plan's wait is stored as the run, with its request, so the
+    // failure comes at the plan, and no plan request is raised to approve.
+    let answer = past_plans(&setup, &client, SCRIPT).await;
     stop(child, client).await;
     assert_eq!(answer["isError"], json!(true), "{answer}");
     assert_eq!(
@@ -3072,6 +3124,7 @@ async fn app_001_an_approved_plan_whose_items_have_no_answer_time_answers_nothin
             .expect("execute_code"),
     )
     .expect("json");
+    let waiting = on_past_plans(&setup, &client, waiting, BTreeSet::from([plan_id.clone()])).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, _) = setup.one_pending().await;
     stop(child, client).await;
