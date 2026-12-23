@@ -9,10 +9,15 @@
 //! xtask binary itself. Each step stops at its job's `timeout-minutes`, and
 //! runs without the environment variables that would make it differ from CI
 //! ([`changes_results`]).
+//!
+//! The steps that can start a worker (the tests, the bench harness and the
+//! conformance suite) run with a fresh `TMPDIR` of the run's own. After
+//! them, a workers' scratch directory left in it fails a check of its own
+//! (EXE-003, #422); nothing is counted in the system's temporary directory.
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,9 +43,9 @@ struct Step {
     /// upstream event may turn red is not counted with what a change is
     /// responsible for. It still fails the run when it fails.
     apart: bool,
-    /// It fails when it leaves more workers' scratch directories in the
-    /// system's temporary directory than there were (EXE-003, #422).
-    leaves_no_scratch: bool,
+    /// It can start a worker, so it runs with the run's own `TMPDIR`, where
+    /// nothing of callgate's may be left after the steps (EXE-003, #422).
+    own_tmpdir: bool,
 }
 
 enum Run {
@@ -90,7 +95,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                     env: env.to_vec(),
                 },
                 apart: false,
-                leaves_no_scratch: false,
+                own_tmpdir: false,
             }
         };
     // The changelog checks run this binary, shown as `cargo xtask`.
@@ -106,7 +111,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             timeout: minutes(30),
             run: Run::NoPendingSnapshots,
             apart: false,
-            leaves_no_scratch: false,
+            own_tmpdir: false,
         },
         command(
             "fmt",
@@ -158,9 +163,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
-        // `RUST_BACKTRACE` is set as `ci.yml` sets it. Every worker a test
-        // starts has its scratch root in the test's own directory, so the
-        // tests leave none in the system's (EXE-003, #422).
+        // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
+        // among them, start workers (EXE-003, #422).
         {
             let mut step = command(
                 "test: tests, doctests and snapshots",
@@ -182,7 +186,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                     ("RUST_BACKTRACE", "1"),
                 ],
             );
-            step.leaves_no_scratch = true;
+            step.own_tmpdir = true;
             step
         },
         // Advisories are their own job (#343).
@@ -247,7 +251,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ));
-        steps.push(command(
+        // The real-run tests start `callgate serve` (EXE-003, #422).
+        let mut harness = command(
             "bench: harness tests",
             minutes(60),
             "uv",
@@ -255,7 +260,9 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             Some("bench"),
             // The callgate the real-run tests drive (#142).
             &[("CALLGATE_BIN", "<target>/debug/callgate")],
-        ));
+        );
+        harness.own_tmpdir = true;
+        steps.push(harness);
         steps.push(command(
             "bench: lint the harness",
             minutes(60),
@@ -273,15 +280,18 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         differential.timeout = minutes(60);
         steps.push(differential);
     }
-    // The harness conformance suite (BEN-005, #236).
-    steps.push(command(
+    // The harness conformance suite (BEN-005, #236). Its self-tests can
+    // start callgate (EXE-003, #422).
+    let mut conformance = command(
         "conformance: suite self-tests",
         minutes(30),
         "uv",
         &["run", "--locked", "pytest", "-q"],
         Some("conformance"),
         &[],
-    ));
+    );
+    conformance.own_tmpdir = true;
+    steps.push(conformance);
     steps.push(command(
         "conformance: lint the suite",
         minutes(30),
@@ -418,6 +428,13 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
         eprintln!("error: cannot create {}: {error}", logs.display());
         return ExitCode::FAILURE;
     }
+    let tmpdir = match fresh_tmpdir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("error: cannot create the steps' TMPDIR: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     println!(
         "cargo xtask ci at {head}{}",
@@ -443,16 +460,10 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
     let mut failed = Vec::new();
     // The advisories' own verdict, reported apart (#343).
     let mut apart = Vec::new();
-    let temp = std::env::temp_dir();
     for (index, step) in steps.iter().enumerate() {
         let began = Instant::now();
         let log = logs.join(format!("{:02}.log", index + 1));
-        let scratch = step.leaves_no_scratch.then(|| scratch_entries(&temp));
-        let (mut outcome, mut output) = execute(root, step, &removed, &log);
-        if let Some(left) = scratch.and_then(|before| scratch_left(&temp, &before)) {
-            outcome = Outcome::Failed;
-            output.push_str(&left);
-        }
+        let (outcome, output) = execute(root, step, &removed, &log, &tmpdir);
         let seconds = began.elapsed().as_secs_f64();
         let verdict = match outcome {
             Outcome::Passed => "ok  ".to_owned(),
@@ -485,13 +496,22 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
             failed.push(step.name);
         }
     }
+    // Counted once the steps that start workers have all run.
+    let (outcome, left) = check_scratch(&tmpdir);
+    if outcome == Outcome::Passed {
+        println!("ok   {SCRATCH_CHECK}: {}", tmpdir.display());
+    } else {
+        println!("FAIL {SCRATCH_CHECK}: {left}");
+        failed.push(SCRATCH_CHECK);
+    }
     let total = started.elapsed().as_secs_f64();
     println!("full output of each step: {}", logs.display());
-    let counted = steps.iter().filter(|step| !step.apart).count();
+    let counted = steps.iter().filter(|step| !step.apart).count() + 1;
     let failed_counted = steps
         .iter()
         .filter(|step| !step.apart && failed.contains(&step.name))
-        .count();
+        .count()
+        + usize::from(failed.contains(&SCRATCH_CHECK));
     let failed_apart = failed.len() - failed_counted;
     for line in &apart {
         println!("apart from the checks: {line}");
@@ -549,7 +569,13 @@ fn describe(age: Duration) -> String {
 /// Runs `step` for at most its timeout, without the `removed` variables, its
 /// output going to `log`; how it ended, and the output (stdout and stderr, as
 /// they were written).
-fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome, String) {
+fn execute(
+    root: &Path,
+    step: &Step,
+    removed: &[String],
+    log: &Path,
+    tmpdir: &Path,
+) -> (Outcome, String) {
     let (program, args, dir, env) = match &step.run {
         Run::NoPendingSnapshots => {
             return match git(root, &["ls-files", "*.snap.new", "*.pending-snap"]) {
@@ -586,15 +612,53 @@ fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome
             value.replace("<target>", &target.display().to_string()),
         )
     }));
+    if step.own_tmpdir {
+        command.env("TMPDIR", tmpdir);
+    }
     match run_bounded(&mut command, step.timeout, log) {
         Ok((outcome, output)) => (outcome, output),
         Err(error) => (Outcome::Failed, format!("cannot run `{program}`: {error}")),
     }
 }
 
+/// The check after the steps that start workers (EXE-003, #422).
+const SCRATCH_CHECK: &str = "test: no workers' scratch directory left in the steps' TMPDIR";
+
 /// The names callgate gives what it makes under a scratch root: a process's
 /// home and, before EXE-003's homes, a worker's directory (#422).
 const SCRATCH_PREFIXES: [&str; 2] = ["callgate-serve-", "callgate-worker-"];
+
+/// The run's own `TMPDIR` for the steps that can start a worker: a fresh,
+/// owner-only directory under the system's temporary directory, so that
+/// what is counted in it is the run's alone, whatever other processes do
+/// in the system's.
+fn fresh_tmpdir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    for attempt in 0..16 {
+        let dir = base.join(format!(
+            "xtask-ci-{}-{nanos:09}-{attempt}",
+            std::process::id()
+        ));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "every name tried under {} is taken",
+        base.display()
+    )))
+}
 
 /// The entries directly under `dir` named as callgate's scratch directories.
 fn scratch_entries(dir: &Path) -> BTreeSet<String> {
@@ -611,27 +675,32 @@ fn scratch_entries(dir: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// What a step that must leave no scratch directory says when `dir` holds
-/// more of them than `before` did: their counts and the new names. Another
-/// process of this user's can make and remove them meanwhile, so it is the
-/// count that must not grow.
-fn scratch_left(dir: &Path, before: &BTreeSet<String>) -> Option<String> {
-    let after = scratch_entries(dir);
-    if after.len() <= before.len() {
-        return None;
+/// The check on the steps' `TMPDIR` once they have run: nothing of
+/// callgate's may be left directly in it. When nothing is, the directory
+/// is removed; when something is, it fails naming them, and the directory
+/// is kept to look at.
+fn check_scratch(dir: &Path) -> (Outcome, String) {
+    let left = scratch_entries(dir);
+    if left.is_empty() {
+        let _ = std::fs::remove_dir_all(dir);
+        return (Outcome::Passed, String::new());
     }
-    let new: Vec<&str> = after
-        .difference(before)
-        .map(String::as_str)
-        .take(10)
-        .collect();
-    Some(format!(
-        "the step left workers' scratch directories in {}: {} before, {} after; new: {}\n",
-        dir.display(),
-        before.len(),
-        after.len(),
-        new.join(", ")
-    ))
+    let shown: Vec<&str> = left.iter().map(String::as_str).take(20).collect();
+    let more = left.len() - shown.len();
+    (
+        Outcome::Failed,
+        format!(
+            "{} left in {} (kept): {}{}",
+            left.len(),
+            dir.display(),
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ),
+    )
 }
 
 /// Runs `command` with its output in `log`, stopping it and every process
