@@ -638,6 +638,7 @@ dependencies = [
  "callgate-mcp",
  "callgate-policy",
  "callgate-proto",
+ "callgate-schema",
  "callgate-secrets",
  "callgate-testkit",
  "criterion",
@@ -668,8 +669,8 @@ dependencies = [
  "base64 0.23.1",
  "callgate-gate",
  "callgate-proto",
+ "callgate-schema",
  "insta",
- "jsonschema",
  "proptest",
  "rmcp",
  "rstest",
@@ -716,6 +717,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "callgate-confine"
+version = "0.0.1"
+dependencies = [
+ "landlock",
+ "libc",
+ "nix",
+ "seccompiler",
+ "serde_json",
+]
+
+[[package]]
 name = "callgate-exec"
 version = "0.0.1"
 dependencies = [
@@ -723,6 +735,7 @@ dependencies = [
  "callgate-proto",
  "landlock",
  "libc",
+ "rstest",
  "rustix",
  "serde_json",
  "tempfile",
@@ -830,6 +843,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "callgate-schema"
+version = "0.0.1"
+dependencies = [
+ "callgate-confine",
+ "callgate-proto",
+ "jsonschema",
+ "libc",
+ "nix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "callgate-secrets"
 version = "0.0.1"
 dependencies = [
@@ -879,8 +905,8 @@ dependencies = [
 name = "callgate-worker"
 version = "0.0.1"
 dependencies = [
+ "callgate-confine",
  "callgate-proto",
- "landlock",
  "libc",
  "monty",
  "monty-alloc",
@@ -890,7 +916,6 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",
- "seccompiler",
  "serde_json",
 ]
 

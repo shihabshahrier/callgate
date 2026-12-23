@@ -108,7 +108,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 
 `[limits]` also holds the four listing limits, which bound what one downstream server's `tools/list` may hold (#162): `listing_mb`, `listing_tools`, `tool_description_kb` and `tool_schema_kb`. data.md ("Downstream connections", "Listing limits") gives their defaults, bounds and what each counts.
 
-A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334). **Still open until #347:** inside every bound, a schema can make compiling or checking take time and memory without bound (two references per level against a deep value, many embedded `$id`s), and the library cannot be stopped from outside. #347 moves every compile and check into a sandboxed child that `serve` can kill, with fixed limits, failing closed.
+A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334), in a schema worker: a confined child that `serve` kills past 1 s of CPU time for a check, 5 s for a compile, ten times those in wall time (the only time bound on macOS), or 512 MiB of heap, failing the call closed (runtime.md, "The schema worker"; ADR-019, #347). The schema library never runs on a server's schema in `serve`'s own process.
 
 ### Expression context
 
@@ -387,8 +387,11 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   1  github.create_pull_request   owner=acme repo=public-docs title="Sync notes" ...
      labels: write, public · rule: no-public-after-untrusted
      why: this run read untrusted content (github.get_issue) and private content (github.get_file)
+  then tell the assistant: resume_run r_8f2c
   [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
 ```
+
+The `then tell the assistant` line is there for a stored script run only (APP-006, #341): the run id the person gives the assistant if its client lost `approval_pending`.
 
 Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
 
@@ -424,6 +427,8 @@ Pending approvals fail closed: at expiry the call is denied with `approval_expir
 A call waits for an answer until `[approvals] timeout`, and its run's wall time does not count the wait (ruling 1 on #217; APP-005). Every answer is taken by compare-and-set in the store, so the first valid one, from any channel, decides; the answer is journaled once, by the process the run is in. An approval becomes a permit only through the approval engine, which verifies the item's token against the call and spends it (invariant I3), and the gate's second decision allows it with `allowed_by: "approval"`. A direct or passthrough call waits live.
 
 Waiting for a person must not hold resources or break on restarts (APP-006). A script's run is stored before its approval request goes out: its results so far, then its state, sealed (data.md, "Suspended runs"); a run that cannot be stored stops with `journal_error`, and no request exists. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read. An answer within it claims the stored run and continues the live run. Past it, the worker goes back to the pool, the run is `suspended`, and the client gets the error `approval_pending`, whose `details` name the request, the run and when the request expires (errors.md). `resume_run` continues the run once the request is answered, on any replica, by replay (see [runtime.md](runtime.md#suspend-and-resume)); the stored run is claimed once (decisions on #214 and #218).
+
+A client that lost `approval_pending` finds the run again in the conversation it started in (#341; interface.md, "Finding a stored run again"): the same script sent again joins the waiting run and answers as `resume_run` does, and `resume_run` with no `run_id` lists the conversation's runs. A join is decided as `resume_run` is, with the run's floor, the conversation's taint and budgets (and, from APP-008, `denials_per_conversation`), so it sheds no taint and gets around no refusal. The run is matched by a keyed MAC of its script, never the script, and by its own conversation, and both are checked against its sealed state before anything is answered. A client must name its conversation for this to work after a restart: a conversation callgate minted for a transport session or a stateless request does not survive one. Such a run is found by the person: `callgate runs list` lists it, and its approval request has `then tell the assistant: resume_run <run_id>` on the line before its `[approve] [deny]` line.
 
 An approval is used only when the run resumes, and only before the request's `expires_at`: its token expires with the request. So an approved request past its expiry counts as expired, in `resume_run`, `serve`'s sweep, `runs list` and `doctor`. A run with no request open and no approval it can still use ends `approval_expired`, unreplayed, the first time `serve` sees it, as a run whose request expired with nobody answering does (A8 of the review of #280); its message says the request was approved but the run was not resumed before the approval expired, so whoever approved it can see their answer was not lost (F3 of the re-check of #285). A run resumed in time with some approvals usable is replayed, and each call whose request was refused gets its error.
 

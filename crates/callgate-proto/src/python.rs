@@ -79,6 +79,9 @@ pub fn identifier(name: &str) -> String {
         .collect();
     if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
         out.insert(0, '_');
+        // Within the bound, so an identifier it gives is its own (#404:
+        // `identifier(name) == name` checks a name given to a stub).
+        out.truncate(MAX_IDENTIFIER_CHARS);
     }
     if KEYWORDS.contains(&out.as_str()) {
         out.push('_');

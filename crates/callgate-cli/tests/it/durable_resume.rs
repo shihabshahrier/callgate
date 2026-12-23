@@ -1506,6 +1506,28 @@ fn replays(states: &[String]) -> usize {
     states[after..].iter().filter(|s| *s == "running").count()
 }
 
+/// Rows of `run_id` in the store's `suspended` table that still wait (no
+/// kept answer): a refused run a sweep ended keeps its row with the
+/// refusal for the first resubmission (point 3 of the re-check of #368).
+async fn waiting_rows(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (rows,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM suspended WHERE run_id = ?1 AND answer IS NULL")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    pool.close().await;
+    rows
+}
+
 /// Rows of `run_id` in the store's `suspended` table.
 async fn suspended_rows(dir: &Path, run_id: &str) -> i64 {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -2054,7 +2076,7 @@ async fn app_006_an_expired_or_refused_request_ends_its_run() {
             "{how}: serve's start did not end the run: {finished:?}"
         );
         assert_eq!(
-            suspended_rows(setup.path(), &run_id).await,
+            waiting_rows(setup.path(), &run_id).await,
             0,
             "{how}: the row is kept"
         );
@@ -3552,7 +3574,7 @@ async fn app_006_an_approval_unused_before_it_expires_ends_the_run_unreplayed() 
         finished.iter().any(|f| f["cause"] == "approval_expired"),
         "serve's start did not end the run: {finished:?}"
     );
-    assert_eq!(suspended_rows(setup.path(), &run_id).await, 0);
+    assert_eq!(waiting_rows(setup.path(), &run_id).await, 0);
     assert_eq!(setup.listed(&run_id)["status"], "expired");
 
     let (child, client) = setup.serve(&[]).await;
@@ -3598,7 +3620,7 @@ async fn exe_006_one_approved_and_the_other_expired_ends_the_run_unreplayed() {
     assert_eq!(setup.listed(&run_id)["status"], "expired");
     let (child, client) = setup.serve(&[]).await;
     assert_eq!(
-        suspended_rows(setup.path(), &run_id).await,
+        waiting_rows(setup.path(), &run_id).await,
         0,
         "serve's start did not end the run"
     );
@@ -3902,8 +3924,10 @@ async fn exe_006_the_sweep_ends_a_run_whose_every_request_refused() {
             finished.iter().any(|f| f["cause"] == code),
             "{denied_one}: serve's start did not end the run with {code}: {finished:?}"
         );
-        assert_eq!(suspended_rows(setup.path(), &run_id).await, 0);
-        assert_eq!(k4_request_rows(setup.path(), &run_id).await, 0);
+        assert_eq!(waiting_rows(setup.path(), &run_id).await, 0);
+        // The batch's other request stays with the kept refusal, as with any
+        // kept answer (point 3 of the re-check of #368).
+        assert_eq!(k4_request_rows(setup.path(), &run_id).await, 1);
         assert_eq!(resumed["structuredContent"]["code"], code, "{resumed}");
         assert!(refunded(&setup).is_empty());
         assert!(setup.pending().is_empty(), "a request left pending");

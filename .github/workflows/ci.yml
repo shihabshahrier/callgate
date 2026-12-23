@@ -192,6 +192,8 @@ jobs:
       - run: cargo deny --locked check bans licenses sources
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+      # ADR-019: only the schema worker links jsonschema (#347).
+      - run: cargo xtask schema-deps
 
   # #343: a new RUSTSEC advisory or a yanked crate is an upstream event. On a
   # pull request it fails this job only when the pull request changes a
@@ -253,7 +255,7 @@ jobs:
       # without CALLGATE_BIN instead of skipping.
       - name: Build callgate for the real-run tests
         if: hashFiles('bench/uv.lock') != ''
-        run: cargo build --locked -p callgate-cli --bin callgate --bin callgate-worker
+        run: cargo build --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         if: hashFiles('bench/uv.lock') != ''
         with:

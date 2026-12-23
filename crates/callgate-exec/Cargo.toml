@@ -39,6 +39,7 @@ landlock.workspace = true
 test-hooks = []
 
 [dev-dependencies]
+rstest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }

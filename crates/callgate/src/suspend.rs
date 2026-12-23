@@ -15,15 +15,24 @@
 //!   fresh worker with the same code, stubs, seed and clock: recorded calls
 //!   are served from the result store, and the pending call is decided again
 //!   with its approval (ruling 6).
+//! - **Found again (#341).** A stored run keeps its own conversation and
+//!   its script's MAC under a key derived from the result key
+//!   ([`Suspensions::script_mac`]),
+//!   in its sealed state and as its row's script key. The same script sent
+//!   again in the same conversation while the run waits joins it, and
+//!   `resume_run` with no run id lists the conversation's runs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use hmac::Mac as _;
 use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, Claim, Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore,
+    AlsoWaits, ApprovalRow, Claim, ConversationRun, Journal, ResultKey, RunStateKind, StoreError,
+    SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use crate::clock::Clock;
@@ -75,6 +84,19 @@ pub(crate) struct Snapshot {
     /// had seen (J2 of the delta re-review of #281).
     #[serde(default)]
     pub(crate) floor: Vec<String>,
+    /// The script's MAC under the script key, derived from the result key
+    /// (#341), which a
+    /// resubmission of the same script in the same conversation is matched
+    /// by: sealed, so a row's script key that differs from it is not
+    /// joined. `None` for a run stored before it was kept, or with no key.
+    #[serde(default)]
+    pub(crate) script_mac: Option<String>,
+    /// Whether callgate minted the run's conversation (a transport
+    /// session's, or a request's that named none): such a conversation
+    /// does not survive a restart (#341, criterion 9). Not sealed: it only
+    /// decides `serve`'s log line.
+    #[serde(skip)]
+    pub(crate) minted: bool,
 }
 
 impl Snapshot {
@@ -100,7 +122,17 @@ impl Snapshot {
             conversation: conversation.map(str::to_owned),
             plan: None,
             floor: Vec::new(),
+            script_mac: None,
+            minted: false,
         }
+    }
+
+    /// This snapshot, for a script whose MAC is `mac`, in a conversation
+    /// callgate minted when `minted` (#341).
+    pub(crate) fn script(mut self, mac: Option<String>, minted: bool) -> Self {
+        self.script_mac = mac;
+        self.minted = minted;
+        self
     }
 
     /// The snapshot of a run under the plan of request `plan`, when a person
@@ -205,6 +237,24 @@ pub(crate) struct Open {
 pub(crate) struct Kept {
     pub(crate) answer: CallToolResult,
     pub(crate) taint: Vec<String>,
+    /// For a refusal a sweep kept, when no caller was answered: until when
+    /// the first resubmission of its script gets it (point 3 of the
+    /// re-check of #368), under the seal. `None` for a run's own answer.
+    #[serde(default)]
+    pub(crate) refused_until_ms: Option<u64>,
+}
+
+/// What a script's run stopped for a person finds of itself (point 2 of the
+/// re-check of #368).
+#[derive(Debug)]
+pub(crate) enum AtStop {
+    /// A resume elsewhere claimed its row: the run goes on there.
+    Claimed(SuspendedRow),
+    /// A join ended it meanwhile: its row is gone and its `run_finished`
+    /// journaled. Nothing more is journaled.
+    Ended,
+    /// It waits, stored; its `suspended` state is journaled.
+    Waiting,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -217,6 +267,12 @@ pub(crate) struct Suspensions {
     clock: Arc<dyn Clock>,
     /// This process, as its claims name it (A2 of the review of #280).
     claimer: String,
+    /// The key a stored run's script MAC is made with ([`script_key`],
+    /// #341). Without it, no run is found by its script.
+    script_key: Option<[u8; 32]>,
+    /// Whether `serve` has said once that a run was stored for a
+    /// conversation it minted (#341, criterion 9).
+    minted_said: AtomicBool,
 }
 
 impl std::fmt::Debug for Suspensions {
@@ -244,6 +300,137 @@ impl Suspensions {
             short_wait,
             clock: crate::clock::from_env(),
             claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
+            script_key: None,
+            minted_said: AtomicBool::new(false),
+        }
+    }
+
+    /// The runs, their scripts' MACs made with `key` ([`script_key`], #341).
+    pub(crate) fn scripts_keyed(mut self, key: Option<[u8; 32]>) -> Self {
+        self.script_key = key;
+        self
+    }
+
+    /// The MAC of Python script `code` under the script key, lowercase hex
+    /// (#341, criterion 2): over a domain tag, the language and the
+    /// script's bytes as decoded from the request, so two escapes of one
+    /// script on the wire are one script. Never the script, and keyed, so a
+    /// guess at a script cannot be checked against it without the key.
+    pub(crate) fn script_mac(&self, code: &str) -> Option<String> {
+        let key = self.script_key?;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(&key)
+            .expect("HMAC takes any key length");
+        mac.update(SCRIPT_TAG);
+        mac.update(b"\0python\0");
+        mac.update(code.as_bytes());
+        let bytes = mac.finalize().into_bytes();
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The waiting runs of `user` in `conversation` whose script MAC is
+    /// `script_mac`, by run id (#341).
+    pub(crate) async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.store
+            .waiting_scripts(user, conversation, script_mac)
+            .await
+    }
+
+    /// The runs of `user` with that script key that keep a refusal for a
+    /// resubmission, newest first (point 3 and M1 of the re-checks of
+    /// #368).
+    pub(crate) async fn refused_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.store
+            .refused_scripts(user, conversation, script_mac)
+            .await
+    }
+
+    /// Removes run `run_id`'s row and script key if it still keeps
+    /// `answer`: `true` for the one caller that did.
+    pub(crate) async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        self.store.take_kept(run_id, answer).await
+    }
+
+    /// Removes the refusals kept for a resubmission that never came, past
+    /// their end (point 3 of the re-check of #368), at most `limit` of them
+    /// by their end in clear, earliest first: however many other kept
+    /// answers the store holds, none hides a refusal that is due (S1 of the
+    /// tester's read of #368). The sealed end decides. A run whose sealed
+    /// refusal is past its end goes; a clear end that disagrees with the
+    /// sealed one is set back to it; one whose run keeps no refusal (gone,
+    /// answered, not opening, or a row that does not decode) is dropped. A
+    /// row that cannot be read for another reason (a busy store) is left
+    /// for the next sweep. So each sweep removes or
+    /// corrects every row it reads, and the next reads others.
+    pub(crate) async fn sweep_kept_refusals(&self, limit: u32) {
+        let now = self.now_ms();
+        let due = match self.store.refusals_due(now, limit).await {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(error = %error, "the kept refusals cannot be read");
+                return;
+            }
+        };
+        for run_id in due {
+            let sealed_end = match self.peek(&run_id).await {
+                Ok(Some(row)) => self.answer_of(&row).and_then(|kept| kept.refused_until_ms),
+                Ok(None) => None,
+                // A row that does not decode shows no sealed refusal, so its
+                // end is dropped as for a run that keeps none: else rows
+                // like it would stay due and hide later refusals (N1 of the
+                // tester's read of #368 at `00e4d9d1`).
+                Err(error) if error.is_undecodable() => None,
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a kept refusal's run cannot be read");
+                    continue;
+                }
+            };
+            match sealed_end {
+                Some(until) if until <= now => self.remove(&run_id).await,
+                end => {
+                    if let Err(error) = self.store.set_refusal_end(&run_id, end).await {
+                        tracing::warn!(run_id, error = %error, "a kept refusal's end could not be set");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The stored runs of `user` in `conversation`, at most `limit`:
+    /// waiting ones first, oldest first, then finished ones, newest first
+    /// (#341, criterion 6).
+    pub(crate) async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        self.store
+            .conversation_runs(user, conversation, limit)
+            .await
+    }
+
+    /// Records that a resubmission from `conversation` joined run `run_id`
+    /// now (#341, criterion 7). One that cannot be recorded is logged: the
+    /// join goes on.
+    pub(crate) async fn joined(&self, run_id: &str, conversation: &str) {
+        let join = SuspendedJoin {
+            run_id: run_id.to_owned(),
+            at_ms: self.now_ms(),
+            conversation: conversation.to_owned(),
+            count: 1,
+        };
+        if let Err(error) = self.store.put_join(&join).await {
+            tracing::warn!(run_id, error = %error, "a resubmission that joined a run could not be recorded");
         }
     }
 
@@ -275,6 +462,33 @@ impl Suspensions {
         }
     }
 
+    /// Decides the stop of script run `run_id` for a person, from its row
+    /// and its journal, and journals `suspended` when it waits (point 2 of
+    /// the re-check of #368): claimed, when a resume took its row; ended,
+    /// when its row is gone and its `run_finished` is journaled, so no state
+    /// follows its end; else waiting. A row or a journal that cannot be read
+    /// is taken as waiting, as before.
+    pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
+        match self.peek(run_id).await {
+            Ok(Some(row)) if row.taken => return AtStop::Claimed(row),
+            Ok(None) if self.finished(run_id).await => return AtStop::Ended,
+            _ => {}
+        }
+        self.journal
+            .run_state(run_id, RunStateKind::Suspended)
+            .await;
+        AtStop::Waiting
+    }
+
+    /// Whether run `run_id`'s journal has its `run_finished`.
+    async fn finished(&self, run_id: &str) -> bool {
+        self.journal.entries(run_id).await.is_ok_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+        })
+    }
+
     /// The rows not claimed yet, at most `limit`: runs that wait for a
     /// request.
     pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
@@ -294,6 +508,16 @@ impl Suspensions {
             now_ms: self.now_ms(),
         };
         self.store.take_suspended(run_id, approval_id, &claim).await
+    }
+
+    /// Claims run `run_id`'s row to end it, reading none of its columns:
+    /// `true` for the one caller that did (M2 of the re-check of #368).
+    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<bool, StoreError> {
+        let claim = Claim {
+            claimer: self.claimer.clone(),
+            now_ms: self.now_ms(),
+        };
+        self.store.claim_to_end(run_id, &claim).await
     }
 
     /// What `row` holds, if it opens for its run and user under the key.
@@ -328,6 +552,7 @@ impl Suspensions {
     /// it carries, in its row: what every later `resume_run` of the run
     /// gets (ruling 8).
     pub(crate) async fn keep_answer(&self, run_id: &str, user: &str, kept: &Kept) {
+        let refused_until_ms = kept.refused_until_ms;
         let kept = serde_json::to_vec(kept)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
@@ -335,13 +560,20 @@ impl Suspensions {
                     .seal_answer(run_id, user, &bytes)
                     .map_err(|error| error.to_string())
             });
-        let result = match kept {
-            Ok(sealed) => self
+        // A refusal kept for a resubmission keeps its end in clear too, for
+        // the sweep (S1 of the tester's read of #368).
+        let result = match (kept, refused_until_ms) {
+            (Ok(sealed), Some(until)) => self
+                .store
+                .put_refusal(run_id, &sealed, until)
+                .await
+                .map_err(|error| error.to_string()),
+            (Ok(sealed), None) => self
                 .store
                 .put_answer(run_id, &sealed)
                 .await
                 .map_err(|error| error.to_string()),
-            Err(error) => Err(error),
+            (Err(error), _) => Err(error),
         };
         if let Err(error) = result {
             tracing::warn!(run_id, error = %error, "a resumed run's answer could not be kept");
@@ -363,8 +595,16 @@ impl Suspensions {
     }
 
     /// Stores `snapshot`'s run, waiting on `waits`, by sequence (the first
-    /// is the row's own), once its results so far are stored.
-    async fn put(&self, snapshot: &Snapshot, waits: &[Waits]) -> Result<(), String> {
+    /// is the row's own), once its results so far are stored: its row, its
+    /// script key (#341) and its new requests `requests` in one transaction
+    /// (N1 of the re-check of #368), so no request is stored whose run is
+    /// not, and no stored run lacks its requests or its key.
+    async fn put(
+        &self,
+        snapshot: &Snapshot,
+        waits: &[Waits],
+        requests: &[ApprovalRow],
+    ) -> Result<(), String> {
         let Some((first, also)) = waits.split_first() else {
             return Err("a stored run waits on no call".to_owned());
         };
@@ -405,11 +645,50 @@ impl Suspensions {
                 })
                 .collect(),
         };
+        let script = match (&snapshot.conversation, &snapshot.script_mac) {
+            (Some(conversation), Some(script_mac)) => Some(SuspendedScript {
+                run_id: snapshot.run_id.clone(),
+                user: snapshot.user.clone(),
+                conversation: conversation.clone(),
+                script_mac: script_mac.clone(),
+            }),
+            _ => None,
+        };
         self.store
-            .put_suspended(&row)
+            .store_waiting(&row, script.as_ref(), requests)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                run_id = %snapshot.run_id,
+                "a run waiting for approval was stored for a conversation callgate minted: \
+                 after a restart, the client cannot find it by sending its script again or \
+                 by `resume_run` with no `run_id`; a client must name its conversation \
+                 (`_meta[\"io.callgate/conversation\"]` or the `Callgate-Conversation` \
+                 header) for that. The person can still give the assistant the run id the \
+                 request shows"
+            );
+        }
+        Ok(())
     }
+}
+
+/// The domain tag of a stored run's script MAC (#341).
+const SCRIPT_TAG: &[u8] = b"callgate.script.v1";
+
+/// The label the script key is derived under (#341).
+const SCRIPT_KEY_LABEL: &[u8] = b"callgate.script-key.v1";
+
+/// The key a stored run's script MAC is made with (#341, criterion 2):
+/// HMAC-SHA256 under `result_key`, the bytes of `callgate.result-key`, of
+/// a label of its own. Every config that stores runs has the result key
+/// (Q4 on #280), so no new secret is needed, and the key that seals a run
+/// is never itself the MAC key.
+pub(crate) fn script_key(result_key: &[u8; 32]) -> [u8; 32] {
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(result_key)
+        .expect("HMAC takes any key length");
+    mac.update(SCRIPT_KEY_LABEL);
+    mac.finalize().into_bytes().into()
 }
 
 /// One run's way to be stored and claimed while it asks (see the module's
@@ -437,14 +716,23 @@ impl<'a> Suspend<'a> {
         Self { floor, ..self }
     }
 
-    /// Stores the run, waiting for `approval_id` at call `sequence`: done
-    /// before the request goes out. A run that cannot be stored stops with
-    /// `journal_error`.
-    pub(crate) async fn store(&self, approval_id: &str, sequence: u64) -> Result<(), ModelError> {
-        self.store_all(&[Waits {
-            approval_id: approval_id.to_owned(),
-            sequence,
-        }])
+    /// Stores the run, waiting for `approval_id` at call `sequence`, with
+    /// its request `request`, all or none (N1 of the re-check of #368). A
+    /// run that cannot be stored stops with `journal_error`, and no request
+    /// exists.
+    pub(crate) async fn store(
+        &self,
+        approval_id: &str,
+        sequence: u64,
+        request: &ApprovalRow,
+    ) -> Result<(), ModelError> {
+        self.store_all(
+            &[Waits {
+                approval_id: approval_id.to_owned(),
+                sequence,
+            }],
+            std::slice::from_ref(request),
+        )
         .await
     }
 
@@ -452,29 +740,40 @@ impl<'a> Suspend<'a> {
     /// still open: waiting on every request it waited on, never on that
     /// one alone, so a run waiting on a batch's requests loses none (F7 of
     /// the re-check of #285). A run not resumed waits on `approval_id` at
-    /// `sequence`.
+    /// `sequence`. The request is in the store already.
     pub(crate) async fn store_again(
         &self,
         approval_id: &str,
         sequence: u64,
     ) -> Result<(), ModelError> {
         if self.waited.iter().any(|w| w.approval_id == approval_id) {
-            self.store_all(self.waited).await
+            self.store_all(self.waited, &[]).await
         } else {
-            self.store(approval_id, sequence).await
+            self.store_all(
+                &[Waits {
+                    approval_id: approval_id.to_owned(),
+                    sequence,
+                }],
+                &[],
+            )
+            .await
         }
     }
 
-    /// Stores the run once, waiting on every call of `waits`, by sequence:
-    /// a batch's asking calls, each with its own request (K4 of the review
-    /// of #285), before any request goes out.
-    pub(crate) async fn store_all(&self, waits: &[Waits]) -> Result<(), ModelError> {
+    /// Stores the run once, waiting on every call of `waits`, by sequence,
+    /// with its new requests `requests`, all or none: a batch's asking
+    /// calls, each with its own request (K4 of the review of #285).
+    pub(crate) async fn store_all(
+        &self,
+        waits: &[Waits],
+        requests: &[ApprovalRow],
+    ) -> Result<(), ModelError> {
         // The run's floor at the call that asks (GAT-005, J2), stored with
         // the run.
         let mut snapshot = self.snapshot.clone();
         snapshot.floor = self.floor.to_vec();
         self.suspensions
-            .put(&snapshot, waits)
+            .put(&snapshot, waits, requests)
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
@@ -564,7 +863,7 @@ pub(crate) fn unknown_run() -> ModelError {
         ErrorCode::UnknownRun,
         "There is no run waiting for approval with that id that you can resume.",
         "`resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval.",
-        "Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.",
+        "Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.",
     )
 }
 
@@ -721,7 +1020,8 @@ pub(crate) fn waiting_all(run_id: &str, open: &[Open]) -> CallToolResult {
 fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     let named = std::env::var("CALLGATE_TEST_STORE").ok();
     match named.as_deref() {
-        Some("fail:put_suspended") => Arc::new(FailingPut(store)),
+        Some("fail:put_suspended") => Arc::new(FailingPut(store, Fails::Put)),
+        Some("fail:unclaimed") => Arc::new(FailingPut(store, Fails::Unclaimed)),
         _ => store,
     }
 }
@@ -731,15 +1031,41 @@ fn failing(store: Arc<dyn SuspendedStore>) -> Arc<dyn SuspendedStore> {
     store
 }
 
-/// A store whose `put_suspended` fails (test-hooks builds only).
+/// A store whose `put_suspended`, or `unclaimed`, fails (test-hooks
+/// builds only).
 #[cfg(feature = "test-hooks")]
-struct FailingPut(Arc<dyn SuspendedStore>);
+struct FailingPut(Arc<dyn SuspendedStore>, Fails);
+
+/// What a [`FailingPut`] fails.
+#[cfg(feature = "test-hooks")]
+#[derive(PartialEq, Eq)]
+enum Fails {
+    /// Storing a waiting run.
+    Put,
+    /// Listing the runs not claimed (the start's sweep).
+    Unclaimed,
+}
 
 #[cfg(feature = "test-hooks")]
 #[async_trait::async_trait]
 impl SuspendedStore for FailingPut {
-    async fn put_suspended(&self, _: &SuspendedRow) -> Result<(), StoreError> {
-        Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"))
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        if self.1 == Fails::Put {
+            return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
+        }
+        self.0.put_suspended(row).await
+    }
+
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[ApprovalRow],
+    ) -> Result<(), StoreError> {
+        if self.1 == Fails::Put {
+            return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
+        }
+        self.0.store_waiting(row, script, approvals).await
     }
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
@@ -747,6 +1073,9 @@ impl SuspendedStore for FailingPut {
     }
 
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        if self.1 == Fails::Unclaimed {
+            return Err(StoreError::new("unclaimed fails (CALLGATE_TEST_STORE)"));
+        }
         self.0.unclaimed(limit).await
     }
 
@@ -763,8 +1092,72 @@ impl SuspendedStore for FailingPut {
         self.0.take_suspended(run_id, approval_id, claim).await
     }
 
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        self.0.claim_to_end(run_id, claim).await
+    }
+
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
         self.0.put_answer(run_id, sealed).await
+    }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        self.0.put_script(script).await
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.0.waiting_scripts(user, conversation, script_mac).await
+    }
+
+    async fn refused_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.0.refused_scripts(user, conversation, script_mac).await
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        self.0.take_kept(run_id, answer).await
+    }
+
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.0.put_refusal(run_id, sealed, until_ms).await
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        self.0.refusals_due(now_ms, limit).await
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        self.0.set_refusal_end(run_id, until_ms).await
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        self.0.conversation_runs(user, conversation, limit).await
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        self.0.put_join(join).await
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        self.0.joins(run_id).await
     }
 }
 
@@ -900,6 +1293,125 @@ mod tests {
         Snapshot::of(&request, "local", Some("conv-1"))
     }
 
+    /// Runs stored in memory, their scripts keyed under the result key
+    /// `result_key`'s script key.
+    fn keyed(result_key: [u8; 32]) -> (Arc<MemoryStore>, Suspensions) {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store.clone(),
+            Arc::new(ResultKey::new(result_key)),
+            journal,
+            Duration::ZERO,
+        )
+        .scripts_keyed(Some(script_key(&result_key)));
+        (store, suspensions)
+    }
+
+    /// #341, criterion 2: a script's MAC is keyed (another result key gives
+    /// another), is not the script's plain hash, and is the same for the
+    /// same decoded script; the script key is not the result key.
+    #[tokio::test]
+    async fn app_006_a_scripts_mac_is_keyed_and_never_the_script() {
+        let code = "svc.ping()\nsvc.refund(order='o-1')\n";
+        let (_, one) = keyed([3; 32]);
+        let (_, two) = keyed([4; 32]);
+        let mac = one.script_mac(code).expect("a key");
+        assert_eq!(mac.len(), 64);
+        assert_eq!(one.script_mac(code), Some(mac.clone()));
+        assert_ne!(two.script_mac(code), Some(mac.clone()));
+        assert_ne!(one.script_mac("svc.ping()\n"), Some(mac.clone()));
+        let plain: String = <sha2::Sha256 as sha2::Digest>::digest(code.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_ne!(mac, plain);
+        assert!(!mac.contains("svc"));
+        assert_ne!(script_key(&[3; 32]), [3; 32]);
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let unkeyed = Suspensions::new(
+            store,
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        assert_eq!(unkeyed.script_mac(code), None, "no key, no MAC");
+    }
+
+    /// A pending request `approval_id` of run `run_id`, as a store holds it.
+    fn request(approval_id: &str, run_id: &str) -> ApprovalRow {
+        ApprovalRow {
+            approval_id: approval_id.to_owned(),
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            kind: "call".to_owned(),
+            text: "a request".to_owned(),
+            created_ms: 0,
+            expires_at_ms: u64::MAX,
+            items: Vec::new(),
+            state: callgate_journal::ApprovalState::Pending,
+            tokens: std::collections::BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        }
+    }
+
+    /// #341: a stored run keeps its script key with its row, from its
+    /// snapshot, stored with its request; one with no conversation or no
+    /// MAC keeps none.
+    #[tokio::test]
+    async fn app_006_a_stored_run_keeps_its_script_key() {
+        let (store, suspensions) = keyed([3; 32]);
+        let mac = suspensions.script_mac("print(1)\n");
+        let unscripted = snapshot();
+        let snapshot = unscripted.clone().script(mac.clone(), false);
+        let stored = AtomicBool::new(false);
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        // With its request, in one write (N1 of the re-check of #368).
+        suspend
+            .store("apr_1", 2, &request("apr_1", &snapshot.run_id))
+            .await
+            .expect("stored");
+        let found = suspensions
+            .waiting_scripts("local", "conv-1", mac.as_deref().expect("mac"))
+            .await
+            .expect("read");
+        assert_eq!(found, std::slice::from_ref(&snapshot.run_id));
+        let row = store
+            .suspended(&snapshot.run_id)
+            .await
+            .expect("read")
+            .expect("row");
+        let opened = suspensions.open(&row).expect("opens");
+        assert_eq!(opened.snapshot.script_mac, mac, "sealed with the row");
+
+        let (_, plain) = keyed([3; 32]);
+        let suspend = Suspend {
+            suspensions: &plain,
+            snapshot: &unscripted,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend
+            .store("apr_1", 2, &request("apr_1", &unscripted.run_id))
+            .await
+            .expect("stored");
+        let none = plain
+            .conversation_runs("local", "conv-1", 16)
+            .await
+            .expect("read");
+        assert!(none.is_empty(), "{none:?}");
+    }
+
     #[tokio::test]
     async fn app_006_a_stored_run_opens_to_the_same_request() {
         let store = Arc::new(MemoryStore::new());
@@ -919,7 +1431,10 @@ mod tests {
             waited: &[],
             floor: &[],
         };
-        suspend.store("apr_1", 2).await.expect("stored");
+        suspend
+            .store("apr_1", 2, &request("apr_1", "run_01"))
+            .await
+            .expect("stored");
         let row = suspensions
             .peek("run_01")
             .await
@@ -950,6 +1465,7 @@ mod tests {
         let answer = Kept {
             answer: CallToolResult::success(vec![ContentBlock::text("done")]),
             taint: vec!["untrusted".to_owned()],
+            refused_until_ms: None,
         };
         suspend.answered(&answer).await;
         let row = suspensions
@@ -1103,5 +1619,190 @@ mod tests {
             .and_then(|example| example.split("\n```").next())
             .expect("an example");
         assert_eq!(text, golden);
+    }
+
+    /// Point 2 of the re-check of #368: a stop decides from the row and
+    /// the journal. Untaken, the run waits and `suspended` is journaled;
+    /// taken, it is claimed; its row gone and its `run_finished`
+    /// journaled, it ended, and no `suspended` follows.
+    #[tokio::test]
+    async fn app_006_a_stop_decides_waiting_claimed_or_ended() {
+        use callgate_journal::{EntryKind, RunEnd, RunFinished};
+
+        let (_, suspensions) = keyed([3; 32]);
+        let journal = suspensions.journal.clone();
+        let snapshot = snapshot();
+        let stored = AtomicBool::new(false);
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        };
+        suspend
+            .store("apr_1", 2, &request("apr_1", &snapshot.run_id))
+            .await
+            .expect("stored");
+        let run = snapshot.run_id.as_str();
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
+        assert!(suspend.claim("apr_1").await);
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
+        suspensions.remove(run).await;
+        journal
+            .run_finished(RunFinished::new(run, RunEnd::Denied))
+            .await;
+        journal.flush().await.expect("flush");
+        assert!(matches!(suspensions.at_stop(run).await, AtStop::Ended));
+        journal.flush().await.expect("flush");
+        let states = journal
+            .entries(run)
+            .await
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::RunState)
+            .count();
+        assert_eq!(states, 1, "only the waiting stop's");
+    }
+
+    /// A clock a test sets, in milliseconds since 1970.
+    #[derive(Debug, Default)]
+    struct SetClock(std::sync::atomic::AtomicU64);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::UNIX_EPOCH
+                + Duration::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst)))
+        }
+    }
+
+    impl SetClock {
+        fn at(&self, ms: u64) {
+            self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A stored run's row of `local`, whose state the sweep does not open.
+    fn bare_row(run_id: &str) -> SuspendedRow {
+        SuspendedRow {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 1,
+            taken: true,
+            wall_ms: 0,
+            claimer: None,
+            lease_until_ms: 0,
+            sealed: b"state".to_vec(),
+            answer: None,
+            also: Vec::new(),
+        }
+    }
+
+    fn done() -> Kept {
+        Kept {
+            answer: CallToolResult::success(vec![ContentBlock::text("done")]),
+            taint: Vec::new(),
+            refused_until_ms: None,
+        }
+    }
+
+    /// S1 of the tester's read of #368, its repro: 1,000 runs keep their
+    /// final answer (never removed), then a refusal is kept under a later
+    /// run id. Before its end the sweep keeps it; past it, the sweep
+    /// removes it, and every run's own answer stays.
+    #[tokio::test]
+    async fn app_006_a_due_kept_refusal_is_swept_however_many_answers_are_kept() {
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let (store, suspensions) = keyed([5; 32]);
+        let suspensions = suspensions.clocked(clock.clone());
+        for n in 0..1_000 {
+            let run_id = format!("run_{n:05}");
+            store.put_suspended(&bare_row(&run_id)).await.expect("row");
+            suspensions.keep_answer(&run_id, "local", &done()).await;
+        }
+        store
+            .put_suspended(&bare_row("run_99999"))
+            .await
+            .expect("row");
+        let refused = Kept {
+            refused_until_ms: Some(1_060_000),
+            ..done()
+        };
+        suspensions
+            .keep_answer("run_99999", "local", &refused)
+            .await;
+
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_99999").await.expect("read").is_some());
+        clock.at(1_060_000);
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(
+            suspensions.peek("run_99999").await.expect("read").is_none(),
+            "the refusal past its end stayed"
+        );
+        for kept in ["run_00000", "run_00500", "run_00999"] {
+            let row = suspensions.peek(kept).await.expect("read").expect(kept);
+            assert_eq!(suspensions.answer_of(&row), Some(done()));
+        }
+    }
+
+    /// S1: the clear end is only what the sweep reads first; the sealed end
+    /// decides. A clear end moved into the past keeps the run and is set
+    /// back to the sealed one; a clear end whose run is gone, or keeps a
+    /// final answer instead, is dropped.
+    #[tokio::test]
+    async fn app_006_a_kept_refusals_clear_end_does_not_decide() {
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let (store, suspensions) = keyed([6; 32]);
+        let suspensions = suspensions.clocked(clock.clone());
+        for run_id in ["run_a", "run_b"] {
+            store.put_suspended(&bare_row(run_id)).await.expect("row");
+            let refused = Kept {
+                refused_until_ms: Some(1_060_000),
+                ..done()
+            };
+            suspensions.keep_answer(run_id, "local", &refused).await;
+        }
+        // run_a's clear end is moved into the past, run_b's answer is
+        // replaced by a final one with its clear end kept, and a clear end
+        // is left for a run that is gone.
+        store.set_refusal_end("run_a", Some(0)).await.expect("set");
+        let sealed = ResultKey::new([6; 32])
+            .seal_answer(
+                "run_b",
+                "local",
+                &serde_json::to_vec(&done()).expect("json"),
+            )
+            .expect("seals");
+        store
+            .put_refusal("run_b", &sealed, 0)
+            .await
+            .expect("answer with a clear end");
+        store
+            .set_refusal_end("run_gone", Some(0))
+            .await
+            .expect("set");
+
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_a").await.expect("read").is_some());
+        assert!(suspensions.peek("run_b").await.expect("read").is_some());
+        assert_eq!(
+            store.refusals_due(u64::MAX, 10).await.expect("due"),
+            ["run_a"],
+            "run_a's end is set back, the others are dropped"
+        );
+        assert!(
+            store
+                .refusals_due(1_059_999, 10)
+                .await
+                .expect("due")
+                .is_empty()
+        );
+        clock.at(1_060_000);
+        suspensions.sweep_kept_refusals(1_000).await;
+        assert!(suspensions.peek("run_a").await.expect("read").is_none());
     }
 }

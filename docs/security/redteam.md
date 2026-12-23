@@ -67,6 +67,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `policy_conditions` | A3 (the model writes arguments): conditions and patterns over any arguments; default deny holds |
 | `result_normalizer` | A2 (a server writes its results): what a script or the model gets from any result |
 | `schema_paths` | A1, A2: a tool's input or output schema, and a value checked against it (#334) |
+| `schema_answer` | A1, A2, B3: what a schema worker that read a hostile schema writes back, including a length prefix past 64 KiB (#347) |
 | `server_messages` | A2: any JSON-RPC message a downstream server sends |
 | `client_messages` | Any JSON-RPC message a client sends the front end |
 | `repeated_keys` | A2 and a client: a message that repeats a key, to be read two ways (#336) |
