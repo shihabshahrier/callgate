@@ -190,6 +190,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "cargo-deny: no jsonschema outside the schema worker",
+            minutes(10),
+            "cargo",
+            &["xtask", "schema-deps"],
+            None,
+            &[],
+        ),
     ];
     // #343: a finding fails only when the change from `base` touches
     // dependencies; reported apart from the checks.
@@ -215,10 +223,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "--locked",
                 "-p",
                 "callgate-cli",
+                "-p",
+                "callgate-schema",
                 "--bin",
                 "callgate",
                 "--bin",
                 "callgate-worker",
+                "--bin",
+                "callgate-schema-worker",
             ],
             None,
             &[],

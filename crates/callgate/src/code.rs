@@ -249,10 +249,6 @@ impl CodeMode {
         // code-only tool before the gate. Only a tool the server lists gets
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
         let secrets = calls.secrets();
         // DAT-002: past `result_kb`, the rest is kept for a later script of
         // the session, as EXE-004 keeps a script's output.
@@ -276,7 +272,7 @@ impl CodeMode {
                     let taint = calls.output_why(run_id);
                     let keep: Keep<'_> =
                         Box::new(move |text| outputs.store(scope, run_id, text, &taint));
-                    normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
+                    normalized(name, &result, secrets, max, keep)
                 },
             )
             .await
@@ -458,12 +454,13 @@ fn text_result(text: String) -> CallToolResult {
 fn normalized(
     name: &str,
     result: &CallToolResult,
-    output_schema: Option<&Value>,
     secrets: &LoadedSecrets,
     max: usize,
     keep: Keep<'_>,
 ) -> Shaped {
-    match normalize_redacted(result, output_schema, Some(secrets)) {
+    // Its `structuredContent` was vetted against the tool's output schema
+    // as it came back (`Calls::vetted`, #347).
+    match normalize_redacted(result, Some(secrets)) {
         // The value goes through the shared, number-aware redaction before
         // it becomes text, as a script's does (B1 of the architect's review
         // of #293); then the text pass, which finds a secret's digits as

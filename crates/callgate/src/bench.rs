@@ -44,13 +44,18 @@ impl std::fmt::Debug for Bench {
 }
 
 impl Bench {
-    /// Opens `loaded` as `serve` does (journal, dispatcher, gate); scripts
-    /// run in one `worker` process.
-    pub async fn open(loaded: Loaded, worker: PathBuf) -> Result<Self, String> {
+    /// Opens `loaded` as `serve` does (journal, dispatcher, gate, and the
+    /// schema workers of `schema_worker`, #347); scripts run in one `worker`
+    /// process.
+    pub async fn open(
+        loaded: Loaded,
+        worker: PathBuf,
+        schema_worker: PathBuf,
+    ) -> Result<Self, String> {
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
-        let (calls, parts) = open(loaded, Redaction::default())
+        let (calls, parts) = open(loaded, Redaction::default(), schema_worker)
             .await
             .map_err(|error| error.to_string())?;
         // Each call reads a conversation with a row in the store, so the
@@ -272,8 +277,22 @@ mod tests {
         callgate_testkit::home::write_config_with(&path, &config, &[("svc", &mock)]);
         let loaded = crate::config::load(&path, config.as_bytes())
             .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
-        // No script runs, so no worker is started.
-        let bench = Bench::open(loaded, dir.path().join("no-worker"))
+        // No script runs, so no worker is started; the schema worker is the
+        // one the nextest setup script `worker` built beside this test.
+        let schema_worker = std::env::current_exe()
+            .expect("the test executable")
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| {
+                dir.join(format!(
+                    "callgate-schema-worker{}",
+                    std::env::consts::EXE_SUFFIX
+                ))
+            })
+            .find(|path| path.is_file())
+            .expect("callgate-schema-worker is built (cargo nextest run)");
+        let bench = Bench::open(loaded, dir.path().join("no-worker"), schema_worker)
             .await
             .expect("callgate's calls");
 

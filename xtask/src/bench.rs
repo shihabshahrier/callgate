@@ -246,15 +246,20 @@ fn run(root: &Path) -> Result<bool, String> {
     }
     cargo(
         root,
-        // The worker binary ships with `callgate-cli` (#112).
+        // The worker binary ships with `callgate-cli` (#112), the schema
+        // worker's with `callgate-schema` (#347).
         &[
             "build",
             "--release",
             "--locked",
             "-p",
             "callgate-cli",
+            "-p",
+            "callgate-schema",
             "--bin",
             "callgate-worker",
+            "--bin",
+            "callgate-schema-worker",
         ],
         &[],
     )?;
@@ -262,6 +267,10 @@ fn run(root: &Path) -> Result<bool, String> {
     let worker = target
         .join("release")
         .join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX));
+    let schema_worker = target.join("release").join(format!(
+        "callgate-schema-worker{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let mut args = vec!["bench", "--locked", "-p", PACKAGE];
     for group in groups() {
         args.extend(["--bench", group]);
@@ -271,6 +280,7 @@ fn run(root: &Path) -> Result<bool, String> {
         &args,
         &[
             ("CALLGATE_WORKER", worker.as_os_str()),
+            ("CALLGATE_SCHEMA_WORKER", schema_worker.as_os_str()),
             ("CALLGATE_BENCH_OUT", samples.as_os_str()),
         ],
     )?;
@@ -439,7 +449,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// The 1-minute load average, where the system reports one.
-fn load() -> Option<f64> {
+pub(crate) fn load() -> Option<f64> {
     fs::read_to_string("/proc/loadavg")
         .ok()?
         .split_whitespace()

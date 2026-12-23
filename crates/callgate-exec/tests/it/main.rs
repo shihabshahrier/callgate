@@ -7,6 +7,9 @@ mod channel;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pool;
 mod redteam;
+// The schema workers (#347), on the same platforms.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod schema_pool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
 // Symlinked worker paths (#144).
