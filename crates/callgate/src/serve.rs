@@ -338,6 +338,7 @@ impl Service {
     /// checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         self.begin_stop();
+        crate::script::hold_if_asked("stop_began").await;
         let Some(mut parts) = self.parts else {
             return Ok(());
         };

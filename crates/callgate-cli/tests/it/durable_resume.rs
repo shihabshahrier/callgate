@@ -214,6 +214,17 @@ impl Setup {
         self.serve_to((), extra, Stdio::from(file)).await
     }
 
+    /// [`Setup::serve_as`], `serve`'s stderr written to `log`.
+    async fn serve_logged_as<H: ClientHandler>(
+        &self,
+        handler: H,
+        extra: &[(&str, &str)],
+        log: &Path,
+    ) -> (Child, RunningService<RoleClient, H>) {
+        let file = std::fs::File::create(log).expect("the log file");
+        self.serve_to(handler, extra, Stdio::from(file)).await
+    }
+
     /// [`Setup::serve_as`], with `stderr` for `serve`'s stderr.
     async fn serve_to<H: ClientHandler>(
         &self,
@@ -1999,6 +2010,270 @@ async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
         "a reused state sent refund again"
     );
     assert_eq!(setup.received("ping"), 1, "a reused state replayed the run");
+}
+
+// --- #383, criterion 7: a stop waits for the runs that conclude ---------------------------
+//
+// The stop waits for every run task of this process, up to one bound from
+// the moment the live waits are told to end (`STOP_RUNS`), and no run task
+// starts once it has begun (the four conditions of the architect's
+// acceptance on #388). The `test-hooks` stages: `conclude`, at the start of
+// a run's conclude, before any of its writes; `script_start`, a script's
+// call before it starts a run; `stop_began`, `serve`'s stop once it has
+// begun and before anything stops.
+
+/// What a run's writes that meet a closed store log (`calls.rs`,
+/// `suspend.rs`, `script.rs`), in any of their forms.
+const STORE_ERRORS: [&str; 4] = [
+    "could not be added to its conversation",
+    "could not be marked as no longer running",
+    "could not be released",
+    "was not released, as its records were not all stored",
+];
+
+/// `CALLGATE_TEST_STORE` that holds `stages` (comma separated) in `dir`.
+fn holding(stages: &str, dir: &Path) -> String {
+    std::fs::create_dir_all(dir).expect("the hold dir");
+    format!("hold:{stages}:{}", dir.display())
+}
+
+/// Waits up to 60 s for `stage` to be held in `dir`.
+async fn held(dir: &Path, stage: &str) {
+    let marker = dir.join(format!("{stage}-held"));
+    let deadline = Instant::now() + LIMIT;
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "{stage} was not held in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Releases `stage`, held in `dir`.
+fn release(dir: &Path, stage: &str) {
+    std::fs::write(dir.join(format!("{stage}-release")), b"").expect("release");
+}
+
+/// Sends `serve` SIGTERM, a stop in order.
+fn sigterm(child: &Child) {
+    let pid = child.id().expect("pid");
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+}
+
+/// Waits for `serve`, stopped in order, to exit by itself with 0 within
+/// 30 s: it is never killed. How long it took.
+async fn exited_in_order(child: &mut Child, what: &str) -> Duration {
+    let started = Instant::now();
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("{what}: serve did not exit in 30 s after its stop"))
+        .expect("wait");
+    assert!(status.success(), "{what}: serve exited with {status:?}");
+    started.elapsed()
+}
+
+/// The lines of serve's log `text` that are its stop's warning about runs
+/// it did not wait for to the end ("... as serve stopped: ...").
+fn stop_warnings(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.contains("as serve stopped"))
+        .collect()
+}
+
+/// Checks that `log` holds no store error, of `run_id` or any run, and no
+/// warning of the stop: nothing of the run met a closed store, and the
+/// stop left no run over.
+fn assert_nothing_left(log: &Path, run_id: &str, what: &str) {
+    let text = std::fs::read_to_string(log).expect("the log");
+    for error in STORE_ERRORS {
+        assert!(
+            !text.contains(error),
+            "{what}: \"{error}\" in serve's log: {text}"
+        );
+    }
+    let warned = stop_warnings(&text);
+    assert!(
+        warned.is_empty(),
+        "{what}: the stop left a run over ({run_id} waited at the stop): {warned:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_stop_waits_for_a_run_that_concludes_and_it_resumes_at_once() {
+    // #383, criterion 7: the run waits live for its refund, within a long
+    // short wait, when `serve` gets SIGTERM. The stop ends its wait and it
+    // concludes, held at `conclude`; the hold is released 1 s later, within
+    // the bound. `serve` exits 0 once the run is released. Nothing of the
+    // run met a closed store, and the stop warned of no run left over. A
+    // new `serve` takes the client's retry and resumes the run at once,
+    // with the uninterrupted output and no call sent twice.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let hold = setup.path().join("hold");
+    let log = setup.path().join("serve-1.log");
+    let hook = holding("conclude", &hold);
+    let (mut child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let asked = past_the_plan(&client, SEEDED).await;
+    let (_, state) = the_request(&asked);
+    let (_, run_id) = setup.one_pending().await;
+    sigterm(&child);
+    held(&hold, "conclude").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    release(&hold, "conclude");
+    exited_in_order(&mut child, "released within the bound").await;
+    drop(client);
+    assert_nothing_left(&log, &run_id, "released within the bound");
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let resumed = serde_json::to_value(complete(
+        once(&client, retry(execute(SEEDED), &state, approve())).await,
+    ))
+    .expect("json");
+    stop(child, client).await;
+    assert_resumed_at_once(&resumed, &run_id, &expected, "released within the bound");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    sent_at_most_once(&setup, &run_id, "released within the bound").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_concluding_as_serve_stops_is_waited_for_and_resumes_at_once() {
+    // #383, criterion 7, pass 86's shape (#291's 200-pass stress run): the
+    // run is concluding, not waiting, when `serve` gets SIGTERM. With a 0 s
+    // short wait the client is handed the refund's `input_required` while
+    // the run's task goes on: past its short wait it gives its worker back
+    // and concludes, held at `conclude`. SIGTERM comes there, and the hold
+    // is released 2 s later, within the bound, after the stop has begun.
+    // The stop waits for the run: `serve` exits 0 once it is released, and
+    // nothing of the run met a closed store. A new `serve` takes the
+    // client's retry and resumes the run at once.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let hold = setup.path().join("hold");
+    let log = setup.path().join("serve-1.log");
+    let hook = holding("conclude", &hold);
+    let (mut child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let asked = past_the_plan(&client, SEEDED).await;
+    let (_, state) = the_request(&asked);
+    let (_, run_id) = setup.one_pending().await;
+    held(&hold, "conclude").await;
+    sigterm(&child);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    release(&hold, "conclude");
+    exited_in_order(&mut child, "concluding at the stop").await;
+    drop(client);
+    assert_nothing_left(&log, &run_id, "concluding at the stop");
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let resumed = serde_json::to_value(complete(
+        once(&client, retry(execute(SEEDED), &state, approve())).await,
+    ))
+    .expect("json");
+    stop(child, client).await;
+    assert_resumed_at_once(&resumed, &run_id, &expected, "concluding at the stop");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    sent_at_most_once(&setup, &run_id, "concluding at the stop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_held_past_the_stop_bound_keeps_its_lease_and_is_named_once() {
+    // #383, criterion 7, past the bound: the run waits live for its refund
+    // when `serve` gets SIGTERM, and its conclude is held and never
+    // released. The stop returns once its bound has passed: `serve` exits
+    // 0 by itself. The run was not released, so its row keeps its lease,
+    // as after a kill: on a new `serve`, `resume_run` answers
+    // `run_resuming` until its deadline, and nothing is sent. The stop's
+    // warning is one event: the log has exactly one, and it names the run.
+    let setup = Setup::new("5m", false, "");
+    let hold = setup.path().join("hold");
+    let log = setup.path().join("serve-1.log");
+    let hook = holding("conclude", &hold);
+    let (mut child, client) = setup
+        .serve_logged(&[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    setup.approve_plan().await;
+    let (approval, run_id) = setup.one_pending().await;
+    sigterm(&child);
+    held(&hold, "conclude").await;
+    exited_in_order(&mut child, "held past the bound").await;
+    started.abort();
+    drop(client);
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let deadline = deadline_within_the_hour(&setup, &run_id).await;
+    let early = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_still_running(&early, &run_id, deadline - T1_MS, "held past the bound");
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "a run left over sent the refund"
+    );
+
+    let text = std::fs::read_to_string(&log).expect("the log");
+    let warned = stop_warnings(&text);
+    assert_eq!(
+        warned.len(),
+        1,
+        "the stop did not warn once about the run left over: {text}"
+    );
+    assert!(
+        warned[0].contains(&run_id),
+        "the stop's warning does not name the run left over, {run_id}: {}",
+        warned[0]
+    );
+    assert!(warned[0].contains("WARN"), "not a warning: {}", warned[0]);
+    for (name, value) in Setup::env() {
+        assert!(!text.contains(value), "{name} is in serve's log");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_no_script_starts_once_serve_has_begun_to_stop() {
+    // #383, criterion 7, condition 1 of the architect's acceptance on #388:
+    // the stop waits for a set of run tasks that can only shrink. A
+    // script's call is held before it starts its run (`script_start`);
+    // `serve` gets SIGTERM, and its stop is held once it has begun
+    // (`stop_began`). The script's call goes on then: it starts no run. No
+    // run is journaled, no request is made, and nothing is sent; `serve`
+    // exits 0 once its stop goes on.
+    let setup = Setup::new("5m", false, "");
+    let hold = setup.path().join("hold");
+    let hook = holding("script_start,stop_began", &hold);
+    let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    held(&hold, "script_start").await;
+    sigterm(&child);
+    held(&hold, "stop_began").await;
+    release(&hold, "script_start");
+    // A run that started would ask for its plan at once.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && setup.pending().is_empty() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asked = setup.pending();
+    release(&hold, "stop_began");
+    exited_in_order(&mut child, "a script as the stop began").await;
+    started.abort();
+    drop(client);
+    assert!(
+        asked.is_empty(),
+        "a run started as serve stopped: {asked:?}"
+    );
+    let runs: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
+        .collect();
+    assert!(runs.is_empty(), "a run started as serve stopped: {runs:?}");
+    assert!(setup.calls().is_empty(), "sent: {:?}", setup.calls());
 }
 
 // --- Q4 on #280: a run stranded without a channel ---------------------------------------------

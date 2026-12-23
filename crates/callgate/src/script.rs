@@ -245,6 +245,7 @@ impl Scripts {
         code: &str,
         from: &CallContext,
     ) -> CallToolResult {
+        hold_if_asked("script_start").await;
         // A 2026-07-28 client's retry with a plan's `requestState`, where no
         // call waits for it and no stored run does: the script runs here
         // under that plan, if it is the plan's (APP-001, ruling on #288).
@@ -2163,6 +2164,7 @@ impl Scripts {
         host: Host<'_>,
         outcome: Result<RunOutcome, callgate_exec::ExecError>,
     ) -> CallToolResult {
+        hold_if_asked("conclude").await;
         let run_id = run_id.to_owned();
         let scope = host.scope.clone();
         let suspend = host.suspend;
@@ -2708,6 +2710,13 @@ fn panic_once_if_asked() {}
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `conclude`: a run's conclude ([`Scripts::conclude`]), before any of
+///   its writes: its end or its suspension journaled, its conversation's
+///   taint, its release (#383, criterion 7).
+/// - `script_start`: a script's call ([`Scripts::run`]), before it starts
+///   its run (#383, condition 1 of the acceptance of criterion 7).
+/// - `stop_began`: `serve`'s stop (`Service::stop`), once it has begun and
+///   before anything of it stops (#383, criterion 7).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
