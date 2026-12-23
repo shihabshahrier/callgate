@@ -130,6 +130,24 @@ impl Setup {
         self.path().join("hold")
     }
 
+    /// Waits up to 20 s for `serve` to hold at `stage`.
+    async fn held(&self, stage: &str) {
+        let held = self.hold().join(stage_file(stage, "held"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !held.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "`serve` did not hold at `{stage}` in 20 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Lets `serve` go on from `stage`.
+    fn release(&self, stage: &str) {
+        std::fs::write(self.hold().join(stage_file(stage, "release")), b"").expect("release");
+    }
+
     /// `callgate serve --stdio`, holding at `stage` when one is named, for
     /// a 2026-07-28 client that answers `input_required`.
     async fn serve(&self, stage: Option<&str>) -> (Child, Client) {
@@ -334,6 +352,16 @@ impl Setup {
     }
 }
 
+/// The file of hold stage `stage` that says `what` (`held` or
+/// `release`): `end_refused`'s are the bare names.
+fn stage_file(stage: &str, what: &str) -> String {
+    if stage == "end_refused" {
+        what.to_owned()
+    } else {
+        format!("{stage}-{what}")
+    }
+}
+
 /// `tool` with `arguments`, in [`CONVERSATION`].
 fn params(tool: &str, arguments: Value) -> CallToolRequestParams {
     let mut params = CallToolRequestParams::new(tool.to_owned())
@@ -405,10 +433,11 @@ async fn killed_at(
     let sending = tokio::spawn(async move { peer.call_tool_once(sent).await });
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !held.exists() {
-        assert!(
-            !sending.is_finished(),
-            "the request was answered before `serve` held at `{stage}`"
-        );
+        if sending.is_finished() {
+            let answer = sending.await.expect("task").map(complete);
+            let answer = answer.as_ref().map(texts);
+            panic!("the request was answered before `serve` held at `{stage}`: {answer:?}");
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "`serve` did not hold at `{stage}` in 20 s"
@@ -487,7 +516,10 @@ async fn app_008_a_denied_plan_claimed_again_by_a_retry_counts_once() {
     // A claimer took the stored run and stopped before it claimed the
     // plan. The client declines the plan by its retry, which claims the
     // run again (`continue_plan`, `again`), claims the plan and writes its
-    // `approval` record: it is the claimer that counts the one denial.
+    // `approval` record: it is the claimer that counts the one denial. Or
+    // the sweep the decline woke takes the run first (`end_refused`), and
+    // the retry waits for its end: then the sweep counts. Either way, one
+    // record and one denial; the next test fixes the sweep's order.
     let setup = Setup::new();
     let (child, client) = setup.serve(None).await;
     let (run, request, state) = setup.stored_plan(&client).await;
@@ -504,6 +536,66 @@ async fn app_008_a_denied_plan_claimed_again_by_a_retry_counts_once() {
         setup.denials().await,
         1,
         "the claimer that journaled the denial did not count it once"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_waits_for_the_sweep_its_decline_woke_which_counts_once() {
+    // A claimer took the stored run and stopped. The client declines the
+    // plan by its retry, and the decline wakes this process's sweep. The
+    // sweep is held before it marks its end (`end_begin`), and the retry
+    // once it has read the run (`claim_reread`): it read the stopped
+    // claimer's row, whose lease has passed. The sweep then marks its end,
+    // takes the run under a new lease, and holds (`end_refused`). The retry
+    // goes on: it waits for that end, as for any end of this process under
+    // way (F3 of the review of the race fixes on #291), and does not answer
+    // `run_resuming`. The sweep's end writes the denial's record and counts
+    // it; the retry is answered `approval_denied`, and counts nothing.
+    let setup = Setup::new();
+    std::fs::create_dir_all(setup.hold()).expect("the hold dir");
+    let (child, client) = setup
+        .serve(Some("claim_reread,end_begin,end_refused"))
+        .await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    setup.stopped_claimer(&run, None).await;
+    let peer = client.peer().clone();
+    let declining = tokio::spawn(async move {
+        peer.call_tool_once(retry(execute(), &state, decline()))
+            .await
+    });
+    setup.held("end_begin").await;
+    setup.held("claim_reread").await;
+    setup.release("end_begin");
+    setup.held("end_refused").await;
+    setup.release("claim_reread");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    if declining.is_finished() {
+        let answer = declining.await.expect("task").map(complete);
+        panic!(
+            "the retry was answered while this process's sweep was ending its run: {:?}",
+            answer.as_ref().map(texts)
+        );
+    }
+    setup.release("end_refused");
+    let ended = complete(
+        tokio::time::timeout(LIMIT, declining)
+            .await
+            .expect("the retry was not answered")
+            .expect("task")
+            .expect("an answer"),
+    );
+    stop(child, client).await;
+    denied(&ended, "the retry that waited for the sweep");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the sweep that journaled the denial did not count it once"
     );
     assert_eq!(setup.received("refund"), 0);
 }

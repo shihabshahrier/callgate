@@ -2871,6 +2871,10 @@ fn panic_once_if_asked() {}
 /// - `end_refused`: [`end_refused`], the sweep's, a resume's or a retry's,
 ///   after its claim and before anything of the run's end is journaled. So
 ///   a test can stop `serve`, or resume the run, while its end is under way.
+///   Its files are `held` and `release`.
+/// - `end_begin`: [`end_refused`] as it begins, before it marks its end
+///   under way here and claims the run. So a test can let another claimer
+///   read the run before this end takes it (#219).
 /// - `claim`: a `requestState` retry's [`Scripts::claim`], before it reads
 ///   the stored run.
 /// - `claim_reread`: a `requestState` retry's [`Scripts::claim`] that found
@@ -3458,6 +3462,7 @@ async fn end_refused(
     answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
+    hold_if_asked("end_begin").await;
     // Marked before its claim, so a resume that finds the claim waits for
     // this end rather than answering `run_resuming` (the stress run of #291
     // at `8f871d14`).
