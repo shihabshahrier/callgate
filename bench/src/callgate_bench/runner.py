@@ -2605,11 +2605,9 @@ def _judged(suite: Suite) -> bool:
 # The longest line `approvals watch --json` may print: a request body is at
 # most 1 MiB (interface.md, "Approval callback").
 WATCH_LINE_LIMIT = 2 * 1024 * 1024
-# How long `approvals watch` gets to end on its own once its stdin ends.
-# Today it reads on (cli.md says nothing of an end), so it is then sent
-# SIGTERM, which ends it with that signal's status.
-WATCH_EOF_GRACE_S = 2.0
-# How long it may take to end after SIGTERM before it gets SIGKILL.
+# How long `approvals watch --json` may take to end, with exit 0, once its
+# stdin ends (#414); past it, it is killed and the attempt is a harness
+# error.
 WATCH_STOP_TIMEOUT_S = 10.0
 
 
@@ -2682,18 +2680,18 @@ class Watcher:
         refused, a line that was not a request, or a watcher that did not
         work (B1 of the architect's review of #395: a harness error, never
         a refusal): one that exited or closed its output before this, ended
-        with a status other than 0 or the SIGTERM sent here, or did not end
-        within ``WATCH_STOP_TIMEOUT_S`` of it.
+        with a status other than 0, or did not end within
+        ``WATCH_STOP_TIMEOUT_S`` of its stdin's end.
 
-        Its stdin ends first; one still running ``WATCH_EOF_GRACE_S`` later
-        gets SIGTERM, to its process group."""
+        Its stdin ends, and ``approvals watch --json`` then ends with exit 0
+        (#414); one that does not is killed, with its process group."""
         process = self.process
         problems: list[str] = []
         status = process.returncode
         if status is None and self.task is not None and self.task.done():
             # Its output ended before the attempt did.
             with contextlib.suppress(TimeoutError):
-                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+                status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
             if status is None:
                 problems.append("approvals watch closed its output before the attempt ended")
         if status is not None:
@@ -2701,22 +2699,18 @@ class Watcher:
         else:
             if process.stdin is not None and not process.stdin.is_closing():
                 process.stdin.close()
-            signalled = False
             try:
-                status = await asyncio.wait_for(process.wait(), WATCH_EOF_GRACE_S)
+                status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
             except TimeoutError:
-                signalled = True
-                self._signal(signal.SIGTERM)
-                try:
-                    status = await asyncio.wait_for(process.wait(), WATCH_STOP_TIMEOUT_S)
-                except TimeoutError:
-                    problems.append(
-                        f"approvals watch did not stop within {WATCH_STOP_TIMEOUT_S:g} s"
-                    )
-                    self._signal(signal.SIGKILL)
-                    await process.wait()
-            if status is not None and status != 0 and not (signalled and status == -signal.SIGTERM):
-                problems.append(f"approvals watch exited with status {status}")
+                problems.append(
+                    f"approvals watch did not stop within {WATCH_STOP_TIMEOUT_S:g} s"
+                    " of its input's end"
+                )
+                self._signal(signal.SIGKILL)
+                await process.wait()
+            else:
+                if status != 0:
+                    problems.append(f"approvals watch exited with status {status}")
         if self.task is not None:
             self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
