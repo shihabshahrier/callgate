@@ -72,7 +72,7 @@ import httpx2
 
 from callgate_bench import dogfood, graders
 from callgate_bench.canonical import args_hash
-from callgate_bench.config import Model, Price, RoundConfig
+from callgate_bench.config import ONE_BUDGET, Model, Price, RoundConfig, budget_key
 from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
@@ -271,12 +271,16 @@ def unbuilt_images(config: Any) -> list[str]:
 class Budget:
     limit: float
     spent: float = 0.0
+    # The key variable whose cap this is (ruling 3 on #12), named when the
+    # budget stops a request.
+    key: str | None = None
 
     def check(self, worst: float) -> None:
         if self.spent + worst > self.limit + 1e-12:
+            whose = f"{self.key}'s cap" if self.key else "the round's budget"
             raise BudgetStop(
                 f"stopped at the budget: the next request could cost up to ${worst:.6f}, and"
-                f" ${self.spent:.6f} of the round's budget of ${self.limit:.6f} is spent"
+                f" ${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
             )
 
 
@@ -441,7 +445,6 @@ def _script_calls(structured: Any) -> list[str]:
     ]
 
 
-
 def callgate_environment(directory: Path) -> dict[str, str]:
     """The environment of each ``callgate`` the bench starts: ``PATH``, the
     attempt's directory as ``HOME``, and the bench's own ``TMPDIR`` when it
@@ -469,7 +472,12 @@ class Runner:
         self.keys = keys
         # Read when the runner is made, not when this module was imported.
         self.log = log if log is not None else sys.stderr
-        self.budget = Budget(config.budget_usd)
+        # One budget per key, each spent only by the requests sent with it
+        # (ruling 3 on #12).
+        self.budgets = {
+            key: Budget(cap, key=None if key == ONE_BUDGET else key)
+            for key, cap in config.budgets.items()
+        }
         # The judge's client, for a round with `[judge]` (ruling 3 on #259).
         self.judge_client: Client | None = None
         # The `callgate.lock` of each condition's dogfood attempts, pinned once
@@ -492,6 +500,10 @@ class Runner:
             else:
                 work += [(suite, task) for task in suite_tasks(self.config, suite)]
         return work
+
+    def budget_of(self, client: Client) -> Budget:
+        """The budget of the key ``client`` sends with."""
+        return self.budgets[budget_key(self.config, client.model)]
 
     async def run(self) -> Outcome:
         from callgate_bench.manifest import write_manifest
@@ -705,7 +717,7 @@ class Runner:
             worst = (
                 bound * price.input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
             ) / 1_000_000
-            meter = RequestMeter(self.budget, attempt.usage, worst)
+            meter = RequestMeter(self.budget_of(client), attempt.usage, worst)
             try:
                 sent = await client.send(raw, meter)
             finally:
@@ -732,7 +744,7 @@ class Runner:
             attempt.usage.output_tokens += output_tokens
             attempt.usage.round_trips += 1
             attempt.usage.cost_usd += cost
-            self.budget.spent += cost
+            meter.budget.spent += cost
             previous = (input_tokens, len(raw))
             response = {
                 "kind": "response",
@@ -903,7 +915,7 @@ class Runner:
                         attempt.answer,
                         received,
                         kept,
-                        self.budget,
+                        self.budget_of(self.judge_client),
                         self.config.prices[self.judge_client.model],
                     )
                 except ProviderError as err:

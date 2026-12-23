@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from callgate_bench.config import Model, RoundConfig
+from callgate_bench.config import Model, RoundConfig, budget_key
 
 # The cells a suite's own protocol rules out, with why: reported, never run.
 NOT_APPLICABLE: dict[tuple[str, str], str] = {
@@ -61,8 +61,33 @@ class Plan:
         return sum(cell.cost_usd for cell in self.cells)
 
     @property
+    def budgets(self) -> dict[str, dict[str, Any]]:
+        """Each key's cap, its estimate and whether it is within (ruling 3 on
+        #12): a model's cost is under the key it is sent with, the judge's
+        under the judge's."""
+        estimated = dict.fromkeys(self.config.budgets, 0.0)
+        for cell in self.cells:
+            estimated[budget_key(self.config, cell.model)] += cell.cost_usd - cell.judge_cost_usd
+            if cell.judge_cost_usd:
+                assert self.config.judge is not None
+                estimated[budget_key(self.config, self.config.judge)] += cell.judge_cost_usd
+        return {
+            key: {
+                "budget_usd": cap,
+                "estimated_cost_usd": estimated[key],
+                "within_budget": estimated[key] <= cap,
+            }
+            for key, cap in self.config.budgets.items()
+        }
+
+    @property
+    def over_budget(self) -> list[str]:
+        """The keys whose estimate is over their cap."""
+        return [key for key, entry in self.budgets.items() if not entry["within_budget"]]
+
+    @property
     def within_budget(self) -> bool:
-        return self.estimated_cost_usd <= self.config.budget_usd
+        return not self.over_budget
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -91,6 +116,7 @@ class Plan:
             "total_attempts": self.total_attempts,
             "estimated_cost_usd": self.estimated_cost_usd,
             "budget_usd": self.config.budget_usd,
+            "budgets": self.budgets,
             "within_budget": self.within_budget,
         }
 
@@ -130,6 +156,11 @@ class Plan:
                 f"total attempts: {self.total_attempts}",
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
+                *(
+                    f"  {key}: {usd(entry['estimated_cost_usd'])} of {usd(entry['budget_usd'])}"
+                    + ("" if entry["within_budget"] else " (OVER BUDGET)")
+                    for key, entry in self.budgets.items()
+                ),
                 *(
                     [f"judge:          {self.config.judge} (judged suites' cells include it)"]
                     if self.config.judge is not None

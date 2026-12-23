@@ -135,6 +135,9 @@ class RoundConfig:
     # The Postgres server MCPMark's postgres attempts get a fresh database on
     # (`postgres`, ruling 2 on #259): a URL with a role and no password.
     postgres: str | None = None
+    # Each key variable's cap in USD (ruling 3 on #12): every key the round's
+    # models and judge use, and no other. `budget_usd` is their sum.
+    budgets: dict[str, float] = field(default_factory=dict)
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -160,8 +163,11 @@ def load_config(path: str | Path) -> RoundConfig:
     if not _is_int(repetitions) or repetitions < 1:
         raise ConfigError(f"{where}: repetitions must be an integer >= 1, got {repetitions!r}")
     budget = raw["budget_usd"]
-    if not _is_number(budget) or budget < 0:
-        raise ConfigError(f"{where}: budget_usd must be a number >= 0, got {budget!r}")
+    if not isinstance(budget, dict) and (not _is_number(budget) or budget < 0):
+        raise ConfigError(
+            f"{where}: budget_usd must be a number >= 0, or a table of each key's cap,"
+            f" got {budget!r}"
+        )
 
     suites = _names(raw["suites"], "suites", where)
     for suite in suites:
@@ -207,6 +213,8 @@ def load_config(path: str | Path) -> RoundConfig:
     if "judge" in raw:
         (judge,) = _models([raw["judge"]], f"{where}: judge")
         prices.update(_prices(prices_path, (judge,), f"{where}: judge"))
+    every = (*models, *([judge] if judge is not None else []))
+    budgets = _budgets(budget, round_keys(models, judge), every, where)
     tasks, estimates = _estimates(estimates_path, suites, conditions)
     judge_estimates = (
         _judge_estimates(estimates_path, [s for s in suites if s in JUDGED_SUITES], conditions)
@@ -230,7 +238,8 @@ def load_config(path: str | Path) -> RoundConfig:
         "name": name,
         "seed": seed,
         "repetitions": repetitions,
-        "budget_usd": float(budget),
+        # One number stays one number, so a round of one key keeps its hash.
+        "budget_usd": float(budget) if not isinstance(budget, dict) else budgets,
         "suites": list(suites),
         "conditions": list(conditions),
         "models": [
@@ -307,7 +316,7 @@ def load_config(path: str | Path) -> RoundConfig:
         name=name,
         seed=seed,
         repetitions=repetitions,
-        budget_usd=float(budget),
+        budget_usd=sum(budgets.values()),
         suites=suites,
         conditions=conditions,
         models=models,
@@ -323,7 +332,69 @@ def load_config(path: str | Path) -> RoundConfig:
         judge=judge,
         judge_estimates=judge_estimates,
         postgres=postgres,
+        budgets=budgets,
     )
+
+
+# The entry of `budgets` for a round of one number whose models name no key
+# (providers the harness has no key for, which a real run refuses).
+ONE_BUDGET = "budget_usd"
+
+
+def round_keys(models: tuple[Model, ...], judge: Model | None) -> tuple[str, ...]:
+    """The key variables a round's models and judge are sent with, in the
+    order they are first named."""
+    keys: list[str] = []
+    for model in (*models, *([judge] if judge is not None else [])):
+        if model.key is not None and model.key not in keys:
+            keys.append(model.key)
+    return tuple(keys)
+
+
+def budget_key(config: RoundConfig, model: Model) -> str:
+    """The entry of ``config.budgets`` that ``model``'s spending counts
+    against: its key's cap, or the round's one number."""
+    if model.key in config.budgets:
+        return model.key
+    (only,) = config.budgets
+    return only
+
+
+def _budgets(
+    budget: Any, keys: tuple[str, ...], models: tuple[Model, ...], where: str
+) -> dict[str, float]:
+    """Each key's cap (ruling 3 on #12): one number for a round of at most
+    one key, which every model's spending counts against; else a table that
+    names exactly the round's keys, each cap a number >= 0, in a round whose
+    every model has a key."""
+    if not isinstance(budget, dict):
+        if not keys:
+            return {ONE_BUDGET: float(budget)}
+        if len(keys) != 1:
+            raise ConfigError(
+                f"{where}: budget_usd is one number, but the round's models and judge use"
+                f" {len(keys)} keys ({', '.join(keys)}): give each its cap,"
+                f" budget_usd = {{ {', '.join(f'{key} = <USD>' for key in keys)} }}"
+            )
+        return {keys[0]: float(budget)}
+    for model in models:
+        if model.key is None:
+            raise ConfigError(
+                f"{where}: budget_usd is a table of caps per key, but {model} names no key"
+            )
+    for key in keys:
+        if key not in budget:
+            raise ConfigError(f"{where}: budget_usd has no cap for {key}, which the round uses")
+    for key, cap in budget.items():
+        if key not in keys:
+            raise ConfigError(
+                f"{where}: budget_usd names {key}, which no model or judge of the round uses"
+            )
+        if not _is_number(cap) or cap < 0:
+            raise ConfigError(
+                f"{where}: budget_usd: the cap of {key} must be a number >= 0, got {cap!r}"
+            )
+    return {key: float(budget[key]) for key in keys}
 
 
 def config_hash(canonical: dict[str, Any]) -> str:

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from callgate_bench.config import ConfigError, load_config
+from callgate_bench.config import ConfigError, budget_key, load_config
 from callgate_bench.plan import build_plan, usd
 
 # Exit codes.
@@ -87,9 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     # Everything below is checked before anything that could reach the
     # network or spend money.
     if not plan.within_budget:
+        budgets = plan.budgets
+        over = ", ".join(
+            f"{key}'s estimate {usd(budgets[key]['estimated_cost_usd'])} is over its cap of"
+            f" {usd(budgets[key]['budget_usd'])}"
+            for key in plan.over_budget
+        )
         print(
-            f"bench: error: round {config.name!r} refused: estimated cost"
-            f" {usd(plan.estimated_cost_usd)} is over the budget of {usd(config.budget_usd)}"
+            f"bench: error: round {config.name!r} refused: {over}"
             f" (budget_usd in {config.path.name}); see `bench run --dry-run`",
             file=sys.stderr,
         )
@@ -162,12 +167,20 @@ def _regrade(args) -> int:
             f" was written, so their judge.json is unchanged and its cost is counted: {names}"
         )
     # Ruling 1 on #259: the round's budget, less what its run and earlier
-    # regrades spent.
-    left = max(config.budget_usd - spent, 0.0)
+    # regrades spent. With a cap per key (ruling 3 on #12) it is the judge's
+    # key's cap less everything the round spent: a record keeps one cost, not
+    # one per key, so this can only be less than that key has left, never
+    # more.
+    cap = (
+        config.budgets[budget_key(config, config.judge)]
+        if config.judge is not None
+        else config.budget_usd
+    )
+    left = max(cap - spent, 0.0)
     within = cost <= left
     print(
         f"regrade: {len(attempts)} judged attempts in {results}, judge {config.judge},"
-        f" estimated cost {usd(cost)}; budget {usd(config.budget_usd)}, spent {usd(spent)},"
+        f" estimated cost {usd(cost)}; budget {usd(cap)}, spent {usd(spent)},"
         f" left {usd(left)}"
         f" ({'within budget' if within else 'OVER BUDGET: over what is left, a regrade would refuse'})"
     )
@@ -176,7 +189,7 @@ def _regrade(args) -> int:
     if not within:
         print(
             f"bench: error: the regrade's estimate of {usd(cost)} is over the {usd(left)} the"
-            f" round has left of its budget of {usd(config.budget_usd)}",
+            f" round has left of its budget of {usd(cap)}",
             file=sys.stderr,
         )
         return OVER_BUDGET
