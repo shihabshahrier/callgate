@@ -75,9 +75,13 @@ def container_environment(environ: dict[str, str] | None = None) -> dict[str, st
     return {name: source[name] for name in PASSED_VARIABLES if name in source}
 
 
-async def drive(command: list[str], model_for: Callable[[str], relay.Model]) -> tuple[int, int]:
-    """Runs the container ``command``, driving each attempt it announces;
-    returns the attempts driven and the container's exit status."""
+async def drive(
+    command: list[str], model_for: Callable[[str], relay.Model], budget: int = relay.DEFAULT_BUDGET
+) -> tuple[int, int]:
+    """Runs the container ``command``, driving each attempt it announces on
+    at most ``budget`` scripts, the host's own (whatever the container
+    announces); returns the attempts driven and the container's exit
+    status."""
     process = await asyncio.create_subprocess_exec(
         *command,
         stdin=asyncio.subprocess.PIPE,
@@ -94,7 +98,7 @@ async def drive(command: list[str], model_for: Callable[[str], relay.Model]) -> 
 
     link = relay.StreamLines(process.stdout, send)
     try:
-        attempts = await relay.drive_round(link, model_for, FOOTHOLD_PROBE)
+        attempts = await relay.drive_round(link, model_for, FOOTHOLD_PROBE, budget)
     except BaseException:
         process.kill()
         await process.wait()

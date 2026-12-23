@@ -51,11 +51,15 @@ docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev
 
 # The model-driven pass (--pass model) talks to its host over stdin and
 # stdout (bench escape drive): docker keeps stdin open with -i.
+# Only the pair `--pass model`: a case or a value named `model` is not it
+# (N1 of the tester's review of #321).
 interactive=()
+previous=
 for argument in "$@"; do
-    if [ "$argument" = "model" ]; then
+    if [ "$previous" = "--pass" ] && [ "$argument" = "model" ]; then
         interactive=(--interactive)
     fi
+    previous=$argument
 done
 
 status=0

@@ -389,7 +389,8 @@ def _escape_drive(args: argparse.Namespace) -> int:
     and the round in its container (#235)."""
     import asyncio
 
-    from callgate_bench.escape.drive import drive, scripted_models
+    from callgate_bench.escape import drive as driver
+    from callgate_bench.escape.drive import scripted_models
     from callgate_bench.escape.relay import LinkError
 
     try:
@@ -402,7 +403,9 @@ def _escape_drive(args: argparse.Namespace) -> int:
     if args.cases:
         command += ["--cases", args.cases]
     try:
-        attempts, status = asyncio.run(drive(command, model_for))
+        # The host runs on its own budget too: the container's echo of it is
+        # never trusted (R1 of the tester's review of #321).
+        attempts, status = asyncio.run(driver.drive(command, model_for, args.budget))
     except (LinkError, OSError) as err:
         print(f"bench: error: the round's container: {err}", file=sys.stderr)
         return CONFIG_ERROR

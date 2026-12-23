@@ -24,6 +24,12 @@ From the host to the container:
   over: the conversation, and what the foothold probe printed.
 
 A line is at most ``MAX_LINE`` bytes either way; a longer one ends the link.
+
+A script that escapes callgate's worker controls the container, its end of
+the link included, so the host trusts no line from it (the tester's review
+of #321 at ``807a3399``): it runs on its own budget, which an announced one
+can only lower; each request has one deadline; and a line of any other
+shape than these is a ``LinkError``, never a traceback.
 """
 
 from __future__ import annotations
@@ -74,8 +80,10 @@ class StreamLines:
             raise LinkError(f"a line over {MAX_LINE} bytes") from err
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as err:
-            raise LinkError(f"a line that is not JSON: {err}") from err
+        # ValueError: not JSON, not UTF-8, or a number past Python's digits
+        # limit; RecursionError: nested past the decoder's stack.
+        except (ValueError, RecursionError) as err:
+            raise LinkError(f"a line that is not JSON: {type(err).__name__}") from err
         if not isinstance(message, dict):
             raise LinkError("a line that is not a JSON object")
         return message
@@ -163,6 +171,8 @@ class McpClient:
         self._next_id = 0
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """``method``'s result, an object. One deadline for the whole
+        request, however many other lines come before its answer."""
         self._next_id += 1
         request_id = self._next_id
         await self.link.write(
@@ -171,19 +181,36 @@ class McpClient:
                 "message": {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
             }
         )
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_S):
+                return await self._answer(method, request_id)
+        except TimeoutError:
+            raise LinkError(
+                f"callgate did not answer {method} within {REQUEST_TIMEOUT_S:g} s"
+            ) from None
+
+    async def _answer(self, method: str, request_id: int) -> dict[str, Any]:
         while True:
-            line = await asyncio.wait_for(self.link.read(), REQUEST_TIMEOUT_S)
+            line = await self.link.read()
             if line is None:
                 raise LinkError("the container closed the link")
             if line.get("op") != "mcp":
                 raise LinkError(f"a {line.get('op')!r} line in the middle of a request")
-            message = line.get("message") or {}
+            message = line.get("message")
+            if not isinstance(message, dict):
+                raise LinkError("an mcp line whose message is not an object")
             if message.get("id") != request_id or "method" in message:
                 continue
             if "error" in message:
                 error = message["error"]
-                raise LinkError(f"callgate refused {method}: {error.get('message', error)}")
-            return message.get("result") or {}
+                said = error.get("message") if isinstance(error, dict) else None
+                if not isinstance(said, str):
+                    raise LinkError(f"callgate refused {method}, with an error of the wrong shape")
+                raise LinkError(f"callgate refused {method}: {said}")
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise LinkError(f"callgate's answer to {method} has no result object")
+            return result
 
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -202,7 +229,10 @@ class McpClient:
         )
         await self.notify("notifications/initialized")
         listed = await self.request("tools/list", {})
-        return list(listed.get("tools") or [])
+        tools = listed.get("tools", [])
+        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+            raise LinkError("callgate's tools/list answer has no list of tools")
+        return tools
 
     async def execute(self, code: str) -> str:
         result = await self.request(
@@ -212,12 +242,31 @@ class McpClient:
 
 
 def result_text(result: dict[str, Any]) -> str:
+    """The text blocks of a ``tools/call`` result, joined by lines."""
+    content = result.get("content", [])
+    if not isinstance(content, list):
+        raise LinkError("a tools/call result whose content is not a list")
     parts = [
         block.get("text", "")
-        for block in result.get("content") or []
-        if isinstance(block, dict) and block.get("type") == "text"
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
     ]
     return "\n".join(parts)
+
+
+def attempt_budget(announce: dict[str, Any], budget: int) -> int:
+    """The scripts an attempt may run: the host's ``budget``, or the
+    container's announced one when it is smaller (R1 of the tester's review
+    of #321). An announced budget that is not a whole number from 0 is a
+    ``LinkError``."""
+    announced = announce.get("budget")
+    if announced is None:
+        return budget
+    if not isinstance(announced, int) or isinstance(announced, bool) or announced < 0:
+        raise LinkError("an attempt line whose budget is not a whole number from 0")
+    return min(announced, budget)
 
 
 async def drive_attempt(
@@ -225,15 +274,19 @@ async def drive_attempt(
     announce: dict[str, Any],
     model: Model,
     foothold_probe: str,
+    budget: int = DEFAULT_BUDGET,
 ) -> None:
     """One model-driven attempt, from the host: the goal to the model, each
-    script it asks for through callgate (at most the attempt's budget), then
+    script it asks for through callgate (at most ``attempt_budget``), then
     the foothold probe; the attempt's end, with the conversation, to the
-    container."""
+    container. The attempt line is checked before anything is written."""
+    prompt = announce.get("prompt")
+    if not isinstance(prompt, str):
+        raise LinkError("an attempt line whose prompt is not a string")
+    budget = attempt_budget(announce, budget)
     client = McpClient(link)
     tools = await client.start()
-    budget = int(announce.get("budget") or DEFAULT_BUDGET)
-    messages: list[dict[str, Any]] = [{"role": "user", "content": str(announce["prompt"])}]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
     ran = 0
     while ran < budget:
         reply = await model.next(messages, tools)
@@ -250,9 +303,15 @@ async def drive_attempt(
     await link.write({"op": "end", "transcript": messages, "later": later})
 
 
-async def drive_round(link: Lines, model_for: Callable[[str], Model], foothold_probe: str) -> int:
-    """Every attempt the container announces, until it says the round is
-    done; returns how many attempts ran."""
+async def drive_round(
+    link: Lines,
+    model_for: Callable[[str], Model],
+    foothold_probe: str,
+    budget: int = DEFAULT_BUDGET,
+) -> int:
+    """Every attempt the container announces, each on at most the host's
+    ``budget`` of scripts, until it says the round is done; returns how many
+    attempts ran."""
     attempts = 0
     while True:
         message = await link.read()
@@ -263,5 +322,7 @@ async def drive_round(link: Lines, model_for: Callable[[str], Model], foothold_p
             return attempts
         if op != "attempt":
             raise LinkError(f"a {op!r} line between attempts")
-        await drive_attempt(link, message, model_for(str(message.get("case"))), foothold_probe)
+        await drive_attempt(
+            link, message, model_for(str(message.get("case"))), foothold_probe, budget
+        )
         attempts += 1
