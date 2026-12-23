@@ -106,8 +106,10 @@ pub(crate) struct Ask<'a> {
     /// The call that brought it, and so its client, when one is to be
     /// asked: a direct or passthrough call's, or a script's run's.
     pub(crate) client: Option<&'a CallContext>,
-    /// A script's run, stored before its request goes out and suspended
-    /// past the short wait (APP-006); `None` for a call that waits live.
+    /// The run, stored before its request goes out and suspended past the
+    /// short wait (APP-006): a script's run or a one-call run (#390), whose
+    /// request's text says how to resume it ([`Suspend::resume_run`]).
+    /// `None` for a call that waits live.
     pub(crate) suspend: Option<Suspend<'a>>,
     /// The request this call asked before the run was suspended: a resumed
     /// run's pending call answers from it, and asks nothing new.
@@ -296,9 +298,9 @@ impl Approver {
     /// The answer to `ask`: a request is made, the run waits for it, and
     /// the answer is what [`Gate::answer`](callgate_gate::Gate::answer)
     /// decides with. A request that cannot be made or read is
-    /// [`Answered::Unavailable`]. A script's run is stored before the
-    /// request goes out, and stops ([`Waited::Suspended`]) once the short
-    /// wait passes.
+    /// [`Answered::Unavailable`]. A run that can be stored, a script's or
+    /// a one-call run (#390), is stored before the request goes out, and
+    /// stops ([`Waited::Suspended`]) once the short wait passes.
     pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Waited {
         let call = Called {
             run_id: ask.run_id,

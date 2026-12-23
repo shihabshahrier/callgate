@@ -391,7 +391,7 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
 ```
 
-The `then tell the assistant` line is there for a stored script run only (APP-006, #341): the run id the person gives the assistant if its client lost `approval_pending`.
+The `then tell the assistant` line is there for a stored run only (APP-006, #341), a script's or a one-call run's (#390): what the person gives the assistant if its client lost `approval_pending`. Where the surface offers `resume_run` (code mode, hybrid), it names the run: `resume_run <run_id>`. Passthrough offers none, so there the line is `then tell the assistant to make the same call again`, which joins the waiting call (C of the review of #396).
 
 Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
 
@@ -410,7 +410,7 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 
 | Channel | When | How |
 |---|---|---|
-| MCP elicitation | Client declared elicitation (2026-07-28 `input_required`, or 2025-era elicitation) | The call (`execute_code`, `call_tool` or a passthrough call) returns `input_required` with the request and an authenticated `requestState`, and waits on; the client retries with the answer and gets the call's result. A 2025-era client is sent the elicitation during the call. The answer is a flat form of the callback's (interface.md, "Approval callback") |
+| MCP elicitation | Client declared elicitation (2026-07-28 `input_required`, or 2025-era elicitation) | The call (`execute_code`, `call_tool` or a passthrough call) returns `input_required` with the request and an authenticated `requestState`, and waits live for the short wait where runs are stored, else until the request's timeout; the client retries with the answer and gets the call's result, and a retry after the short wait resumes the stored run. A 2025-era client is sent the elicitation during the call; where runs are stored, its dialog is cancelled at the short wait, for a script and a direct or passthrough call alike (#397), so with `channels = ["mcp"]` alone nobody can answer its request after the short wait, and the request expires. The answer is a flat form of the callback's (interface.md, "Approval callback") |
 | Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <approval id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
 | Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url`: `http` or `https` to a literal loopback address (`127.0.0.0/8` or `[::1]`). A host name is refused, `localhost` included, with a hint to write `127.0.0.1`, so nothing is resolved; redirects are not followed. The approver answers with a POST to `/approvals/<id>` on `[approvals.callback] listen`, a loopback listener of its own, or with `callgate approvals approve <id>`. Both directions are signed with `Callgate-Signature` under `[approvals.callback] secret`, bounded and parsed strictly (interface.md, "Approval callback"; decisions on #217). A URL on another host is Phase 4's webhook |

@@ -2785,14 +2785,17 @@ pub(crate) struct Dispatch<'a> {
     /// #19).
     pub(crate) progress: Option<&'a dyn ProgressSink>,
     /// The run's clock, which a wait for an approval pauses (APP-005): a
-    /// script's; `None` for a call that is a run of its own.
+    /// script's; `None` for a call that is a run of its own, which has no
+    /// wall time, whether it is stored while it waits (#390) or not.
     pub(crate) pause: Option<&'a PauseClock>,
     /// The call that brought it, whose client an approval can ask
     /// (APP-005's MCP channel): the direct call's, or the script's.
     pub(crate) client: Option<&'a CallContext>,
-    /// A script's run, stored before an ask's request goes out and
-    /// suspended past the short wait (APP-006); `None` for a call that
-    /// waits live.
+    /// The run, stored before an ask's request goes out and suspended past
+    /// the short wait (APP-006): a script's run, or a call that is a run
+    /// of its own, stored as a one-call run (#390). `None` for a call that
+    /// waits live: where runs are not stored, and for a batch's asking
+    /// call, whose run is stored once for the batch.
     pub(crate) suspend: Option<Suspend<'a>>,
     /// The request this call asked before its run was suspended: a resumed
     /// run's pending call answers from it.

@@ -328,8 +328,8 @@ pub(crate) struct Kept {
     pub(crate) refused_until_ms: Option<u64>,
 }
 
-/// What a script's run stopped for a person finds of itself (point 2 of the
-/// re-check of #368).
+/// What a run stopped for a person finds of itself, a script's run or a
+/// one-call run (#390; point 2 of the re-check of #368).
 #[derive(Debug)]
 pub(crate) enum AtStop {
     /// A resume elsewhere claimed its row: the run goes on there.
@@ -573,7 +573,8 @@ impl Suspensions {
         row.claimer.as_deref() == Some(self.claimer.as_str())
     }
 
-    /// Decides the stop of script run `run_id` for a person, from its row
+    /// Decides the stop of run `run_id` for a person, a script's or a
+    /// one-call run (#390), from its row
     /// and its journal, and journals `suspended` when it waits (point 2 of
     /// the re-check of #368): claimed, when a resume took its row; ended,
     /// when its row is gone and its `run_finished` is journaled, so no state
