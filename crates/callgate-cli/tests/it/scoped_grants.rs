@@ -4309,9 +4309,11 @@ async fn app_004_a_revoked_grant_is_not_made_again_when_its_run_is_claimed_again
             let live = setup.grants();
             assert_eq!(live.len(), 1, "{case}: A made no grant: {live:?}");
             let grant_id = live[0]["grant_id"].as_str().expect("its id").to_owned();
+            // Its resume task first, so A's end does not panic it (the tester's
+            // note on `74205124`).
+            resumed_a.abort();
             child_a.start_kill().expect("kill A");
             let _ = child_a.wait().await;
-            resumed_a.abort();
             drop(client_a);
             // A's claim is a stopped claimer's: its lease has run out.
             edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
@@ -4340,6 +4342,12 @@ async fn app_004_a_revoked_grant_is_not_made_again_when_its_run_is_claimed_again
                 .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("list_repos"))
                 .count();
             assert_eq!(reads, 2, "{case}: the run did not go on: {again}");
+            let pending = setup.callgate(&["approvals", "list", "--json"]);
+            assert!(
+                pending.stdout.contains("create_pull_request"),
+                "{case}: site 3's ask is not pending: {}",
+                pending.stdout
+            );
 
             let entries = journal_entries(setup.path()).await;
             let made: Vec<Value> = grant_records(&entries)
@@ -4407,8 +4415,9 @@ async fn app_004_a_stored_plan_resumed_from_another_conversation_makes_its_grant
     // F2 of the review of #289 at `ad454994`: a stored run's own
     // conversation is the one its snapshot names, whatever the request
     // that continues it names. The plan, approved with a `conversation`
-    // grant, is resumed from `c-2`: the grant is made for `c-1`, site 3 is
-    // allowed by it, a later run in `c-1` is covered, and one in `c-2` asks.
+    // grant, is resumed from `c-2`: the grant is made for `c-1`. Site 3 in
+    // the resumed run is allowed by the plan's own approval; the grant
+    // shows in the later runs: one in `c-1` is covered, one in `c-2` asks.
     let (setup, run_id) = granted_plan("conversation").await;
     let (child, client) = setup.serve(&[]).await;
     let resumed = resume_in(&client, "c-2", &run_id).await;
@@ -4458,9 +4467,11 @@ async fn app_004_a_run_claimed_again_whose_plan_changed_ends_its_run_grants() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(setup.grants().len(), 1, "A made no grant");
+    // Its resume task first, so A's end does not panic it (the tester's
+    // note on `74205124`).
+    resumed_a.abort();
     child_a.start_kill().expect("kill A");
     let _ = child_a.wait().await;
-    resumed_a.abort();
     drop(client_a);
     edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
     // The reads now ask too: the plan is not the one the person answered.
@@ -4496,9 +4507,11 @@ async fn app_004_a_run_claimed_again_over_a_broken_chain_ends_its_run_grants() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(setup.grants().len(), 1, "A made no grant");
+    // Its resume task first, so A's end does not panic it (the tester's
+    // note on `74205124`).
+    resumed_a.abort();
     child_a.start_kill().expect("kill A");
     let _ = child_a.wait().await;
-    resumed_a.abort();
     drop(client_a);
     edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
     // The run's first entry changed in place, as `resubmission.rs`'s
