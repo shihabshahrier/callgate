@@ -168,6 +168,11 @@ async fn con_003_a_server_that_exits_when_its_input_closes_stops_at_once() {
     // closes leaves an empty group behind its unreaped leader. Counting the
     // live members ends the stop at once; a test of `kill(-id, 0)`, which
     // the unreaped leader answers, would wait out the grace twice.
+    //
+    // #415: the limit is one grace, as #364 made it two for the next test.
+    // A stop that waits out a grace still fails, while the mock's own exit
+    // is not held to 500 ms on a busy box: the next test's shell took 0.6 s
+    // to 1.0 s at a load of 61 to 77.
     let mock = github_process(false);
     let dispatcher = Dispatcher::new(vec![
         ServerConfig::stdio("github", mock.program()).args(mock.args()),
@@ -180,8 +185,8 @@ async fn con_003_a_server_that_exits_when_its_input_closes_stops_at_once() {
     within(dispatcher.shutdown()).await;
     let took = began.elapsed();
     assert!(
-        took < Duration::from_millis(500),
-        "the stop of a server that exits on its own took {took:?}"
+        took < SERVER_STOP_GRACE,
+        "the stop of a server that exits on its own took {took:?}: it waited out a grace"
     );
 }
 
