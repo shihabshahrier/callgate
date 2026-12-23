@@ -2882,10 +2882,11 @@ async fn app_006_a_divergence_is_journaled_with_its_cause_and_sequence() {
 async fn app_006_a_kill_during_the_replay_is_resumed_after_the_claims_lease() {
     // A2: callgate is killed during the replay, with the approved refund
     // sent and not answered. Within the claim's lease (the claim time plus
-    // the run's wall time plus 30 s), a resume gets the retryable answer and
-    // sends nothing. Past it, `runs list` shows the run `interrupted`,
-    // `doctor` counts it, and a resume claims the run again: the refund is
-    // `unknown_outcome` (JRN-004), never sent twice.
+    // 60 s to start the run, plus the run's wall time, plus 30 s), a resume
+    // gets the retryable answer and sends nothing. Past it, `runs list`
+    // shows the run `interrupted`, `doctor` counts it, and a resume claims
+    // the run again: the refund is `unknown_outcome` (JRN-004), never sent
+    // twice.
     let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
     let (approval, run_id) = suspended(&setup).await;
     setup.approve(&approval);

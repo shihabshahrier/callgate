@@ -1389,9 +1389,10 @@ pub(crate) fn held_for(holds: &Path, run: &str) -> Vec<String> {
 /// claim still held the row. Script run S asks for a refund, then reads
 /// `untrusted` data. Claimer A replays it, sends both calls and is held
 /// right after that check (`claim_held`), before it concludes. Its whole
-/// lease passes (the script's 30 s and the 30 s grace); claimer B, in the
-/// same `serve`, claims the run, joins its conversations, serves the calls
-/// A journaled, and is held before its own check (`run_ending`). A goes
+/// lease passes (the 60 s to start the run, the script's 30 s and the 30 s
+/// grace); claimer B, in the same `serve`, claims the run, joins its
+/// conversations, serves the calls A journaled, and is held before its own
+/// check (`run_ending`). A goes
 /// on: its claim is not the current one here, so its conclude removes
 /// nothing, its answer is withheld (`taint_unavailable`) and it journals
 /// no end. B goes on with its own entry: its answer is delivered, the
@@ -2628,8 +2629,9 @@ async fn app_006_n8_a_claimer_that_lost_its_claim_journals_no_end(#[case] kind: 
         until_held(&mut a, &holds, "run_ending").await;
         // `run_ending` holds the next claimer again.
         std::fs::remove_file(holds.join("run_ending-held")).expect("re-arm");
-        // Past A's whole lease: a script's 30 s and the 30 s grace; a
-        // call's 60 s to send, the server's 60 s and the grace.
+        // Past A's whole lease: a script's 60 s to start, its 30 s and the
+        // 30 s grace; a call's 60 s to send, the server's 60 s and the
+        // grace.
         set_clock(&clock, 600);
         let b = resume_run(&client, Some("c1"), &run);
         tokio::pin!(b);
