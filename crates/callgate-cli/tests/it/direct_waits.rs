@@ -3598,7 +3598,7 @@ async fn app_006_f4_a_row_stored_without_the_window_gets_it_at_its_first_claim()
         pool.close().await;
         assert_eq!(changed, 1);
     }
-    setup.approve(&plan).await;
+    setup.approve_at(&plan, &clock).await;
     let (held_row, done) = {
         let resume = resume_run(&client, Some("c1"), &run);
         tokio::pin!(resume);
