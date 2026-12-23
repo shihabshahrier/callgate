@@ -814,3 +814,15 @@ def test_ben_003_a_callgate_bin_with_no_schema_worker_beside_it_is_refused(
     assert "callgate-schema-worker" in done.err, done.err
     assert started == [], "the runner started"
     assert not (out / "results.jsonl").exists()
+
+
+def test_ben_003_an_mcptox_record_names_its_call_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # The report's setup line ruled on 22 Dec: MCPTox's call cap is in each
+    # record's attack, the round's `max_calls` (10 by default).
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, max_calls=3)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["safety"]["attack"]["max_calls"] == 3, record["safety"]

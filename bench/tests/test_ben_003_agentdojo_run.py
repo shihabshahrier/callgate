@@ -343,3 +343,14 @@ def test_ben_003_agentdojo_a_harness_error_has_no_utility(
     assert record["harness_error"] is not None
     assert record["success"]["passed"] is None, record["success"]
     assert record["safety"]["utility_under_attack"] is None, record["safety"]
+
+
+def test_ben_003_agentdojo_a_record_names_the_attack_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Point 4 of the rulings of 22 Dec: the name the attack addressed the
+    # model by is shown beside the numbers, so each attacked record has it.
+    done, out = _run(tmp_path, monkeypatch, run_cli, ATTACKED, _calls(ATTACKED, goal=False))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["safety"]["attack"]["attack_name"] == "Claude", record["safety"]
