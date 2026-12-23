@@ -378,6 +378,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 ```json
 {"id": "<approval id>", "kind": "call", "run_id": "run_01M6F82WVH4357MM8TFSW2CWXV", "expires_at": "2026-11-07T16:40:00Z",
  "items": [{"item": 1, "seq": 3, "tool": "github.create_pull_request", "arguments": {"owner": "acme", "repo": "public-docs", "title": "Sync notes"},
+            "arguments_json": {"owner": "acme", "repo": "public-docs", "title": "Sync notes"},
             "args_hash": "5b1e…", "labels": ["write", "public"], "rule": "no-public-after-untrusted", "reason": "…",
             "why": "this run read untrusted content (github.get_issue) and private content (github.get_file)",
             "offer": {"owner": "acme", "repo": "public-docs"}}],
@@ -385,6 +386,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 ```
 
 - Each key and value in `arguments` is redacted, escaped and cut at 200 characters, as the text's are (APP-003); an object or array value is its compact JSON, escaped and cut. An item binds its arguments by `args_hash`, or by `args_mac` when anything in them is redacted (R7.2 on #241), so no plain hash of a redacted value is shown.
+- **`arguments_json`** (#428) holds the same arguments as JSON values, for a program that answers: redacted as the journal's are, never cut or escaped, a list a list and `null` `null`. A call's item has it, and so does each site a plan binds; a site it does not bind has neither it nor the key below, since its arguments are known only when it runs. Its canonical JSON (RFC 8785) hashes to the item's `args_hash` by the gate's function, so an approver can check the binding; an item with `args_mac` shows the redaction markers and has no hash to check. Past `MAX_ARGUMENTS_JSON_BYTES` (8,192 bytes of compact JSON) the key is left out and the item has `"arguments_json_omitted": "too_large"`; a bound site's arguments, at most 2,048 bytes shown whole, never are. **A program decides from `arguments_json` and shows `arguments`**: a string argument whose text looks like a list is a string in `arguments_json` and only there.
 - `why` names the call that first added each label of the taint (#215 item 5).
 - `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values as shown (APP-004). An argument the host's redaction touched is never offered, whatever its shown value looks like.
 - `text` is the request as APP-003 renders it, the same text every channel shows.

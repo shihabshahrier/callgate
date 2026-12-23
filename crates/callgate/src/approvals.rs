@@ -76,6 +76,8 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub use body::{MAX_ARGUMENTS_JSON_BYTES, RequestBody};
+pub use callback::MAX_REQUEST_BYTES;
 pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
 pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
