@@ -3137,6 +3137,46 @@ mod tests {
         assert_eq!(error.details_value().expect("details")["retry_after_ms"], 0);
     }
 
+    /// Point 2 of the architect's ruling on #396 (8006709357): every
+    /// `run_resuming` text names its wait in whole seconds, rounded up, by
+    /// one helper. At 0 it names no time, at 1 second it says "in 1
+    /// second", and `details.retry_after_ms` is the wait as given.
+    #[test]
+    fn app_005_run_resuming_texts_name_no_wait_of_0_seconds_and_1_second() {
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let resume = format!("Call `resume_run` with run_id \"{RUN}\" again");
+        let call = "Make the same call again".to_owned();
+        type Text = fn(&str, u64) -> ModelError;
+        let texts: [(&str, Text, &String); 5] = [
+            ("resuming", resuming, &resume),
+            ("resuming_call", resuming_call, &call),
+            ("still_runs", still_runs, &resume),
+            ("still_runs_call", still_runs_call, &call),
+            ("not_started", not_started, &resume),
+        ];
+        for (name, text, again) in texts {
+            for (ms, wait) in [
+                (0, ""),
+                (1, " in 1 second"),
+                (1_000, " in 1 second"),
+                (1_001, " in 2 seconds"),
+                (30_500, " in 31 seconds"),
+            ] {
+                let error = text(RUN, ms);
+                assert_eq!(
+                    error.next(),
+                    format!("{again}{wait} to get its result."),
+                    "{name} at {ms} ms"
+                );
+                assert_eq!(
+                    error.details_value().expect("details")["retry_after_ms"],
+                    ms,
+                    "{name} at {ms} ms"
+                );
+            }
+        }
+    }
+
     /// L of the architect's review of #396 at `721a8899`: a script's resume
     /// with no worker by the end of its window, its row given back, is
     /// errors.md's sixth `run_resuming` example.
