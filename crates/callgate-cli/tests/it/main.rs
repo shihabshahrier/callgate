@@ -2,6 +2,8 @@
 //! crate, see docs/engineering/testing.md).
 
 mod approval_answers;
+// APP-005, #428: `arguments_json` in the request body.
+mod approval_arguments_json;
 mod approval_channels;
 mod approval_expiry;
 mod approval_failures;
