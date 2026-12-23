@@ -1826,7 +1826,7 @@ mod tests {
         let mac = suspensions.script_mac("print(1)\n");
         let unscripted = snapshot();
         let snapshot = unscripted.clone().script(mac.clone(), false);
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let suspend = Suspend {
             suspensions: &suspensions,
             snapshot: &snapshot,
@@ -1882,7 +1882,7 @@ mod tests {
             Duration::ZERO,
         );
         let snapshot = snapshot();
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let suspend = Suspend {
             suspensions: &suspensions,
             snapshot: &snapshot,
@@ -2000,7 +2000,7 @@ mod tests {
         let key = suspensions.call_mac(&call.full_name(), &call.arguments);
         let one_call = Snapshot::of_call("run_01", "local", Some("conv-1"), call.clone(), 30_000)
             .script(key.clone(), false);
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let suspend = Suspend {
             suspensions: &suspensions,
             snapshot: &one_call,
@@ -2049,7 +2049,7 @@ mod tests {
             let key = suspensions.call_mac(&call.full_name(), &call.arguments);
             let one_call = Snapshot::of_call("run_01", user, Some("conv-1"), call.clone(), 30_000)
                 .script(key.clone(), false);
-            let stored = AtomicBool::new(false);
+            let stored = RowHold::new();
             Suspend {
                 suspensions: &suspensions,
                 snapshot: &one_call,
@@ -2119,7 +2119,7 @@ mod tests {
             Duration::ZERO,
         );
         let snapshot = snapshot();
-        let stored = AtomicBool::new(true);
+        let stored = RowHold::new();
         let waited = [
             Waits {
                 approval_id: "apr_1".to_owned(),
@@ -2285,7 +2285,7 @@ mod tests {
         let (_, suspensions) = keyed([3; 32]);
         let journal = suspensions.journal.clone();
         let snapshot = snapshot();
-        let stored = AtomicBool::new(false);
+        let stored = RowHold::new();
         let suspend = Suspend {
             suspensions: &suspensions,
             snapshot: &snapshot,
@@ -2352,6 +2352,16 @@ mod tests {
         }
     }
 
+    /// Claims run `run_id`'s row to end it: the claim its end is kept
+    /// under (B of the architect's review of #396).
+    async fn ended(suspensions: &Suspensions, run_id: &str) -> Held {
+        suspensions
+            .claim_to_end(run_id)
+            .await
+            .expect("claim to end")
+            .unwrap_or_else(|| panic!("{run_id} is not claimed"))
+    }
+
     fn done() -> Kept {
         Kept {
             answer: CallToolResult::success(vec![ContentBlock::text("done")]),
@@ -2373,7 +2383,12 @@ mod tests {
         for n in 0..1_000 {
             let run_id = format!("run_{n:05}");
             store.put_suspended(&bare_row(&run_id)).await.expect("row");
-            suspensions.keep_answer(&run_id, "local", &done()).await;
+            let held = ended(&suspensions, &run_id).await;
+            assert!(
+                suspensions
+                    .keep_answer(&run_id, "local", &held, &done())
+                    .await
+            );
         }
         store
             .put_suspended(&bare_row("run_99999"))
@@ -2383,9 +2398,12 @@ mod tests {
             refused_until_ms: Some(1_060_000),
             ..done()
         };
-        suspensions
-            .keep_answer("run_99999", "local", &refused)
-            .await;
+        let held = ended(&suspensions, "run_99999").await;
+        assert!(
+            suspensions
+                .keep_answer("run_99999", "local", &held, &refused)
+                .await
+        );
 
         suspensions.sweep_kept_refusals(1_000).await;
         assert!(suspensions.peek("run_99999").await.expect("read").is_some());
@@ -2411,13 +2429,20 @@ mod tests {
         clock.at(1_000_000);
         let (store, suspensions) = keyed([6; 32]);
         let suspensions = suspensions.clocked(clock.clone());
+        let mut held = std::collections::BTreeMap::new();
         for run_id in ["run_a", "run_b"] {
             store.put_suspended(&bare_row(run_id)).await.expect("row");
             let refused = Kept {
                 refused_until_ms: Some(1_060_000),
                 ..done()
             };
-            suspensions.keep_answer(run_id, "local", &refused).await;
+            let claim = ended(&suspensions, run_id).await;
+            assert!(
+                suspensions
+                    .keep_answer(run_id, "local", &claim, &refused)
+                    .await
+            );
+            held.insert(run_id, claim);
         }
         // run_a's clear end is moved into the past, run_b's answer is
         // replaced by a final one with its clear end kept, and a clear end
@@ -2430,10 +2455,12 @@ mod tests {
                 &serde_json::to_vec(&done()).expect("json"),
             )
             .expect("seals");
-        store
-            .put_refusal("run_b", &sealed, 0)
-            .await
-            .expect("answer with a clear end");
+        assert!(
+            store
+                .put_refusal("run_b", &sealed, 0, &held["run_b"])
+                .await
+                .expect("answer with a clear end")
+        );
         store
             .set_refusal_end("run_gone", Some(0))
             .await

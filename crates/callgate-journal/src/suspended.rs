@@ -1526,6 +1526,22 @@ mod tests {
     }
 
     /// `row` as claimed by `who` at `now_ms`.
+    /// Claims run `run_id`'s row to end it, by `srv_t` at 0: the claim its
+    /// end is kept under (B of the architect's review of #396).
+    async fn end_claim(store: &dyn SuspendedStore, run_id: &str) -> Held {
+        assert!(
+            store
+                .claim_to_end(run_id, &claim("srv_t", 0))
+                .await
+                .expect("claim to end"),
+            "{run_id} is not claimed"
+        );
+        Held {
+            claimer: "srv_t".to_owned(),
+            lease_until_ms: LEASE_GRACE_MS,
+        }
+    }
+
     fn claimed(row: SuspendedRow, who: &str, now_ms: u64) -> SuspendedRow {
         SuspendedRow {
             taken: true,
@@ -1656,8 +1672,15 @@ mod tests {
             None
         );
         // The run's answer stays with its row, for every later resume; a
-        // new ask clears it.
-        store.put_answer("run_1", b"ANSWER").await.expect("answer");
+        // new ask clears it. It is kept under the claim that took the row
+        // (B of the architect's review of #396).
+        let held = claimed(row("run_1", "apr_2"), "srv_b", lease).held();
+        assert!(
+            store
+                .put_answer("run_1", b"ANSWER", &held)
+                .await
+                .expect("answer")
+        );
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
         store
@@ -1667,7 +1690,12 @@ mod tests {
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
         assert_eq!(kept.answer, None);
         // A run with no row keeps none.
-        store.put_answer("run_9", b"ANSWER").await.expect("answer");
+        assert!(
+            !store
+                .put_answer("run_9", b"ANSWER", &held)
+                .await
+                .expect("answer")
+        );
         assert_eq!(store.suspended("run_9").await.expect("peek"), None);
     }
 
@@ -1678,41 +1706,61 @@ mod tests {
     /// answer stay.
     async fn never_claims_an_answered_row(store: &dyn SuspendedStore) {
         let at = |now_ms| claim("srv_a", now_ms);
-        // Never claimed, its answer kept.
+        // Claimed to end, its answer kept, its lease passed: an answer is
+        // kept only under a claim (B of the architect's review of #396).
         store
             .put_suspended(&row("run_1", "apr_1"))
             .await
             .expect("put");
-        store.put_answer("run_1", b"ANSWER").await.expect("answer");
+        assert!(
+            store
+                .claim_to_end("run_1", &at(10))
+                .await
+                .expect("claim to end")
+        );
+        let held = Held {
+            claimer: "srv_a".to_owned(),
+            lease_until_ms: 10 + LEASE_GRACE_MS,
+        };
+        assert!(
+            store
+                .put_answer("run_1", b"ANSWER", &held)
+                .await
+                .expect("answer")
+        );
+        let after = 10 + LEASE_GRACE_MS + 1;
         assert_eq!(
             store
-                .take_suspended("run_1", "apr_1", &at(10))
+                .take_suspended("run_1", "apr_1", &at(after))
                 .await
                 .expect("take"),
             None
         );
         assert!(
             !store
-                .claim_to_end("run_1", &at(10))
+                .claim_to_end("run_1", &at(after))
                 .await
                 .expect("claim to end")
         );
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
-        assert!(!kept.taken);
+        assert_eq!(kept.lease_until_ms, held.lease_until_ms);
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
         // Claimed, its answer kept, its lease passed.
         store
             .put_suspended(&row("run_2", "apr_2"))
             .await
             .expect("put");
+        let taken = store
+            .take_suspended("run_2", "apr_2", &at(10))
+            .await
+            .expect("take")
+            .expect("taken");
         assert!(
             store
-                .take_suspended("run_2", "apr_2", &at(10))
+                .put_answer("run_2", b"ANSWER", &taken.held())
                 .await
-                .expect("take")
-                .is_some()
+                .expect("answer")
         );
-        store.put_answer("run_2", b"ANSWER").await.expect("answer");
         let past = claim("srv_b", 10 + 1_000 + LEASE_GRACE_MS + 1);
         assert_eq!(
             store
@@ -1744,6 +1792,103 @@ mod tests {
             .map(|r| r.run_id)
             .collect();
         assert_eq!(listed, ["run_3"]);
+    }
+
+    /// Rule 3 of B of the architect's review of #396: a run's end is kept
+    /// only under the claim that holds its row. A claimer whose lease
+    /// passed and whose row another claim took keeps neither an answer nor
+    /// a refusal, and the new claimer's end is kept; a claimer whose lease
+    /// passed with nobody claiming after it still holds the row.
+    async fn keeps_an_end_only_under_its_claim(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        let first = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        let past = first.lease_until_ms;
+        let second = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", past))
+            .await
+            .expect("take")
+            .expect("taken again")
+            .held();
+        assert_eq!(second.claimer, first.claimer, "one process, two claims");
+        assert!(second.lease_until_ms > first.lease_until_ms);
+        assert!(
+            !store
+                .put_answer("run_1", b"LATE", &first)
+                .await
+                .expect("answer")
+        );
+        assert!(
+            !store
+                .put_refusal("run_1", b"LATE", 1, &first)
+                .await
+                .expect("refusal")
+        );
+        let row_now = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(row_now.answer, None);
+        assert!(
+            store
+                .refusals_due(u64::MAX, 10)
+                .await
+                .expect("due")
+                .is_empty()
+        );
+        assert!(
+            store
+                .put_answer("run_1", b"DONE", &second)
+                .await
+                .expect("answer")
+        );
+        // Past its lease, with nobody claiming after it, a claim still
+        // holds the row.
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("put");
+        let only = store
+            .take_suspended("run_2", "apr_2", &claim("srv_b", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        assert!(
+            store
+                .put_answer("run_2", b"DONE", &only)
+                .await
+                .expect("answer")
+        );
+        // A row nobody claimed keeps nothing.
+        store
+            .put_suspended(&row("run_3", "apr_3"))
+            .await
+            .expect("put");
+        assert!(
+            !store
+                .put_answer("run_3", b"DONE", &only)
+                .await
+                .expect("answer")
+        );
+    }
+
+    #[tokio::test]
+    async fn app_002_b_an_end_is_kept_only_under_its_claim_in_memory() {
+        keeps_an_end_only_under_its_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_002_b_an_end_is_kept_only_under_its_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        keeps_an_end_only_under_its_claim(&store).await;
     }
 
     #[tokio::test]
@@ -1813,8 +1958,15 @@ mod tests {
         let mut theirs = script("run_7", "c1", "m1");
         theirs.user = "someone".to_owned();
         store.put_script(&theirs).await.expect("script");
-        store.put_answer("run_5", b"kept").await.expect("answer");
-        store.put_answer("run_6", b"kept").await.expect("answer");
+        for run_id in ["run_5", "run_6"] {
+            let held = end_claim(store, run_id).await;
+            assert!(
+                store
+                    .put_answer(run_id, b"kept", &held)
+                    .await
+                    .expect("answer")
+            );
+        }
 
         let found = store
             .waiting_scripts("local", "c1", "m1")
@@ -1946,20 +2098,23 @@ mod tests {
                 .await
                 .expect("put");
         }
-        assert!(
-            store
-                .take_suspended("run_2", "apr_1", &claim("srv_a", 10))
-                .await
-                .expect("take")
-                .is_some()
-        );
+        let taken = store
+            .take_suspended("run_2", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken");
         assert_eq!(reader.suspended_runs(0).await.expect("count"), 2);
         // A2 of the review of #280: a claim past its lease with no answer is
         // an interrupted run, which `resume_run` continues.
         let lease = 10 + 1_000 + LEASE_GRACE_MS;
         assert_eq!(reader.interrupted_runs(lease - 1).await.expect("count"), 0);
         assert_eq!(reader.interrupted_runs(lease).await.expect("count"), 1);
-        store.put_answer("run_2", b"ANSWER").await.expect("answer");
+        assert!(
+            store
+                .put_answer("run_2", b"ANSWER", &taken.held())
+                .await
+                .expect("answer")
+        );
         assert_eq!(reader.interrupted_runs(lease).await.expect("count"), 0);
     }
 
@@ -2047,33 +2202,36 @@ mod tests {
     /// S1 of the tester's read of #368: a kept refusal's end is kept in
     /// clear with it, for the sweep, and goes with its row or its answer.
     async fn keeps_refusal_ends(store: &dyn SuspendedStore) {
+        // Each kept under the claim that took its row (B of the
+        // architect's review of #396).
+        let mut held = std::collections::BTreeMap::new();
         for run_id in ["run_1", "run_2", "run_3", "run_4"] {
             store
                 .put_suspended(&row(run_id, "apr_1"))
                 .await
                 .expect("row");
+            held.insert(run_id, end_claim(store, run_id).await);
         }
-        store
-            .put_refusal("run_1", b"no", 300)
-            .await
-            .expect("refusal");
-        store
-            .put_refusal("run_2", b"no", 100)
-            .await
-            .expect("refusal");
-        store
-            .put_refusal("run_3", b"no", 200)
-            .await
-            .expect("refusal");
-        store
-            .put_refusal("run_4", b"no", 900)
-            .await
-            .expect("refusal");
+        for (run_id, until) in [
+            ("run_1", 300),
+            ("run_2", 100),
+            ("run_3", 200),
+            ("run_4", 900),
+        ] {
+            assert!(
+                store
+                    .put_refusal(run_id, b"no", until, &held[run_id])
+                    .await
+                    .expect("refusal")
+            );
+        }
         // A run with no row keeps neither.
-        store
-            .put_refusal("run_none", b"no", 1)
-            .await
-            .expect("refusal");
+        assert!(
+            !store
+                .put_refusal("run_none", b"no", 1, &held["run_1"])
+                .await
+                .expect("refusal")
+        );
         assert_eq!(
             store
                 .suspended("run_1")
@@ -2094,7 +2252,12 @@ mod tests {
         );
         assert!(store.refusals_due(99, 10).await.expect("due").is_empty());
         // A final answer, a removal and a take each drop the end.
-        store.put_answer("run_2", b"done").await.expect("answer");
+        assert!(
+            store
+                .put_answer("run_2", b"done", &held["run_2"])
+                .await
+                .expect("answer")
+        );
         store.delete_suspended("run_3").await.expect("delete");
         assert!(store.take_kept("run_1", b"no").await.expect("take"));
         assert_eq!(
@@ -2231,7 +2394,16 @@ mod tests {
                 ),
                 (
                     "put_refusal",
-                    timed(store.put_refusal("run_1", b"refused", 1_000)).await,
+                    timed(store.put_refusal(
+                        "run_1",
+                        b"refused",
+                        1_000,
+                        &Held {
+                            claimer: "w".to_owned(),
+                            lease_until_ms: LEASE_GRACE_MS,
+                        },
+                    ))
+                    .await,
                 ),
                 (
                     "set_refusal_end",
