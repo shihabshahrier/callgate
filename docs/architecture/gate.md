@@ -108,7 +108,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 
 `[limits]` also holds the four listing limits, which bound what one downstream server's `tools/list` may hold (#162): `listing_mb`, `listing_tools`, `tool_description_kb` and `tool_schema_kb`. data.md ("Downstream connections", "Listing limits") gives their defaults, bounds and what each counts.
 
-A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334). **Still open until #347:** inside every bound, a schema can make compiling or checking take time and memory without bound (two references per level against a deep value, many embedded `$id`s), and the library cannot be stopped from outside. #347 moves every compile and check into a sandboxed child that `serve` can kill, with fixed limits, failing closed.
+A call's arguments are checked against its tool's `inputSchema` before the gate, within fixed bounds on the schema and the value (data.md, "Schema bounds"; #334), in a schema worker: a confined child that `serve` kills past 1 s of CPU time for a check, 5 s for a compile, ten times those in wall time (the only time bound on macOS), or 512 MiB of heap, failing the call closed (runtime.md, "The schema worker"; ADR-019, #347). The schema library never runs on a server's schema in `serve`'s own process.
 
 ### Expression context
 

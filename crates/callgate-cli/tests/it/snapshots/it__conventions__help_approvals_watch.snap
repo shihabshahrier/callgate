@@ -2,7 +2,7 @@
 source: crates/callgate-cli/tests/it/conventions.rs
 expression: result.stdout
 ---
-Show each new request and answer it; with --json, requests as lines on stdout and answers as lines on stdin
+Show each new request and answer it; with --json, requests as lines on stdout and answers as lines on stdin, until stdin ends
 
 Usage: callgate approvals watch [OPTIONS]
 
@@ -20,8 +20,9 @@ for it, takes it; the first answer from any channel decides. Answering needs the
 approval key, the secret callgate.approval-key, which serve signs with.
 
 Exit status:
-  0  done
-  1  no such approval (unknown_approval), it is decided already
-     (approval_decided), the answer is refused (invalid_answer), the config is
-     not valid, or the store or the key cannot be read
-  2  usage error
+  0    done; for watch, its input ended
+  1    no such approval (unknown_approval), it is decided already
+       (approval_decided), the answer is refused (invalid_answer), the config
+       is not valid, or the store, the key or watch's input cannot be read
+  2    usage error
+  130  watch --json: stopped by Ctrl-C (143: by SIGTERM)
