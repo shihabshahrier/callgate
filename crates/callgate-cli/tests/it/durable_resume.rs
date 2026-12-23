@@ -4163,6 +4163,10 @@ async fn exe_006_the_sweep_ends_a_run_whose_every_request_refused() {
             callgate_journal::EntryKind::RunFinished,
         )
         .await;
+        // The batch's other request stays with the kept refusal, as with any
+        // kept answer (point 3 of the re-check of #368), until a caller is
+        // answered with it.
+        let kept_rows = k4_request_rows(setup.path(), &run_id).await;
         let (child, client) = setup.serve(&[]).await;
         let resumed = resume(&client, &run_id).await;
         stop(child, client).await;
@@ -4173,9 +4177,14 @@ async fn exe_006_the_sweep_ends_a_run_whose_every_request_refused() {
             "{denied_one}: serve's start did not end the run with {code}: {finished:?}"
         );
         assert_eq!(waiting_rows(setup.path(), &run_id).await, 0);
-        // The batch's other request stays with the kept refusal, as with any
-        // kept answer (point 3 of the re-check of #368).
-        assert_eq!(k4_request_rows(setup.path(), &run_id).await, 1);
+        assert_eq!(kept_rows, 1, "{denied_one}: kept with the refusal");
+        // The `resume_run` answered with the kept refusal took it, and the
+        // row went with its requests (ruling 2 on #291's merge of #417).
+        assert_eq!(
+            k4_request_rows(setup.path(), &run_id).await,
+            0,
+            "{denied_one}: the resume answered with the refusal did not take it"
+        );
         assert_eq!(resumed["structuredContent"]["code"], code, "{resumed}");
         assert!(refunded(&setup).is_empty());
         assert!(setup.pending().is_empty(), "a request left pending");
