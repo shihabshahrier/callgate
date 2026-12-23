@@ -3362,4 +3362,242 @@ mod tests {
             }
         }
     }
+
+    // --- APP-005: a call's arguments as values (#428) ---------------------------------
+
+    /// The arguments of #428's criterion 1: a list, an empty list, a nested
+    /// object, `null`, a number, a boolean, a string of 300 characters and a
+    /// string with a newline and U+202E.
+    fn every_kind() -> Value {
+        json!({
+            "recipients": ["a@x.org", "b@x.org"],
+            "cc": [],
+            "meta": {"thread": {"id": 7, "tags": ["x"]}},
+            "reply_to": null,
+            "count": 3,
+            "ratio": 0.5,
+            "urgent": true,
+            "body": "b".repeat(300),
+            "subject": "line one\nline two \u{202e}gnp.exe",
+        })
+    }
+
+    /// #428, criteria 1 and 2: a call's item has `arguments_json`, the
+    /// arguments the client sent, value for value; `arguments` is what it
+    /// was; and the gate's own hash of `arguments_json` is the item's
+    /// `args_hash`.
+    #[tokio::test]
+    async fn app_005_a_calls_arguments_json_is_its_arguments_and_hashes_to_its_binding() {
+        let arguments = every_kind();
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert_eq!(
+                item["arguments"],
+                callgate_gate::approvals::shown_arguments(&arguments),
+                "{name}: `arguments` as today"
+            );
+            assert_eq!(
+                item["arguments"]["recipients"],
+                json!(r#"["a@x.org","b@x.org"]"#),
+                "{name}: a list is still shown as its text"
+            );
+            assert_eq!(
+                item["args_hash"],
+                json!(args_hash(&item["arguments_json"]).to_string()),
+                "{name}"
+            );
+            assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 3: each bound site of a plan has `arguments_json`;
+    /// a site it does not bind (dynamic, in a loop) has neither it nor
+    /// `arguments_json_omitted`.
+    #[tokio::test]
+    async fn app_005_a_plans_bound_sites_have_arguments_json_and_no_other_site_does() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let body = body::request_body(&row);
+            let items = body["items"].as_array().expect("items");
+            assert_eq!(items.len(), 4, "{name}");
+            for item in &items[..2] {
+                assert_eq!(
+                    item["arguments_json"],
+                    json!({"order": "o-1", "amount": 5}),
+                    "{name}"
+                );
+                assert_eq!(
+                    item["args_hash"],
+                    json!(args_hash(&item["arguments_json"]).to_string()),
+                    "{name}"
+                );
+            }
+            for item in &items[2..] {
+                assert!(item.get("arguments_json").is_none(), "{name}: {item}");
+                assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+            }
+        }
+    }
+
+    /// #428, criterion 4: a redacted argument is its marker in
+    /// `arguments_json`, never the secret, and the item is bound by its MAC.
+    #[tokio::test]
+    async fn app_005_a_redacted_argument_is_its_marker_in_arguments_json() {
+        const MAC_KEY: [u8; 32] = [5; 32];
+        let config = JournalConfig::default()
+            .redact(["args.code"])
+            .mac_key(MAC_KEY);
+        let real = json!({"to": "bob", "code": "492817", "list": ["x"]});
+        for (name, fixture) in fixtures_with(config).await {
+            let mut asked = asked();
+            asked.arguments = real.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert!(!body.to_string().contains("492817"), "{name}: {body}");
+            assert_eq!(item["arguments_json"]["to"], "bob", "{name}");
+            assert_eq!(item["arguments_json"]["list"], json!(["x"]), "{name}");
+            assert!(item["arguments_json"]["code"].is_string(), "{name}");
+            assert_eq!(
+                item["args_mac"],
+                json!(callgate_gate::args_mac(&MAC_KEY, &real).to_string()),
+                "{name}"
+            );
+            assert!(item.get("args_hash").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 5: an item whose arguments are at most
+    /// `MAX_ARGUMENTS_JSON_BYTES` of compact JSON has `arguments_json`; one
+    /// byte more and it has `"arguments_json_omitted": "too_large"` instead,
+    /// and the request is still made and answered.
+    #[tokio::test]
+    async fn app_005_arguments_json_past_its_bound_is_omitted_and_the_request_still_answers() {
+        // `{"text":"…"}` is 11 bytes around the text.
+        let sized = |bytes: usize| json!({"text": "x".repeat(bytes - 11)});
+        let under = sized(body::MAX_ARGUMENTS_JSON_BYTES);
+        let over = sized(body::MAX_ARGUMENTS_JSON_BYTES + 1);
+        assert_eq!(under.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            for (arguments, kept) in [(&under, true), (&over, false)] {
+                let mut asked = asked();
+                asked.arguments = arguments.clone();
+                let pending = fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let item = &body["items"][0];
+                if kept {
+                    assert_eq!(&item["arguments_json"], arguments, "{name}");
+                    assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+                } else {
+                    assert!(item.get("arguments_json").is_none(), "{name}");
+                    assert_eq!(item["arguments_json_omitted"], "too_large", "{name}");
+                }
+                assert!(item["args_hash"].is_string(), "{name}");
+                let id = &pending.approval_id;
+                fixture
+                    .engine
+                    .answer(id, Answer::Approve, "local", "terminal", NOW_MS)
+                    .await
+                    .expect("answered");
+                journal_decided(&fixture, id, NOW_MS).await;
+                assert!(
+                    fixture
+                        .engine
+                        .permit(id, 1, &call(arguments), NOW_MS + 1)
+                        .await
+                        .is_ok(),
+                    "{name}: kept {kept}"
+                );
+            }
+        }
+    }
+
+    /// #428, criterion 6: the largest plan, 64 bound sites with the largest
+    /// arguments a site is bound with and the listed sites past them, each
+    /// bound site with its `arguments_json`, stays within the callback's
+    /// 1 MiB. (A bound site's arguments are shown whole in at most
+    /// `MAX_BOUND_ARGUMENT_BYTES`, so they never reach
+    /// `MAX_ARGUMENTS_JSON_BYTES`.)
+    #[tokio::test]
+    async fn app_005_the_largest_plan_with_its_arguments_json_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        // The most keys a bound site's arguments can hold, each a value
+        // whose shown text is longest for its JSON.
+        let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
+        let mut whole = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = whole.clone();
+            more.insert(format!("k{key:02}"), json!(quotes));
+            if !callgate_gate::approvals::plan_binds_whole(&Value::Object(more.clone())) {
+                break;
+            }
+            whole = more;
+        }
+        let whole = Value::Object(whole);
+        let wide: Value = (0..MAX_SHOWN_ARGUMENTS)
+            .map(|key| (format!("k{key:02}"), json!("😀".repeat(MAX_VALUE_CHARS))))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES + 4)
+            .map(|line| plan_item(line, whole.clone(), "conditional", true, &[]))
+            .collect();
+        let first_listed = items.len() + 1;
+        items.extend(
+            (first_listed..first_listed + MAX_LISTED_SITES + 10)
+                .map(|line| plan_item(line, wide.clone(), "conditional", false, &[])),
+        );
+        let summary = PlanSummary {
+            sites_total: items.len(),
+            sites_shown: items.len(),
+            unresolved: 3,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let with: Vec<&Value> = body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter(|item| item.get("arguments_json").is_some())
+                .collect();
+            assert_eq!(with.len(), MAX_BOUND_SITES, "{name}");
+            assert!(
+                with.iter().all(|item| item["arguments_json"] == whole),
+                "{name}"
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest plan's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes with arguments_json");
+        }
+    }
 }
