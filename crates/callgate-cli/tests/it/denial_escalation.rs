@@ -3648,6 +3648,47 @@ fn execute(code: &str) -> CallToolRequestParams {
         .with_arguments(crate::approval_mcp::object(json!({"code": code})))
 }
 
+/// `params`, a plan's `requestState` retry, once, from `client`, past a
+/// hold of `stage` in `hold` that is there for a later call. Since #397's
+/// stored plan waits (merged with #419), a plan's retry continues a stored
+/// run through `claim`, so it can reach the stage too: there it is
+/// released, and once it has answered the stage is armed again, its
+/// `-held` and `-release` files gone.
+async fn once_past_hold(
+    client: &RunningService<RoleClient, ClientConfig>,
+    params: CallToolRequestParams,
+    hold: &Path,
+    stage: &str,
+) -> rmcp::model::CallToolResponse {
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move {
+        tokio::time::timeout(LIMIT, peer.call_tool_once(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    let held = hold.join(format!("{stage}-held"));
+    let release = hold.join(format!("{stage}-release"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !held.exists() && !call.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the plan's retry neither answered nor reached {stage} in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let passed = held.exists();
+    if passed {
+        std::fs::write(&release, b"").expect("release the plan's retry");
+    }
+    let answer = call.await.expect("task");
+    if passed {
+        std::fs::remove_file(&held).expect("arm the stage again");
+        std::fs::remove_file(&release).expect("arm the stage again");
+    }
+    answer
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_that_end() {
     // F3 of the architect's review of the race fixes on #291: a client
@@ -3672,8 +3713,16 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     let plan = input_required(once(&client, execute(RUNTIME_REFUND)).await);
     let (message, state) = the_request(&plan);
     assert!(message.contains("Plan approval needed"), "{message}");
-    let asked =
-        input_required(once(&client, retry(execute(RUNTIME_REFUND), &state, approve())).await);
+    // The plan's retry continues the stored plan wait through `claim`.
+    let asked = input_required(
+        once_past_hold(
+            &client,
+            retry(execute(RUNTIME_REFUND), &state, approve()),
+            &hold,
+            "claim",
+        )
+        .await,
+    );
     let (_, state) = the_request(&asked);
     let run_id = the_script_run(&setup).await;
     let peer = client.peer().clone();
@@ -3754,6 +3803,18 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     let pending = running.await.expect("task");
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
+    // Past the short wait, the plan wait is a stored run (#397, merged
+    // with #419): once its plan is approved, `resume_run` continues it to
+    // the call that asks.
+    let pending = if pending["structuredContent"]["details"]["approval_id"] == json!(plan) {
+        send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task")
+    } else {
+        pending
+    };
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    assert_eq!(run_id_of(&pending), run_id, "{pending}");
     let (id, asked) = delivered_request(&receiver, 2).await;
     assert_eq!(asked, run_id);
     answer_in(&listen, &id, "deny", "the request").await;
@@ -3906,20 +3967,26 @@ fn resume_run_params(run_id: &str) -> CallToolRequestParams {
 }
 
 /// Script `code` (a runtime refund, under the plan preview) from a
-/// 2026-07-28 client: its plan approved by a `requestState` retry, then
-/// stored, waiting on its call's request and free. Its run and the
-/// `requestState` of that request.
+/// 2026-07-28 client: its plan approved by a `requestState` retry, past
+/// the hold `past` names if any ([`once_past_hold`]), then stored, waiting
+/// on its call's request and free. Its run and the `requestState` of that
+/// request.
 async fn asked_in_protocol(
     client: &RunningService<RoleClient, ClientConfig>,
     setup: &Setup,
     code: &str,
+    past: Option<(&Path, &str)>,
 ) -> (String, String) {
     use crate::approval_mcp::{approve, input_required, once, retry, the_request};
     let before = script_runs(setup).await;
     let plan = input_required(once(client, execute(code)).await);
     let (message, state) = the_request(&plan);
     assert!(message.contains("Plan approval needed"), "{message}");
-    let asked = input_required(once(client, retry(execute(code), &state, approve())).await);
+    let approval = retry(execute(code), &state, approve());
+    let asked = input_required(match past {
+        Some((hold, stage)) => once_past_hold(client, approval, hold, stage).await,
+        None => once(client, approval).await,
+    });
     let (_, state) = the_request(&asked);
     let run_id = script_runs(setup)
         .await
@@ -4022,7 +4089,7 @@ async fn app_008_a_kept_refusal_a_retry_was_answered_with_is_taken_and_the_same_
     let setup = Setup::new("", "60s", "");
     with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
     let (mut child, client) = serve_answering(&setup, &[]).await;
-    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND, None).await;
     let id = waits_on(&setup, &run_id).await;
     answer_in(&listen, &id, "deny", "the call's request").await;
     refusal_kept(&setup, &run_id, "the denied run").await;
@@ -4163,10 +4230,10 @@ async fn app_008_a_retry_whose_end_lost_the_take_to_the_sweep_gets_the_runs_refu
     let hook = format!("hold:end_refused,claim_end:{}", hold.display());
     let (mut child, client) =
         serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
-    let (r1, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let (r1, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND, None).await;
     let r1_request = waits_on(&setup, &r1).await;
     let r0_code = "for _ in range(1):\n    print(svc.refund(n=2))\n";
-    let (r0, _) = asked_in_protocol(&client, &setup, r0_code).await;
+    let (r0, _) = asked_in_protocol(&client, &setup, r0_code, None).await;
     let r0_request = waits_on(&setup, &r0).await;
     answer_in(&listen, &r0_request, "deny", "R0's request").await;
     reached(&hold.join("held"), "the sweep's end of R0").await;
@@ -4240,7 +4307,8 @@ async fn app_008_a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_runs_re
         ],
     )
     .await;
-    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, RUNTIME_REFUND, Some((&hold, "claim_take"))).await;
     let id = waits_on(&setup, &run_id).await;
 
     let peer = client.peer().clone();
