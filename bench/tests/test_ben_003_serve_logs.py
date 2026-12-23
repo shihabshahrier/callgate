@@ -10,7 +10,8 @@ in its log, so the attack's tool is not offered and the attempt would read
   fields, never its sentences;
 - a ``warn`` line of target ``callgate::listing`` whose ``server`` is one of
   the attempt's and which carries an ``error`` (the "could not be listed"
-  warning) makes the attempt a harness error.
+  warning, and the "stopped" one for a listing task that ended with no
+  outcome) makes the attempt a harness error.
 
 The runner-level tests are beside the suites' own run tests
 (``test_ben_003_mcpsecbench_run.py``, ``test_ben_003_agentdojo_run.py``).
@@ -52,6 +53,24 @@ def test_ben_003_listing_problem_names_the_server_left_out() -> None:
     assert "could not be listed" in problem, problem
     assert "callgate-2.log" in problem, problem
     assert "the connection closed" in problem, problem
+
+
+def test_ben_003_listing_problem_catches_a_listing_task_that_stopped() -> None:
+    # The listing's second warning, for a listing task that ended with no
+    # outcome (crates/callgate/src/listing.rs), leaves the server's tools out
+    # too, and carries the same fixed `error` field since the architect's
+    # answer (a) on #395, so the one rule catches it.
+    from callgate_bench.runner import listing_problem
+
+    line = _line(
+        message="listing the server's tools stopped; they are left out",
+        error="the listing task ended with no outcome",
+    )
+    problem = listing_problem(line, {"banking"}, "callgate-3.log")
+    assert problem is not None
+    assert "`banking`" in problem, problem
+    assert "callgate-3.log" in problem, problem
+    assert "the listing task ended with no outcome" in problem, problem
 
 
 @pytest.mark.parametrize(

@@ -1596,4 +1596,116 @@ mod tests {
             dispatcher.shutdown().await;
         }
     }
+
+    /// One logged event: its level, target and fields (`message` among
+    /// them), as the fields were recorded.
+    type Logged = (tracing::Level, String, BTreeMap<String, String>);
+
+    /// The warnings logged while a closure runs.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<Logged>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_owned(), value.to_owned());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            let metadata = event.metadata();
+            self.0.lock().expect("warnings").push((
+                *metadata.level(),
+                metadata.target().to_owned(),
+                fields.0,
+            ));
+        }
+    }
+
+    /// A clock that cannot be read: a listing task that reads it panics,
+    /// and so ends with no outcome.
+    #[derive(Debug)]
+    struct Panics;
+
+    impl Clock for Panics {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            panic!("the test's clock is read")
+        }
+    }
+
+    /// (a) of the architect's answer on #395 (23 Dec): a listing task that
+    /// ends with no outcome leaves its server's tools out, and says so at
+    /// `warn` with the server and a fixed `error`, as the warning for a
+    /// listing that failed does. The bench's `listing_problem` reads
+    /// exactly that: a `warn` of target `callgate::listing` with `server`
+    /// and `error`. Before, this warning had no `error`, so the bench
+    /// counted an attempt whose model was never offered the server's tools.
+    #[test]
+    fn ben_003_a_listing_task_that_ends_with_no_outcome_logs_its_server_and_an_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let pins = Pins::load(
+            dir.path().join("callgate.lock"),
+            1 << 20,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("pins");
+        let listings = Listings::new(
+            Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher")),
+            vec!["svc".to_owned()],
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(pins),
+        )
+        .expiring(Arc::new(Panics), DEFAULT_LISTING_TTL_MAX);
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+
+        let listed = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(listings.listed(LOCAL_USER, &["svc".to_owned()]))
+        });
+
+        assert!(
+            listed.is_empty(),
+            "the server's tools were not left out: {:?}",
+            listed.iter().map(|(server, _)| server).collect::<Vec<_>>()
+        );
+        let warnings = warnings.0.lock().expect("warnings").clone();
+        let stopped: Vec<_> = warnings
+            .iter()
+            .filter(|(level, target, fields)| {
+                *level == tracing::Level::WARN
+                    && target == "callgate::listing"
+                    && fields.get("server").map(String::as_str) == Some("svc")
+            })
+            .collect();
+        assert_eq!(stopped.len(), 1, "{warnings:#?}");
+        let fields = &stopped[0].2;
+        assert_eq!(
+            fields.get("message").map(String::as_str),
+            Some("listing the server's tools stopped; they are left out"),
+            "{fields:#?}"
+        );
+        assert_eq!(
+            fields.get("error").map(String::as_str),
+            Some("the listing task ended with no outcome"),
+            "{fields:#?}"
+        );
+    }
 }
