@@ -18,21 +18,26 @@ base64.workspace = true
 callgate-gate.workspace = true
 # Python identifiers, the rule the worker binds names by.
 callgate-proto.workspace = true
-jsonschema.workspace = true
 rmcp.workspace = true
 # `callgate.lock`, parsed strictly (CON-004).
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+# APP-001's plan extractor parses scripts with the parser Monty runs them
+# with (ADR-013).
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
+ruff_text_size.workspace = true
+
 [dev-dependencies]
+# The schema work in this process, for the tests (#347): the catalog itself
+# never links `jsonschema` (`cargo xtask schema-deps`).
+callgate-schema.workspace = true
 insta.workspace = true
 proptest.workspace = true
 rmcp.workspace = true
 rstest.workspace = true
-ruff_python_ast.workspace = true
-ruff_python_parser.workspace = true
-ruff_text_size.workspace = true
 tiktoken-rs.workspace = true
 serde_json.workspace = true
 

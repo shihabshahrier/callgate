@@ -21,6 +21,8 @@ The type is `callgate_proto::errors::{ModelError, ErrorCode}`. DX-002 adds golde
 
 The policy does not allow the call: a deny rule, or no rule that allows it (default deny). `details.rule` names the deciding rule, when a rule decided.
 
+A script whose plan has a certain deny (APP-001; gate.md, "Plan preview") is not run, and no call is made: the message names the site's tool and line ("The script was not run: its call to `shop.refund` on line 3 is not allowed by rule `big-refunds`."), and `details` holds `run_id`, the site's `line`, `column` and `tool`, and `rule` when a rule decided.
+
 ```text
 denied: `repo__create_pull_request` is not allowed by rule `no-pull-requests`. Pull requests need a person. Do not retry this call; ask the user.
 ```
@@ -37,9 +39,13 @@ The call's arguments name a path callgate keeps for itself: its config or a file
 protected_path: `fs.write_file` names a path callgate protects. Its arguments name a path callgate keeps for itself: its config, policy, lock, journal, keys or state. No call may name one, whatever the policy says. Do not retry this call with that path; ask the user if the task needs callgate's own files.
 ```
 
+A script with a call site whose known arguments name one is not run (APP-001; the plan preview asks this first, as the gate does): the message names the site's tool and line, and `details` holds `run_id` and the site's `line`, `column` and `tool`.
+
 ### approval_unavailable
 
 The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
+
+A script whose plan wait was stored (APP-001, #397) gets it too when the plan it continues under can no longer be read: an item's seal is broken (journaled as `approval_invalid`), the plan's request is still pending or names another run, or the script's MAC does not name this script, run and request. The store was changed. The run ends there with nothing run, its answer kept on its row, and the next `resume_run` gets it.
 
 ```text
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
@@ -81,7 +87,7 @@ approval_denied: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 waited for approval apr_7K2M
 
 ### approval_pending
 
-The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. For one request, `details` is `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
+The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. For one request, `details` is `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A script whose plan is not answered within the short wait gets it too (APP-001, #397): the request is the plan's, no worker has run the script, and `resume_run`, a `requestState` retry or the same script sent again in the same conversation starts it under the plan once the plan is approved. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
 
 ```text
 approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve a call (approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P), and nothing more was sent. The policy asks a person before this call and nobody has answered yet, so the run is stored without its worker until the request is answered or expires. Ask the user to answer it (`callgate approvals approve apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P` or `callgate approvals deny apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P`), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
@@ -98,6 +104,12 @@ A run stopped at a batch with several asking calls (EXE-006) waits on one reques
 
 ```text
 approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve 2 calls, and nothing more was sent. The policy asks a person before each of these calls, and the run is stored without its worker until every request is answered. It resumes only once all are, so answer each before the first of them expires, at 2026-11-24T12:40:00.000Z: an approval not used by then expires with it. Ask the user to answer each request (`callgate approvals approve <id>` or `callgate approvals deny <id>`; `details.approvals` lists them), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
+```
+
+A script whose plan waits past the short wait (APP-001, #397) gets this text, with a single request's `details`: no worker has run the script, so nothing of it was made, and `resume_run` runs it under the plan once the plan is approved.
+
+```text
+approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve its script's plan (approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P), and the script has not run yet. The policy asks a person before some of the script's calls, so the plan of all its calls was sent for approval before any of them is made; nobody has answered yet, so the run is stored until the request is answered or expires. Ask the user to answer it (`callgate approvals approve apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P` or `callgate approvals deny apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P`), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; once approved, the script runs under the plan.
 ```
 
 ### budget_exceeded
@@ -160,6 +172,8 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 A resumed run's recorded result that does not open (changed, moved from another call, or sealed under another `callgate.result-key`) also stops the run with `journal_error`, naming the call; nothing is served or sent (data.md, "Recorded results"). `details` is `{"run_id", "seq"}`.
 
+A stored run whose journal cannot be read, or whose chain does not verify, is not resumed: the run ends with `journal_error`, and nothing is served or sent. A stored plan wait (APP-001, #397) is checked the same way on every continuation, before its plan is claimed or its script runs.
+
 ```text
 journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
 ```
@@ -178,7 +192,7 @@ The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what h
 
 ### invalid_answer
 
-An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
 
 ```text
 invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
@@ -187,6 +201,8 @@ invalid_answer: The approval answer was refused. The requestState does not verif
 ### approval_decided
 
 An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+A plan's `requestState` retry gets it too once the plan's run went on or ended in another call (APP-001): the plan is claimed once, by whoever runs its script or ends its run, so a retry after its end ends nothing again (#397).
 
 ```text
 approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.
@@ -220,7 +236,7 @@ invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too d
 
 ### tool_schema_invalid
 
-The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), or holds more than 4,096 objects and arrays, the bound callgate checks before compiling it (data.md, "Schema bounds"), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern over 256 KiB compiled), is past a bound callgate checks before compiling it (data.md, "Schema bounds"): more than 4,096 objects and arrays, more than 256 patterns (`pattern` strings and `patternProperties` keys), or more than 256 embedded ids (`$id` and `id` strings); or its compile passed the schema worker's limits; or checking this call's arguments passed them (runtime.md, "The schema worker"). So callgate cannot check the call's arguments and makes no call to the tool. It never skips the check. A limit is named: `1 s of CPU time` (a check), `5 s of CPU time` (a compile), `10 s` or `50 s` of wall time, or `512 MiB`. A schema that does not compile, is past a bound, or whose compile passed a limit refuses every call to its tool; a check that passed a limit refuses that call.
 
 ```text
 tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
@@ -228,6 +244,18 @@ tool_schema_invalid: `svc__broken` cannot be called: its input schema does not c
 
 ```text
 tool_schema_invalid: `svc__deep` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds more than 4096 objects and arrays, the most callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+```
+
+```text
+tool_schema_invalid: `svc__grows` was not called: its arguments could not be checked against its input schema. callgate checks every call against its tool's schema and never skips the check: checking the arguments against this tool's schema passed the limit of 1 s of CPU time. Do not retry with the same arguments; use another tool, or tell the user that the server `svc`'s schema for it is too costly to check.
+```
+
+```text
+tool_schema_invalid: `svc__forms` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds 300 patterns (`pattern` strings and `patternProperties` keys, wherever they are), more than the 256 callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+```
+
+```text
+tool_schema_invalid: `svc__bundle` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: it holds 257 embedded ids (`$id` and `id` strings, wherever they are), more than the 256 callgate compiles. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ### unknown_tool
@@ -286,7 +314,11 @@ executor_unavailable: callgate cannot run scripts here. The script sandbox could
 
 ### script_error
 
-The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
+The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch.
+
+A script whose tool calls cannot be read before it runs (APP-001: the parser refuses it, or it passes one of the plan's bounds: nesting over 200, a chain of over 10,000 operators, over 10,000 sites or over 1,000,000 syntax nodes) is not run at all. Its `details` hold only `run_id`, and `line` and `column` for a syntax error: no `truncated`, no report, and no second or third text block.
+
+Otherwise `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
 - `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
 - `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
 
@@ -333,10 +365,10 @@ unknown_handle: This output is no longer available. Outputs are kept for 30 minu
 
 ### unknown_run
 
-`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer.
+`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer. The text does not assume the client received an answer naming the run (#341): it says where the id can be found, and that `resume_run` with no `run_id` lists the conversation's runs.
 
 ```text
-unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` that `approval_pending` or the approval request named (the user can also find it with `callgate runs list`), or call `resume_run` with no `run_id` to list this conversation's runs; to run a script again, submit it with `execute_code`.
 ```
 
 ### run_resuming

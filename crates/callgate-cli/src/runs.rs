@@ -632,6 +632,15 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
+    if let Some(plan) = &detail.plan {
+        // APP-001: `plan: skipped (no_channel)`.
+        let _ = writeln!(
+            out,
+            "\nplan: {} ({})",
+            escape::line(plan["state"].as_str().unwrap_or("-")),
+            escape::line(plan["cause"].as_str().unwrap_or("-"))
+        );
+    }
     if !detail.states.is_empty() {
         // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
         let states: Vec<String> = detail
@@ -651,6 +660,31 @@ fn show_text(detail: &Detail) -> String {
 states: {}",
             states.join(", ")
         );
+    }
+    if !detail.joined.is_empty() {
+        // A resubmission of its script joined it (#341): `<time> from <conversation>`.
+        let joined: Vec<String> = detail
+            .joined
+            .iter()
+            .map(|join| {
+                let at = join["at_ms"]
+                    .as_u64()
+                    .and_then(callgate::runs::rfc3339)
+                    .unwrap_or_else(|| "-".to_owned());
+                let mut line = format!(
+                    "{} from {}",
+                    escape::line(&at),
+                    escape::line(join["conversation"].as_str().unwrap_or("-"))
+                );
+                // Past 100 rows a run's joins are counted on its last one
+                // (F7 of the review of #368).
+                if let Some(more) = join["count"].as_u64().filter(|count| *count > 1) {
+                    let _ = write!(line, " (and {} more)", more - 1);
+                }
+                line
+            })
+            .collect();
+        let _ = writeln!(out, "\njoined: {}", joined.join(", "));
     }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {

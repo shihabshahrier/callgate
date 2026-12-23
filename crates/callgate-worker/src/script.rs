@@ -30,7 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
+use callgate_proto::python::{
+    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+};
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
     Position, ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
@@ -413,6 +415,11 @@ impl Script<'_> {
     fn send_calls(&mut self, message: &WorkerMessage) -> Result<Option<WorkerMessage>, Fatal> {
         match message.encode() {
             Ok(frame) => {
+                // What the script printed so far goes first, a line not yet
+                // ended included: the host keeps the output as it was when
+                // each call was made, and a run that a call ends prints only
+                // that much (D1 of the ruling on #291's replay).
+                self.printer.flush()?;
                 write_frame(&frame)?;
                 Ok(None)
             }
@@ -560,6 +567,8 @@ fn settled(outcome: CallOutcome) -> Result<MontyObject, MontyException> {
             let exc_type = match kind {
                 CallErrorKind::Denied | CallErrorKind::ApprovalExpired => ExcType::PermissionError,
                 CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
+                // Two keywords on one argument (#399), as Python says it.
+                CallErrorKind::TypeError => ExcType::TypeError,
             };
             Err(MontyException::new(exc_type, Some(message)))
         }
@@ -677,6 +686,17 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
             ));
         }
     };
+    // The host takes no longer handle: one from the worker would be a
+    // protocol violation, which a script must not be able to cause (F1 of
+    // the review of the race fixes on #291).
+    if handle.len() > READ_OUTPUT_HANDLE_BYTES {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!(
+                "read_output() handle must be at most {READ_OUTPUT_HANDLE_BYTES} bytes"
+            )),
+        ));
+    }
     let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
         None => Ok(default),
         Some(value) if value.type_name() == "int" => value
@@ -1103,6 +1123,34 @@ def get_customer(*, id: str) -> Any: ...
             ExcType::TypeError,
             "offset must be an int",
         );
+    }
+
+    #[test]
+    fn exe_004_read_output_refuses_a_handle_longer_than_the_host_takes() {
+        // F1 of the architect's review of the race fixes on #291: the host
+        // takes a handle of at most 128 bytes and reads a longer one as a
+        // worker that is not ours (a protocol violation). A script must not
+        // be able to cause that, so the worker refuses such a handle first:
+        // the script gets a `ValueError`, as for a bad `offset` or `limit`,
+        // and nothing is sent.
+        let read = |handle: String| {
+            read_output_arguments(&args(vec![MontyObject::string(handle)], vec![]))
+        };
+        let longest = "h".repeat(128);
+        let taken = read(longest.clone()).unwrap_or_else(|e| panic!("refused: {}", e.summary()));
+        assert_eq!(taken["handle"], Value::String(longest));
+        // Counted in bytes, as the host counts them: 64 two-byte
+        // characters are 128 bytes, 65 are 130.
+        assert!(read("é".repeat(64)).is_ok(), "64 two-byte characters");
+        for long in ["h".repeat(129), "é".repeat(65)] {
+            let error = read(long).expect_err("a handle over 128 bytes was taken");
+            assert_eq!(error.exc_type(), ExcType::ValueError, "{}", error.summary());
+            assert!(
+                error.summary().contains("handle must be at most 128 bytes"),
+                "{}",
+                error.summary()
+            );
+        }
     }
 
     #[test]

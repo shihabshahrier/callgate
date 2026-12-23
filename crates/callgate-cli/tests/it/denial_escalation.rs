@@ -30,7 +30,8 @@ use callgate_journal::EntryKind;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
-use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
+use rmcp::model::{CallToolRequestParams, ClientConfig, MetaObject, RequestMetaObject};
+use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
@@ -40,6 +41,23 @@ use tokio::task::JoinHandle;
 
 use crate::approval_flows::Setup as Keys;
 use crate::support::{Run, callgate_with_env, journal_entries};
+
+/// A script with `prefix` before it: `blocked`, `refund` and `unlisted`
+/// bound to `svc`'s tools. A call through such an alias is an unresolved
+/// reference to the plan preview (APP-001, #288), decided when it runs, so
+/// the script raises no plan request and is not rejected for a certain
+/// deny before it runs: its calls are decided one by one, as these tests
+/// mean (the architect's ruling on #291, 22 Dec; `scoped_grants.rs` does
+/// the same). With no plan request, no approved plan resets a
+/// conversation's counter between the denials a test counts.
+macro_rules! aliased {
+    ($script:expr) => {
+        concat!(
+            "blocked = svc.blocked\nrefund = svc.refund\nunlisted = svc.unlisted\n",
+            $script
+        )
+    };
+}
 
 const LIMIT: Duration = Duration::from_secs(60);
 /// A canary in arguments: the error names refused tools, never arguments.
@@ -52,7 +70,8 @@ fn svc() -> Scenario {
                                                                  "note": {"type": "string"}}}})
     };
     let tools: Vec<Value> = [
-        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow", "lag",
+        "ping", "blocked", "unlisted", "refund", "metered", "fresh", "hang", "heavy", "slow",
+        "lag", "failing",
     ]
     .map(tool)
     .to_vec();
@@ -62,6 +81,8 @@ fn svc() -> Scenario {
                               "metered": {"text": "metered"}, "hang": "hang",
                               "slow": {"delayed": {"delay_ms": 2000, "then": {"text": "slowed"}}},
                               "lag": {"delayed": {"delay_ms": 10_000, "then": {"text": "lagged"}}},
+                              "failing": {"delayed": {"delay_ms": 1000,
+                                                      "then": {"tool_error": "failed"}}},
                               // 0.7 MiB: two pass `run_results_mb = 1` (DAT-002).
                               "heavy": {"huge": 734_003}}})
         .to_string(),
@@ -70,13 +91,14 @@ fn svc() -> Scenario {
 }
 
 /// `ping`, `metered`, `hang` (never answers), `heavy` (0.7 MiB), `slow`
-/// (answers after 2 s) and `lag` (after 10 s) allowed, `blocked` denied,
+/// (answers after 2 s), `lag` (after 10 s) and `failing` (a tool error
+/// after 1 s) allowed, `blocked` denied,
 /// `refund` asked about, `unlisted` matched by no rule.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
 tools   = ["svc.ping", "svc.metered", "svc.fresh", "svc.hang", "svc.heavy", "svc.slow",
-           "svc.lag"]
+           "svc.lag", "svc.failing"]
 verdict = "allow"
 
 [[rule]]
@@ -253,8 +275,32 @@ fn send(client: &Client, conversation: &str, tool: &str, arguments: Value) -> Jo
             .await
             .expect("an answer in time")
             .expect("a tool result");
-        serde_json::to_value(answer).expect("json")
+        let answer = serde_json::to_value(answer).expect("json");
+        each_call_once(&answer);
+        answer
     })
+}
+
+/// Every call is in `answer`'s partial-failure report at most once, so
+/// none is both `denied` and `abandoned` (the 1-in-30 flake on #291: call
+/// #4 was both). Checked on every answer this module gets; an answer with
+/// no report passes.
+fn each_call_once(answer: &Value) {
+    let structured = &answer["structuredContent"];
+    let Some(calls) = structured["details"]["calls"]
+        .as_array()
+        .or_else(|| structured["calls"].as_array())
+    else {
+        return;
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for call in calls {
+        let seq = call["seq"].as_u64().expect("a call's seq");
+        assert!(
+            seen.insert(seq),
+            "call #{seq} is in the report more than once: {answer}"
+        );
+    }
 }
 
 /// A direct call of `svc.<tool>` in `conversation`.
@@ -306,12 +352,15 @@ async fn app_008_the_nth_denial_ends_the_run() {
         &client,
         "c-1",
         &format!(
-            "for i in range(5):\n\
+            aliased!(
+                "for i in range(5):\n\
              \x20   try:\n\
-             \x20       svc.blocked(n=i, note='{CANARY}')\n\
+             \x20       blocked(n=i, note='{CANARY}')\n\
              \x20   except PermissionError:\n\
              \x20       pass\n\
              print(svc.ping())\n"
+            ),
+            CANARY = CANARY
         ),
     )
     .await;
@@ -378,8 +427,8 @@ async fn app_008_a_pending_ask_is_no_denial() {
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "try:\n    svc.blocked(n=1)\nexcept PermissionError:\n    pass\n\
-                         print(svc.refund(n=1))\nprint(svc.ping())\n"}),
+        json!({"code": aliased!("try:\n    blocked(n=1)\nexcept PermissionError:\n    pass\n\
+                         print(refund(n=1))\nprint(svc.ping())\n")}),
     );
     let request = watch.next().await;
     watch.answer(&request, "approve").await;
@@ -388,7 +437,7 @@ async fn app_008_a_pending_ask_is_no_denial() {
     let ended = script(
         &client,
         "c-2",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\n"),
     )
     .await;
     stop(child, client).await;
@@ -407,7 +456,7 @@ async fn app_008_runs_have_no_denial_limit_by_default() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(10):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\nprint(svc.ping())\n",
+        aliased!("for i in range(10):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\nprint(svc.ping())\n"),
     )
     .await;
     stop(child, client).await;
@@ -460,7 +509,7 @@ async fn app_008_a_scripts_denials_count_in_its_conversation_too() {
     let first = script(
         &client,
         "c-1",
-        "for i in range(3):\n    try:\n        svc.blocked(n=i)\n    except PermissionError:\n        pass\n",
+        aliased!("for i in range(3):\n    try:\n        blocked(n=i)\n    except PermissionError:\n        pass\n"),
     )
     .await;
     let after = direct(&client, "c-1", "ping", json!({})).await;
@@ -670,8 +719,8 @@ async fn app_008_an_unavailable_approval_counts_toward_the_run() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(3):\n    try:\n        svc.refund(n=i)\n    except Exception:\n        pass\n\
-         print(svc.ping())\n",
+        aliased!("for i in range(3):\n    try:\n        refund(n=i)\n    except Exception:\n        pass\n\
+         print(svc.ping())\n"),
     )
     .await;
     stop(child, client).await;
@@ -721,13 +770,15 @@ async fn app_008_a_batch_counts_its_denials_in_seq_order() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
-         svc.blocked(n=4), svc.ping(n=5))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.metered(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
          except Exception:\n\
          \x20   pass\n\
-         print(svc.ping(n=6))\n",
+         print(svc.ping(n=6))\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -900,7 +951,9 @@ fn send_in(
             .await
             .expect("an answer in time")
             .expect("a tool result");
-        serde_json::to_value(answer).expect("json")
+        let answer = serde_json::to_value(answer).expect("json");
+        each_call_once(&answer);
+        answer
     })
 }
 
@@ -1221,13 +1274,15 @@ fn replayed(setup: &Setup, run_id: &str) -> (Option<i32>, Value) {
     (run.code, document)
 }
 
-const BATCH_ASK: &str = "import asyncio\n\
+const BATCH_ASK: &str = aliased!(
+    "import asyncio\n\
                          try:\n\
-                         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), \
-                         svc.refund(n=3), svc.ping(n=4))\n\
+                         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), \
+                         refund(n=3), svc.ping(n=4))\n\
                          except Exception:\n\
                          \x20   pass\n\
-                         print('after')\n";
+                         print('after')\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_batchs_allowed_call_goes_out_at_once_and_a_refusal_in_the_short_wait_ends_the_run()
@@ -1291,12 +1346,14 @@ async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_no
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3), \
-         svc.ping(n=4), svc.refund(n=5))\n\
+         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), blocked(n=3), \
+         svc.ping(n=4), refund(n=5))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -1315,8 +1372,10 @@ async fn app_008_a_batch_whose_certain_denials_reach_the_limit_sends_and_asks_no
 
 /// [ask, deny] in one batch, `denials_per_run = 1` (R1 of the re-check of
 /// #291).
-const ASK_BEFORE_THE_END: &str = "import asyncio\n\
-                                  await asyncio.gather(svc.refund(n=1), svc.blocked(n=2))\n";
+const ASK_BEFORE_THE_END: &str = aliased!(
+    "import asyncio\n\
+                                  await asyncio.gather(refund(n=1), blocked(n=2))\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_ask_before_the_nth_denial_is_not_asked_and_the_run_ends_at_once() {
@@ -1397,8 +1456,10 @@ async fn app_008_an_ask_before_the_nth_denial_replays_to_the_same_end() {
 
 /// [ask, allow that answers after 2 s, deny] in one batch,
 /// `denials_per_run = 1` (N1 of the re-check of #291 at `7030a333`).
-const ASK_SLOW_DENY: &str = "import asyncio\n\
-                             await asyncio.gather(svc.refund(n=1), svc.slow(n=2), svc.blocked(n=3))\n";
+const ASK_SLOW_DENY: &str = aliased!(
+    "import asyncio\n\
+                             await asyncio.gather(refund(n=1), svc.slow(n=2), blocked(n=3))\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_unasked_asks_end_waits_for_the_batchs_sent_calls() {
@@ -1486,11 +1547,13 @@ async fn app_008_denies_after_the_nth_still_add_to_the_conversation() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.blocked(n=2), svc.blocked(n=3))\n\
+         \x20   await asyncio.gather(blocked(n=1), blocked(n=2), blocked(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
@@ -1508,11 +1571,13 @@ const UNLISTED_ASKS: &str =
     "[[rule]]\nid      = \"unlisted-asks\"\ntools   = [\"svc.unlisted\"]\nverdict = \"ask\"\n";
 
 /// [ask 1, ask 2]: `refund`, then `unlisted`.
-const TWO_ASKS: &str = "import asyncio\n\
+const TWO_ASKS: &str = aliased!(
+    "import asyncio\n\
                         try:\n\
-                        \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2))\n\
+                        \x20   await asyncio.gather(refund(n=1), unlisted(n=2))\n\
                         except Exception:\n\
-                        \x20   pass\n";
+                        \x20   pass\n"
+);
 
 /// The `refund` request and the `unlisted` one, in either order.
 async fn refund_and_unlisted(watch: &mut Watch) -> (Value, Value) {
@@ -1613,12 +1678,14 @@ async fn app_008_a_stored_refusal_after_a_certain_deny_ended_the_resumed_run_doe
 }
 
 /// [ask 1, ask 2, ask 3]: `refund`, `unlisted`, `refund`.
-const THREE_ASKS: &str = "import asyncio\n\
+const THREE_ASKS: &str = aliased!(
+    "import asyncio\n\
                           try:\n\
-                          \x20   await asyncio.gather(svc.refund(n=1), svc.unlisted(n=2), \
-                          svc.refund(n=3))\n\
+                          \x20   await asyncio.gather(refund(n=1), unlisted(n=2), \
+                          refund(n=3))\n\
                           except Exception:\n\
-                          \x20   pass\n";
+                          \x20   pass\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not_count() {
@@ -1660,11 +1727,13 @@ async fn app_008_a_stored_refusal_after_an_answer_ended_the_resumed_run_does_not
 }
 
 /// [ask 1, ask 2]: `unlisted`, then `refund`.
-const UNLISTED_THEN_REFUND: &str = "import asyncio\n\
+const UNLISTED_THEN_REFUND: &str = aliased!(
+    "import asyncio\n\
                                     try:\n\
-                                    \x20   await asyncio.gather(svc.unlisted(n=1), svc.refund(n=2))\n\
+                                    \x20   await asyncio.gather(unlisted(n=1), refund(n=2))\n\
                                     except Exception:\n\
-                                    \x20   pass\n";
+                                    \x20   pass\n"
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_refusal_before_a_certain_deny_that_ends_the_resumed_run_does_not_count() {
@@ -1734,11 +1803,13 @@ async fn app_008_a_resumed_run_journals_each_answered_request_once() {
     let pending = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), svc.unlisted(n=3))\n\
+         \x20   await asyncio.gather(blocked(n=1), refund(n=2), unlisted(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -1800,12 +1871,12 @@ async fn app_008_an_approval_after_the_nth_denial_of_a_batch_is_not_acted_on() {
         &client,
         "c-1",
         "execute_code",
-        json!({"code": "import asyncio\n\
+        json!({"code": aliased!("import asyncio\n\
                         try:\n\
-                        \x20   await asyncio.gather(svc.blocked(n=1), svc.refund(n=2), \
-                        svc.unlisted(n=3))\n\
+                        \x20   await asyncio.gather(blocked(n=1), refund(n=2), \
+                        unlisted(n=3))\n\
                         except Exception:\n\
-                        \x20   pass\n"}),
+                        \x20   pass\n")}),
     );
     let (first, second) = (watch.next().await, watch.next().await);
     let (third, refund) = if first.to_string().contains("svc.unlisted") {
@@ -1858,7 +1929,7 @@ async fn app_008_a_too_many_denials_answer_carries_denials_per_run() {
     let answer = script(
         &client,
         "c-1",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except Exception:\n        pass\n"),
     )
     .await;
     stop(child, client).await;
@@ -1881,12 +1952,14 @@ async fn app_008_a_run_ended_with_a_not_sent_call_replays_to_its_end() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.ping(n=1), svc.blocked(n=2), svc.metered(n=3), \
-         svc.blocked(n=4), svc.ping(n=5))\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.metered(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
@@ -1906,7 +1979,7 @@ async fn app_008_a_stored_run_ended_by_its_refusal_replays_to_its_end() {
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
     let mut watch = setup.watch();
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     let request = watch.next().await;
@@ -1947,16 +2020,208 @@ async fn app_008_an_ask_still_waiting_when_its_run_ends_is_not_sent() {
     let answer = script(
         &client,
         "c-1",
-        "import asyncio\n\
+        aliased!(
+            "import asyncio\n\
          try:\n\
-         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), svc.refund(n=3))\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), refund(n=3))\n\
          except Exception:\n\
-         \x20   pass\n",
+         \x20   pass\n"
+        ),
     )
     .await;
     stop(child, client).await;
     assert_eq!(code_of(&answer), "limit_exceeded", "{answer}");
     assert_eq!(setup.received("refund"), 0);
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
+    assert_eq!(ends[0]["reason"], "not_sent", "{ends:#?}");
+}
+
+/// A call's entry in `answer`'s partial-failure report.
+fn report_entry(answer: &Value, seq: u64) -> Value {
+    answer["structuredContent"]["details"]["calls"]
+        .as_array()
+        .expect("a report")
+        .iter()
+        .find(|call| call["seq"] == json!(seq))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_ends_there_while_a_call_is_out() {
+    // The 1-in-30 flake of `app_008_a_run_ended_with_a_not_sent_call_
+    // replays_to_its_end` on #291, made certain: #3 is `slow` (2 s), so it
+    // is still out when the script could act on #2's denial. The second
+    // denial (#4) ends the run, which is certain before anything is sent:
+    // the run ends there with `too_many_denials`, whatever the script does
+    // with an earlier result. #3 is sent once and keeps its result, #5 is
+    // not sent, and each call is in the report once.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        aliased!(
+            "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.slow(n=3), \
+         blocked(n=4), svc.ping(n=5))\n\
+         except Exception:\n\
+         \x20   pass\n"
+        ),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    assert_eq!(setup.received("ping"), 1, "#5 was not sent");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    assert_eq!(report_entry(&answer, 5)["status"], "abandoned", "{answer}");
+    let (exit, document) = replayed(&setup, &run_id_of(&answer));
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert_eq!(document["end"]["state"], "denied", "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_whose_end_is_certain_answers_it_whatever_its_script_does() {
+    // I2 of the architect's ruling on the #291 race: [failing, slow, ask]
+    // after a first denial, `denials_per_run = 2`. The person refuses the
+    // ask at once: the second denial, so the run's end is certain while
+    // `slow` is out. A second later `failing`'s tool error reaches the
+    // script, which catches it and ends on its own before `slow` is back.
+    // The run still answers `too_many_denials`, once `slow` is back and
+    // recorded.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": aliased!("import asyncio\n\
+                        try:\n\
+                        \x20   await blocked(n=1)\n\
+                        except Exception:\n\
+                        \x20   pass\n\
+                        try:\n\
+                        \x20   await asyncio.gather(svc.failing(n=2), svc.slow(n=3), \
+                        refund(n=4))\n\
+                        except Exception:\n\
+                        \x20   pass\n")}),
+    );
+    let refund = watch.next().await;
+    watch.answer(&refund, "deny").await;
+    let answer = running.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("slow"), 1);
+    assert_eq!(report_entry(&answer, 2)["status"], "tool_error", "{answer}");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#3 is back and recorded: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_call_the_script_makes_after_its_runs_end_is_certain_is_not_sent() {
+    // I1 of the architect's ruling on the #291 race: [ping, deny, slow,
+    // deny], `denials_per_run = 2`. Call 4's denial makes the run's end
+    // certain before anything is sent. Whatever the script gets meanwhile,
+    // a call it makes after that (#5) is not sent, and the run answers
+    // `too_many_denials`.
+    let setup = Setup::new("denials_per_run = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        aliased!(
+            "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.ping(n=1), blocked(n=2), svc.slow(n=3), \
+         blocked(n=4))\n\
+         except Exception:\n\
+         \x20   svc.metered(n=5)\n"
+        ),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("metered"), 0, "#5 was sent");
+    assert_eq!(setup.received("slow"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_stored_at_its_ask_halts_there_while_a_call_is_out() {
+    // The halt's form of the #291 race, found by the stress run of
+    // `denial_escalation` (1 in about 150 there, in
+    // `app_008_a_refusal_after_the_short_wait_ends_the_stored_run_...`):
+    // [deny, slow, ask], `short_wait = "0s"`. The ask stores the run at
+    // once, and the denial, held until the batch's calls are out, reaches
+    // the script while `slow` is out. The script catches it and finishes,
+    // but the run halts at its ask, as the host decided, once `slow` is
+    // back: `approval_pending`.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        aliased!(
+            "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(blocked(n=1), svc.slow(n=2), refund(n=3))\n\
+         except Exception:\n\
+         \x20   pass\n\
+         print('after')\n"
+        ),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_pending", "{answer}");
+    assert_eq!(setup.received("slow"), 1);
+    assert_eq!(setup.received("refund"), 0);
+    let ends = results_of(&setup, &run_id_of(&answer), 2).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#2 is back and recorded: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denial_whose_run_ended_another_way_is_in_the_report_once() {
+    // The sibling of the flake (builder 3's cause on #291): [heavy, heavy,
+    // blocked, ask], `run_results_mb = 1`. #3's denial is held until every
+    // call of the batch is out, and the ask (#4) is never answered, so it
+    // never is: the second `heavy` ends the run (DAT-002) first. #3, which
+    // the script never got, is in the report once, `abandoned`, and its
+    // result is `abandoned` with `not_sent`.
+    let setup = Setup::new("run_results_mb = 1", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        aliased!(
+            "import asyncio\n\
+         try:\n\
+         \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), blocked(n=3), \
+         refund(n=4))\n\
+         except Exception:\n\
+         \x20   pass\n"
+        ),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "limit_exceeded", "{answer}");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(report_entry(&answer, 3)["status"], "abandoned", "{answer}");
     let ends = results_of(&setup, &run_id_of(&answer), 3).await;
     assert_eq!(ends.len(), 1, "{ends:#?}");
     assert_eq!(ends[0]["status"], "abandoned", "{ends:#?}");
@@ -2023,7 +2288,12 @@ async fn app_008_each_stored_scripts_refused_ask_counts_once_and_five_spend_the_
     let mut codes = Vec::new();
     let mut after_four = None;
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let request = watch.next().await;
         watch.answer(&request, "deny").await;
@@ -2118,7 +2388,12 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
     let mut watch = setup.watch();
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let request = watch.next().await;
         watch.answer(&request, "deny").await;
@@ -2191,11 +2466,13 @@ async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
 
 /// [allow that answers after 10 s, ask] (N2 of the re-check of #291 at
 /// `7030a333`).
-const LAG_THEN_ASK: &str = "import asyncio\n\
+const LAG_THEN_ASK: &str = aliased!(
+    "import asyncio\n\
                             try:\n\
-                            \x20   await asyncio.gather(svc.lag(n=1), svc.refund(n=2))\n\
+                            \x20   await asyncio.gather(svc.lag(n=1), refund(n=2))\n\
                             except Exception:\n\
-                            \x20   pass\n";
+                            \x20   pass\n"
+);
 
 #[rstest::rstest]
 #[case::on_one_clock(None)]
@@ -2290,7 +2567,12 @@ async fn app_008_a_stored_run_denied_through_serves_channel_counts_at_once() {
     let (child, client) = setup.serve(&[]).await;
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let (id, run_id) = delivered_request(&receiver, n + 1).await;
         assert_eq!(run_id, run_id_of(&pending));
@@ -2328,7 +2610,12 @@ async fn app_008_an_expired_stored_run_counts_without_a_resume() {
         .await;
     let mut runs = Vec::new();
     for n in 0..5 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         runs.push(run_id_of(&pending));
     }
@@ -2354,7 +2641,7 @@ async fn app_008_a_stored_scripts_ask_that_expires_counts() {
     let setup = Setup::new("denials_per_conversation = 1", "1s", "");
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2378,7 +2665,7 @@ async fn app_008_the_sweep_at_start_counts_an_expired_stored_run_once() {
     let setup = Setup::new("denials_per_conversation = 2", "1s", "");
     with_approvals(&setup, "short_wait = \"0s\"");
     let (child, client) = setup.serve(&[]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     stop(child, client).await;
@@ -2411,8 +2698,10 @@ async fn app_008_a_resumed_run_counts_in_the_conversation_it_started_in() {
     let pending = script(
         &client,
         "conv-a",
-        "print(svc.refund(n=1))\ntry:\n    svc.blocked(n=2)\nexcept Exception:\n    pass\n\
-         print('resumed')\n",
+        aliased!(
+            "print(refund(n=1))\ntry:\n    blocked(n=2)\nexcept Exception:\n    pass\n\
+         print('resumed')\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -2508,9 +2797,9 @@ async fn app_008_a_resumed_run_counts_the_denials_it_is_served() {
     let pending = script(
         &client,
         "c-1",
-        "for i in range(2):\n    try:\n        svc.blocked(n=i)\n    except Exception:\n        pass\n\
-         print(svc.refund(n=1))\n\
-         try:\n    svc.blocked(n=9)\nexcept Exception:\n    pass\nprint('after')\n",
+        aliased!("for i in range(2):\n    try:\n        blocked(n=i)\n    except Exception:\n        pass\n\
+         print(refund(n=1))\n\
+         try:\n    blocked(n=9)\nexcept Exception:\n    pass\nprint('after')\n"),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -2617,7 +2906,7 @@ async fn app_008_a_sweep_pass_that_panics_is_logged_without_its_message_and_the_
         &client,
         Some("c-1"),
         "execute_code",
-        json!({"code": "print(svc.refund(n=1))\n"}),
+        json!({"code": aliased!("print(refund(n=1))\n")}),
     )
     .await
     .expect("task");
@@ -2686,6 +2975,34 @@ async fn claimed(setup: &Setup, run_id: &str) -> Option<bool> {
     taken.map(|taken| taken != 0)
 }
 
+/// What is left of run `run_id`'s stored row once its run ended: `None`
+/// if the row is gone; else whether it keeps an answer, and whether that
+/// answer is a kept refusal, with its end in `suspended_refusals`. A
+/// sweep's end keeps the refusal on the row until its sealed end (#368,
+/// point 3; the ruling on #291's merge of #417).
+async fn kept(setup: &Setup, run_id: &str) -> Option<(bool, bool)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT s.answer IS NOT NULL,
+                EXISTS (SELECT 1 FROM suspended_refusals r WHERE r.run_id = s.run_id)
+         FROM suspended s WHERE s.run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the stored run");
+    pool.close().await;
+    row
+}
+
 /// Run `run_id`'s `run_finished` records.
 async fn run_finished(setup: &Setup, run_id: &str) -> Vec<callgate_journal::Entry> {
     journal_entries(setup.path())
@@ -2714,7 +3031,12 @@ async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_l
         .await;
     let mut runs = Vec::new();
     for n in 1..=2 {
-        let pending = script(&client, "c-1", &format!("print(svc.refund(n={n}))\n")).await;
+        let pending = script(
+            &client,
+            "c-1",
+            &format!(aliased!("print(refund(n={n}))\n"), n = n),
+        )
+        .await;
         assert_eq!(code_of(&pending), "approval_pending", "{pending}");
         let (id, run_id) = delivered_request(&receiver, n).await;
         assert_eq!(run_id, run_id_of(&pending));
@@ -2786,12 +3108,14 @@ async fn app_008_sigterm_while_the_sweep_ends_a_run_finishes_that_run_once_and_l
 /// refund]` past `wall_ms` does not end so: a run waiting live for an
 /// answer does not count the wait in its wall time, ruling 1 on #217, so
 /// it waits out the short wait and is stored.)
-const ENDED_WHILE_ASKING: &str = "import asyncio\n\
+const ENDED_WHILE_ASKING: &str = aliased!(
+    "import asyncio\n\
                                   try:\n\
                                   \x20   await asyncio.gather(svc.heavy(n=1), svc.heavy(n=2), \
-                                  svc.refund(n=3))\n\
+                                  refund(n=3))\n\
                                   except Exception:\n\
-                                  \x20   pass\n";
+                                  \x20   pass\n"
+);
 
 /// `[approvals] short_wait`, `from` before, `to` after.
 fn short_wait_from_to(setup: &Setup, from: &str, to: &str) {
@@ -2899,7 +3223,7 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
 
         short_wait_from_to(&setup, "30s", "0s");
         let (child, client) = setup.serve(&[]).await;
-        let witness = script(&client, "c-2", "print(svc.refund(n=9))\n").await;
+        let witness = script(&client, "c-2", aliased!("print(refund(n=9))\n")).await;
         assert_eq!(
             code_of(&witness),
             "approval_pending",
@@ -2945,9 +3269,11 @@ async fn app_008_a_resume_of_a_run_still_running_answers_run_resuming_and_ends_n
     let pending = script(
         &client,
         "c-1",
-        "import asyncio\n\
-         print(svc.refund(n=1))\n\
-         print(await asyncio.gather(svc.lag(n=2), svc.refund(n=3)))\n",
+        aliased!(
+            "import asyncio\n\
+         print(refund(n=1))\n\
+         print(await asyncio.gather(svc.lag(n=2), refund(n=3)))\n"
+        ),
     )
     .await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
@@ -3001,7 +3327,7 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     // before anything of its end is journaled. `serve` gets SIGTERM and
     // has not exited 2 s later. Released, the sweep ends the run: `serve`
     // exits 0, the run has one `run_finished`, `approval_denied`, last in
-    // an intact chain, and its row is gone.
+    // an intact chain, and its row keeps the refusal (#368, point 3).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3010,7 +3336,7 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     std::fs::create_dir(&hold).expect("the hold's dir");
     let hook = format!("hold:end_refused:{}", hold.display());
     let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
-    let pending = script(&client, "c-1", "print(svc.refund(n=1))\n").await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
     assert_eq!(code_of(&pending), "approval_pending", "{pending}");
     let run_id = run_id_of(&pending);
     let (id, asked) = delivered_request(&receiver, 1).await;
@@ -3051,8 +3377,1688 @@ async fn app_008_sigterm_waits_for_the_run_the_sweep_is_ending() {
     )
     .await;
     assert_eq!(
-        claimed(&setup, &run_id).await,
-        None,
-        "the row is still stored"
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the sweep's end did not keep its refusal on the row"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
+    // The stress run of #291 at `8f871d14`: a person denies a stored run's
+    // request through `serve`'s own channel, and the sweep, woken at once,
+    // claims the run to end it. A `resume_run` sent while that end is under
+    // way (held here by `hold:end_refused`, after the claim and before
+    // anything of the end is journaled) is not told the run is being
+    // resumed by another process: it is not answered while the end is
+    // held, and once released it answers `approval_denied`. The run has one
+    // `run_finished`, and its row is gone: the sweep's end kept the refusal
+    // on it (#368, point 3), and the resume answered with it took it (the
+    // ruling on #291's merge of #417, point 2).
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused:{}", hold.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !hold.join("held").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not reach the run's end in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+
+    let resume = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = resume.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release");
+    let answer = resume.await.expect("task");
+    stop(child, client).await;
+    assert!(
+        !early,
+        "the resume was answered while this process was ending the run: {answer}"
+    );
+    assert_eq!(code_of(&answer), "approval_denied", "{answer}");
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the held run",
+    )
+    .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
+    );
+}
+
+// --- the architect's review of the race fixes (comment 7946683514 on #291) ---
+
+/// For the race fixes' tests in the plan preview's form (APP-001; the
+/// ruling on the merge of #288 into #291): `metered` with `note = "deny"`
+/// is denied. A script passes the note from a loop, so the preview cannot
+/// decide the call: it is no certain deny, the script runs, and the call
+/// is denied when it runs.
+const LATE_DENY: &str = r#"
+[[rule]]
+id      = "late-deny"
+tools   = ["svc.metered"]
+when    = 'args.note == "deny"'
+verdict = "deny"
+reason  = "Denied when the call runs."
+"#;
+
+/// The batch of `app_008_a_batch_ended_at_a_denial_ends_there_while_a_
+/// call_is_out` under [`LATE_DENY`]: [ping, deny, slow, deny], and a fifth
+/// call, `ping`, when `fifth`. `handler` is the body of its `except`, and
+/// `after` follows it. #4's denial ends the run while #3 (`slow`, 2 s) is
+/// out, and the script acts on #2's denial meanwhile.
+fn ended_while_out(fifth: bool, handler: &str, after: &str) -> String {
+    let fifth = if fifth { ", svc.ping(n=5)" } else { "" };
+    format!(
+        "import asyncio\n\
+         for d in ['deny']:\n\
+         \x20   try:\n\
+         \x20       await asyncio.gather(svc.ping(n=1), svc.metered(n=2, note=d), \
+         svc.slow(n=3), svc.metered(n=4, note=d){fifth})\n\
+         \x20   except Exception:\n\
+         \x20       {handler}\n\
+         {after}"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_read_with_a_long_handle_while_the_runs_end_is_certain_still_ends_it_there() {
+    // F1 of the architect's review of the race fixes on #291: [ping, deny,
+    // slow, deny], `denials_per_run = 2`, the denials decided when the
+    // calls run (`LATE_DENY`). Call 4's denial makes the run's end certain.
+    // The script catches #2's denial while #3 (`slow`) is out and reads an
+    // output with a 200-byte handle, which the host refuses from a worker
+    // as a protocol violation. A script must not be able to escape the
+    // run's end that way: it still answers `too_many_denials`, and #3 is
+    // sent once and recorded.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(
+        &client,
+        "c-1",
+        &ended_while_out(false, "callgate.read_output('x' * 200)", ""),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    assert_eq!(report_entry(&answer, 3)["status"], "ok", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 3).await;
+    assert_eq!(ends.len(), 1, "{ends:#?}");
+    assert_eq!(
+        ends[0]["status"], "ok",
+        "#3 is back and recorded: {ends:#?}"
+    );
+}
+
+/// `callgate replay` of run `answer` ended, with `too_many_denials`: it
+/// matches the recording, its output and its end alike.
+fn replays_as_recorded(setup: &Setup, answer: &Value) {
+    assert_eq!(code_of(answer), "too_many_denials", "{answer}");
+    let (exit, document) = replayed(setup, &run_id_of(answer));
+    assert_eq!(document["matched"], true, "{document}");
+    assert_eq!(exit, Some(0), "{document}");
+    assert_eq!(
+        document["output"], document["recorded_output"],
+        "{document}"
+    );
+    assert_eq!(document["end"], document["recorded_end"], "{document}");
+    assert!(document.get("missed").is_none(), "{document}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_drops_what_its_handler_printed() {
+    // F2 of the architect's review of the race fixes on #291: the script
+    // prints in its handler while #3 is out, after the call that ended the
+    // run (#4) was sent. D1 of the ruling on F2: the run's output is what
+    // the script had printed when it sent #4, live and in the replay, so
+    // the handler's print is dropped and the replay matches the recording.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let code = format!(
+        "print('before')\n{}",
+        ended_while_out(true, "print('caught')", "")
+    );
+    let answer = script(&client, "c-1", &code).await;
+    stop(child, client).await;
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    replays_as_recorded(&setup, &answer);
+    let (_, document) = replayed(&setup, &run_id_of(&answer));
+    let recorded = document["recorded_output"].as_str().unwrap_or_default();
+    assert!(recorded.contains("before"), "{document}");
+    assert!(!recorded.contains("caught"), "{document}");
+}
+
+/// A script that prints 20,000 lines: past the output cap, so its answer
+/// is cut and the whole output is kept behind a handle.
+const LONG_OUTPUT: &str = "for i in range(20000):\n    print('line', i)\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_batch_ended_at_a_denial_while_a_call_is_out_replays_past_a_read_after_it() {
+    // F2: the script reads a kept output after its handler, while #3 is
+    // out: a read the live run made after the call that ended it. The
+    // replay matches the recording.
+    let setup = Setup::new("denials_per_run = 2", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let long = script(&client, "c-1", LONG_OUTPUT).await;
+    let handle = long["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {long}"))
+        .to_owned();
+    let read = format!("print(callgate.read_output({handle:?}, offset=0, limit=6))\n");
+    let answer = script(&client, "c-1", &ended_while_out(true, "pass", &read)).await;
+    stop(child, client).await;
+    assert_eq!(setup.received("slow"), 1, "#3 was sent once");
+    replays_as_recorded(&setup, &answer);
+}
+
+/// Waits, at most 20 s, until `path` exists: a stage of the hold hook was
+/// reached (`CALLGATE_TEST_STORE=hold:…`).
+async fn reached(path: &Path, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what} was not reached in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The one script run's id, as its `run_started` names it.
+async fn the_script_run(setup: &Setup) -> String {
+    let runs: Vec<String> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["mode"] == "code")
+        .map(|e| e.run_id)
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs[0].clone()
+}
+
+/// A refund that asks when it runs, under the plan preview (APP-001): in
+/// a loop of one, the approved plan does not bind it.
+const RUNTIME_REFUND: &str = "for _ in range(1):\n    print(svc.refund(n=1))\n";
+
+/// `Setup::new`'s config with the MCP channel alone, and `line` in
+/// `[approvals]` (APP-005): a 2026-07-28 client answers in the protocol.
+fn with_mcp(setup: &Setup, line: &str) {
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"terminal\"]",
+        &format!("channels = [\"mcp\"]\n{line}"),
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the terminal channel");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// `callgate serve --stdio` with `env`, for a 2026-07-28 client that
+/// answers `input_required` (APP-005).
+async fn serve_answering(
+    setup: &Setup,
+    env: &[(&str, &str)],
+) -> (Child, RunningService<RoleClient, ClientConfig>) {
+    let mut child = setup
+        .command(&["serve", "--stdio"], env)
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle(
+            crate::approval_mcp::answering_client(),
+            transport,
+            Revision::V2026_07_28.lifecycle(),
+        ),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    (child, client)
+}
+
+/// `execute_code` with `code`, as a 2026-07-28 client sends it.
+fn execute(code: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("execute_code")
+        .with_arguments(crate::approval_mcp::object(json!({"code": code})))
+}
+
+/// `params`, a plan's `requestState` retry, once, from `client`, past a
+/// hold of `stage` in `hold` that is there for a later call. Since #397's
+/// stored plan waits (merged with #419), a plan's retry continues a stored
+/// run through `claim`, so it can reach the stage too: there it is
+/// released, and once it has answered the stage is armed again, its
+/// `-held` and `-release` files gone.
+async fn once_past_hold(
+    client: &RunningService<RoleClient, ClientConfig>,
+    params: CallToolRequestParams,
+    hold: &Path,
+    stage: &str,
+) -> rmcp::model::CallToolResponse {
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move {
+        tokio::time::timeout(LIMIT, peer.call_tool_once(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    let held = hold.join(format!("{stage}-held"));
+    let release = hold.join(format!("{stage}-release"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !held.exists() && !call.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the plan's retry neither answered nor reached {stage} in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let passed = held.exists();
+    if passed {
+        std::fs::write(&release, b"").expect("release the plan's retry");
+    }
+    let answer = call.await.expect("task");
+    if passed {
+        std::fs::remove_file(&held).expect("arm the stage again");
+        std::fs::remove_file(&release).expect("arm the stage again");
+    }
+    answer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_that_end() {
+    // F3 of the architect's review of the race fixes on #291: a client
+    // denies a stored run's request by its `requestState` retry, on
+    // `serve`'s own `mcp` channel. The denial wakes the sweep, which claims
+    // the run to end it (held by `hold:end_refused`). The retry reaches its
+    // claim after that (held by `hold:claim` until the sweep holds, which
+    // places the race) and finds the run claimed. It is not told that
+    // another process resumes the run: it waits for that end, and once the
+    // end is released it answers `approval_denied`, the refusal the end
+    // kept on the row. The run has one `run_finished`, and its row is gone:
+    // the retry answered with the kept refusal took it (the ruling on
+    // #291's merge of #417, point 2).
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,claim:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let plan = input_required(once(&client, execute(RUNTIME_REFUND)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    // The plan's retry continues the stored plan wait through `claim`.
+    let asked = input_required(
+        once_past_hold(
+            &client,
+            retry(execute(RUNTIME_REFUND), &state, approve()),
+            &hold,
+            "claim",
+        )
+        .await,
+    );
+    let (_, state) = the_request(&asked);
+    let run_id = the_script_run(&setup).await;
+    let peer = client.peer().clone();
+    let denying = tokio::spawn(async move {
+        let denial = retry(
+            execute(RUNTIME_REFUND),
+            &state,
+            json!({"action": "decline"}),
+        );
+        tokio::time::timeout(LIMIT, peer.call_tool_once(denial))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    reached(&hold.join("claim-held"), "the retry's claim").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+    std::fs::write(hold.join("claim-release"), b"").expect("release the retry");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = denying.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let answer = complete(denying.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert!(
+        !early,
+        "the retry was answered while this process was ending the run: {answer:?}"
+    );
+    assert_eq!(
+        code(&answer).as_deref(),
+        Some("approval_denied"),
+        "{answer:?}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the held run",
+    )
+    .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answers_that_end() {
+    // F4 of the architect's review of the race fixes on #291. A person
+    // denies a stored run's request through `serve`'s own channel, and the
+    // sweep claims the run to end it (held by `hold:end_refused`). A
+    // `resume_run` reads the row as claimed and is held right after that
+    // read (`hold:answer_claimed`). The sweep is released and finishes: the
+    // run's end is journaled, its refusal kept on its row (#368, point 3),
+    // and the end's mark here dropped. Then the resume goes on. It must not
+    // answer `run_resuming` from the row it read: it answers the run's end,
+    // `approval_denied`, and takes the kept refusal, so the row is gone
+    // (the ruling on #291's merge of #417, point 2).
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,answer_claimed:{}", hold.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": RUNTIME_REFUND}),
+    );
+    let (plan, _) = delivered_request(&receiver, 1).await;
+    answer_in(&listen, &plan, "approve", "the plan").await;
+    let pending = running.await.expect("task");
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    // Past the short wait, the plan wait is a stored run (#397, merged
+    // with #419): once its plan is approved, `resume_run` continues it to
+    // the call that asks.
+    let pending = if pending["structuredContent"]["details"]["approval_id"] == json!(plan) {
+        send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task")
+    } else {
+        pending
+    };
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    assert_eq!(run_id_of(&pending), run_id, "{pending}");
+    let (id, asked) = delivered_request(&receiver, 2).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+
+    let resume = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    reached(
+        &hold.join("answer_claimed-held"),
+        "the resume's read of the claim",
+    )
+    .await;
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while kept(&setup, &run_id).await != Some((true, true)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not end the run in 20 s: {:?}",
+            kept(&setup, &run_id).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The refusal is kept, the end's last step; the sweep's mark goes when
+    // its end returns, at once.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(hold.join("answer_claimed-release"), b"").expect("release the resume");
+    let answer = resume.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_denied", "{answer}");
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the ended run",
+    )
+    .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with its kept refusal did not take it"
+    );
+}
+
+// --- the ruling on #291's merge of #417 (points 1 to 3): a kept refusal is given once ---------
+
+/// `[approvals]` with the MCP channel and the callback, and `line`: a
+/// person answers through the callback a request a 2026-07-28 client waits
+/// on in the protocol.
+fn with_mcp_and_callback(
+    setup: &Setup,
+    receiver: &crate::approval_flows::Receiver,
+    listen: &str,
+    line: &str,
+) {
+    with_callback(setup, receiver, listen, line);
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"callback\"]",
+        "channels = [\"mcp\", \"callback\"]",
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the callback");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// The request stored run `run_id` waits on, as its row names it.
+async fn waits_on(setup: &Setup, run_id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let id: String = sqlx::query_scalar("SELECT approval_id FROM suspended WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the stored run");
+    pool.close().await;
+    id
+}
+
+/// Waits up to 20 s until a sweep's end of run `run_id` kept its refusal
+/// on the row ([`kept`]).
+async fn refusal_kept(setup: &Setup, run_id: &str, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let row = kept(setup, run_id).await;
+        if row == Some((true, true)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: no sweep kept the run's refusal in 20 s: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The script runs started, oldest first.
+async fn script_runs(setup: &Setup) -> Vec<String> {
+    journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["mode"] == "code")
+        .map(|e| e.run_id)
+        .collect()
+}
+
+/// The text blocks of an answer `send` got.
+fn text_of(answer: &Value) -> String {
+    answer["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// That an answer is run `run_id`'s own refusal (errors.md's second
+/// example), the run's end at request `approval_id`, with code `want`:
+/// not how the request was decided, nor `approval_pending`.
+fn assert_runs_refusal(
+    code: Option<&str>,
+    text: &str,
+    (run_id, approval_id): (&str, &str),
+    want: &str,
+    what: &str,
+) {
+    assert_eq!(code, Some(want), "{what}: {text}");
+    let named = format!("Run {run_id} waited for approval {approval_id}, ");
+    assert!(
+        text.contains(&named),
+        "{what}: not the run's refusal: {text}"
+    );
+}
+
+/// `resume_run` of `run_id`, for an MCP client.
+fn resume_run_params(run_id: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("resume_run")
+        .with_arguments(crate::approval_mcp::object(json!({"run_id": run_id})))
+}
+
+/// Script `code` (a runtime refund, under the plan preview) from a
+/// 2026-07-28 client: its plan approved by a `requestState` retry, past
+/// the hold `past` names if any ([`once_past_hold`]), then stored, waiting
+/// on its call's request and free. Its run and the `requestState` of that
+/// request.
+async fn asked_in_protocol(
+    client: &RunningService<RoleClient, ClientConfig>,
+    setup: &Setup,
+    code: &str,
+    past: Option<(&Path, &str)>,
+) -> (String, String) {
+    use crate::approval_mcp::{approve, input_required, once, retry, the_request};
+    let before = script_runs(setup).await;
+    let plan = input_required(once(client, execute(code)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let approval = retry(execute(code), &state, approve());
+    let asked = input_required(match past {
+        Some((hold, stage)) => once_past_hold(client, approval, hold, stage).await,
+        None => once(client, approval).await,
+    });
+    let (_, state) = the_request(&asked);
+    let run_id = script_runs(setup)
+        .await
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a new script run");
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked,
+    )
+    .await;
+    (run_id, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_kept_refusal_a_resume_was_answered_with_is_taken_and_the_same_script_runs_again()
+{
+    // Points 2 and 3 of the architect's ruling on #291's merge of #417: a
+    // kept refusal is given once. A person denies a stored run's request
+    // through `serve`'s own channel; the woken sweep ends the run and
+    // keeps the refusal on its row. `resume_run` is answered with it and
+    // takes it: the row is gone. The identical script then starts a new
+    // run, which asks again (interface.md: "once the run has ended and its
+    // end has been answered, the same script starts a new run"), and a
+    // second `resume_run` of the first run answers the same refusal.
+    const CODE: &str = aliased!("print(refund(n=1))\n");
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = script(&client, "c-1", CODE).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    refusal_kept(&setup, &run_id, "the denied run").await;
+
+    let first = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    assert_runs_refusal(
+        code_of(&first).as_str(),
+        &text_of(&first),
+        (&run_id, &id),
+        "approval_denied",
+        "the first resume_run",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with its kept refusal did not take it"
+    );
+
+    let again = script(&client, "c-1", CODE).await;
+    assert_eq!(
+        code_of(&again),
+        "approval_pending",
+        "the same script did not start a new run that asks: {again}"
+    );
+    let new_run = run_id_of(&again);
+    assert_ne!(new_run, run_id, "{again}");
+    let (_, asked) = delivered_request(&receiver, 2).await;
+    assert_eq!(asked, new_run, "the new run did not ask");
+
+    let second = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(
+        second["structuredContent"], first["structuredContent"],
+        "the second resume_run did not answer the same refusal: {second}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the first run",
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_kept_refusal_a_retry_was_answered_with_is_taken_and_the_same_script_runs_again()
+{
+    // Points 1 to 3 of the ruling on #291's merge of #417. A person
+    // denies, through the callback, the request a client waits on in the
+    // protocol; the woken sweep ends the run and keeps the refusal. The
+    // client's `requestState` retry then names that request: `claim`'s
+    // first read finds the kept refusal, and the retry is answered with the
+    // run's refusal and takes it. The identical script starts a new run,
+    // which asks again, and `resume_run` of the first run answers the same
+    // refusal.
+    use crate::approval_mcp::{code, complete, input_required, once, retry, texts, the_request};
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (mut child, client) = serve_answering(&setup, &[]).await;
+    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND, None).await;
+    let id = waits_on(&setup, &run_id).await;
+    answer_in(&listen, &id, "deny", "the call's request").await;
+    refusal_kept(&setup, &run_id, "the denied run").await;
+
+    let retried = complete(
+        once(
+            &client,
+            retry(
+                execute(RUNTIME_REFUND),
+                &state,
+                json!({"action": "decline"}),
+            ),
+        )
+        .await,
+    );
+    assert_runs_refusal(
+        code(&retried).as_deref(),
+        &texts(&retried),
+        (&run_id, &id),
+        "approval_denied",
+        "the retry",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+
+    let again = once(&client, execute(RUNTIME_REFUND)).await;
+    let (message, _) = the_request(&input_required(again));
+    assert!(
+        message.contains("Plan approval needed"),
+        "the same script did not start a new run that asks: {message}"
+    );
+    let resumed = complete(once(&client, resume_run_params(&run_id)).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_eq!(
+        resumed.structured_content, retried.structured_content,
+        "resume_run did not answer the same refusal: {resumed:?}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the first run",
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_two_callers_answered_with_a_kept_refusal_at_once_both_get_it_and_it_is_taken_once()
+{
+    // Point 3 of the ruling on #291's merge of #417: two callers answered
+    // at once. A person denies a stored run's request; the woken sweep
+    // claims the run to end it (held by `hold:end_refused`). Two
+    // `resume_run`s sent meanwhile both wait for that end. Released, the
+    // end keeps the refusal, and both are answered with it: one takes it
+    // (`take_kept`'s compare-and-set), the other reads the end from the
+    // journal. Both get the same refusal, the run has one `run_finished`,
+    // and the row is gone.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused:{}", hold.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+
+    let one = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    let two = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = one.is_finished() || two.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release");
+    let one = one.await.expect("task");
+    let two = two.await.expect("task");
+    stop(child, client).await;
+    assert!(!early, "a resume was answered while the end was held");
+    for (answer, what) in [(&one, "the first resume_run"), (&two, "the second")] {
+        assert_runs_refusal(
+            code_of(answer).as_str(),
+            &text_of(answer),
+            (&run_id, &id),
+            "approval_denied",
+            what,
+        );
+    }
+    assert_eq!(
+        one["structuredContent"], two["structuredContent"],
+        "the two callers got different refusals"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the ended run",
+    )
+    .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: neither caller answered with its kept refusal took it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_end_lost_the_take_to_the_sweep_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, the first site. A
+    // client declines run R1's request by a `requestState` retry; its
+    // `claim` reads R1's row unclaimed and goes to end the run (held by
+    // `hold:claim_end`: a stage, for builder 3 to add, in `claim`'s
+    // `Standing::Refused` arm before `end_refused(.., true)`). The sweep
+    // takes R1 first, ends it and keeps the refusal. The retry's end loses
+    // the take (`lost_claim`): it is answered with R1's refusal, never
+    // `approval_pending`, and takes it. To place the race, the sweep is
+    // first held (`hold:end_refused`) ending another run, R0, denied
+    // through the callback, so the retry reads R1's row before the sweep
+    // reaches it.
+    use crate::approval_mcp::{code, complete, retry, texts};
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,claim_end:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let (r1, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND, None).await;
+    let r1_request = waits_on(&setup, &r1).await;
+    let r0_code = "for _ in range(1):\n    print(svc.refund(n=2))\n";
+    let (r0, _) = asked_in_protocol(&client, &setup, r0_code, None).await;
+    let r0_request = waits_on(&setup, &r0).await;
+    answer_in(&listen, &r0_request, "deny", "R0's request").await;
+    reached(&hold.join("held"), "the sweep's end of R0").await;
+    assert_eq!(claimed(&setup, &r0).await, Some(true), "R0 not claimed");
+
+    let peer = client.peer().clone();
+    let declining = tokio::spawn(async move {
+        let decline = retry(
+            execute(RUNTIME_REFUND),
+            &state,
+            json!({"action": "decline"}),
+        );
+        tokio::time::timeout(LIMIT, peer.call_tool_once(decline))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_end-held"), "the retry's end of R1").await;
+    assert_eq!(
+        claimed(&setup, &r1).await,
+        Some(false),
+        "R1 was claimed before the retry read it"
+    );
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    refusal_kept(&setup, &r1, "R1, ended by the sweep").await;
+    std::fs::write(hold.join("claim_end-release"), b"").expect("release the retry");
+    let answer = complete(declining.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&r1, &r1_request),
+        "approval_denied",
+        "the retry that lost the take",
+    );
+    ended_once(&setup, &r1, &[("code", "approval_denied")], "R1").await;
+    assert_eq!(
+        kept(&setup, &r1).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, the second site: the
+    // take at the end of `claim`. A client approves a stored run's request
+    // by a `requestState` retry; its `claim` reads the request approved and
+    // goes to take the run (held by `hold:claim_take`). Before it does, the
+    // approval expires unused (the clock moves past it), and the sweep ends
+    // the run with that refusal (`approval_expired`, A8) and keeps it. The
+    // retry's take loses (`lost_claim`): it is answered with the run's
+    // refusal, never `approval_pending`, and takes it. Nothing runs.
+    use crate::approval_mcp::{approve, code, complete, retry, texts};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child, client) = serve_answering(
+        &setup,
+        &[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ],
+    )
+    .await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, RUNTIME_REFUND, Some((&hold, "claim_take"))).await;
+    let id = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(RUNTIME_REFUND), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run was claimed before the retry's take"
+    );
+    // Past the approval's expiry: the timed sweep ends the run, unused.
+    set_clock(&clock, 3 * 60);
+    refusal_kept(&setup, &run_id, "the run whose approval expired unused").await;
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    let answer = complete(approving.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&run_id, &id),
+        "approval_expired",
+        "the retry that lost the take",
+    );
+    assert!(
+        texts(&answer).contains(
+            "which was approved, but the run was not resumed before the approval expired"
+        ),
+        "{answer:?}"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], "the run").await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+    assert_eq!(setup.received("refund"), 0, "the refund was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_take_lost_to_an_end_under_way_waits_and_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, `lost_claim`'s second
+    // arm. As in `a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_
+    // runs_refusal`, a retry that approves is held before its take
+    // (`hold:claim_take`), and the approval expires unused. But the retry
+    // is released while the sweep's end is still under way (held by
+    // `hold:end_refused`, after its claim and before anything of the end).
+    // The retry's take loses and finds the row claimed with no answer: it
+    // waits for that end, is not answered meanwhile, and once the end keeps
+    // the refusal it is answered with it and takes it, never
+    // `approval_pending` or `run_resuming`.
+    use crate::approval_mcp::{approve, code, complete, retry, texts};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take,end_refused:{}", hold.display());
+    let (mut child, client) = serve_answering(
+        &setup,
+        &[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ],
+    )
+    .await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, RUNTIME_REFUND, Some((&hold, "claim_take"))).await;
+    let id = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(RUNTIME_REFUND), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run was claimed before the retry's take"
+    );
+    // Past the approval's expiry: the timed sweep claims the run to end
+    // it, unused, and is held there.
+    set_clock(&clock, 3 * 60);
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = approving.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let answer = complete(approving.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert!(
+        !early,
+        "the retry was answered while this process was ending the run: {answer:?}"
+    );
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&run_id, &id),
+        "approval_expired",
+        "the retry that waited for the end",
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], "the run").await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+    assert_eq!(setup.received("refund"), 0, "the refund was sent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_of_a_request_its_run_went_past_does_not_take_the_next_requests_refusal() {
+    // N1 in `retry_kept` (the architect on #291, after the mutants of
+    // `d823b252`): a retry acts only on the request it names. A client
+    // approves request X of a run by a `requestState` retry, which is held
+    // before its take (`hold:claim_take`). Meanwhile a `resume_run` takes
+    // the run and replays it past X (X's refund is sent) to the next call
+    // that asks, Y, and the run is stored again, waiting on Y. A person
+    // denies Y through the callback; the woken sweep ends the run and keeps
+    // Y's refusal. The released retry loses its take (`lost_claim`) and
+    // finds a row that keeps a refusal, but Y's, a request it does not
+    // name: it is not answered with that refusal and does not take it. The
+    // refusal stays for the run's own caller: a `resume_run` then gets Y's
+    // refusal and takes it.
+    use crate::approval_mcp::{approve, code, complete, once, retry, texts};
+    const TWO_ASKS: &str = "for n in range(2):\n    print(svc.refund(n=n))\n";
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, TWO_ASKS, Some((&hold, "claim_take"))).await;
+    let x = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(TWO_ASKS), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+
+    // A `resume_run` replays the run past X, to Y, where it is stored again.
+    let resumed = once(&client, resume_run_params(&run_id)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let y = loop {
+        let now = waits_on(&setup, &run_id).await;
+        if now != x {
+            break now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run was not stored again at its next ask: {resumed:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &resumed,
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 1, "X's refund was not sent once");
+    answer_in(&listen, &y, "deny", "Y").await;
+    refusal_kept(&setup, &run_id, "the run, ended on Y").await;
+
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    let answer = complete(approving.await.expect("task"));
+    assert!(
+        !texts(&answer).contains(&format!("waited for approval {y}")),
+        "the retry of X was answered with Y's refusal: {answer:?}"
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        Some((true, true)),
+        "the retry of X took Y's refusal: {answer:?}"
+    );
+    let first = complete(once(&client, resume_run_params(&run_id)).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&first).as_deref(),
+        &texts(&first),
+        (&run_id, &y),
+        "approval_denied",
+        "the resume_run after the retry",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with Y's refusal did not take it"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_denied")], "the run").await;
+    assert_eq!(setup.received("refund"), 1, "Y's refund was sent");
+}
+
+#[rstest::rstest]
+#[case::its_row_taken_by_a_resume(true)]
+#[case::its_refusal_kept_by_a_sweep(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_another_process_ended_between_its_store_and_its_stop_answers_that_end(
+    #[case] resumed: bool,
+) {
+    // Item 4 of the review of #291's merge of #417 (the architect on #291,
+    // 23 Dec): the live run's guard. With `short_wait = "0s"` a runtime
+    // refund's ask stores the run at once and its worker stops. Process A
+    // is held at `stopped_stored`, after the stop and before the guard
+    // reads the row. The shared test clock moves an hour on, past the
+    // request's 60 s and the row's `live_until_ms`, and a second `serve`,
+    // B, on the same store ends the run `approval_expired` meanwhile:
+    //
+    // - with `resumed`, a `resume_run` B is sent gets that end and takes
+    //   the row, so A's guard finds no row;
+    // - without, B's sweep at start ends the run and keeps its refusal,
+    //   so A's guard finds a row with an answer.
+    //
+    // Released, A's call is answered with the run's refusal, not
+    // `approval_pending`; the run has one `run_finished`, the last record
+    // of its chain; the row is gone (a kept refusal taken by A, once); and
+    // no refund was sent.
+    let setup = Setup::new("", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:stopped_stored:{}", hold.display());
+    let (a, client_a) = setup
+        .serve(&[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ])
+        .await;
+    let pending = send(
+        &client_a,
+        "c-1",
+        "execute_code",
+        json!({"code": aliased!("print(refund(n=1))\n")}),
+    );
+    reached(
+        &hold.join("stopped_stored-held"),
+        "A's run, stored and stopped",
+    )
+    .await;
+    let run_id = the_script_run(&setup).await;
+    let approval_id = waits_on(&setup, &run_id).await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        Some((false, false)),
+        "the run's row, stored without an answer"
+    );
+
+    set_clock(&clock, 3_600);
+    let (b, client_b) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", clock_env.as_str())])
+        .await;
+    if resumed {
+        let resumed = send(&client_b, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        assert_runs_refusal(
+            code_of(&resumed).as_str(),
+            &text_of(&resumed),
+            (&run_id, &approval_id),
+            "approval_expired",
+            "B's resume_run",
+        );
+        assert_eq!(
+            kept(&setup, &run_id).await,
+            None,
+            "B's resume_run answered with the end did not take the row"
+        );
+    } else {
+        refusal_kept(&setup, &run_id, "B's sweep at start").await;
+    }
+    stop(b, client_b).await;
+
+    std::fs::write(hold.join("stopped_stored-release"), b"").expect("release A");
+    let answer = pending.await.expect("task");
+    stop(a, client_a).await;
+    let what = if resumed {
+        "A's call, its row taken"
+    } else {
+        "A's call, its refusal kept"
+    };
+    assert_runs_refusal(
+        code_of(&answer).as_str(),
+        &text_of(&answer),
+        (&run_id, &approval_id),
+        "approval_expired",
+        what,
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "{what}: the row is still stored"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], what).await;
+    assert_eq!(setup.received("refund"), 0, "{what}: a refund was sent");
+}
+
+// --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
+
+/// A script with two literal asking sites: its plan (APP-001) is one request
+/// that lists both, asked before any worker runs it.
+const PLAN_TWO_ASKS: &str = "print(svc.refund(n=1))\nprint(svc.refund(n=2))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_a_person_denies_counts_once_and_five_spend_the_default() {
+    // Ruling 3: a plan is one request, so a plan a person denies counts
+    // once toward `denials_per_conversation`, however many sites it lists.
+    // Five such scripts, two asking sites each, spend the default of 5: the
+    // fifth is still asked (counted per site, the third would have ended
+    // the conversation), and the direct call after it is `too_many_denials`.
+    let setup = Setup::new("", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let mut answers = Vec::new();
+    for _ in 0..5 {
+        let running = send(
+            &client,
+            "c-1",
+            "execute_code",
+            json!({"code": PLAN_TWO_ASKS}),
+        );
+        let plan = watch.next().await;
+        assert_eq!(plan["kind"], "plan", "{plan}");
+        watch.answer(&plan, "deny").await;
+        answers.push(running.await.expect("task"));
+    }
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    for (n, answer) in answers.iter().enumerate() {
+        assert_eq!(
+            code_of(answer),
+            "approval_denied",
+            "script {}: {answer}",
+            n + 1
+        );
+    }
+    assert_eq!(code_of(&ping), "too_many_denials", "{ping}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_that_expires_counts_once() {
+    // Ruling 3: a plan's request that expires counts once. With a limit of
+    // 2, the second script's plan is still asked and expires (counted per
+    // site, the first would have reached the limit), and the direct call
+    // after it is `too_many_denials`.
+    let setup = Setup::new("denials_per_conversation = 2", "1s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let first = script(&client, "c-1", PLAN_TWO_ASKS).await;
+    let second = script(&client, "c-1", PLAN_TWO_ASKS).await;
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "approval_expired", "{first}");
+    assert_eq!(code_of(&second), "approval_expired", "{second}");
+    assert_eq!(code_of(&ping), "too_many_denials", "{ping}");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_of_a_denied_plan_does_not_count_it_twice() {
+    // Ruling 3: a plan's refusal counts when it ends the run, and a
+    // repeated `requestState` retry of the same request does not count it
+    // again. On `serve`'s `mcp` channel, a 2026-07-28 client declines the
+    // plan by its retry, then sends that retry again. With a limit of 2 the
+    // conversation then holds one denial: a direct call still runs, and one
+    // more denial reaches the limit.
+    use crate::approval_mcp::{code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let (mut child, client) = serve_answering(&setup, &[]).await;
+    let plan = input_required(once(&client, execute(PLAN_TWO_ASKS)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let decline = json!({"action": "decline"});
+    let denied = complete(
+        once(
+            &client,
+            retry(execute(PLAN_TWO_ASKS), &state, decline.clone()),
+        )
+        .await,
+    );
+    let again = once(&client, retry(execute(PLAN_TWO_ASKS), &state, decline)).await;
+    let call = |tool: &str| {
+        CallToolRequestParams::new("call_tool").with_arguments(crate::approval_mcp::object(
+            json!({"tool": format!("svc.{tool}"), "arguments": {}}),
+        ))
+    };
+    let pong = complete(once(&client, call("ping")).await);
+    let blocked = complete(once(&client, call("blocked")).await);
+    let refused = complete(once(&client, call("ping")).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_eq!(
+        code(&denied).as_deref(),
+        Some("approval_denied"),
+        "{denied:?}"
+    );
+    assert_ne!(
+        code(&pong).as_deref(),
+        Some("too_many_denials"),
+        "the retry counted the plan's denial again (the second retry answered {again:?})"
+    );
+    assert_eq!(code(&blocked).as_deref(), Some("denied"), "{blocked:?}");
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("too_many_denials"),
+        "the plan's denial did not count: {refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approved_plan_resets_the_conversations_counter() {
+    // Ruling 3: an approved plan is an approved request, so it resets the
+    // conversation's counter to 0. With a limit of 2: a denial, an approved
+    // plan (its refund runs under it), a second denial, and the direct call
+    // after them still runs.
+    let setup = Setup::new("denials_per_conversation = 2", "60s", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "blocked", json!({})).await;
+    let running = send(
+        &client,
+        "c-1",
+        "execute_code",
+        json!({"code": "print(svc.refund(n=1))\n"}),
+    );
+    let plan = watch.next().await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    watch.answer(&plan, "approve").await;
+    let refunded = running.await.expect("task");
+    let second = direct(&client, "c-1", "blocked", json!({})).await;
+    let ping = direct(&client, "c-1", "ping", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "denied", "{first}");
+    assert!(
+        refunded["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("refunded")),
+        "{refunded}"
+    );
+    assert_eq!(code_of(&second), "denied", "{second}");
+    assert_ne!(
+        code_of(&ping),
+        "too_many_denials",
+        "the approved plan did not reset the counter: {ping}"
+    );
+    assert_eq!(setup.received("ping"), 1);
+}
+
+/// Eight `hang` calls take svc's eight concurrency slots
+/// (`DEFAULT_CONCURRENCY`), so the ninth allowed call never goes out, and
+/// the denial at #10 that ends the run is held until it does.
+const HELD_AT_THE_WALL_TIME: &str = "import asyncio\n\
+                                     for d in ['deny']:\n\
+                                     \x20   await asyncio.gather(svc.hang(n=1), svc.hang(n=2), \
+                                     svc.hang(n=3), svc.hang(n=4), svc.hang(n=5), \
+                                     svc.hang(n=6), svc.hang(n=7), svc.hang(n=8), \
+                                     svc.ping(n=9), svc.metered(n=10, note=d))\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_run_ended_at_its_wall_time_reports_its_held_ending_denial_denied() {
+    // F6 of the architect's review of the race fixes on #291: the run's
+    // wall time comes while the denial that ended it is still held. The
+    // answer is `too_many_denials`, naming that call's tool, and the
+    // report lists the call `denied`, as the answer says, never
+    // `abandoned`: it was decided, and never sent.
+    let more = format!("[execute.limits]\nwall_ms = 5000\n\n{LATE_DENY}");
+    let setup = Setup::new("denials_per_run = 1", "60s", &more);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", HELD_AT_THE_WALL_TIME).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    assert_eq!(setup.received("metered"), 0, "{answer}");
+    assert_eq!(report_entry(&answer, 10)["status"], "denied", "{answer}");
+    let ends = results_of(&setup, &run_id_of(&answer), 10).await;
+    assert!(
+        ends.is_empty(),
+        "the ending denial was abandoned: {ends:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denial_after_the_end_is_in_the_report_once_abandoned() {
+    // F6: [ping, deny, slow, deny], `denials_per_run = 1`. #2 ends the run;
+    // #4's denial comes after the end, so its decision is journaled and
+    // counted, and the script never gets it. Each call is in the report
+    // once: #4 is listed `abandoned`, as gate.md has it, not left out.
+    let setup = Setup::new("denials_per_run = 1", "60s", LATE_DENY);
+    let (child, client) = setup.serve(&[]).await;
+    let answer = script(&client, "c-1", &ended_while_out(false, "pass", "")).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "too_many_denials", "{answer}");
+    let calls = answer["structuredContent"]["details"]["calls"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for seq in 1..=4 {
+        let listed = calls
+            .iter()
+            .filter(|call| call["seq"] == json!(seq))
+            .count();
+        assert_eq!(listed, 1, "call {seq} is listed {listed} times: {answer}");
+    }
+    assert_eq!(report_entry(&answer, 2)["status"], "denied", "{answer}");
+    assert_eq!(report_entry(&answer, 4)["status"], "abandoned", "{answer}");
+}
+
+/// Two refunds that ask when they run (through an alias, so no plan is
+/// asked), with a `slow` call (2 s) between them: a replay approved at the
+/// first keeps the run claimed for 2 s before the second ask stores it
+/// again, waiting on a new request.
+const TWO_ASKS_APART: &str =
+    aliased!("print(refund(n=1))\nprint(svc.slow(n=2))\nprint(refund(n=3))\n");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_reads_its_run_again_acts_only_on_the_request_it_names() {
+    // N1 of the architect's re-check of #291 at `da99bf61`. A stored run
+    // waits on request A. A first `requestState` retry approves A, claims
+    // the run and replays it: the replay calls `slow`, then asks B, which
+    // stores the run again, waiting on B. A second retry of A (the same
+    // state, sent again) reads the run while the replay holds it, and is
+    // held right after that read (`hold:claim_reread`). Once the replay has
+    // stored B, it is released and reads the run again. The run now waits
+    // on B, which this retry does not name: it claims nothing, replays
+    // nothing, and is told how A was decided (`approval_decided`).
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_reread:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let asked_a = input_required(once(&client, execute(TWO_ASKS_APART)).await);
+    let (message, state_a) = the_request(&asked_a);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    let run_id = the_script_run(&setup).await;
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row: a retry sent at once can find the run still running
+    // (#291's stress run, the ruling there; #405 removes this wait).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_a,
+    )
+    .await;
+    let send_a = |client: &RunningService<RoleClient, ClientConfig>| {
+        let peer = client.peer().clone();
+        let retried = retry(execute(TWO_ASKS_APART), &state_a, approve());
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool_once(retried))
+                .await
+                .expect("an answer in time")
+                .expect("a tools/call answer")
+        })
+    };
+    let first = send_a(&client);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(true) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first retry's replay did not claim the run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let second = send_a(&client);
+    reached(&hold.join("claim_reread-held"), "the second retry's claim").await;
+    let asked_b = input_required(first.await.expect("task"));
+    let (_, state_b) = the_request(&asked_b);
+    assert_ne!(state_b, state_a, "the replay did not ask B");
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run is not stored waiting on B"
+    );
+    std::fs::write(hold.join("claim_reread-release"), b"").expect("release the retry");
+    let answer = second.await.expect("task");
+    let replays = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::Replayed)
+        .count();
+    let stored = claimed(&setup, &run_id).await;
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    // Not complete (the bug: a resume of B, which asks again) panics here
+    // with the answer.
+    let shown = format!("{answer:?}");
+    assert_eq!(
+        code(&complete(answer)).as_deref(),
+        Some("approval_decided"),
+        "{shown}"
+    );
+    // The first retry's replay sent A's refund and `slow` live; only a
+    // second replay would answer them from the record.
+    assert_eq!(replays, 0, "the second retry replayed the run");
+    assert_eq!(stored, Some(false), "the run waiting on B was claimed");
+    assert_eq!(setup.received("refund"), 1, "a refund sent twice");
+}
+
+/// [`TWO_ASKS_APART`] with one more `slow` call (2 s) after the second ask:
+/// a replay approved at B keeps the run claimed, waiting on B, for 2 s.
+const TWO_ASKS_THEN_SLOW: &str = aliased!(
+    "print(refund(n=1))\nprint(svc.slow(n=2))\nprint(refund(n=3))\nprint(svc.slow(n=4))\n"
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own_was_decided() {
+    // The architect's ruling on the `lost_claim` survivor of N1's fix
+    // (#291, 22 Dec). Two `serve` processes share one store: X holds a
+    // retry's claim right before its `take` (`hold:claim_take`), Y has no
+    // hook. A run stored on Y waits on request A.
+    // - R2, a retry approving A on X, reads the run (waiting on A, not
+    //   claimed) and is held before its `take`.
+    // - R1, the same retry on Y, claims the run and replays it: the replay
+    //   reaches B and stores the run waiting on B.
+    // - R3, a retry approving B on Y, claims it; its replay is in its last
+    //   `slow`, so the run is claimed, with no answer, waiting on B.
+    // - R2 is released: its `take` of A finds nothing, and the run it reads
+    //   then waits on B, which R2 does not name. It is told how A was
+    //   decided (`approval_decided`), never that its run is being resumed
+    //   (`run_resuming`): the claim it lost was not about its request. The
+    //   run stays claimed by R3, and R2 sends nothing.
+    use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child_y, client_y) = serve_answering(&setup, &[]).await;
+    let (mut child_x, client_x) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let asked_a = input_required(once(&client_y, execute(TWO_ASKS_THEN_SLOW)).await);
+    let (message, state_a) = the_request(&asked_a);
+    assert!(!message.contains("Plan approval needed"), "{message}");
+    let run_id = the_script_run(&setup).await;
+    let spawn = |client: &RunningService<RoleClient, ClientConfig>, state: &str| {
+        let peer = client.peer().clone();
+        let retried = retry(execute(TWO_ASKS_THEN_SLOW), state, approve());
+        tokio::spawn(async move {
+            tokio::time::timeout(LIMIT, peer.call_tool_once(retried))
+                .await
+                .expect("an answer in time")
+                .expect("a tools/call answer")
+        })
+    };
+
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row (#291's stress run; #405 removes these waits).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_a,
+    )
+    .await;
+    let r2 = spawn(&client_x, &state_a);
+    reached(&hold.join("claim_take-held"), "R2's take").await;
+    let asked_b = input_required(spawn(&client_y, &state_a).await.expect("R1"));
+    let (_, state_b) = the_request(&asked_b);
+    assert_ne!(state_b, state_a, "R1's replay did not ask B");
+    // B's ask waits live for the short wait, then stores the run: R3 is
+    // sent once it is stored and free, and unclaimed.
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked_b,
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(false) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R1's replay did not store the run on B"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r3 = spawn(&client_y, &state_b);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while claimed(&setup, &run_id).await != Some(true) {
+        if r3.is_finished() {
+            let answer = r3.await.expect("R3");
+            panic!("R3 answered before it claimed the run: {answer:?}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "R3's replay did not claim the run"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release R2");
+    let r2 = r2.await.expect("R2");
+    let still_claimed = claimed(&setup, &run_id).await;
+    let r3 = complete(r3.await.expect("R3"));
+    for (child, client) in [(&mut child_x, client_x), (&mut child_y, client_y)] {
+        drop(client);
+        if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+            let _ = child.start_kill();
+        }
+    }
+
+    let shown = format!("{r2:?}");
+    assert_eq!(
+        code(&complete(r2)).as_deref(),
+        Some("approval_decided"),
+        "R2, whose claim was lost to B's: {shown}"
+    );
+    assert_eq!(
+        still_claimed,
+        Some(true),
+        "R2 changed the run R3 had claimed"
+    );
+    let r3 = serde_json::to_value(r3).expect("json");
+    assert_ne!(r3["isError"], json!(true), "R3: {r3}");
+    assert_eq!(setup.received("refund"), 2, "A and B, each once");
+    assert_eq!(setup.received("slow"), 2, "each `slow` once");
 }

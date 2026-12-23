@@ -63,7 +63,12 @@ async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
     let script = CallToolRequestParams::new("execute_code").with_arguments(object(json!({
         "code": "for i in range(3):\n    try:\n        svc.refund(order='o-1')\n    except PermissionError:\n        print('refused', i)\nprint(svc.ping())\n"
     })));
-    let asked = input_required(once(&client, script.clone()).await);
+    // The plan's `input_required` comes first; the client approves it at
+    // once by its retry. The refund is in a loop, so the plan does not
+    // approve it, and each pass asks when it runs (APP-001, ruling on #288).
+    let plan = input_required(once(&client, script.clone()).await);
+    let plan_state = plan.request_state.clone().expect("the plan's requestState");
+    let asked = input_required(once(&client, retry(script.clone(), &plan_state, approve())).await);
     let state = asked.request_state.clone().expect("a requestState");
     until(Duration::from_secs(20), || setup.received("ping") == 1).await;
     assert_eq!(
@@ -88,6 +93,31 @@ async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
         "the late retry did not get the script's result: {late:?}"
     );
     stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_nobody_answers_ends_its_run_with_no_call() {
+    // The plan path (APP-001): a 2026-07-28 client gets the plan's
+    // `input_required` and never retries, and nobody answers on any other
+    // channel. The plan's request ends at `timeout` (1 s), the run ends
+    // `denied` with no call made, and the client's late retry gets the
+    // run's result, `approval_expired`, not a question.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"1s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let script = CallToolRequestParams::new("execute_code").with_arguments(object(json!({
+        "code": "print(svc.ping())\nprint(svc.refund(order='o-1'))\n"
+    })));
+    let plan = input_required(once(&client, script.clone()).await);
+    let state = plan.request_state.clone().expect("a requestState");
+    until(Duration::from_secs(20), || setup.pending().is_empty()).await;
+    assert!(setup.pending().is_empty(), "the plan never expired");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let late = complete(once(&client, retry(script, &state, approve())).await);
+    stop(child, client).await;
+    assert_eq!(code(&late).as_deref(), Some("approval_expired"), "{late:?}");
+    assert_eq!(setup.received("ping") + setup.received("refund"), 0);
 }
 
 // --- ruling (a) and finding 3: MCP's timeout, 2026-07-28 -----------------------------------------

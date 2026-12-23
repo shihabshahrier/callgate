@@ -44,9 +44,11 @@ jobs:
           - policy_fixtures
           - policy_call
           - redact_json
+          - schema_answer
           - schema_paths
           - protected_paths
           - repeated_keys
+          - plan_extract
           - approval_token
           - key_ring
           - request_state

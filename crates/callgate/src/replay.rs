@@ -264,6 +264,7 @@ pub async fn replay(
     let request = facts.limits.apply(
         RunRequest::new(run_id, Language::Python, &facts.script)
             .tools(stubs.stubs, stubs.names)
+            .parameters(stubs.parameters)
             .seed(facts.seed)
             .clock_ms(facts.clock_ms),
     );
@@ -276,6 +277,7 @@ pub async fn replay(
             )
         })?;
     let outcome = pool.run(request, &host).await;
+    let ended_by_a_call = matches!(&outcome, Ok(RunOutcome::Ended { limit: None, .. }));
     let divergence = host
         .divergence
         .lock()
@@ -358,17 +360,35 @@ pub async fn replay(
         .as_u64()
         .unwrap_or(u64::try_from(shown.text.len()).unwrap_or(u64::MAX));
     // Every recorded call and read was made; after a divergence the replay
-    // stopped early, which the divergence says.
+    // stopped early, which the divergence says. A run that call k ended may
+    // have read after it sent k, while other calls were out: the replay,
+    // which has k's end at once, need not make a recorded read above k
+    // (D2 of the ruling on #291's replay). One below k is still required.
     let made = host
         .made
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The call whose recorded end ended the replay, when one did (APP-008):
+    // the first one made whose recorded outcome is the run's end.
+    let ended_at = ended_by_a_call
+        .then(|| {
+            made.iter().copied().find(|seq| {
+                outcomes
+                    .get(seq)
+                    .and_then(outcome_of)
+                    .is_some_and(|outcome| matches!(outcome, ToolOutcome::End(_)))
+            })
+        })
+        .flatten();
+    let after_the_end = |seq: u64, entry: &Entry| {
+        entry.kind == EntryKind::ReadOutput && ended_at.is_some_and(|at| seq > at)
+    };
     let missed = divergence
         .is_none()
         .then(|| {
             served
                 .iter()
-                .find(|(seq, _)| !made.contains(*seq))
+                .find(|(seq, entry)| !made.contains(*seq) && !after_the_end(**seq, entry))
                 .map(|(seq, entry)| Missed {
                     sequence: *seq,
                     tool: entry.data["tool"]
@@ -646,6 +666,10 @@ const RECORD_RESULTS_HINT: &str = "results are recorded for a code-mode run when
 struct Stubs {
     stubs: String,
     names: Vec<(String, String)>,
+    /// The renaming the stubs were written with (#399). A run recorded
+    /// before it was kept has none: it recorded its calls under the stub's
+    /// names, and its replay makes them so again.
+    parameters: BTreeMap<String, Vec<(String, String)>>,
 }
 
 /// Run `run_id`'s stubs row, opened with `key` and checked against the
@@ -686,10 +710,18 @@ async fn stubs(
     let stubs = value["stubs"].as_str().ok_or_else(unreadable)?.to_owned();
     let names: Vec<(String, String)> =
         serde_json::from_value(value["names"].clone()).map_err(|_| unreadable())?;
+    let parameters = match value.get("parameters") {
+        None => BTreeMap::new(),
+        Some(parameters) => serde_json::from_value(parameters.clone()).map_err(|_| unreadable())?,
+    };
     if crate::script::hex(&stubs_hash(&stubs)) != facts.stubs_hash {
         return Err(unreadable());
     }
-    Ok(Stubs { stubs, names })
+    Ok(Stubs {
+        stubs,
+        names,
+        parameters,
+    })
 }
 
 /// The calls the run ended before it answered (APP-008; F4 of the design

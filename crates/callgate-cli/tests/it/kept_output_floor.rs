@@ -210,6 +210,78 @@ async fn script_in(client: &Client, conversation: &str, code: &str) -> Value {
     call_in(client, conversation, "execute_code", json!({"code": code})).await
 }
 
+/// [`script_in`] past its plan (APP-001, ruling on #288): the plan request
+/// the script raises before it runs is approved, so the script goes on and
+/// asks at runtime; its answer.
+async fn planned_in(setup: &Setup, client: &Client, conversation: &str, code: &str) -> Value {
+    let Value::Object(arguments) = json!({"code": code}) else {
+        unreachable!("an object")
+    };
+    let mut params = CallToolRequestParams::new("execute_code").with_arguments(arguments);
+    let mut meta = serde_json::Map::new();
+    meta.insert(META_KEY.to_owned(), json!(conversation));
+    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    let peer = client.peer().clone();
+    let run =
+        tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(params)).await });
+    let mut answered = std::collections::BTreeSet::new();
+    while !run.is_finished() {
+        let listed = approvals(setup, &["list", "--json"]).await;
+        if let Ok(Value::Array(pending)) = serde_json::from_slice::<Value>(&listed.stdout) {
+            for one in pending.iter().filter(|one| one["kind"] == "plan") {
+                let id = one["id"].as_str().unwrap_or_default().to_owned();
+                if answered.insert(id.clone()) {
+                    assert!(approvals(setup, &["approve", &id]).await.status.success());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut answer = serde_json::to_value(
+        run.await
+            .expect("task")
+            .expect("execute_code: an answer in time")
+            .expect("execute_code"),
+    )
+    .expect("json");
+    // #397: under `"0s"` a plan not answered at once is stored with its
+    // run, and the call answers `approval_pending` for it before any worker
+    // ran the script. That plan approved (here, when it is still pending),
+    // `resume_run` in the same conversation starts the script under it, and
+    // its answer is the one the call gave when the plan waited live.
+    while answer["structuredContent"]["code"] == "approval_pending" {
+        let details = &answer["structuredContent"]["details"];
+        let (Some(id), Some(run_id)) = (
+            details["approval_id"].as_str().map(str::to_owned),
+            details["run_id"].as_str().map(str::to_owned),
+        ) else {
+            break;
+        };
+        let listed = approvals(setup, &["list", "--json"]).await;
+        let pending: Value = serde_json::from_slice(&listed.stdout).unwrap_or(Value::Null);
+        if pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|one| one["kind"] == "plan" && one["id"] == json!(id))
+        {
+            assert!(approvals(setup, &["approve", &id]).await.status.success());
+            answered.insert(id.clone());
+        }
+        if !answered.remove(&id) {
+            break;
+        }
+        answer = call_in(
+            client,
+            conversation,
+            "resume_run",
+            json!({"run_id": run_id}),
+        )
+        .await;
+    }
+    answer
+}
+
 /// Taints conversation A: a direct read of untrusted content.
 async fn taint_a(client: &Client, mode: &str) {
     let answer = match mode {
@@ -631,7 +703,15 @@ async fn gat_005_a_resumed_runs_kept_output_carries_the_floor_from_its_sealed_st
     let (child, client) = setup.serve_with(&env).await;
     taint_a(&client, "code").await;
     set_clock(&clock, 30);
-    let waiting = script_in(&client, A, &format!("svc.probe()\n{LONG}")).await;
+    // The probe in a loop of one, so the plan does not bind it and it asks
+    // when it runs (APP-001, ruling on #288).
+    let waiting = planned_in(
+        &setup,
+        &client,
+        A,
+        &format!("for _ in range(1):\n    svc.probe()\n{LONG}"),
+    )
+    .await;
     assert_eq!(
         waiting["structuredContent"]["code"], "approval_pending",
         "{waiting}"

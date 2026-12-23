@@ -24,6 +24,9 @@ callgate-proto = { path = "../crates/callgate-proto" }
 # And `callgate.lock`'s reader (CON-004).
 callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
+# The schema work in this process (#347): in `serve` it runs in a schema
+# worker; the targets check what the host does with its answers.
+callgate-schema = { path = "../crates/callgate-schema" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
 # The protected-path oracle's readers normalize as servers do (#309).
@@ -145,6 +148,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "plan_extract"
+path = "fuzz_targets/plan_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "protected_paths"
 path = "fuzz_targets/protected_paths.rs"
 test = false
@@ -182,6 +192,13 @@ bench = false
 [[bin]]
 name = "schema_paths"
 path = "fuzz_targets/schema_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_answer"
+path = "fuzz_targets/schema_answer.rs"
 test = false
 doc = false
 bench = false

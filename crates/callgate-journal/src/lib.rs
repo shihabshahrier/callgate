@@ -25,7 +25,9 @@
 
 mod approvals;
 mod chain;
+pub mod checkpoint;
 mod conversations;
+pub mod hold;
 mod observed;
 mod pending;
 mod results;
@@ -55,7 +57,14 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use conversations::{ConversationDenials, Conversations, KEPT_REFUSED};
+pub use checkpoint::{
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
+    WAL_FILE_LIMIT, WalCounts,
+};
+pub use conversations::{
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    touch_margin_ms,
+};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
@@ -64,9 +73,11 @@ pub use results::{
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
+    wal_path,
 };
 pub use suspended::{
-    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+    AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
+    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -81,6 +92,11 @@ const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
 
 /// Default of [`JournalConfig::write_timeout`] (`[journal] write_timeout`).
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most runs whose chain state (next index, last hash) the writer keeps
+/// between writes (#393). Past it the cache is cleared after a write, and
+/// each run's head is read from the store again at its next record.
+const MAX_CHAINS: usize = 4_096;
+
 /// Bounds of [`JournalConfig::write_timeout`].
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
@@ -98,6 +114,12 @@ const SEAL_INLINE_BYTES: usize = 64 * 1024;
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// At most one error event per this interval for records written on the
+/// defensive no-MAC-key path (#70). The records after the last event are
+/// said by the next one, so a last burst stays unsaid until a record comes
+/// after the interval; the counter has them, as for the full-queue warning.
+const NO_MAC_KEY_ERROR_INTERVAL: Duration = Duration::from_secs(60);
+
 // --- records ---------------------------------------------------------------------
 
 /// A run starts.
@@ -112,6 +134,7 @@ pub struct RunRecord {
     mode: Option<String>,
     client: Option<String>,
     conversation: Option<String>,
+    plan_skipped: Option<String>,
     replay: Option<ReplayFacts>,
 }
 
@@ -161,6 +184,7 @@ impl RunRecord {
             mode: None,
             client: None,
             conversation: None,
+            plan_skipped: None,
             replay: None,
         }
     }
@@ -210,6 +234,14 @@ impl RunRecord {
     /// The conversation the run belongs to.
     pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
         self.conversation = Some(conversation_id.into());
+        self
+    }
+
+    /// A script's plan preview (APP-001) was skipped, and why: `no_channel`
+    /// when no approval channel is configured (ruling on #213). Stored as
+    /// `plan: {"state": "skipped", "cause": <cause>}`.
+    pub fn plan_skipped(mut self, cause: impl Into<String>) -> Self {
+        self.plan_skipped = Some(cause.into());
         self
     }
 
@@ -457,12 +489,18 @@ impl ResultRecord {
     }
 }
 
-/// A run's state, as a `run_state` record gives it (APP-006; runtime.md,
-/// "Run lifecycle"; data.md, "Phase 2 records"). A run that never asks a
-/// person writes none: its `run_started` and `run_finished` say it all.
+/// A run's state, as a `run_state` record gives it (APP-001, APP-006;
+/// runtime.md, "Run lifecycle"; data.md, "Phase 2 records"). A run that
+/// never asks a person and has no plan preview writes none: its
+/// `run_started` and `run_finished` say it all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunStateKind {
+    /// The script's plan is extracted and decided, before any worker
+    /// (APP-001).
+    Analyzing,
+    /// One request for the whole plan waits for a person's answer (APP-001).
+    AwaitingPlanApproval,
     /// A worker is executing the script: after a live answer, or on resume.
     Running,
     /// A call waits for a person's answer, the worker held.
@@ -472,9 +510,12 @@ pub enum RunStateKind {
 }
 
 impl RunStateKind {
-    /// `running`, `awaiting_call_approval` or `suspended`.
+    /// `analyzing`, `awaiting_plan_approval`, `running`,
+    /// `awaiting_call_approval` or `suspended`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Analyzing => "analyzing",
+            Self::AwaitingPlanApproval => "awaiting_plan_approval",
             Self::Running => "running",
             Self::AwaitingCallApproval => "awaiting_call_approval",
             Self::Suspended => "suspended",
@@ -678,9 +719,47 @@ pub struct ApprovalRecord {
     pub response: String,
     /// From the request to its answer or expiry, in milliseconds.
     pub latency_ms: u64,
+    /// A plan request's counts (APP-001); `None` for a call's.
+    pub plan: Option<PlanCounts>,
     /// How many `approval_delivery_failed` records were written for the
     /// request, by channel (#350); empty when none, and then left out.
     pub delivery_failures: std::collections::BTreeMap<String, u32>,
+}
+
+/// What a plan request (APP-001) says of the whole script, beside its items
+/// (data.md, the `approval` record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanCounts {
+    /// Every call site the extractor found.
+    pub sites_total: u64,
+    /// The sites shown as items: at most 64 bound and 256 listed (ruling 9
+    /// of the review of #288).
+    pub sites_shown: u64,
+    /// The references to tools it could not follow.
+    pub unresolved: u64,
+}
+
+/// A plan item's call site (APP-001): where it is, and what the preview
+/// made of it, as the request's channels show it (interface.md, "Approval
+/// callback"; N4 of the re-check of #288).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteRecord {
+    /// 1-based line and column.
+    pub line: u64,
+    pub column: u64,
+    /// `once`, `conditional` or `in loop`.
+    pub context: String,
+    /// Whether a rule the preview could not decide could change its
+    /// verdict.
+    pub depends: bool,
+    /// Whether approving the plan approves its call.
+    pub bound: bool,
+    /// Its arguments known only when it runs, named as its arguments are
+    /// shown: what tells a dynamic argument's `"dynamic(…)"` from a literal
+    /// string of that form.
+    pub dynamic: Vec<String>,
+    /// Whether every argument is literal.
+    pub literal: bool,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -710,8 +789,9 @@ pub struct ApprovalRecordItem {
     pub arguments: Value,
     /// What the approval bound them by, as the request showed it: their
     /// hash, or their MAC when anything in them is redacted (R7.2 on #241).
-    /// The record keeps it as it is and never recomputes it.
-    pub args: BoundArgs,
+    /// The record keeps it as it is and never recomputes it. `None` for a
+    /// plan's site whose arguments are not all literal (APP-001).
+    pub args: Option<BoundArgs>,
     /// The verdict that asked.
     pub verdict: String,
     /// The rules that matched.
@@ -721,6 +801,8 @@ pub struct ApprovalRecordItem {
     pub why: Vec<Taint>,
     /// The call's sequence in the run, for a call's request.
     pub sequence: Option<u64>,
+    /// A plan item's site (APP-001).
+    pub site: Option<SiteRecord>,
 }
 
 /// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
@@ -953,6 +1035,39 @@ pub trait SecretValues: Send + Sync {
     /// secret redacted.
     fn redact(&self, value: &Value) -> Value;
 
+    /// [`redact`](Self::redact) of `value`, and the name each of its
+    /// top-level keys has in it, in `value`'s key order, from the one set
+    /// of secrets loaded now: the redaction's own key mapping, so what is
+    /// kept or looked up by key names the key as the redacted object has it
+    /// (N2 of the re-check of #288). By default each key is redacted as the
+    /// only key of an object; an implementation whose redaction renames
+    /// keys that then meet, or whose secrets can change between two calls,
+    /// gives its own.
+    fn redact_keyed(&self, value: &Value) -> (Value, Vec<String>) {
+        let keys = match value {
+            Value::Object(map) => map
+                .keys()
+                .map(|key| {
+                    let alone = Value::Object(Map::from_iter([(key.clone(), Value::Null)]));
+                    match self.redact(&alone) {
+                        Value::Object(map) if map.len() == 1 => map
+                            .into_iter()
+                            .next()
+                            .map(|(key, _)| key)
+                            .unwrap_or_default(),
+                        // Not an object of one key: the key as a string.
+                        _ => match self.redact(&Value::String(key.clone())) {
+                            Value::String(shown) => shown,
+                            other => other.to_string(),
+                        },
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        (self.redact(value), keys)
+    }
+
     /// How many bytes at the end of `text` are the start of a secret cut
     /// short, on a character boundary: what a cut drops so it leaves no
     /// part of one (#146). None by default.
@@ -1120,10 +1235,45 @@ struct Shared {
     queue_waits: AtomicU64,
     /// When the last full-queue warning was logged, and the waits since.
     queue_warning: Mutex<(Option<Instant>, u64)>,
-    /// Runs whose records the store refused.
+    /// Redacted calls and decisions written with no MAC key (#70).
+    redacted_without_mac_key: AtomicU64,
+    /// When the last error about them was logged, and the records since.
+    no_mac_key_error: Mutex<(Option<Instant>, u64)>,
+    /// Runs whose records the store refused: each one's next call is
+    /// refused here (no audit, no action). A mark is dropped once this
+    /// process stores the run's `run_finished` (#393), and the set has no
+    /// cap. So a run that failed here, suspended, and was then resumed and
+    /// ended by another process keeps its mark until this process exits:
+    /// a store failure while the run ran here is rare, and the mark stays
+    /// rather than let a later resume here write to a run whose records
+    /// were refused.
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    /// Counts a `what` (a call, a rejected call, a decision, a result)
+    /// written redacted and with no MAC key, and logs an error at most once per
+    /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
+    /// argument value (#70).
+    fn count_no_mac_key(&self, what: &'static str) {
+        self.redacted_without_mac_key
+            .fetch_add(1, Ordering::Relaxed);
+        let mut error = lock(&self.no_mac_key_error);
+        let (last, since) = &mut *error;
+        *since += 1;
+        if last.is_none_or(|at| at.elapsed() >= NO_MAC_KEY_ERROR_INTERVAL) {
+            tracing::error!(
+                record = what,
+                records = *since,
+                "the journal wrote redacted records with no MAC key, so with neither a hash \
+                 nor a MAC of their arguments or result: a bug, since startup refuses this"
+            );
+            *last = Some(Instant::now());
+            *since = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1142,6 +1292,13 @@ enum Item {
         body: Body,
     },
     Flush(oneshot::Sender<()>),
+    /// Drops what the writer keeps for a run, once every record before it
+    /// is written; writes nothing ([`Journal::forget`], #393).
+    Forget(String),
+    /// What the writer holds for runs, once every record before it is
+    /// written (#393, criterion 4).
+    #[cfg(test)]
+    Held(oneshot::Sender<HeldRuns>),
 }
 
 enum Body {
@@ -1184,6 +1341,12 @@ impl Journal {
     /// A journal over `store`. Starts the writer task, so it must be called
     /// inside a tokio runtime (of either flavour).
     pub fn new(store: Arc<dyn Store>, config: JournalConfig) -> Self {
+        Self::with_chain_cap(store, config, MAX_CHAINS)
+    }
+
+    /// [`new`](Self::new), with the writer keeping the chain state of at
+    /// most `max_chains` runs between writes. Tests use a small cap.
+    fn with_chain_cap(store: Arc<dyn Store>, config: JournalConfig, max_chains: usize) -> Self {
         let capacity = config.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
@@ -1192,6 +1355,8 @@ impl Journal {
             capacity,
             queue_waits: AtomicU64::new(0),
             queue_warning: Mutex::new((None, 0)),
+            redacted_without_mac_key: AtomicU64::new(0),
+            no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
             unreported_error: Mutex::new(None),
         });
@@ -1201,6 +1366,8 @@ impl Journal {
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config: config.clone(),
             chains: HashMap::new(),
+            finished: std::collections::HashSet::new(),
+            max_chains,
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
         };
@@ -1212,6 +1379,23 @@ impl Journal {
         }
     }
 
+    /// `text` redacted, then cut at `max` characters ending with `…`, the
+    /// start of a secret at the cut dropped (#146): how the journal shows a
+    /// text it cuts.
+    pub fn shown_text(&self, text: &str, max: usize) -> String {
+        shown(&self.config, text, max)
+    }
+
+    /// `text`, which was cut before it was redacted, as the journal shows
+    /// it: redacted, then cut at `max` characters, and ending with `…`
+    /// whatever its length, the start of a secret at its end dropped (R2 of
+    /// the re-check of #288). Every cut of text not yet redacted is followed
+    /// by this drop, so a cut never leaves part of a secret, however short
+    /// the text is once redacted.
+    pub fn shown_cut_text(&self, text: &str, max: usize) -> String {
+        shown_cut(&self.config, text, max, true)
+    }
+
     /// A call's `arguments` as an approval request shows and binds them
     /// (R7.2 on #241), as the call's record stores them: redacted, and
     /// bound by their hash when nothing in them was redacted, else by their
@@ -1219,11 +1403,37 @@ impl Journal {
     /// to redact cannot be bound.
     pub fn bind_arguments(&self, arguments: &Value) -> Result<(Value, BoundArgs), NoMacKey> {
         let (shown, redacted) = redact_arguments(&self.config, arguments);
-        if !redacted {
-            return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
-        }
-        let key = self.config.mac_key.ok_or(NoMacKey)?;
-        Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
+        bound_by(&self.config, arguments, shown, redacted)
+    }
+
+    /// [`bind_arguments`](Self::bind_arguments), and the name each
+    /// top-level key of `arguments` has in the shown arguments, from the
+    /// same redaction: it renames a key that holds a secret, and a redacted
+    /// path replaces only a value. Empty for arguments that are no object.
+    /// What is kept or looked up by key uses the shown name, so no raw key
+    /// is stored (N2 of the re-check of #288).
+    pub fn bind_arguments_keyed(
+        &self,
+        arguments: &Value,
+    ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
+        let (by_path, by_paths) = redact(arguments, &self.config.redact);
+        let (shown, names) = match &self.config.values {
+            Some(values) => values.redact_keyed(&by_path),
+            None => {
+                let names = by_path
+                    .as_object()
+                    .map(|map| map.keys().cloned().collect())
+                    .unwrap_or_default();
+                (by_path.clone(), names)
+            }
+        };
+        let redacted = by_paths || shown != by_path;
+        let keys = arguments
+            .as_object()
+            .map(|map| map.keys().cloned().zip(names).collect())
+            .unwrap_or_default();
+        let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
+        Ok((shown, args, keys))
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -1426,6 +1636,16 @@ impl Journal {
         })
     }
 
+    /// Drops what the writer keeps for run `run_id`, once every record
+    /// queued before this call is written: its chain state, its call
+    /// records no decision used, and its asks. Writes nothing, and keeps the
+    /// run's failure mark. For a run that stops running in this process
+    /// with no record that says so: a live run that lost its claim to a
+    /// resume elsewhere (#393).
+    pub fn forget(&self, run_id: &str) {
+        self.push(Item::Forget(run_id.to_owned()), false);
+    }
+
     /// Records that run `run_id` changed to `state` (APP-006). Does not wait
     /// for the store; waits only while the queue is full.
     pub async fn run_state(&self, run_id: &str, state: RunStateKind) {
@@ -1474,6 +1694,15 @@ impl Journal {
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {
         self.shared.queue_waits.load(Ordering::Relaxed)
+    }
+
+    /// How many redacted calls, rejected calls, decisions and results were
+    /// written with no MAC key, so with neither a hash nor a MAC of their
+    /// arguments or result (#70). Startup refuses redaction without the MAC key (#60), so any
+    /// count is a bug: a bug metric, which OPS-003 exports as
+    /// `callgate_journal_redacted_without_mac_key_total`.
+    pub fn redacted_without_mac_key(&self) -> u64 {
+        self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
     /// Waits until every record queued before this call is stored. Reports a
@@ -1591,6 +1820,35 @@ impl Journal {
     }
 }
 
+/// The runs a journal holds state for (#393, criterion 4): the writer's
+/// chain states, the failure marks, and the writer's unmatched calls and
+/// asks. For tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldRuns {
+    /// Runs whose chain state (next index, last hash) the writer keeps.
+    chains: usize,
+    /// Runs marked failed (`failed_runs`).
+    failed_runs: usize,
+    /// Runs with call records the writer keeps for their decision
+    /// (`unmatched_calls`).
+    unmatched_calls: usize,
+    /// Runs with asks the writer keeps for their answer (`asked`).
+    asked: usize,
+}
+
+#[cfg(test)]
+impl Journal {
+    /// What the journal holds for runs once every record queued before this
+    /// call is written. A stub for #393's failing test: the builder reports
+    /// the writer's state.
+    async fn held_runs(&self) -> HeldRuns {
+        let (done, held) = oneshot::channel();
+        self.push(Item::Held(done), false);
+        held.await.expect("the writer answers")
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         lock(&self.shared.queue).closed = true;
@@ -1623,8 +1881,18 @@ struct Writer {
     store: Arc<dyn Store>,
     write_timeout: Duration,
     config: JournalConfig,
-    /// Per run: the next index and the last hash, once known.
+    /// Per run: the next index and the last hash, once known. A cache of
+    /// the store's heads: another process may append to a run too, and an
+    /// append the store refuses because an index is taken rebuilds the
+    /// run's records on the stored head (#393). Dropped once the run's
+    /// `run_finished` or `suspended` state is stored.
     chains: HashMap<String, (u64, Option<String>)>,
+    /// The runs whose chain has its `run_finished`: a `run_state` queued
+    /// after it is dropped, so no state follows a run's end (point 2 of the
+    /// re-check of #368).
+    finished: std::collections::HashSet<String>,
+    /// The most runs `chains` keeps between writes ([`MAX_CHAINS`]).
+    max_chains: usize,
     /// Per run: call records no decision has used yet, by sequence.
     unmatched_calls: HashMap<String, HashMap<u64, Unmatched>>,
     /// Per run: the calls whose ask waits for its answer, by the ask's
@@ -1713,6 +1981,15 @@ impl Writer {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(());
                     }
+                    Item::Forget(run_id) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        self.drop_run(&run_id);
+                    }
+                    #[cfg(test)]
+                    Item::Held(done) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        let _ = done.send(self.held());
+                    }
                 }
             }
             self.write(segment).await;
@@ -1744,6 +2021,12 @@ impl Writer {
                             .last()
                             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
                         self.chains.insert(run_id.clone(), state);
+                        if entries
+                            .iter()
+                            .any(|entry| entry.kind == EntryKind::RunFinished)
+                        {
+                            self.finished.insert(run_id.clone());
+                        }
                     }
                     Err(error) => {
                         let message = error.to_string();
@@ -1755,9 +2038,17 @@ impl Writer {
                     }
                 }
             }
+            // A state queued after the run's end (a stop that read the run
+            // as waiting just before a join ended it) is dropped.
+            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
+                continue;
+            }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;
             };
+            if kind == EntryKind::RunFinished {
+                self.finished.insert(run_id.clone());
+            }
             let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
             let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
             self.chains
@@ -1775,23 +2066,149 @@ impl Writer {
             group.waiting.extend(waiting);
         }
 
-        for group in groups {
-            let result = self
-                .within_timeout(
-                    self.store
-                        .append_with_results(&group.entries, &group.results),
-                )
-                .await
-                .map_err(|error| error.to_string());
-            if let Err(message) = &result {
-                // Not stored, or not known to be: the cached chain state may be
-                // wrong now; reload it from the store next time.
-                self.chains.remove(&group.run_id);
-                self.fail(&group.run_id, message);
+        for mut group in groups {
+            let mut result = self.append(&group).await;
+            // Another process appended to the run after this one read its
+            // head (#393): the group is built again on the stored head, once.
+            // Any other failure, or a second one, fails the run.
+            if result.as_ref().is_err_and(StoreError::is_index_taken) {
+                result = match self.rebuild(&mut group).await {
+                    // Nothing left to store: the group held only states of
+                    // a run another process ended meanwhile (#368).
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(()),
+                    Ok(()) => {
+                        tracing::info!(
+                            run_id = %group.run_id,
+                            "a record of run {} was built on a head another process stored",
+                            group.run_id
+                        );
+                        self.append(&group).await
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+            let result = result.map_err(|error| error.to_string());
+            match &result {
+                Err(message) => {
+                    // Not stored, or not known to be: the cached chain state
+                    // may be wrong now; reload it from the store next time.
+                    // Whether the run has its `run_finished` is reloaded with
+                    // it, from what the store holds (the re-check of #368 at
+                    // `4cf7ae16`): a `run_state` is dropped only after an end
+                    // that was stored.
+                    self.chains.remove(&group.run_id);
+                    self.finished.remove(&group.run_id);
+                    self.fail(&group.run_id, message);
+                }
+                Ok(()) => self.forget(&group),
             }
             for done in group.waiting {
                 let _ = done.send(result.clone());
             }
+        }
+        // A cache, cleared only between writes: never while a group is
+        // built or waits to be appended (ruling 1 on #393). Which runs have
+        // their `run_finished` is read from the store with each chain, so it
+        // goes with them (#368).
+        if self.chains.len() > self.max_chains {
+            self.chains.clear();
+            self.finished.clear();
+        }
+    }
+
+    /// Stores `group`'s entries and results, all or none.
+    async fn append(&self, group: &Group) -> Result<(), StoreError> {
+        self.within_timeout(
+            self.store
+                .append_with_results(&group.entries, &group.results),
+        )
+        .await
+    }
+
+    /// Builds `group`'s entries again on the run's head as the store holds
+    /// it: each entry's index, `prev_hash` and hash, its data unchanged.
+    /// When the stored chain holds the run's `run_finished`, written by
+    /// another process meanwhile, the group's `run_state` entries are dropped
+    /// first, since no state follows a run's end (point 2 of the re-check of
+    /// #368), and the run is marked finished; its other records are built on
+    /// the head after the end, as any record of another process is (#393).
+    async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
+        let stored = self
+            .within_timeout(self.store.entries(&group.run_id))
+            .await?;
+        if stored
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished)
+        {
+            group
+                .entries
+                .retain(|entry| entry.kind != EntryKind::RunState);
+            self.finished.insert(group.run_id.clone());
+        }
+        let (mut index, mut prev_hash) = stored
+            .last()
+            .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
+        for entry in &mut group.entries {
+            let hash = entry_hash(
+                &entry.run_id,
+                index,
+                entry.kind,
+                &entry.data,
+                prev_hash.as_deref(),
+            );
+            entry.index = index;
+            entry.prev_hash = prev_hash;
+            entry.hash = hash.clone();
+            prev_hash = Some(hash);
+            index += 1;
+        }
+        self.chains.insert(group.run_id.clone(), (index, prev_hash));
+        Ok(())
+    }
+
+    /// Drops what the writer keeps for `group`'s run once the group, now
+    /// stored, ends or suspends it (#393, criterion 4): its chain state,
+    /// which its next record reads from the store again, and, once its
+    /// `run_finished` is stored, its failure mark. A stored suspension
+    /// keeps the mark (ruling 3 on #393).
+    fn forget(&mut self, group: &Group) {
+        let finished = group
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished);
+        let suspended = group.entries.iter().any(|entry| {
+            entry.kind == EntryKind::RunState
+                && entry.data["state"] == RunStateKind::Suspended.as_str()
+        });
+        if finished || suspended {
+            self.chains.remove(&group.run_id);
+            // Read from the store again with the chain (#368): a `run_state`
+            // queued after the stored end still finds it there.
+            self.finished.remove(&group.run_id);
+        }
+        if finished {
+            lock(&self.shared.failed_runs).remove(&group.run_id);
+        }
+    }
+
+    /// Drops what the writer keeps for run `run_id` ([`Journal::forget`]):
+    /// its chain state, its unmatched calls and its asks. Its failure mark
+    /// stays (ruling 3 on #393).
+    fn drop_run(&mut self, run_id: &str) {
+        self.chains.remove(run_id);
+        self.finished.remove(run_id);
+        self.unmatched_calls.remove(run_id);
+        self.asked.remove(run_id);
+    }
+
+    /// The runs the writer and `failed_runs` hold state for.
+    #[cfg(test)]
+    fn held(&self) -> HeldRuns {
+        HeldRuns {
+            chains: self.chains.len(),
+            failed_runs: lock(&self.shared.failed_runs).len(),
+            unmatched_calls: self.unmatched_calls.len(),
+            asked: self.asked.len(),
         }
     }
 
@@ -1876,6 +2293,11 @@ impl Writer {
                     ("script_hash", script_hash.map(Value::from)),
                     ("script_truncated", truncated.map(|_| Value::Bool(true))),
                     ("script_bytes", truncated.map(Value::from)),
+                    (
+                        "plan",
+                        run.plan_skipped
+                            .map(|cause| json!({"state": "skipped", "cause": cause})),
+                    ),
                     ("script_redacted", redacted.then_some(Value::Bool(true))),
                 ] {
                     if let (Some(value), Value::Object(data)) = (value, &mut data) {
@@ -1913,6 +2335,9 @@ impl Writer {
                     let _ = done.send(Err(message));
                     return None;
                 };
+                if matches!(args, CallArgs::Redacted(None)) {
+                    self.shared.count_no_mac_key("decision");
+                }
                 (
                     EntryKind::Decision,
                     decision_data(&decision, args, sequence, at_ms),
@@ -1933,11 +2358,21 @@ impl Writer {
                 self.replayed_data(&replayed, at_ms),
                 None,
             ),
-            Body::RunState(state) => (
-                EntryKind::RunState,
-                json!({"state": state.as_str(), "at_ms": at_ms}),
-                None,
-            ),
+            Body::RunState(state) => {
+                // A stored run is resumed by re-admitting each call that
+                // asked (`Body::Readmit`), here or in another process, so
+                // nothing kept from before its suspension is read again
+                // (#393, criterion 4).
+                if state == RunStateKind::Suspended {
+                    self.unmatched_calls.remove(run_id);
+                    self.asked.remove(run_id);
+                }
+                (
+                    EntryKind::RunState,
+                    json!({"state": state.as_str(), "at_ms": at_ms}),
+                    None,
+                )
+            }
             Body::Result(result) if result.status == CallStatus::Abandoned => {
                 let data = json!({
                     "sequence": result.sequence,
@@ -1982,6 +2417,9 @@ impl Writer {
                                 "result_mac".into(),
                                 json!(mac(&key, canonical.as_bytes())),
                             );
+                        } else {
+                            // The defensive path: a bug metric (#70).
+                            self.shared.count_no_mac_key("result");
                         }
                     } else {
                         fields.insert(
@@ -2174,15 +2612,26 @@ impl Writer {
                 // bound by hash that still hold a value to redact here are
                 // stored with no hash at all, so none of a secret is kept.
                 match item.args {
-                    BoundArgs::Mac(args_mac) => {
+                    Some(BoundArgs::Mac(args_mac)) => {
                         data["redacted"] = json!(true);
                         data["args_mac"] = json!(args_mac.to_string());
                     }
-                    BoundArgs::Hash(_) if redacted => data["redacted"] = json!(true),
-                    BoundArgs::Hash(hash) => data["args_hash"] = json!(hash.to_string()),
+                    Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
+                    Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
+                    // A plan's site with a dynamic argument binds nothing.
+                    None if redacted => data["redacted"] = json!(true),
+                    None => {}
                 }
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
+                }
+                if let Some(site) = &item.site {
+                    data["site"] = json!({"line": site.line, "column": site.column});
+                    data["context"] = json!(site.context);
+                    data["depends"] = json!(site.depends);
+                    data["bound"] = json!(site.bound);
+                    data["dynamic"] = json!(site.dynamic);
+                    data["literal"] = json!(site.literal);
                 }
                 data
             })
@@ -2199,6 +2648,11 @@ impl Writer {
             "latency_ms": record.latency_ms,
             "at_ms": at_ms,
         });
+        if let Some(plan) = record.plan {
+            data["sites_total"] = json!(plan.sites_total);
+            data["sites_shown"] = json!(plan.sites_shown);
+            data["unresolved"] = json!(plan.unresolved);
+        }
         // So `response: expired` without it means nobody answered, and with
         // it that a channel failed (#350).
         if !record.delivery_failures.is_empty() {
@@ -2232,6 +2686,9 @@ impl Writer {
                     "idempotency_key_mac".into(),
                     json!(mac(&key, key_input.as_bytes())),
                 );
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("call");
             }
             self.admit_decision(call, &hash, CallArgs::Redacted(args_mac));
         } else {
@@ -2332,6 +2789,9 @@ impl Writer {
                 .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
             if args_mac.is_some() {
                 data.insert("args_mac".into(), json!(args_mac));
+            } else {
+                // The defensive path: a bug metric (#70).
+                self.shared.count_no_mac_key("rejected call");
             }
         } else {
             data.insert(
@@ -2415,6 +2875,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     }
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
+    }
+    // An ask the run's approved plan did not answer, and why (APP-001).
+    if let Some(plan) = &decision.plan {
+        data["plan"] = json!({"approval_id": plan.approval_id, "state": plan.miss.as_str()});
     }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
@@ -2545,8 +3009,15 @@ fn redact_text(config: &JournalConfig, text: &str) -> String {
 /// `text` redacted, then cut at `max` characters ending with `…`, the
 /// start of a secret at the cut dropped (#146).
 fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
+    shown_cut(config, text, max, false)
+}
+
+/// As [`shown`]; when `cut`, `text` was cut before it was redacted, so it
+/// is treated as cut at its end whatever its length: the start of a secret
+/// there is dropped, and it ends with `…` (R2 of the re-check of #288).
+fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> String {
     let redacted = redact_text(config, text);
-    if redacted.chars().count() <= max {
+    if !cut && redacted.chars().count() <= max {
         return redacted;
     }
     let mut kept: String = redacted.chars().take(max - 1).collect();
@@ -2559,6 +3030,21 @@ fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
     }
     kept.push('…');
     kept
+}
+
+/// `arguments` shown as `shown`, bound by their hash when nothing in them
+/// was `redacted`, else by their MAC under the MAC key.
+fn bound_by(
+    config: &JournalConfig,
+    arguments: &Value,
+    shown: Value,
+    redacted: bool,
+) -> Result<(Value, BoundArgs), NoMacKey> {
+    if !redacted {
+        return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
+    }
+    let key = config.mac_key.ok_or(NoMacKey)?;
+    Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
 }
 
 fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {
@@ -2603,6 +3089,102 @@ fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 2 of the re-check of #368: a `run_state` queued after a run's
+    /// `run_finished` is dropped, by the writer that wrote the end and by a
+    /// later one that finds it in the stored chain.
+    #[tokio::test]
+    async fn app_006_no_run_state_follows_a_runs_end() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later.run_state("run_1", RunStateKind::Suspended).await;
+        later.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
+    }
+
+    /// A memory store that refuses an append holding a `run_finished`
+    /// while `refuse` is set.
+    struct NoEnd {
+        store: MemoryStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for NoEnd {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                && entries.iter().any(|e| e.kind == EntryKind::RunFinished)
+            {
+                return Err(StoreError::new("the end is refused"));
+            }
+            self.store.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.store.entries(run_id).await
+        }
+    }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 4: a `run_finished`
+    /// the store refused does not drop the run's later `run_state`; once the
+    /// end is stored, a state after it is dropped as before.
+    #[tokio::test]
+    async fn app_006_a_run_state_follows_an_end_that_was_not_stored() {
+        let store = Arc::new(NoEnd {
+            store: MemoryStore::new(),
+            refuse: std::sync::atomic::AtomicBool::new(true),
+        });
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        assert!(journal.flush().await.is_err(), "the end was stored");
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::RunStarted,
+                EntryKind::RunState,
+                EntryKind::RunFinished
+            ]
+        );
+    }
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
@@ -2652,7 +3234,8 @@ mod tests {
 
     /// APP-005: an answered ask is two decision records at the ask's own
     /// call: the ask, then the answer, which carries `allowed_by` and the
-    /// approval's id. An identical call decided in between keeps its own.
+    /// approval's id. An identical call decided in between keeps its own:
+    /// the rule allowed it (`allowed_by` "rule", ruling 3 on #214).
     #[tokio::test]
     async fn app_005_an_answer_is_written_at_the_call_that_asked() {
         use callgate_gate::Answered;
@@ -2711,7 +3294,8 @@ mod tests {
         assert_eq!(at(1)[1]["allowed_by"], "approval");
         assert_eq!(at(1)[1]["approval_id"], "apr_7");
         assert_eq!(at(2).len(), 1, "{decisions:?}");
-        assert!(at(2)[0].get("allowed_by").is_none());
+        assert_eq!(at(2)[0]["allowed_by"], "rule");
+        assert!(at(2)[0].get("approval_id").is_none());
     }
 
     #[tokio::test]
@@ -2750,6 +3334,127 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Log lines, as a writer for a test's subscriber.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Journals, on `journal`, a call whose `password` is redacted, the
+    /// gate's decision about it, its result holding a secret (`Canary`'s), a
+    /// rejected call with the same arguments, and a call with nothing to
+    /// redact; then flushes.
+    async fn redacted_calls(journal: &Arc<Journal>) {
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"user": "a", "password": "hunter2-canary"});
+        journal
+            .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("admin.login", args.clone()).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"token": "ghp-secret"}),
+            ))
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "admin.login",
+                args,
+                "invalid_arguments",
+            ))
+            .await;
+        journal
+            .call(CallRecord::new(
+                "run_1",
+                3,
+                "admin.ping",
+                json!({"user": "a"}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+    }
+
+    /// #70: the defensive path (startup refuses redaction with no MAC key,
+    /// #60) is a bug metric. Each redacted call, rejected call, decision and
+    /// result journaled with no MAC key is counted, beside `queue_waits`; a
+    /// call with nothing to redact is not. One error-level event says so, at
+    /// most once per interval, and holds no argument or result value.
+    #[test]
+    fn jrn_a_redacted_call_without_a_mac_key_is_counted_and_said_once() {
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let counted = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                let journal = Arc::new(Journal::new(
+                    Arc::new(MemoryStore::new()),
+                    JournalConfig::default()
+                        .redact(["args.password"])
+                        .secret_values(Arc::new(Canary)),
+                ));
+                redacted_calls(&journal).await;
+                journal.redacted_without_mac_key()
+            })
+        });
+        assert_eq!(
+            counted, 4,
+            "a call, its decision, its result and a rejected call"
+        );
+        let text = String::from_utf8(lock(&logged.0).clone()).expect("UTF-8");
+        let errors: Vec<&str> = text.lines().filter(|line| line.contains("ERROR")).collect();
+        assert_eq!(errors.len(), 1, "not one error event: {text}");
+        assert!(errors[0].contains("MAC key"), "{text}");
+        assert!(
+            !text.contains("hunter2-canary"),
+            "an argument value: {text}"
+        );
+        assert!(!text.contains("ghp-secret"), "a result value: {text}");
+    }
+
+    /// #70: with a MAC key, the same records take their MACs and nothing is
+    /// counted.
+    #[tokio::test]
+    async fn jrn_a_redacted_call_with_a_mac_key_is_not_counted() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .redact(["args.password"])
+                .secret_values(Arc::new(Canary))
+                .mac_key([3; 32]),
+        ));
+        redacted_calls(&journal).await;
+        assert_eq!(journal.redacted_without_mac_key(), 0);
     }
 
     /// Finding 3 of the review of #252: a result handed over with its
@@ -3832,6 +4537,107 @@ mod tests {
         assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 1);
     }
 
+    /// #397: a run stored while it waits for its plan has a stored row, so
+    /// it lists as a stored run does, from its plan's request: `waiting`,
+    /// then `denied` or `expired`, never `abandoned`; continued past its
+    /// claim's lease with no end, `interrupted`. A plan's wait with no
+    /// stored row (no store of suspended runs) lists as before: `waiting`,
+    /// then `abandoned`.
+    #[tokio::test]
+    async fn app_001_a_stored_plan_wait_lists_as_a_stored_run() {
+        use crate::{SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // Each run: its plan's request, as (state, expiry), when stored.
+        let runs: [(&str, Option<(&str, u64)>); 5] = [
+            ("run_PW", Some(("pending", later))),
+            ("run_PD", Some(("denied", later))),
+            ("run_PE", Some(("pending", past))),
+            ("run_PR", Some(("approved", later))),
+            ("run_PL", None),
+        ];
+        for (run_id, request) in runs {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal
+                .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                .await;
+            let Some((state, expires)) = request else {
+                continue;
+            };
+            let approval_id = format!("apr_{run_id}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: approval_id.clone(),
+                    sequence: 0,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: Vec::new(),
+                })
+                .await
+                .expect("stored");
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                 VALUES (?1, ?2, ?3, '{}')",
+            )
+            .bind(&approval_id)
+            .bind(state)
+            .bind(i64::try_from(expires).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+        }
+        // run_PR's plan was approved and it went on: its claimer stopped.
+        journal.run_state("run_PR", RunStateKind::Running).await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str, now_ms: u64| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_PW", NOW_MS).await, "waiting");
+        assert_eq!(status("run_PD", NOW_MS).await, "denied");
+        assert_eq!(status("run_PE", NOW_MS).await, "expired");
+        assert_eq!(status("run_PL", NOW_MS).await, "waiting");
+        let far = NOW_MS + 30 * 24 * 60 * 60 * 1000;
+        assert_eq!(
+            status("run_PW", far).await,
+            "expired",
+            "a stored plan wait is never abandoned"
+        );
+        assert_eq!(status("run_PL", far).await, "abandoned");
+        assert_eq!(status("run_PR", NOW_MS).await, "running");
+        assert_eq!(
+            status("run_PR", NOW_MS + 1000 + LEASE_GRACE_MS + 1).await,
+            "interrupted"
+        );
+    }
+
     /// APP-006 criterion 9: a run whose last state waits for a person lists
     /// as `waiting`, never `abandoned`, however long it waits; once resumed,
     /// its wall time counts from the resume.
@@ -3906,5 +4712,237 @@ mod tests {
             ]
         );
         verify_chain(&entries).expect("the chain holds");
+    }
+
+    #[tokio::test]
+    async fn jrn_001_a_segment_with_more_runs_than_the_chain_cap_keeps_every_chain_whole() {
+        // Ruling 1 on #393: the writer's chain cache is cleared only between
+        // writes, never while a group is built. A cap of 4, and one segment
+        // (a current-thread runtime: the writer runs only at the flush)
+        // with 10 runs, their records interleaved. Then one more record
+        // each, after the cache was cleared. Every chain is whole.
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::with_chain_cap(store.clone(), JournalConfig::default(), 4);
+        let runs: Vec<String> = (0..10).map(|n| format!("run-{n}")).collect();
+        for run_id in &runs {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+        }
+        for run_id in &runs {
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        journal.flush().await.expect("the segment is stored");
+        assert_eq!(journal.held_runs().await.chains, 0, "10 runs, a cap of 4");
+        for run_id in &runs {
+            journal
+                .call(CallRecord::new(run_id, 2, "svc.fetch", json!({"n": 2})))
+                .await;
+        }
+        journal.flush().await.expect("the next records are stored");
+        assert!(journal.held_runs().await.chains <= 4);
+        for run_id in &runs {
+            let entries = store.entries(run_id).await.expect("entries");
+            assert_eq!(entries.len(), 3, "{run_id}: {entries:#?}");
+            verify_chain(&entries).expect("the chain holds");
+        }
+    }
+
+    /// Refuses every append holding a call record of a run whose id starts
+    /// with `refused-`: a store failure in the middle of those runs.
+    struct RefusesSome(MemoryStore);
+
+    #[async_trait]
+    impl Store for RefusesSome {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if entries
+                .iter()
+                .any(|e| e.kind == EntryKind::Call && e.run_id.starts_with("refused-"))
+            {
+                return Err(StoreError::new("disk I/O error"));
+            }
+            self.0.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.0.entries(run_id).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_run_that_lost_its_claim_keeps_no_state_once_forgotten() {
+        // The architect's item 1 on #394: a live run whose answer came, and
+        // that lost the claim to a resume elsewhere, writes nothing here
+        // (A2 of the review of #280), so no stored `run_finished` or
+        // `suspended` drops what the writer keeps for it. `Journal::forget`
+        // at that return does: after it the run has no chain state, no
+        // unmatched call and no ask. It writes nothing, and a failure mark
+        // stays, since the run did not end here (ruling 3 on #393). It is
+        // ordered after the run's records: a call record queued just before
+        // it, not yet written, leaves nothing behind either.
+        let store = Arc::new(RefusesSome(MemoryStore::new()));
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let (live, failed) = ("run-lost", "refused-lost");
+        for run_id in [live, failed] {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        let _ = journal.flush().await;
+        assert!(journal.ensure_writable(failed).is_err(), "the failed run");
+        let args = json!({"order": 7});
+        journal
+            .call(CallRecord::new(live, 2, "svc.refund", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("svc.refund", args).sequence(2),
+                &RunState::new(live),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::NeedsApproval(_)), "{outcome:?}");
+        let held = journal.held_runs().await;
+        assert!(
+            held.chains >= 1 && held.unmatched_calls >= 1 && held.asked >= 1,
+            "the live run, with an unused call and an open ask: {held:?}"
+        );
+        let stored = store.entries(live).await.expect("entries").len();
+
+        // Queued, not written yet, when `forget` is called.
+        journal
+            .call(CallRecord::new(live, 3, "svc.fetch", json!({"n": 3})))
+            .await;
+        journal.forget(live);
+        journal.forget(failed);
+        let held = journal.held_runs().await;
+        assert_eq!(
+            held,
+            HeldRuns {
+                chains: 0,
+                failed_runs: 1,
+                unmatched_calls: 0,
+                asked: 0
+            },
+            "after the lost claims: only the failed run's mark stays"
+        );
+        assert!(journal.ensure_writable(failed).is_err(), "still failed");
+        let entries = store.entries(live).await.expect("entries");
+        assert_eq!(
+            entries.len(),
+            stored + 1,
+            "the call record queued before `forget`, and nothing else: {entries:#?}"
+        );
+        assert_eq!(entries.last().map(|e| e.kind), Some(EntryKind::Call));
+        verify_chain(&entries).expect("the chain holds");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_writer_keeps_no_state_for_a_run_that_ended_or_suspended() {
+        // #393, criterion 4, with the architect's answers on #393: a
+        // long-lived `serve` does not grow with the runs it ran. 200 runs;
+        // each has a call record no decision used and, unless it failed, an
+        // ask left unanswered. Every fifth run's call record is refused by
+        // the store, so the run fails (criterion 5). Odd runs suspend (a
+        // stored `run_state` of `suspended`, no `run_finished`); even runs
+        // end.
+        // - After that the journal keeps no chain state, no unmatched call
+        //   and no ask for any of them. A failure mark stays for exactly the
+        //   failed runs that suspended (ruling 3: no mark is dropped before
+        //   this process stores the run's `run_finished`).
+        // - Once those runs end too, no failure mark is left.
+        let journal = Arc::new(Journal::new(
+            Arc::new(RefusesSome(MemoryStore::new())),
+            JournalConfig::default(),
+        ));
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let run_of = |n: u32| {
+            if n.is_multiple_of(5) {
+                format!("refused-{n}")
+            } else {
+                format!("run-{n}")
+            }
+        };
+        let mut suspended_failed = 0;
+        for n in 0..200 {
+            let run_id = run_of(n);
+            let failed = run_id.starts_with("refused-");
+            let suspends = n % 2 == 1;
+            journal.run_started(RunRecord::new(&run_id, "python")).await;
+            journal
+                .call(CallRecord::new(&run_id, 1, "svc.fetch", json!({"n": n})))
+                .await;
+            let _ = journal.flush().await;
+            assert_eq!(
+                journal.ensure_writable(&run_id).is_err(),
+                failed,
+                "{run_id}: writable after its records"
+            );
+            if !failed {
+                let args = json!({"order": n});
+                journal
+                    .call(CallRecord::new(&run_id, 2, "svc.refund", args.clone()))
+                    .await;
+                let outcome = gate
+                    .check(
+                        &Call::new("svc.refund", args).sequence(2),
+                        &RunState::new(&run_id),
+                    )
+                    .await;
+                assert!(
+                    matches!(outcome, Outcome::NeedsApproval(_)),
+                    "{run_id}: {outcome:?}"
+                );
+            }
+            if n == 1 {
+                // The seam sees what a running run holds.
+                let held = journal.held_runs().await;
+                assert!(
+                    held.chains >= 1 && held.unmatched_calls >= 1 && held.asked >= 1,
+                    "a running run with an unused call and an open ask: {held:?}"
+                );
+            }
+            if suspends {
+                journal.run_state(&run_id, RunStateKind::Suspended).await;
+                suspended_failed += usize::from(failed);
+            } else {
+                let end = if failed { RunEnd::Failed } else { RunEnd::Done };
+                journal.run_finished(RunFinished::new(&run_id, end)).await;
+            }
+        }
+        let _ = journal.flush().await;
+        let held = journal.held_runs().await;
+        assert_eq!(held.chains, 0, "chain states: {held:?}");
+        assert_eq!(held.unmatched_calls, 0, "unmatched calls: {held:?}");
+        assert_eq!(held.asked, 0, "asks: {held:?}");
+        assert_eq!(
+            held.failed_runs, suspended_failed,
+            "failure marks: those of the failed runs that suspended, and no other: {held:?}"
+        );
+
+        for n in (1..200).step_by(2) {
+            let run_id = run_of(n);
+            let end = if run_id.starts_with("refused-") {
+                RunEnd::Failed
+            } else {
+                RunEnd::Done
+            };
+            journal.run_finished(RunFinished::new(&run_id, end)).await;
+        }
+        let _ = journal.flush().await;
+        let held = journal.held_runs().await;
+        assert_eq!(
+            held,
+            HeldRuns {
+                chains: 0,
+                failed_runs: 0,
+                unmatched_calls: 0,
+                asked: 0
+            },
+            "after every run ended"
+        );
     }
 }

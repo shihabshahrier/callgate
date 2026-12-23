@@ -64,6 +64,7 @@ mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
+mod plan;
 mod recorded;
 mod redaction;
 mod script;

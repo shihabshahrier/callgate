@@ -13,7 +13,9 @@
 //!   always normalizes the same way.
 #![no_main]
 
-use callgate_catalog::{MAX_ERROR_CHARS, Normalized, normalize};
+use std::sync::Arc;
+
+use callgate_catalog::{MAX_ERROR_CHARS, Normalized, OutputSchemas};
 use libfuzzer_sys::fuzz_target;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -30,12 +32,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let schema = schema.and_then(|s| serde_json::from_slice::<Value>(s).ok());
-    let normalized = normalize(&result, schema.as_ref());
-    assert_eq!(
-        normalized,
-        normalize(&result, schema.as_ref()),
-        "not deterministic"
-    );
+    // The output schema is checked in process here; in `serve`, in a schema
+    // worker (#347), whose answer the normalizer reads the same way.
+    let schemas = OutputSchemas::new(Arc::new(callgate_schema::InProcess::new()));
+    let normalize = |result| callgate_fuzz::now(schemas.normalize(result, schema.as_ref(), None));
+    let normalized = normalize(&result);
+    assert_eq!(normalized, normalize(&result), "not deterministic");
 
     let wire = serde_json::to_value(&result).expect("a result serializes");
     if result.is_error == Some(true) {

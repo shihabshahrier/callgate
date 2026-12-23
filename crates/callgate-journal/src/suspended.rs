@@ -12,6 +12,17 @@
 //! every later `resume_run` of the run, on any replica, gets that answer
 //! and starts nothing (ruling 8). The run's next ask stores a new row in
 //! its place.
+//!
+//! A stored run's script key (#341) is a row of `suspended_scripts`: its
+//! conversation, as the store keys it, and a keyed MAC of its script,
+//! never the script. A resubmission of the same script in
+//! the same conversation finds the waiting run by it
+//! ([`SuspendedStore::waiting_scripts`]), and `resume_run` with no run id
+//! lists the conversation's runs by it
+//! ([`SuspendedStore::conversation_runs`]). Both are in the run's sealed
+//! state too, which the caller checks before it acts on a row. A
+//! resubmission that joins a run is a row of `suspended_joins`, not an
+//! entry of the run's chain, which has one writer.
 
 use std::collections::HashMap;
 
@@ -34,9 +45,15 @@ const ANSWER_TAG: &[u8] = b"callgate.suspended.answer.v1";
 /// and names are each bounded well below this.
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The `suspended` table: one row per run that asked a person; and
+/// The `suspended` table: one row per run that asked a person;
 /// `suspended_requests`: the other requests of a run whose batch asked
-/// about several calls, one row each (EXE-006, K4 of the review of #285).
+/// about several calls, one row each (EXE-006, K4 of the review of #285);
+/// `suspended_scripts`: a stored run's conversation and script MAC,
+/// `suspended_joins`: the resubmissions that joined it (#341), and
+/// `suspended_refusals`: when each refusal kept for a resubmission ends, in
+/// clear, so a sweep reads only those that are due (S1 of the tester's read
+/// of #368); the sealed answer decides. Each is a table of its own, so a
+/// store made before it gets it.
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS suspended (
         run_id      TEXT    NOT NULL PRIMARY KEY,
@@ -57,6 +74,26 @@ pub(crate) const SCHEMA: &[&str] = &[
         sequence    INTEGER NOT NULL,
         PRIMARY KEY (run_id, approval_id)
     )",
+    "CREATE TABLE IF NOT EXISTS suspended_scripts (
+        run_id       TEXT NOT NULL PRIMARY KEY,
+        user         TEXT NOT NULL,
+        conversation TEXT NOT NULL,
+        script_mac   TEXT NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_scripts_by_script
+        ON suspended_scripts (user, conversation, script_mac)",
+    "CREATE TABLE IF NOT EXISTS suspended_joins (
+        run_id       TEXT    NOT NULL,
+        at_ms        INTEGER NOT NULL,
+        conversation TEXT    NOT NULL,
+        count        INTEGER NOT NULL DEFAULT 1
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_joins_by_run ON suspended_joins (run_id)",
+    "CREATE TABLE IF NOT EXISTS suspended_refusals (
+        run_id   TEXT    NOT NULL PRIMARY KEY,
+        until_ms INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS suspended_refusals_by_end ON suspended_refusals (until_ms)",
 ];
 
 /// The columns added to `suspended` since it was made, each with the
@@ -66,6 +103,54 @@ pub(crate) const ADDED: &[(&str, &str)] = &[(
     "live_until_ms",
     "ALTER TABLE suspended ADD COLUMN live_until_ms INTEGER NOT NULL DEFAULT 0",
 )];
+
+/// The most waiting runs a resubmission chooses among (#341): two runs of
+/// one script wait in one conversation only when both started before
+/// either was stored.
+pub const MAX_JOIN_CANDIDATES: u32 = 16;
+
+/// The most joins of one run that `runs show` reads (#341, criterion 7).
+pub const MAX_JOINS_SHOWN: u32 = 100;
+
+/// A stored run's script key (#341): what a resubmission of the same
+/// script in the same conversation finds it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedScript {
+    /// The run.
+    pub run_id: String,
+    /// The user it acts for.
+    pub user: String,
+    /// Its own conversation, as the store keys it (GAT-005): the client's
+    /// id, `mac:<hex>` when redaction changes it, or a minted id.
+    pub conversation: String,
+    /// The script's keyed MAC, lowercase hex: the key never reaches the
+    /// store.
+    pub script_mac: String,
+}
+
+/// A resubmission that joined a stored run (#341, criterion 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendedJoin {
+    /// The run it joined.
+    pub run_id: String,
+    /// When, in milliseconds since 1970.
+    pub at_ms: u64,
+    /// The conversation it came from, as the store keys it.
+    pub conversation: String,
+    /// How many joins it stands for: 1, or more on a run's last row once
+    /// it has [`MAX_JOINS_SHOWN`] (F7 of the review of #368).
+    pub count: u64,
+}
+
+/// A stored run of a conversation, as `resume_run` with no run id lists it
+/// (#341, criterion 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationRun {
+    /// The run.
+    pub run_id: String,
+    /// Whether it ended and its final answer is kept; else it waits.
+    pub finished: bool,
+}
 
 /// What a claim's lease adds to the run's wall-time limit (A2 of the review
 /// of #280): past it, the claimer's replay is over, since the wall-time
@@ -140,13 +225,24 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// The rows not claimed yet and with no answer whose run id sorts after
-    /// `after` (`""` for the first), at most `limit`, by run id: the runs
-    /// that wait for a request, a page at a time, for a sweep of those
-    /// whose request was refused (A8 of the review of #280; N3 of the
-    /// re-check of #291). A row with an answer is an ended run (F1 of the
-    /// re-check of #291 at `fc0021d5`): no sweep reads it.
-    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+    /// Every row with no answer that no claim holds at `now_ms`, whose run
+    /// id sorts after `after` (`""` for the first), at most `limit`, by run
+    /// id: not claimed yet, or claimed under a lease that passed, the
+    /// condition a claim ([`take_suspended`]) finds a row free by. These are
+    /// the runs that wait for a request, or whose claimer stopped, a page at
+    /// a time, for a sweep of those whose request refused their call (A8 of
+    /// the review of #280; N3 of the re-check of #291; ruling 1 on the
+    /// tester's H tests of #419). A row with an answer is an ended run:
+    /// never swept (F1 of the re-check of #291 at `fc0021d5`; M2 of the
+    /// re-check of #368).
+    ///
+    /// [`take_suspended`]: SuspendedStore::take_suspended
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
     /// by compare-and-set: the row as stored, `None` when it waits for
@@ -163,17 +259,114 @@ pub trait SuspendedStore: Send + Sync {
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError>;
 
+    /// Claims run `run_id`'s row with `claim` to end it, reading none of its
+    /// columns, so a row that does not decode can be claimed too: `true` for
+    /// the one caller that claimed it. A row that keeps an answer, is
+    /// claimed under a lease that holds, or is not stored is not claimed
+    /// (M2 of the re-check of #368 at `4cf7ae16`). Its lease is
+    /// [`LEASE_GRACE_MS`] from `claim.now_ms`, in every store: an end takes
+    /// no run time, so the run's wall-time limit (which a row that does not
+    /// decode may not even hold) is not added.
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
+
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
-    /// later `resume_run` of the run gets. A run with no row keeps none.
+    /// later `resume_run` of the run gets. A run with no row keeps none. A
+    /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
 
+    /// Keeps run `run_id`'s refusal, `sealed`, in its row until `until_ms`,
+    /// for the first caller answered with it to take ([`take_kept`]), and
+    /// that end in clear, in one transaction (point 3 of the re-check of
+    /// #368, and S1 of the tester's read). A run with no row keeps neither.
+    ///
+    /// [`take_kept`]: SuspendedStore::take_kept
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError>;
+
+    /// The runs whose kept refusal ends at or before `now_ms` by its end in
+    /// clear, earliest end first, at most `limit` (S1 of the tester's read
+    /// of #368): however many other kept answers the store holds, a sweep
+    /// reads only these. The clear end is a hint; the sealed answer decides.
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError>;
+
+    /// Sets run `run_id`'s refusal end in clear to `until_ms`, or removes
+    /// it (`None`): a sweep puts back the sealed end over one that was
+    /// changed, and drops one whose run keeps no refusal.
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError>;
+
     /// Removes run `run_id`'s row: a run that ended on its request's
-    /// refusal, which the journal records (A8 of the review of #280).
+    /// refusal, which the journal records (A8 of the review of #280). Its
+    /// script key goes with it; its joins stay, for `runs show`.
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
 
     /// Marks run `run_id`'s row as run by no process: its run suspended or
     /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError>;
+
+    /// Keeps `script`, the script key of its run's row (#341), in place of
+    /// an earlier one of the run.
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError>;
+
+    /// Stores a run that waits, all or none (N1 of the re-check of #368):
+    /// `row` (with its other requests), its script key `script` when it has
+    /// one, and its new requests `approvals`. No request is then stored
+    /// whose run is not, and no stored run lacks its requests or its key.
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError>;
+
+    /// The runs of `user` whose script key is `conversation` and
+    /// `script_mac`, that are stored and wait (no final answer kept), by
+    /// run id, at most [`MAX_JOIN_CANDIDATES`] (#341, criterion 1).
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// The runs of `user` whose script key is `conversation` and
+    /// `script_mac` and that keep a refusal no caller took yet (point 3 of
+    /// the re-check of #368), newest run id first, at most
+    /// [`MAX_JOIN_CANDIDATES`]. Only runs with an end in
+    /// `suspended_refusals` (M1 of the re-check at `4cf7ae16`): a run's own
+    /// final answer is kept for good, so runs of the script that finished
+    /// would otherwise fill the limit and hide the refusal.
+    async fn refused_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError>;
+
+    /// Removes run `run_id`'s row and its script key, if the row still
+    /// keeps `answer`, by compare-and-set: `true` for the one caller that
+    /// removed it (point 3 of the re-check of #368).
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError>;
+
+    /// The stored runs of `user` in `conversation`, at most `limit`: those
+    /// that wait, oldest run id first, then those whose final answer is
+    /// kept, newest run id first (#341, criterion 6).
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError>;
+
+    /// Records `join`, a resubmission that joined its run (#341).
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError>;
+
+    /// The joins of run `run_id`, oldest first, at most
+    /// [`MAX_JOINS_SHOWN`].
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError>;
 }
 
 impl ResultKey {
@@ -294,6 +487,9 @@ fn state_data(tag: &[u8], run_id: &str, user: &str) -> Vec<u8> {
 /// The suspended rows of a [`MemoryStore`], by run.
 pub(crate) type MemorySuspended = HashMap<String, SuspendedRow>;
 
+/// The script keys of a [`MemoryStore`]'s suspended rows, by run.
+pub(crate) type MemoryScripts = HashMap<String, SuspendedScript>;
+
 #[async_trait]
 impl SuspendedStore for MemoryStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
@@ -311,7 +507,43 @@ impl SuspendedStore for MemoryStore {
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
         if let Some(row) = self.suspended_rows().get_mut(run_id) {
             row.answer = Some(sealed.to_vec());
+            self.suspended_refusals().remove(run_id);
         }
+        Ok(())
+    }
+
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+            row.answer = Some(sealed.to_vec());
+            self.suspended_refusals()
+                .insert(run_id.to_owned(), until_ms);
+        }
+        Ok(())
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        let mut due: Vec<(u64, String)> = self
+            .suspended_refusals()
+            .iter()
+            .filter(|(_, until)| **until <= now_ms)
+            .map(|(run_id, until)| (*until, run_id.clone()))
+            .collect();
+        due.sort();
+        due.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(due.into_iter().map(|(_, run_id)| run_id).collect())
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        let mut refusals = self.suspended_refusals();
+        match until_ms {
+            Some(until) => refusals.insert(run_id.to_owned(), until),
+            None => refusals.remove(run_id),
+        };
         Ok(())
     }
 
@@ -321,7 +553,188 @@ impl SuspendedStore for MemoryStore {
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
         self.suspended_rows().remove(run_id);
+        self.suspended_scripts().remove(run_id);
+        self.suspended_refusals().remove(run_id);
         Ok(())
+    }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        self.suspended_scripts()
+            .insert(script.run_id.clone(), script.clone());
+        Ok(())
+    }
+
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError> {
+        // Under one hold of every table it writes, checked before any
+        // write, so it stores all or nothing.
+        let mut rows = self.suspended_rows();
+        let mut scripts = self.suspended_scripts();
+        let mut requests = self.approvals();
+        if let Some(stored) = approvals
+            .iter()
+            .find(|approval| requests.rows.contains_key(&approval.approval_id))
+        {
+            return Err(StoreError::new(format!(
+                "approval `{}` is stored already",
+                stored.approval_id
+            )));
+        }
+        rows.insert(
+            row.run_id.clone(),
+            SuspendedRow {
+                taken: false,
+                answer: None,
+                claimer: None,
+                lease_until_ms: 0,
+                ..row.clone()
+            },
+        );
+        if let Some(script) = script {
+            scripts.insert(script.run_id.clone(), script.clone());
+        }
+        for approval in approvals {
+            requests
+                .rows
+                .insert(approval.approval_id.clone(), approval.clone());
+        }
+        Ok(())
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.suspended_rows();
+        let mut runs: Vec<String> = self
+            .suspended_scripts()
+            .values()
+            .filter(|s| s.user == user && s.conversation == conversation)
+            .filter(|s| s.script_mac == script_mac)
+            .filter(|s| {
+                rows.get(&s.run_id)
+                    .is_some_and(|row| row.user == user && row.answer.is_none())
+            })
+            .map(|s| s.run_id.clone())
+            .collect();
+        runs.sort();
+        runs.truncate(usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX));
+        Ok(runs)
+    }
+
+    async fn refused_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.suspended_rows();
+        let refusals = self.suspended_refusals();
+        let mut runs: Vec<String> = self
+            .suspended_scripts()
+            .values()
+            .filter(|s| s.user == user && s.conversation == conversation)
+            .filter(|s| s.script_mac == script_mac)
+            .filter(|s| refusals.contains_key(&s.run_id))
+            .filter(|s| {
+                rows.get(&s.run_id)
+                    .is_some_and(|row| row.user == user && row.answer.is_some())
+            })
+            .map(|s| s.run_id.clone())
+            .collect();
+        runs.sort_by(|a, b| b.cmp(a));
+        runs.truncate(usize::try_from(MAX_JOIN_CANDIDATES).unwrap_or(usize::MAX));
+        Ok(runs)
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        let mut scripts = self.suspended_scripts();
+        if rows.get(run_id).and_then(|row| row.answer.as_deref()) != Some(answer) {
+            return Ok(false);
+        }
+        rows.remove(run_id);
+        scripts.remove(run_id);
+        self.suspended_refusals().remove(run_id);
+        Ok(true)
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        let rows = self.suspended_rows();
+        let mut waiting = Vec::new();
+        let mut finished = Vec::new();
+        for script in self.suspended_scripts().values() {
+            if script.user != user || script.conversation != conversation {
+                continue;
+            }
+            match rows.get(&script.run_id) {
+                Some(row) if row.user == user && row.answer.is_none() => {
+                    waiting.push(script.run_id.clone());
+                }
+                Some(row) if row.user == user => finished.push(script.run_id.clone()),
+                _ => {}
+            }
+        }
+        waiting.sort();
+        finished.sort_by(|a, b| b.cmp(a));
+        let listed = waiting
+            .into_iter()
+            .map(|run_id| ConversationRun {
+                run_id,
+                finished: false,
+            })
+            .chain(finished.into_iter().map(|run_id| ConversationRun {
+                run_id,
+                finished: true,
+            }))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect();
+        Ok(listed)
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        let mut joins = self.suspended_joins();
+        let kept = joins
+            .iter()
+            .filter(|kept| kept.run_id == join.run_id)
+            .count();
+        if kept < usize::try_from(MAX_JOINS_SHOWN).unwrap_or(usize::MAX) {
+            joins.push(SuspendedJoin {
+                count: 1,
+                ..join.clone()
+            });
+        } else if let Some(last) = joins
+            .iter_mut()
+            .rev()
+            .find(|kept| kept.run_id == join.run_id)
+        {
+            last.count += 1;
+        }
+        Ok(())
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        let mut joins: Vec<SuspendedJoin> = self
+            .suspended_joins()
+            .iter()
+            .filter(|join| join.run_id == run_id)
+            .cloned()
+            .collect();
+        // Oldest first, then as recorded, as the table's `rowid` orders them.
+        joins.sort_by_key(|join| join.at_ms);
+        joins.truncate(usize::try_from(MAX_JOINS_SHOWN).unwrap_or(usize::MAX));
+        Ok(joins)
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
@@ -331,11 +744,20 @@ impl SuspendedStore for MemoryStore {
         Ok(())
     }
 
-    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken && row.answer.is_none() && row.run_id.as_str() > after)
+            .filter(|row| {
+                (!row.taken || row.lease_until_ms <= now_ms)
+                    && row.answer.is_none()
+                    && row.run_id.as_str() > after
+            })
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -351,6 +773,7 @@ impl SuspendedStore for MemoryStore {
     ) -> Result<Option<SuspendedRow>, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).and_then(|row| {
+            // A row that keeps its answer ended: never claimed again (M2).
             let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
             (free && row.approval_id == approval_id).then(|| {
                 row.taken = true;
@@ -358,6 +781,19 @@ impl SuspendedStore for MemoryStore {
                 row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
                 row.clone()
             })
+        }))
+    }
+
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        Ok(rows.get_mut(run_id).is_some_and(|row| {
+            let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
+            if free {
+                row.taken = true;
+                row.claimer = Some(claim.claimer.clone());
+                row.lease_until_ms = claim.now_ms.saturating_add(LEASE_GRACE_MS);
+            }
+            free
         }))
     }
 }
@@ -378,24 +814,38 @@ fn sequence_of(sequence: u64) -> Result<i64, StoreError> {
     i64::try_from(sequence).map_err(|_| StoreError::new("a sequence past what SQLite holds"))
 }
 
+/// Warns, once per process, of a stored row that does not decode.
+fn undecodable_once(error: &StoreError) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(error = %error, "a stored run's row does not decode; sweeps leave it out");
+    }
+}
+
+/// A column of a row read that does not decode.
+fn bad(error: sqlx::Error) -> StoreError {
+    StoreError::undecodable(error.to_string())
+}
+
 fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
-    let sequence: i64 = row.try_get("sequence").map_err(sql)?;
-    let taken: i64 = row.try_get("taken").map_err(sql)?;
-    let wall_ms: i64 = row.try_get("wall_ms").map_err(sql)?;
-    let lease: i64 = row.try_get("lease_until_ms").map_err(sql)?;
-    let live: i64 = row.try_get("live_until_ms").map_err(sql)?;
+    let sequence: i64 = row.try_get("sequence").map_err(bad)?;
+    let taken: i64 = row.try_get("taken").map_err(bad)?;
+    let wall_ms: i64 = row.try_get("wall_ms").map_err(bad)?;
+    let lease: i64 = row.try_get("lease_until_ms").map_err(bad)?;
+    let live: i64 = row.try_get("live_until_ms").map_err(bad)?;
     Ok(SuspendedRow {
-        run_id: row.try_get("run_id").map_err(sql)?,
-        user: row.try_get("user").map_err(sql)?,
-        approval_id: row.try_get("approval_id").map_err(sql)?,
-        sequence: u64::try_from(sequence).map_err(|_| StoreError::new("a negative sequence"))?,
+        run_id: row.try_get("run_id").map_err(bad)?,
+        user: row.try_get("user").map_err(bad)?,
+        approval_id: row.try_get("approval_id").map_err(bad)?,
+        sequence: u64::try_from(sequence)
+            .map_err(|_| StoreError::undecodable("a negative sequence"))?,
         taken: taken != 0,
         wall_ms: u64::try_from(wall_ms).unwrap_or(0),
-        claimer: row.try_get("claimer").map_err(sql)?,
+        claimer: row.try_get("claimer").map_err(bad)?,
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
         live_until_ms: u64::try_from(live).unwrap_or(0),
-        sealed: row.try_get("sealed").map_err(sql)?,
-        answer: row.try_get("answer").map_err(sql)?,
+        sealed: row.try_get("sealed").map_err(bad)?,
+        answer: row.try_get("answer").map_err(bad)?,
         also: Vec::new(),
     })
 }
@@ -413,13 +863,17 @@ async fn also_of<'c>(
     .fetch_all(executor)
     .await
     .map_err(sql)?;
+    // A request row that does not decode makes its run's row undecodable,
+    // as a column of the row itself does (the re-check of #368 at
+    // `4cf7ae16`): every caller then skips or ends such a run, and none
+    // fails whole on it.
     rows.iter()
         .map(|row| {
-            let sequence: i64 = row.try_get("sequence").map_err(sql)?;
+            let sequence: i64 = row.try_get("sequence").map_err(bad)?;
             Ok(AlsoWaits {
-                approval_id: row.try_get("approval_id").map_err(sql)?,
+                approval_id: row.try_get("approval_id").map_err(bad)?,
                 sequence: u64::try_from(sequence)
-                    .map_err(|_| StoreError::new("a negative sequence"))?,
+                    .map_err(|_| StoreError::undecodable("a negative sequence"))?,
             })
         })
         .collect()
@@ -436,47 +890,11 @@ impl SqliteStore {
 #[async_trait]
 impl SuspendedStore for SqliteStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        sqlx::query(
-            "INSERT INTO suspended
-                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
-                  live_until_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
-             ON CONFLICT (run_id) DO UPDATE SET
-                 user = excluded.user, approval_id = excluded.approval_id,
-                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
-                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
-        )
-        .bind(&row.run_id)
-        .bind(&row.user)
-        .bind(&row.approval_id)
-        .bind(sequence_of(row.sequence)?)
-        .bind(&row.sealed)
-        .bind(int(row.wall_ms))
-        .bind(int(row.live_until_ms))
-        .execute(&mut *transaction)
-        .await
-        .map_err(sql)?;
-        sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
-            .bind(&row.run_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
-        for also in &row.also {
-            sqlx::query(
-                "INSERT INTO suspended_requests (run_id, approval_id, sequence)
-                 VALUES (?1, ?2, ?3)",
-            )
-            .bind(&row.run_id)
-            .bind(&also.approval_id)
-            .bind(sequence_of(also.sequence)?)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
-        }
+        put_row_on(&mut transaction, row).await?;
         transaction.commit().await.map_err(sql)?;
         Ok(())
     }
@@ -497,21 +915,40 @@ impl SuspendedStore for SqliteStore {
         }
     }
 
-    async fn unclaimed(&self, after: &str, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
+        // Free as `take_suspended` finds a row free: not claimed, or past
+        // its claim's lease, and with no answer.
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                     claimer, lease_until_ms, live_until_ms
-             FROM suspended WHERE taken = 0 AND answer IS NULL AND run_id > ?2
+             FROM suspended
+             WHERE answer IS NULL AND (taken = 0 OR lease_until_ms <= ?3) AND run_id > ?2
              ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
         .bind(after)
+        .bind(int(now_ms))
         .fetch_all(self.pool())
         .await
         .map_err(sql)?;
         let mut unclaimed = Vec::with_capacity(rows.len());
         for row in &rows {
-            unclaimed.push(self.with_also(row_of(row)?).await?);
+            // A row that does not decode fails no sweep (N2 of the re-check
+            // of #368): it is skipped, and said once.
+            match row_of(row) {
+                Ok(decoded) => match self.with_also(decoded).await {
+                    Ok(decoded) => unclaimed.push(decoded),
+                    // Its request list does not decode: skipped as well.
+                    Err(error) if error.is_undecodable() => undecodable_once(&error),
+                    Err(error) => return Err(error),
+                },
+                Err(error) => undecodable_once(&error),
+            }
         }
         Ok(unclaimed)
     }
@@ -522,13 +959,15 @@ impl SuspendedStore for SqliteStore {
         approval_id: &str,
         claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
-        // One statement: only one claim finds the row free, with no answer,
-        // and unclaimed or past its lease.
+        let _turn = self.write_turn().await?;
+        // One statement: only one claim finds the row free, unclaimed or
+        // past its lease, and never one that keeps its answer (M2 of the
+        // re-check of #368 at `4cf7ae16`; F1 of the re-check of #291).
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?3,
                  lease_until_ms = ?4 + wall_ms + ?5
-             WHERE run_id = ?1 AND approval_id = ?2
-                 AND answer IS NULL AND (taken = 0 OR lease_until_ms <= ?4)
+             WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?4)
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                  claimer, lease_until_ms, live_until_ms",
         )
@@ -546,10 +985,32 @@ impl SuspendedStore for SqliteStore {
         }
     }
 
+    async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let claimed = sqlx::query(
+            "UPDATE suspended SET taken = 1, claimer = ?2,
+                 lease_until_ms = ?3 + ?4
+             WHERE run_id = ?1 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?3)",
+        )
+        .bind(run_id)
+        .bind(&claim.claimer)
+        .bind(int(claim.now_ms))
+        .bind(int(LEASE_GRACE_MS))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?
+        .rows_affected();
+        Ok(claimed == 1)
+    }
+
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
+            "DELETE FROM suspended_scripts WHERE run_id = ?1",
+            "DELETE FROM suspended_refusals WHERE run_id = ?1",
             "DELETE FROM suspended WHERE run_id = ?1",
         ] {
             sqlx::query(statement)
@@ -563,6 +1024,7 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
         sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
             .bind(run_id)
             .execute(self.pool())
@@ -572,14 +1034,364 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
         sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
             .bind(sealed)
             .bind(run_id)
-            .execute(self.pool())
+            .execute(&mut *transaction)
             .await
             .map_err(sql)?;
+        sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
         Ok(())
     }
+
+    async fn put_refusal(
+        &self,
+        run_id: &str,
+        sealed: &[u8],
+        until_ms: u64,
+    ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        let kept = sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
+            .bind(sealed)
+            .bind(run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        if kept {
+            sqlx::query(
+                "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, ?2)
+                 ON CONFLICT (run_id) DO UPDATE SET until_ms = excluded.until_ms",
+            )
+            .bind(run_id)
+            .bind(i64::try_from(until_ms).unwrap_or(i64::MAX))
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT run_id FROM suspended_refusals WHERE until_ms <= ?1
+             ORDER BY until_ms, run_id LIMIT ?2",
+        )
+        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .bind(i64::from(limit))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        let query = match until_ms {
+            Some(until) => sqlx::query(
+                "INSERT INTO suspended_refusals (run_id, until_ms) VALUES (?1, ?2)
+                 ON CONFLICT (run_id) DO UPDATE SET until_ms = excluded.until_ms",
+            )
+            .bind(run_id)
+            .bind(i64::try_from(until).unwrap_or(i64::MAX)),
+            None => sqlx::query("DELETE FROM suspended_refusals WHERE run_id = ?1").bind(run_id),
+        };
+        query.execute(self.pool()).await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut connection = self.pool().acquire().await.map_err(sql)?;
+        put_script_on(&mut connection, script).await
+    }
+
+    async fn store_waiting(
+        &self,
+        row: &SuspendedRow,
+        script: Option<&SuspendedScript>,
+        approvals: &[crate::approvals::ApprovalRow],
+    ) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        put_row_on(&mut transaction, row).await?;
+        if let Some(script) = script {
+            put_script_on(&mut transaction, script).await?;
+        }
+        for approval in approvals {
+            crate::approvals::insert_approval_on(&mut transaction, approval).await?;
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn waiting_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND c.script_mac = ?3
+               AND s.user = ?1 AND s.answer IS NULL
+             ORDER BY c.run_id LIMIT ?4",
+        )
+        .bind(user)
+        .bind(conversation)
+        .bind(script_mac)
+        .bind(i64::from(MAX_JOIN_CANDIDATES))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn refused_scripts(
+        &self,
+        user: &str,
+        conversation: &str,
+        script_mac: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar(
+            "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             JOIN suspended_refusals AS r ON r.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND c.script_mac = ?3
+               AND s.user = ?1 AND s.answer IS NOT NULL
+             ORDER BY c.run_id DESC LIMIT ?4",
+        )
+        .bind(user)
+        .bind(conversation)
+        .bind(script_mac)
+        .bind(i64::from(MAX_JOIN_CANDIDATES))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)
+    }
+
+    async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let taken = sqlx::query("DELETE FROM suspended WHERE run_id = ?1 AND answer = ?2")
+            .bind(run_id)
+            .bind(answer)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        if taken {
+            for statement in [
+                "DELETE FROM suspended_requests WHERE run_id = ?1",
+                "DELETE FROM suspended_scripts WHERE run_id = ?1",
+                "DELETE FROM suspended_refusals WHERE run_id = ?1",
+            ] {
+                sqlx::query(statement)
+                    .bind(run_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(sql)?;
+            }
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(taken)
+    }
+
+    async fn conversation_runs(
+        &self,
+        user: &str,
+        conversation: &str,
+        limit: u32,
+    ) -> Result<Vec<ConversationRun>, StoreError> {
+        const WAITING: &str = "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND s.user = ?1 AND s.answer IS NULL
+             ORDER BY c.run_id ASC LIMIT ?3";
+        const FINISHED: &str = "SELECT c.run_id FROM suspended_scripts AS c
+             JOIN suspended AS s ON s.run_id = c.run_id
+             WHERE c.user = ?1 AND c.conversation = ?2 AND s.user = ?1
+               AND s.answer IS NOT NULL
+             ORDER BY c.run_id DESC LIMIT ?3";
+        let mut listed = Vec::new();
+        for finished in [false, true] {
+            let left = u64::from(limit).saturating_sub(listed.len() as u64);
+            if left == 0 {
+                break;
+            }
+            let text = if finished { FINISHED } else { WAITING };
+            let runs: Vec<String> = sqlx::query_scalar(text)
+                .bind(user)
+                .bind(conversation)
+                .bind(i64::try_from(left).unwrap_or(i64::MAX))
+                .fetch_all(self.pool())
+                .await
+                .map_err(sql)?;
+            listed.extend(
+                runs.into_iter()
+                    .map(|run_id| ConversationRun { run_id, finished }),
+            );
+        }
+        Ok(listed)
+    }
+
+    async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        // At most `MAX_JOINS_SHOWN` rows a run, what `runs show` reads: past
+        // them a join is counted on the run's last row (F7 of the review of
+        // #368). `BEGIN IMMEDIATE`: the count and the write are one.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let kept: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM suspended_joins WHERE run_id = ?1")
+                .bind(&join.run_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        if kept < i64::from(MAX_JOINS_SHOWN) {
+            sqlx::query(
+                "INSERT INTO suspended_joins (run_id, at_ms, conversation, count)
+                 VALUES (?1, ?2, ?3, 1)",
+            )
+            .bind(&join.run_id)
+            .bind(int(join.at_ms))
+            .bind(&join.conversation)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        } else {
+            sqlx::query(
+                "UPDATE suspended_joins SET count = count + 1 WHERE rowid =
+                     (SELECT MAX(rowid) FROM suspended_joins WHERE run_id = ?1)",
+            )
+            .bind(&join.run_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+        joins_in(self.pool(), run_id).await
+    }
+}
+
+/// The joins of run `run_id` in `pool`, oldest first, at most
+/// [`MAX_JOINS_SHOWN`] (#341): what `runs show` reads too.
+pub(crate) async fn joins_in(
+    pool: &sqlx::SqlitePool,
+    run_id: &str,
+) -> Result<Vec<SuspendedJoin>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT run_id, at_ms, conversation, count FROM suspended_joins
+         WHERE run_id = ?1 ORDER BY at_ms, rowid LIMIT ?2",
+    )
+    .bind(run_id)
+    .bind(i64::from(MAX_JOINS_SHOWN))
+    .fetch_all(pool)
+    .await
+    .map_err(sql)?;
+    rows.iter()
+        .map(|row| {
+            Ok(SuspendedJoin {
+                run_id: row.try_get("run_id").map_err(sql)?,
+                at_ms: u64::try_from(row.try_get::<i64, _>("at_ms").map_err(sql)?).unwrap_or(0),
+                conversation: row.try_get("conversation").map_err(sql)?,
+                count: u64::try_from(row.try_get::<i64, _>("count").map_err(sql)?).unwrap_or(1),
+            })
+        })
+        .collect()
+}
+
+/// Stores `row` and its other requests on `connection`, in place of the
+/// run's earlier ones: inside the caller's transaction.
+async fn put_row_on(
+    connection: &mut sqlx::SqliteConnection,
+    row: &SuspendedRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO suspended
+                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
+                  live_until_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
+             ON CONFLICT (run_id) DO UPDATE SET
+                 user = excluded.user, approval_id = excluded.approval_id,
+                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
+                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
+                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
+    )
+    .bind(&row.run_id)
+    .bind(&row.user)
+    .bind(&row.approval_id)
+    .bind(sequence_of(row.sequence)?)
+    .bind(&row.sealed)
+    .bind(int(row.wall_ms))
+    .bind(int(row.live_until_ms))
+    .execute(&mut *connection)
+    .await
+    .map_err(sql)?;
+    sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
+        .bind(&row.run_id)
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?;
+    for also in &row.also {
+        sqlx::query(
+            "INSERT INTO suspended_requests (run_id, approval_id, sequence)
+                 VALUES (?1, ?2, ?3)",
+        )
+        .bind(&row.run_id)
+        .bind(&also.approval_id)
+        .bind(sequence_of(also.sequence)?)
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?;
+    }
+    Ok(())
+}
+
+/// Stores `script` on `connection`, in place of the run's earlier key.
+async fn put_script_on(
+    connection: &mut sqlx::SqliteConnection,
+    script: &SuspendedScript,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO suspended_scripts (run_id, user, conversation, script_mac)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (run_id) DO UPDATE SET
+             user = excluded.user, conversation = excluded.conversation,
+             script_mac = excluded.script_mac",
+    )
+    .bind(&script.run_id)
+    .bind(&script.user)
+    .bind(&script.conversation)
+    .bind(&script.script_mac)
+    .execute(&mut *connection)
+    .await
+    .map_err(sql)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -603,6 +1415,96 @@ mod tests {
             answer: None,
             also: Vec::new(),
         }
+    }
+
+    /// N1 of the re-check of #368: a waiting run, its other request, its
+    /// script key and its requests are stored all or none. With each of
+    /// the four tables refusing writes in turn (a trigger), the write fails
+    /// and leaves no row in any of them; with none refusing, all are there.
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_stored_with_its_requests_all_or_none() {
+        let approval = |id: &str| crate::approvals::ApprovalRow {
+            approval_id: id.to_owned(),
+            run_id: "run_1".to_owned(),
+            user: "local".to_owned(),
+            kind: "call".to_owned(),
+            text: "a request".to_owned(),
+            created_ms: 0,
+            expires_at_ms: 10_000,
+            items: Vec::new(),
+            state: crate::approvals::ApprovalState::Pending,
+            tokens: std::collections::BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        };
+        let mut waiting = row("run_1", "apr_1");
+        waiting.also = vec![AlsoWaits {
+            approval_id: "apr_2".to_owned(),
+            sequence: 3,
+        }];
+        let script = SuspendedScript {
+            run_id: "run_1".to_owned(),
+            user: "local".to_owned(),
+            conversation: "c1".to_owned(),
+            script_mac: "m1".to_owned(),
+        };
+        let tables = [
+            "suspended",
+            "suspended_requests",
+            "suspended_scripts",
+            "approvals",
+        ];
+        let count = async |store: &SqliteStore| -> Vec<i64> {
+            let mut counts = Vec::new();
+            for table in tables {
+                counts.push(
+                    // The four table names above, never input.
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*) FROM {table}"
+                    )))
+                    .fetch_one(store.pool())
+                    .await
+                    .expect("count"),
+                );
+            }
+            counts
+        };
+        for refused in tables {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER refuse BEFORE INSERT ON {refused} \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            )))
+            .execute(store.pool())
+            .await
+            .expect("trigger");
+            let stored = store
+                .store_waiting(
+                    &waiting,
+                    Some(&script),
+                    &[approval("apr_1"), approval("apr_2")],
+                )
+                .await;
+            assert!(stored.is_err(), "{refused}: stored");
+            assert_eq!(count(&store).await, [0, 0, 0, 0], "{refused}: rows left");
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        store
+            .store_waiting(
+                &waiting,
+                Some(&script),
+                &[approval("apr_1"), approval("apr_2")],
+            )
+            .await
+            .expect("stored");
+        assert_eq!(count(&store).await, [1, 1, 1, 2]);
     }
 
     /// A claim by `who` at `now_ms`.
@@ -759,10 +1661,12 @@ mod tests {
         assert_eq!(store.suspended("run_9").await.expect("peek"), None);
     }
 
-    /// F1 of the re-check of #291 at `fc0021d5`: a stored row with an
+    /// F1 of the re-check of #291 at `fc0021d5`, and M2 of the re-check of
+    /// #368 at `4cf7ae16`: a stored row with an
     /// answer is an ended run. `take_suspended` never claims it, whether it
-    /// was never claimed or was claimed and its lease passed; `unclaimed`
-    /// does not list it. The row and its answer stay.
+    /// was never claimed or was claimed and its lease passed, and neither
+    /// does `claim_to_end`; `unclaimed` does not list it. The row and its
+    /// answer stay.
     async fn never_claims_an_answered_row(store: &dyn SuspendedStore) {
         let at = |now_ms| claim("srv_a", now_ms);
         // Never claimed, its answer kept.
@@ -777,6 +1681,12 @@ mod tests {
                 .await
                 .expect("take"),
             None
+        );
+        assert!(
+            !store
+                .claim_to_end("run_1", &at(10))
+                .await
+                .expect("claim to end")
         );
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
         assert!(!kept.taken);
@@ -802,16 +1712,23 @@ mod tests {
                 .expect("take"),
             None
         );
+        assert!(
+            !store
+                .claim_to_end("run_2", &past)
+                .await
+                .expect("claim to end")
+        );
         let kept = store.suspended("run_2").await.expect("peek").expect("kept");
         assert_eq!(kept.claimer.as_deref(), Some("srv_a"));
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
-        // A sweep lists only the row with no answer.
+        // A sweep lists only the row with no answer, even with every
+        // lease passed.
         store
             .put_suspended(&row("run_3", "apr_3"))
             .await
             .expect("put");
         let listed: Vec<String> = store
-            .unclaimed("", 100)
+            .unclaimed(u64::MAX, "", 100)
             .await
             .expect("unclaimed")
             .into_iter()
@@ -821,12 +1738,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_008_a_row_with_an_answer_is_never_claimed_in_memory() {
+    async fn app_006_a_row_with_an_answer_is_never_claimed_in_memory() {
         never_claims_an_answered_row(&MemoryStore::new()).await;
     }
 
     #[tokio::test]
-    async fn app_008_a_row_with_an_answer_is_never_claimed_in_sqlite() {
+    async fn app_006_a_row_with_an_answer_is_never_claimed_in_sqlite() {
         let dir = tempfile::tempdir().expect("dir");
         let store = SqliteStore::open(dir.path().join("journal.db"))
             .await
@@ -846,6 +1763,163 @@ mod tests {
             .await
             .expect("store");
         claims_once(&store).await;
+    }
+
+    /// `run_id`'s script key, of user `local`.
+    fn script(run_id: &str, conversation: &str, script_mac: &str) -> SuspendedScript {
+        SuspendedScript {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            conversation: conversation.to_owned(),
+            script_mac: script_mac.to_owned(),
+        }
+    }
+
+    /// #341: a waiting run is found by its user, conversation and script
+    /// MAC, never once its answer is kept or it was removed; a
+    /// conversation's runs list the waiting ones oldest first, then the
+    /// finished ones newest first; joins are kept, oldest first, and
+    /// outlive the row.
+    async fn finds_scripts(store: &dyn SuspendedStore) {
+        for (run_id, conversation, mac) in [
+            ("run_1", "c1", "m1"),
+            ("run_2", "c1", "m1"),
+            ("run_3", "c1", "m2"),
+            ("run_4", "c2", "m1"),
+            ("run_5", "c1", "m1"),
+            ("run_6", "c1", "m3"),
+        ] {
+            store
+                .put_suspended(&row(run_id, &format!("apr_{run_id}")))
+                .await
+                .expect("put");
+            store
+                .put_script(&script(run_id, conversation, mac))
+                .await
+                .expect("script");
+        }
+        let mut other = row("run_7", "apr_7");
+        other.user = "someone".to_owned();
+        store.put_suspended(&other).await.expect("put");
+        let mut theirs = script("run_7", "c1", "m1");
+        theirs.user = "someone".to_owned();
+        store.put_script(&theirs).await.expect("script");
+        store.put_answer("run_5", b"kept").await.expect("answer");
+        store.put_answer("run_6", b"kept").await.expect("answer");
+
+        let found = store
+            .waiting_scripts("local", "c1", "m1")
+            .await
+            .expect("read");
+        assert_eq!(found, ["run_1", "run_2"]);
+        assert!(
+            store
+                .waiting_scripts("local", "c3", "m1")
+                .await
+                .expect("read")
+                .is_empty()
+        );
+
+        let listed = store
+            .conversation_runs("local", "c1", 16)
+            .await
+            .expect("list");
+        let listed: Vec<(&str, bool)> = listed
+            .iter()
+            .map(|run| (run.run_id.as_str(), run.finished))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("run_1", false),
+                ("run_2", false),
+                ("run_3", false),
+                ("run_6", true),
+                ("run_5", true)
+            ]
+        );
+        let two = store
+            .conversation_runs("local", "c1", 2)
+            .await
+            .expect("list");
+        assert_eq!(two.len(), 2);
+
+        store.delete_suspended("run_1").await.expect("delete");
+        let found = store
+            .waiting_scripts("local", "c1", "m1")
+            .await
+            .expect("read");
+        assert_eq!(found, ["run_2"]);
+
+        for (at_ms, conversation) in [(20, "c1"), (10, "c9")] {
+            store
+                .put_join(&SuspendedJoin {
+                    run_id: "run_1".to_owned(),
+                    at_ms,
+                    conversation: conversation.to_owned(),
+                    count: 1,
+                })
+                .await
+                .expect("join");
+        }
+        let joins = store.joins("run_1").await.expect("joins");
+        let joins: Vec<(u64, &str)> = joins
+            .iter()
+            .map(|join| (join.at_ms, join.conversation.as_str()))
+            .collect();
+        assert_eq!(joins, [(10, "c9"), (20, "c1")]);
+        assert!(store.joins("run_2").await.expect("joins").is_empty());
+    }
+
+    /// F7 of the review of #368: a run keeps at most `MAX_JOINS_SHOWN`
+    /// rows; each join past them adds 1 to its last row's count, oldest
+    /// rows first and unchanged.
+    async fn counts_joins_past_the_bound(store: &dyn SuspendedStore) {
+        let shown = u64::from(MAX_JOINS_SHOWN);
+        for at_ms in 0..shown + 2 {
+            store
+                .put_join(&SuspendedJoin {
+                    run_id: "run_1".to_owned(),
+                    at_ms,
+                    conversation: "c1".to_owned(),
+                    count: 1,
+                })
+                .await
+                .expect("join");
+        }
+        let joins = store.joins("run_1").await.expect("joins");
+        assert_eq!(joins.len() as u64, shown);
+        assert!(joins[..joins.len() - 1].iter().all(|join| join.count == 1));
+        let last = joins.last().expect("a last row");
+        assert_eq!((last.at_ms, last.count), (shown - 1, 3));
+    }
+
+    #[tokio::test]
+    async fn app_006_joins_past_the_bound_are_counted_in_memory() {
+        counts_joins_past_the_bound(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_joins_past_the_bound_are_counted_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        counts_joins_past_the_bound(&store).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_found_by_its_script_in_memory() {
+        finds_scripts(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_waiting_run_is_found_by_its_script_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        finds_scripts(&store).await;
     }
 
     /// Q4 on #280: `doctor` counts the runs a `resume_run` could still
@@ -904,5 +1978,288 @@ mod tests {
         .expect("chmod");
         let reader = crate::JournalReader::open(&path).await.expect("reader");
         assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
+    }
+
+    /// S1 of the tester's read of #368: a kept refusal's end is kept in
+    /// clear with it, for the sweep, and goes with its row or its answer.
+    async fn keeps_refusal_ends(store: &dyn SuspendedStore) {
+        for run_id in ["run_1", "run_2", "run_3", "run_4"] {
+            store
+                .put_suspended(&row(run_id, "apr_1"))
+                .await
+                .expect("row");
+        }
+        store
+            .put_refusal("run_1", b"no", 300)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_2", b"no", 100)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_3", b"no", 200)
+            .await
+            .expect("refusal");
+        store
+            .put_refusal("run_4", b"no", 900)
+            .await
+            .expect("refusal");
+        // A run with no row keeps neither.
+        store
+            .put_refusal("run_none", b"no", 1)
+            .await
+            .expect("refusal");
+        assert_eq!(
+            store
+                .suspended("run_1")
+                .await
+                .expect("read")
+                .expect("row")
+                .answer,
+            Some(b"no".to_vec())
+        );
+        // Due by their end, earliest first, at most `limit`.
+        assert_eq!(
+            store.refusals_due(300, 10).await.expect("due"),
+            ["run_2", "run_3", "run_1"]
+        );
+        assert_eq!(
+            store.refusals_due(300, 2).await.expect("due"),
+            ["run_2", "run_3"]
+        );
+        assert!(store.refusals_due(99, 10).await.expect("due").is_empty());
+        // A final answer, a removal and a take each drop the end.
+        store.put_answer("run_2", b"done").await.expect("answer");
+        store.delete_suspended("run_3").await.expect("delete");
+        assert!(store.take_kept("run_1", b"no").await.expect("take"));
+        assert_eq!(
+            store.refusals_due(u64::MAX, 10).await.expect("due"),
+            ["run_4"]
+        );
+        // Set and removed by the sweep.
+        store.set_refusal_end("run_4", Some(50)).await.expect("set");
+        assert_eq!(store.refusals_due(50, 10).await.expect("due"), ["run_4"]);
+        store.set_refusal_end("run_4", None).await.expect("set");
+        assert!(
+            store
+                .refusals_due(u64::MAX, 10)
+                .await
+                .expect("due")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_a_kept_refusals_end_is_kept_in_clear_for_the_sweep() {
+        keeps_refusal_ends(&MemoryStore::new()).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        keeps_refusal_ends(&store).await;
+    }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 1: a run whose request
+    /// list does not decode (a sequence that is not a number, or one below
+    /// zero) is undecodable, as a row whose own column does not decode is;
+    /// `unclaimed` skips it and reads the others.
+    #[tokio::test]
+    async fn app_006_a_run_whose_requests_do_not_decode_is_skipped() {
+        for sequence in ["'not a number'", "-1"] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            store
+                .put_suspended(&row("run_1", "apr_1"))
+                .await
+                .expect("row");
+            store
+                .put_suspended(&row("run_2", "apr_2"))
+                .await
+                .expect("row");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO suspended_requests (run_id, approval_id, sequence) \
+                 VALUES ('run_1', 'apr_x', {sequence})"
+            )))
+            .execute(store.pool())
+            .await
+            .expect("insert");
+            let error = store.suspended("run_1").await.expect_err("does not decode");
+            assert!(error.is_undecodable(), "{sequence}: {error}");
+            let unclaimed = store
+                .unclaimed(0, "", 10)
+                .await
+                .expect("the others are read");
+            let ids: Vec<&str> = unclaimed.iter().map(|row| row.run_id.as_str()).collect();
+            assert_eq!(ids, ["run_2"], "{sequence}");
+        }
+    }
+
+    /// The re-check of #368 at `e6b6100f`: `claim_to_end` holds a lease of
+    /// [`LEASE_GRACE_MS`] from the claim's time in every store, whatever
+    /// the run's wall-time limit (`row` has 1,000 ms).
+    async fn ends_under_the_grace(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("row");
+        let claim = Claim {
+            claimer: "here".to_owned(),
+            now_ms: 5_000,
+        };
+        assert!(store.claim_to_end("run_1", &claim).await.expect("claim"));
+        let claimed = store.suspended("run_1").await.expect("read").expect("row");
+        assert_eq!(claimed.lease_until_ms, 5_000 + LEASE_GRACE_MS);
+    }
+
+    #[tokio::test]
+    async fn app_006_claim_to_end_leases_for_the_grace_in_both_stores() {
+        ends_under_the_grace(&MemoryStore::new()).await;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        ends_under_the_grace(&store).await;
+    }
+
+    /// #373 x #368 (the architect on #368, the read of `3c99b4ba`): the
+    /// SQLite writes #368 adds took the store's write turn in a merge
+    /// resolution, where it is easiest to lose again. With the turn held,
+    /// each fails within the busy time; with it free, each goes through.
+    #[tokio::test]
+    async fn gat_005_the_suspended_runs_writes_take_the_stores_write_turn() {
+        use std::future::Future;
+        use std::time::{Duration, Instant};
+
+        use crate::store::REFUSED_WITHIN;
+
+        /// `write`'s result, its value dropped, and how long it took.
+        async fn timed<T>(
+            write: impl Future<Output = Result<T, StoreError>>,
+        ) -> (Result<(), StoreError>, Duration) {
+            let begun = Instant::now();
+            let written = write.await.map(drop);
+            (written, begun.elapsed())
+        }
+
+        /// Each write once, in the order that lets the next go through.
+        async fn each(
+            store: &SqliteStore,
+            join: &SuspendedJoin,
+        ) -> Vec<(&'static str, (Result<(), StoreError>, Duration))> {
+            let waiting = row("run_1", "apr_1");
+            let first = script("run_1", "c1", "m1");
+            vec![
+                (
+                    "store_waiting",
+                    timed(store.store_waiting(&waiting, Some(&first), &[])).await,
+                ),
+                (
+                    "put_script",
+                    timed(store.put_script(&script("run_1", "c1", "m2"))).await,
+                ),
+                (
+                    "claim_to_end",
+                    timed(store.claim_to_end("run_1", &claim("w", 0))).await,
+                ),
+                (
+                    "put_refusal",
+                    timed(store.put_refusal("run_1", b"refused", 1_000)).await,
+                ),
+                (
+                    "set_refusal_end",
+                    timed(store.set_refusal_end("run_1", Some(2_000))).await,
+                ),
+                (
+                    "take_kept",
+                    timed(store.take_kept("run_1", b"refused")).await,
+                ),
+                ("put_join", timed(store.put_join(join)).await),
+            ]
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let busy = Duration::from_millis(250);
+        let store = SqliteStore::open_busy(
+            dir.path().join("journal.db"),
+            crate::store::Durability::Process,
+            busy,
+        )
+        .await
+        .expect("open");
+        let join = SuspendedJoin {
+            run_id: "run_1".to_owned(),
+            at_ms: 5,
+            conversation: "c1".to_owned(),
+            count: 1,
+        };
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            for (name, (written, took)) in each(&store, &join).await {
+                assert!(
+                    written.is_err(),
+                    "{name} wrote while the store's writer held the turn"
+                );
+                assert!(
+                    took < REFUSED_WITHIN,
+                    "{name} waited past {REFUSED_WITHIN:?}: {took:?}"
+                );
+            }
+        }
+        for (name, (written, _)) in each(&store, &join).await {
+            written.unwrap_or_else(|error| panic!("{name}, with the turn free: {error}"));
+        }
+        assert!(
+            store.suspended("run_1").await.expect("read").is_none(),
+            "take_kept took the run"
+        );
+        assert_eq!(store.joins("run_1").await.expect("read").len(), 1);
+    }
+
+    /// #376 x #291 (the architect's read of the merge of main into #291):
+    /// marking a run's row as run by no process is a write, so it takes
+    /// the store's write turn. While the store's writer holds the turn, it
+    /// fails as a busy store does, within the bound, and the row keeps its
+    /// `live_until_ms`. #368's
+    /// `gat_005_the_suspended_runs_writes_take_the_stores_write_turn` tests
+    /// the suspended runs' other writes, with the same bound; this one stays
+    /// apart, since it also checks that a refused mark leaves the row as it
+    /// was.
+    #[tokio::test]
+    async fn app_006_marking_a_run_free_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open_busy(
+            &dir.path().join("journal.db"),
+            crate::Durability::Process,
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .expect("open");
+        let live = SuspendedRow {
+            live_until_ms: 5_000,
+            ..row("run_1", "apr_1")
+        };
+        store.put_suspended(&live).await.expect("put");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            assert!(
+                store.not_running("run_1").await.is_err(),
+                "the row was marked while the store's writer held the turn"
+            );
+            let took = begun.elapsed();
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the mark waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
+        }
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row, Some(live.clone()), "the refused mark wrote");
+        store.not_running("run_1").await.expect("the turn is free");
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row.map(|row| row.live_until_ms), Some(0));
     }
 }
