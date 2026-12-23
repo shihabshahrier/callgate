@@ -2330,6 +2330,41 @@ mod tests {
         }
     }
 
+    /// #378, after the measurements of #417: a count kept for a later count
+    /// write (a short close's, E2 of the third read) is written once as the
+    /// store closes, so it reaches `doctor`'s totals though no later count
+    /// write came; a second close writes it no second time.
+    #[tokio::test]
+    async fn jrn_001_counts_kept_for_a_later_write_are_written_once_as_the_store_closes() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            store
+                .writes
+                .checkpoints
+                .as_ref()
+                .expect("serve's checkpoints")
+                .keep_short_close();
+            crate::Store::close(&store).await;
+            for opening in ["the first", "the second"] {
+                let store = SqliteStore::open_serving(&path, durability)
+                    .await
+                    .expect("open again");
+                let counts = store.wal_counts().await.expect("the counts");
+                assert_eq!(
+                    (counts.closes, counts.short_closes),
+                    (1, 1),
+                    "{}: after {opening} close, the short close kept for a later write",
+                    durability.as_str()
+                );
+                crate::Store::close(&store).await;
+            }
+        }
+    }
+
     /// #378, criterion 7: no write `serve` makes runs a checkpoint of its
     /// own. Every connection of the store `serve` opens reports
     /// `wal_autocheckpoint = 0`: all four of the pool's at once, and one the

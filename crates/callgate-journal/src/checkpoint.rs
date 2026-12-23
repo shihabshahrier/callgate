@@ -927,6 +927,20 @@ impl Shared {
         }
     }
 
+    /// A short close's count, kept for a later count write as `close`
+    /// keeps it (a test's stand-in for one).
+    #[cfg(test)]
+    pub(crate) fn keep_short_close(&self) {
+        keep(
+            &self.pending,
+            Count {
+                closes: 1,
+                short_closes: 1,
+                ..Count::default()
+            },
+        );
+    }
+
     /// The `busy_timeout` of the bound's connection and of the task's, in
     /// ms, read on each (the task's when it last opened one).
     #[cfg(test)]
