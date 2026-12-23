@@ -1928,6 +1928,9 @@ impl Scripts {
                     // (`Suspensions::at_stop`, point 2 of the re-check of
                     // #368): a run a join ended meanwhile is not journaled
                     // `suspended` after its end.
+                    // The test stage `run_stopping`: right before the store is
+                    // asked how the run stopped.
+                    hold_if_asked("run_stopping").await;
                     match self.suspensions.as_deref() {
                         Some(suspensions) => match suspensions.at_stop(&run_id).await {
                             AtStop::Claimed(row) => {

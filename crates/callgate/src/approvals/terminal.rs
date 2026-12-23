@@ -334,6 +334,15 @@ fn unknown(id: &str) -> Refusal {
 ///   the row, before the run's end is journaled and kept. So a test can let
 ///   another claimer take the run between the check and the end (C of the
 ///   architect's review of #396 at `d3c445c1`).
+/// - `run_stopping`: a run whose wait gave up past the short wait, a
+///   script's or a one-call run's, right before it asks the store how it
+///   stopped (`Suspensions::at_stop`: still waiting, claimed by another, or
+///   ended). So a test can claim or end the run between the two (N10 of
+///   the tester's list on #396).
+/// - `answer_journaling`: a stored one-call run's claimer, at the start of
+///   journaling the request's answer once, before the request is read. So
+///   a test can change the request or the chain before that read (N11 of
+///   the tester's list on #396).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in

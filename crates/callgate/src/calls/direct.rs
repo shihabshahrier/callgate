@@ -688,6 +688,9 @@ impl Calls {
                 // run: its own claim's only, so a claimer of this process
                 // keeps its own (F of the architect's review of #396; C of
                 // the review at `d3c445c1`).
+                // The test stage `run_stopping`: right before the store is
+                // asked how the run stopped.
+                crate::approvals::terminal::hold_if_asked("run_stopping").await;
                 match suspensions.at_stop(run_id).await {
                     AtStop::Claimed(row) => {
                         let_go(self, run_id, claim);
@@ -769,6 +772,8 @@ impl Calls {
             return false;
         };
         let engine = approver.engine();
+        // The test stage `answer_journaling`: before the request is read.
+        crate::approvals::terminal::hold_if_asked("answer_journaling").await;
         let request = match engine.row(approval_id).await {
             Ok(Some(request)) if request.state != ApprovalState::Pending => request,
             Ok(_) => return false,
