@@ -298,10 +298,11 @@ fn unknown(id: &str) -> Refusal {
 ///   print them. So a test can end `watch --json`'s stdin while a request
 ///   that read found is in hand (criterion 3 of #412).
 /// - `approval_journaled`: a continuation of a stored run (a resume, a
-///   `requestState` retry, the same script, or the start-up sweep) that
-///   journaled a request's `approval` record, once the record is in the
-///   store and before the run goes on or ends. So a test can stop a
-///   claimer after its record was stored (H of the review of #419).
+///   `requestState` retry, the same script or call, or the start-up sweep)
+///   that journaled a request's `approval` record, once the record is in
+///   the store and before the run goes on or ends; a one-call run's claimer
+///   too (C of the architect's review of #396 at `d3c445c1`). So a test can
+///   stop a claimer after its record was stored (H of the review of #419).
 /// - `call_claimed`: a stored one-call run's claimer (a `resume_run`, a
 ///   `requestState` retry or the identical call), after its claim and its
 ///   chain's check, before the tool is looked up. So a test can make the
@@ -319,11 +320,20 @@ fn unknown(id: &str) -> Refusal {
 ///   send is read for the dispatcher. So a test can let that time run out
 ///   between the decision and the send (N1 of the architect's review of
 ///   #396 at `7f02e192`).
+/// - `call_answered`: a stored one-call run's call, once its send returned,
+///   right before it checks that its claim still holds the row and
+///   journals the result. So a test can let another claimer take the run
+///   while the call is out (W of the architect's review of #396 at
+///   `d3c445c1`).
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds
 ///   the row and journals `run_finished`. So a test can release a claimer
 ///   after its lease (B of the review of #396).
+/// - `claim_held`: the same claimers, once that check said the claim holds
+///   the row, before the run's end is journaled and kept. So a test can let
+///   another claimer take the run between the check and the end (C of the
+///   architect's review of #396 at `d3c445c1`).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in
@@ -359,3 +369,37 @@ pub async fn hold_if_asked(stage: &str) {
 /// [`hold_if_asked`] in a build without test hooks: nothing.
 #[cfg(not(feature = "test-hooks"))]
 pub async fn hold_if_asked(_stage: &str) {}
+
+/// The test hook `held.json` (test-hooks builds only; C of the architect's
+/// review of #396 at `d3c445c1`): with `CALLGATE_TEST_STORE=hold:…:<dir>`,
+/// `serve` writes `<dir>/held.json` right before it returns each
+/// `tools/call`: for each run it keeps anything for, the parts it keeps
+/// ([`Calls::held`](crate::calls::Calls::held)), as a JSON object. So a test
+/// can see that a claimer that stopped running a run left nothing behind.
+/// Written whole, then renamed into place.
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn write_held_if_asked(calls: &crate::calls::Calls) {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return;
+    };
+    let Some((_, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return;
+    };
+    let dir = std::path::Path::new(dir);
+    let Ok(text) = serde_json::to_vec(&calls.held().await) else {
+        return;
+    };
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = dir.join(format!("held.json.{}.{write}", std::process::id()));
+    if std::fs::write(&partial, text).is_ok() {
+        let _ = std::fs::rename(&partial, dir.join("held.json"));
+    }
+}
+
+/// [`write_held_if_asked`] in a build without test hooks: nothing.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) async fn write_held_if_asked(_calls: &crate::calls::Calls) {}

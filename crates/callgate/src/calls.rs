@@ -46,7 +46,7 @@ use crate::observed::{MAX_SAMPLE_BYTES, Observations};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::sizes::{Shaped, SizeLimits};
-use crate::suspend::{Kept, Suspend};
+use crate::suspend::{Kept, RowHold, Suspend, Suspensions};
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
@@ -69,6 +69,12 @@ const REFUSED_RESULT_INTERVAL_MS: u64 = 60_000;
 const MAX_COUNTED_TOOLS: usize = 4096;
 
 /// The downstream servers' tools, and the calls to them.
+/// A claim on what this process keeps for a run ([`Calls::claims`]; C of
+/// the architect's review of #396 at `d3c445c1`): a number from a counter
+/// of the process, never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClaimToken(u64);
+
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
     gate: Gate,
@@ -138,9 +144,27 @@ pub(crate) struct Calls {
     /// on B1 of the architect's review of #396 at `34b9457c`). Such a run
     /// always has its entry in `run_conversations`, so one gone is an
     /// error that fails its calls and its answer closed, never "joined no
-    /// conversation". Not cleared by [`leave`](Self::leave), so an entry
-    /// another path removed under a live claimer still finds it.
+    /// conversation". Removed with the entry, only by the claim that holds
+    /// the run here ([`claims`](Self::claims)).
     resumed: Mutex<std::collections::HashSet<String>>,
+    /// The claim that holds what this process keeps for each run it runs
+    /// (C of the architect's review of #396 at `d3c445c1`): the run's
+    /// entry in `run_conversations`, its `resumed` mark, its taint and
+    /// plan, its telemetry span and the journal writer's state for it.
+    /// The run's start here takes one ([`start`](Self::start)), and so does
+    /// each claimer of its stored row, right after the store gave it the
+    /// row and before it puts anything in ([`take_claim`](Self::take_claim));
+    /// a newer claim drops what an older one kept, and reuses none of it. A
+    /// retry that runs a run with no stored row under its plan takes one
+    /// only when no claim holds the run here
+    /// ([`join_planned`](Self::join_planned)). Every addition, every
+    /// removal, every decision and the run's end are given their caller's
+    /// claim, and do nothing, or are refused, unless it is the current one:
+    /// a stale claimer never takes or changes the state of the claim that
+    /// runs the run now, whatever the order.
+    claims: Mutex<HashMap<String, u64>>,
+    /// The number of the next claim: a per-process counter.
+    next_claim: std::sync::atomic::AtomicU64,
     /// The latest stored activity this process read or wrote for each
     /// conversation, by key (#373): one whose activity is known to be
     /// within the touch margin is not touched again. A value is never later
@@ -291,6 +315,8 @@ impl Calls {
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
             resumed: Mutex::default(),
+            claims: Mutex::default(),
+            next_claim: std::sync::atomic::AtomicU64::new(1),
             stored_activity: Mutex::default(),
             principal_logged: std::sync::atomic::AtomicBool::new(false),
             suspensions: None,
@@ -505,8 +531,14 @@ impl Calls {
     ///
     /// A `direct` run (one call, not a script) keeps the rows its start
     /// read found, for its delivery (#373).
-    async fn join_conversation(&self, run_id: &str, from: &CallContext, direct: bool) -> String {
-        self.join_conversations(run_id, from, None, &[], direct)
+    async fn join_conversation(
+        &self,
+        run_id: &str,
+        claim: ClaimToken,
+        from: &CallContext,
+        direct: bool,
+    ) -> String {
+        self.join_conversations(run_id, claim, from, None, &[], direct)
             .await
     }
 
@@ -515,9 +547,14 @@ impl Calls {
     /// names it): the run decides with the union of their taint and its
     /// answer taints each of them. Its floor starts from `floor` as well,
     /// the one its stored run kept (J2 of the delta re-review of #281).
+    ///
+    /// Its entry is `claim`'s, and is put in only while that is the claim
+    /// that holds the run here (C of the architect's review of #396 at
+    /// `d3c445c1`): a stale claimer puts nothing in.
     async fn join_conversations(
         &self,
         run_id: &str,
+        claim: ClaimToken,
         from: &CallContext,
         also: Option<&str>,
         floor: &[String],
@@ -540,6 +577,10 @@ impl Calls {
         };
         let floor = union(floor, &labels_of(&rows));
         let key = keys[0].clone();
+        let claims = lock(&self.claims);
+        if claims.get(run_id) != Some(&claim.0) {
+            return key;
+        }
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
             RunConversation {
@@ -625,11 +666,23 @@ impl Calls {
     /// not read again for it. A script's calls read again at each call
     /// (F1 of the review of #281), and so does any later decision of the
     /// run, or one whose start could not read the store.
+    ///
+    /// Only under the claim that holds the run here (`claim`, its caller's;
+    /// C of the architect's review of #396 at `d3c445c1`): a stale one is
+    /// refused, failing closed.
     pub(crate) async fn decision_taint(
         &self,
         run_id: &str,
         caller: Caller,
+        claim: Option<ClaimToken>,
     ) -> Result<Vec<String>, ()> {
+        if !self.holds(run_id, claim) {
+            tracing::warn!(
+                run_id = %run_id,
+                "a newer claim runs this run here; this claimer's call is refused",
+            );
+            return Err(());
+        }
         if caller != Caller::Code {
             let mut runs = lock(&self.run_conversations);
             if let Some(conversation) = runs.get_mut(run_id)
@@ -697,25 +750,64 @@ impl Calls {
     /// the architect's review of #396 at `34b9457c`) has no conversation to
     /// taint and no floor to carry: its answer is withheld
     /// (`taint_unavailable`), now and for every later delivery.
-    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> Ended {
-        let conversation = lock(&self.run_conversations).remove(run_id);
-        let resumed = lock(&self.resumed).remove(run_id);
+    ///
+    /// It concludes under `claim`, its caller's, and only while that is the
+    /// claim that holds the run here (C of the architect's review of #396
+    /// at `d3c445c1`): it then takes what this process keeps for the run
+    /// (its entry, mark, taint and plan) and the claim with them, at once.
+    /// A stale claim's conclude takes nothing: `Err` with its answer
+    /// withheld ([`stale_claim`]), and its caller journals no end.
+    async fn conclude(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        answer: &CallToolResult,
+    ) -> Result<Ended, Ended> {
+        let taken = {
+            let mut claims = lock(&self.claims);
+            if claim.is_none() || claims.get(run_id).copied() != claim.map(|claim| claim.0) {
+                None
+            } else {
+                claims.remove(run_id);
+                let conversation = lock(&self.run_conversations).remove(run_id);
+                let resumed = lock(&self.resumed).remove(run_id);
+                let run_taint = self.run_taint(run_id);
+                lock(&self.taints).remove(run_id);
+                lock(&self.plans).remove(run_id);
+                Some((conversation, resumed, run_taint))
+            }
+        };
+        let Some((conversation, resumed, run_taint)) = taken else {
+            tracing::warn!(
+                run_id = %run_id,
+                "a newer claim runs this run here; this claimer's end is refused",
+            );
+            let withheld = error_result(&stale_claim(run_id));
+            return Err(Ended {
+                answer: withheld.clone(),
+                kept: Kept {
+                    answer: withheld,
+                    taint: Vec::new(),
+                    refused_until_ms: None,
+                },
+            });
+        };
         let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
             tracing::error!(
                 run_id = %run_id,
                 "a resumed run's conversations are not known here; its answer is withheld",
             );
             let withheld = error_result(&taint_unavailable_answer());
-            return Ended {
+            return Ok(Ended {
                 answer: withheld.clone(),
                 kept: Kept {
                     answer: withheld,
-                    taint: self.run_taint(run_id),
+                    taint: run_taint,
                     refused_until_ms: None,
                 },
-            };
+            });
         };
-        let taint = union(&self.run_taint(run_id), &conversation.floor);
+        let taint = union(&run_taint, &conversation.floor);
         let delivered = self
             .deliver(
                 run_id,
@@ -726,14 +818,14 @@ impl Calls {
                 &conversation.start_rows,
             )
             .await;
-        Ended {
+        Ok(Ended {
             answer: delivered,
             kept: Kept {
                 answer: answer.clone(),
                 taint,
                 refused_until_ms: None,
             },
-        }
+        })
     }
 
     /// A suspended run's kept answer, as a later `resume_run` from `from`
@@ -1215,6 +1307,9 @@ impl Calls {
         wall: Option<Duration>,
     ) -> String {
         let run_id = self.run_ids.next();
+        // What this process keeps for the run is its start's claim's (C of
+        // the architect's review of #396 at `d3c445c1`).
+        let claim = self.take_claim(&run_id);
         let mut run = RunRecord::without_script(&run_id)
             .mode(mode)
             .user(LOCAL_USER);
@@ -1224,7 +1319,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        run = run.conversation(self.join_conversation(&run_id, from, true).await);
+        run = run.conversation(self.join_conversation(&run_id, claim, from, true).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, mode, None, from.trace());
@@ -1245,6 +1340,7 @@ impl Calls {
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
+        let claim = self.take_claim(&run_id);
         let mut run = RunRecord::new(&run_id, "python")
             .user(LOCAL_USER)
             .mode("code")
@@ -1258,7 +1354,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        run = run.conversation(self.join_conversation(&run_id, from, false).await);
+        run = run.conversation(self.join_conversation(&run_id, claim, from, false).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, "code", Some(0), from.trace());
@@ -1281,8 +1377,9 @@ impl Calls {
         let run_id = self.start(mode, from, None).await;
         self.reject_in(&run_id, SEQUENCE, name, arguments, error, Caller::Direct)
             .await;
+        let claim = self.claim_of(&run_id);
         let answer = self
-            .finish(&run_id, RunEnd::Rejected, &error_result(error))
+            .finish(&run_id, claim, RunEnd::Rejected, &error_result(error))
             .await;
         // Stored before the model hears of it, as a decision is (GAT-001):
         // a refused call is in the journal by the time its answer is read.
@@ -1490,7 +1587,21 @@ impl Calls {
     /// labels, or a read output's run's taint, which comes in when the read
     /// happens. A label keeps the call that first added it and its place,
     /// and taint never shrinks within a run.
-    pub(crate) fn taint(&self, run_id: &str, added: impl IntoIterator<Item = Taint>) {
+    ///
+    /// Only under `claim` while it is the claim that holds the run here (C
+    /// of the architect's review of #396 at `d3c445c1`): a stale claimer's
+    /// taint goes nowhere, since what is kept for the run is a newer
+    /// claim's.
+    pub(crate) fn taint(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        added: impl IntoIterator<Item = Taint>,
+    ) {
+        let claims = lock(&self.claims);
+        if claim.is_none() || claims.get(run_id).copied() != claim.map(|claim| claim.0) {
+            return;
+        }
         let mut taints = lock(&self.taints);
         for taint in added {
             let run = taints.entry(run_id.to_owned()).or_default();
@@ -1500,18 +1611,16 @@ impl Calls {
         }
     }
 
-    /// Forgets run `run_id`'s taint and plan: the run has ended, or is
-    /// suspended, and its taint is rebuilt from its journal and its plan
-    /// read from its snapshot when it resumes (APP-006).
-    pub(crate) fn forget_run(&self, run_id: &str) {
-        lock(&self.taints).remove(run_id);
-        lock(&self.plans).remove(run_id);
-    }
-
     /// Run `run_id`'s calls are approved by the plan of request
     /// `approval_id`, which a person approved before the script ran
     /// (APP-001): an `ask` is answered from its bound sites first.
-    pub(crate) fn planned(&self, run_id: &str, approval_id: &str) {
+    /// Only under `claim` while it is the claim that holds the run here, as
+    /// for [`taint`](Self::taint).
+    pub(crate) fn planned(&self, run_id: &str, claim: Option<ClaimToken>, approval_id: &str) {
+        let claims = lock(&self.claims);
+        if claim.is_none() || claims.get(run_id).copied() != claim.map(|claim| claim.0) {
+            return;
+        }
         lock(&self.plans).insert(run_id.to_owned(), approval_id.to_owned());
     }
 
@@ -1705,6 +1814,29 @@ impl Calls {
             });
             return Started::Ended(CallEnd::Rejected(error));
         }
+        // The claim the call's runner holds on what this process keeps for
+        // the run (C of the architect's review of #396 at `d3c445c1`). A
+        // run with no way to be stored is never claimed again, so its
+        // start's claim is the only one. A stale claim's call is refused
+        // before anything is journaled for it: nothing decided, nothing
+        // sent (rule 4).
+        let claim = match &suspend {
+            Some(suspend) => suspend.stored.claim(),
+            None => self.claim_of(run_id),
+        };
+        if !self.holds(run_id, claim) {
+            tracing::warn!(
+                run_id = %run_id,
+                tool = %namespaced,
+                "a newer claim runs this run here; this claimer's call is not decided",
+            );
+            let error = stale_claim(run_id);
+            span.end(SpanEnd {
+                error_code: Some(error.code().as_str()),
+                ..SpanEnd::default()
+            });
+            return Started::Ended(CallEnd::Denied(error));
+        }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision. A
         // resumed run's call that asked has its record from before the run
@@ -1759,7 +1891,7 @@ impl Calls {
         // the read at its start (#373). One the store cannot return fails
         // the call closed. It is the run's floor, which a run stored at
         // this call keeps (J2).
-        let (state, floor) = match self.decision_taint(run_id, caller).await {
+        let (state, floor) = match self.decision_taint(run_id, caller, claim).await {
             Ok(labels) => (state.conversation_taint(labels.clone()), labels),
             Err(()) => (state.conversation_taint_unavailable(), Vec::new()),
         };
@@ -1827,6 +1959,7 @@ impl Calls {
             output_schema: tool.output_schema.clone(),
             why,
             suspend,
+            claim,
             floor,
             resume,
             planned,
@@ -1877,6 +2010,7 @@ impl Calls {
             output_schema,
             why,
             suspend,
+            claim,
             floor,
             resume,
             planned,
@@ -2068,6 +2202,12 @@ impl Calls {
                 call = call.timeout_within(timeout);
             }
         }
+        // A stored one-call run's claim, which its send checks before its
+        // result is journaled (W of the review at `d3c445c1`).
+        let holding = suspend
+            .as_ref()
+            .filter(|suspend| suspend.snapshot.call.is_some())
+            .map(|suspend| (suspend.suspensions, suspend.stored));
         Resolved::Ready(Box::new(Ready {
             run_id,
             seq,
@@ -2083,6 +2223,8 @@ impl Calls {
             output_schema,
             permit,
             rules,
+            holding,
+            claim,
         }))
     }
 
@@ -2203,6 +2345,8 @@ impl Calls {
             output_schema,
             permit,
             rules,
+            holding,
+            claim,
         } = ready;
         let started = Instant::now();
         let outcome = self
@@ -2210,6 +2354,32 @@ impl Calls {
             .call_sending(permit, call, progress, sent)
             .await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // A stored one-call run's claimer journals nothing more for its run
+        // once its claim no longer holds the row, its call's result included
+        // (W of the architect's review of #396 at `d3c445c1`; rule 3 of B):
+        // it checks right after its send returns, as its end does. The call
+        // was made, and another claimer has the run: what that claimer reads
+        // in the journal (an `allow` with no outcome) is `unknown_outcome`,
+        // so the result goes nowhere, and nothing it carries reaches the
+        // run's taint. The test stage `call_answered` holds here.
+        if let Some((suspensions, stored)) = holding {
+            crate::approvals::terminal::hold_if_asked("call_answered").await;
+            if let Some(held) = stored.held()
+                && !suspensions.still_holds(run_id, &held).await
+            {
+                tracing::warn!(
+                    run_id,
+                    tool = %namespaced,
+                    "another claim took the run while its call was sent; its result is not journaled",
+                );
+                span.end(SpanEnd {
+                    verdict: Some("allow"),
+                    rules,
+                    ..SpanEnd::default()
+                });
+                return CallEnd::Lost;
+            }
+        }
         // GAT-004 criterion 4: a result carries the server's content, as an
         // answer, an `isError` result or a JSON-RPC error with the server's
         // text (`protocol_error`), and taints the run before the worker sees
@@ -2223,6 +2393,7 @@ impl Calls {
         let labels_added = if from_server { sources } else { Vec::new() };
         self.taint(
             run_id,
+            claim,
             labels_added
                 .iter()
                 .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
@@ -2360,13 +2531,18 @@ impl Calls {
 
     /// Ends the run, whose output is `answer`: what the client receives,
     /// once the run's taint has joined its conversation ([`Calls::conclude`]).
+    ///
+    /// Each end is given its caller's claim on what this process keeps for
+    /// the run ([`claims`](Self::claims)); a stale one journals no end and
+    /// gets its answer withheld ([`conclude`](Self::conclude)).
     pub(crate) async fn finish(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         end: RunEnd,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        self.finish_ended(run_id, end, answer).await.answer
+        self.finish_ended(run_id, claim, end, answer).await.answer
     }
 
     /// [`finish`](Self::finish), with what a stored run keeps for a later
@@ -2374,11 +2550,14 @@ impl Calls {
     pub(crate) async fn finish_ended(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         end: RunEnd,
         answer: &CallToolResult,
     ) -> Ended {
-        let ended = self.conclude(run_id, answer).await;
-        self.forget_run(run_id);
+        let ended = match self.conclude(run_id, claim, answer).await {
+            Ok(ended) => ended,
+            Err(withheld) => return withheld,
+        };
         self.journal
             .run_finished(finished(run_id, end, &ended.answer))
             .await;
@@ -2398,7 +2577,19 @@ impl Calls {
     /// the retry's (`from`), as a resume does (GAT-005; the ruling on
     /// #281). `Err` when its start cannot be read, so its conversation's
     /// taint is unknown: the retry is refused, failing closed.
-    pub(crate) async fn join_planned(&self, run_id: &str, from: &CallContext) -> Result<(), ()> {
+    ///
+    /// `Ok` with the claim it took on what this process keeps for the run
+    /// (C of the architect's review of #396 at `d3c445c1`), or `Ok(None)`
+    /// when a claim of this process holds the run already: another retry
+    /// of it runs here, and this one joins nothing. A run with no stored
+    /// row has no lease that passes, so the first claim here keeps it: one
+    /// retry claims the plan and runs it, and a newer claim never makes the
+    /// one that runs it stale.
+    pub(crate) async fn join_planned(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+    ) -> Result<Option<ClaimToken>, ()> {
         let entries = self.journal.entries(run_id).await.map_err(|error| {
             tracing::warn!(run_id = %run_id, error = %error, "a planned run's start cannot be read");
         })?;
@@ -2406,10 +2597,21 @@ impl Calls {
             .iter()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
             .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
-        self.join_conversations(run_id, from, started_in.as_deref(), &[], false)
+        let claim = {
+            let mut claims = lock(&self.claims);
+            if claims.contains_key(run_id) {
+                return Ok(None);
+            }
+            let claim = self
+                .next_claim
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            claims.insert(run_id.to_owned(), claim);
+            ClaimToken(claim)
+        };
+        self.join_conversations(run_id, claim, from, started_in.as_deref(), &[], false)
             .await;
-        lock(&self.resumed).insert(run_id.to_owned());
-        Ok(())
+        self.mark_resumed(run_id, claim);
+        Ok(Some(claim))
     }
 
     /// The taint of run `run_id`'s conversations now, for its plan preview
@@ -2419,23 +2621,18 @@ impl Calls {
         self.conversation_taint(run_id).await
     }
 
-    /// Forgets the conversations run `run_id` joined here without ending
-    /// it: a plan's retry that turns out not to run it (APP-001).
-    pub(crate) fn leave(&self, run_id: &str) {
-        lock(&self.run_conversations).remove(run_id);
-    }
-
     /// Continues script run `run_id`, suspended for approval, as `from`
     /// resumed it (APP-006): the resume is the `run_state` that leaves
-    /// `suspended`.
+    /// `suspended`, under `claim` ([`resume_here`](Self::resume_here)).
     pub(crate) async fn resume_script(
         &self,
         run_id: &str,
+        claim: ClaimToken,
         from: &CallContext,
         started_in: Option<&str>,
         floor: &[String],
     ) {
-        self.resume_here(run_id, from, started_in, floor, "code")
+        self.resume_here(run_id, claim, from, started_in, floor, "code")
             .await;
     }
 
@@ -2444,16 +2641,27 @@ impl Calls {
     /// run): it joins the conversation it started in (`started_in`) and
     /// the resumer's, from the floor its stored run kept (`floor`), and
     /// the resume is the `run_state` that leaves `suspended`.
+    ///
+    /// All of it under `claim`, which the resume's claimer took right after
+    /// it claimed the run's row ([`take_claim`](Self::take_claim)), so the
+    /// claims of this process follow the store's order: only while it is
+    /// the current one (C of the architect's review of #396 at
+    /// `d3c445c1`). A claimer whose claim a newer one replaced while it was
+    /// on its way puts nothing in, journals no `running` and starts no span.
     pub(crate) async fn resume_here(
         &self,
         run_id: &str,
+        claim: ClaimToken,
         from: &CallContext,
         started_in: Option<&str>,
         floor: &[String],
         mode: &str,
     ) {
-        self.join_script(run_id, from, started_in, floor).await;
-        self.running_again_as(run_id, from, mode).await;
+        self.join_script(run_id, claim, from, started_in, floor)
+            .await;
+        if self.holds(run_id, Some(claim)) {
+            self.running_again_as(run_id, from, mode).await;
+        }
     }
 
     /// Joins stored run `run_id` to its conversations, as a resume from
@@ -2465,6 +2673,7 @@ impl Calls {
     pub(crate) async fn join_script(
         &self,
         run_id: &str,
+        claim: ClaimToken,
         from: &CallContext,
         started_in: Option<&str>,
         floor: &[String],
@@ -2479,29 +2688,133 @@ impl Calls {
         // A resumed run, a one-call run's too, reads its conversations
         // again at delivery: only a direct run's own start read spares it
         // that (#373), so it keeps no start rows here.
-        self.join_conversations(run_id, from, started_in, floor, false)
+        self.join_conversations(run_id, claim, from, started_in, floor, false)
             .await;
-        lock(&self.resumed).insert(run_id.to_owned());
+        self.mark_resumed(run_id, claim);
     }
 
-    /// Drops what this process keeps for run `run_id` in its calls: its
-    /// conversations' entry and the mark that it was resumed here, its
-    /// taint and plan, and its telemetry span, ended ([`script::let_go`],
-    /// which also drops the journal writer's state; ruling 4 on B1 of the
-    /// architect's review of #396 at `34b9457c`).
-    ///
-    /// [`script::let_go`]: crate::script::let_go
-    pub(crate) fn drop_run(&self, run_id: &str) {
-        self.leave(run_id);
+    /// Marks run `run_id` resumed here ([`resumed`](Self::resumed)), when
+    /// `claim` is the claim that holds it.
+    fn mark_resumed(&self, run_id: &str, claim: ClaimToken) {
+        let claims = lock(&self.claims);
+        if claims.get(run_id) == Some(&claim.0) {
+            lock(&self.resumed).insert(run_id.to_owned());
+        }
+    }
+
+    /// Takes a new claim on what this process keeps for run `run_id`
+    /// ([`claims`](Self::claims)), before anything is put in for it: the
+    /// current claim from now on. A run's start takes it, and so does a
+    /// claimer of a stored run right after the store gave it the run's row,
+    /// so a newer claim of this process is always a newer claim of the
+    /// row. What an older claim kept goes first
+    /// ([`drop_kept`](Self::drop_kept)): the new claim builds its own and
+    /// reuses none of it. Its conversations are joined again, and its taint
+    /// and plan come from its journal and its snapshot, which hold all the
+    /// older claim had that the run may decide with: a result the older
+    /// claimer got and did not journal is not the run's (W of the review).
+    pub(crate) fn take_claim(&self, run_id: &str) -> ClaimToken {
+        let claim = self
+            .next_claim
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Whatever is kept for the run goes, an older claim's or what a
+        // run's suspension left (the journal writer's state, a script's
+        // span): a newer claim reuses none of it, and builds its own from
+        // the journal and the stored run. For a run just started, nothing.
+        let mut claims = lock(&self.claims);
+        claims.insert(run_id.to_owned(), claim);
+        self.drop_kept(run_id);
+        ClaimToken(claim)
+    }
+
+    /// The claim that holds what this process keeps for run `run_id` now,
+    /// if any ([`claims`](Self::claims)).
+    pub(crate) fn claim_of(&self, run_id: &str) -> Option<ClaimToken> {
+        lock(&self.claims).get(run_id).copied().map(ClaimToken)
+    }
+
+    /// Whether `claim` is the claim that holds run `run_id` here now. A
+    /// caller that took none (`None`) holds nothing.
+    pub(crate) fn holds(&self, run_id: &str, claim: Option<ClaimToken>) -> bool {
+        claim.is_some() && self.claim_of(run_id) == claim
+    }
+
+    /// Drops what this process keeps for run `run_id`, which stops running
+    /// here, when `claim` is the current one ([`claims`](Self::claims)):
+    /// its conversations' entry and the mark that it was resumed here, its
+    /// taint and plan, its telemetry span, ended, and the journal writer's
+    /// state, once what is queued is written. Journals nothing. A stale
+    /// claim, or none, drops nothing: what this process keeps for the run
+    /// is a newer claim's. Whether it dropped it.
+    pub(crate) fn release(&self, run_id: &str, claim: Option<ClaimToken>) -> bool {
+        let mut claims = lock(&self.claims);
+        if claim.is_none() || claims.get(run_id).copied() != claim.map(|claim| claim.0) {
+            return false;
+        }
+        claims.remove(run_id);
+        self.drop_kept(run_id);
+        true
+    }
+
+    /// Drops everything this process keeps for run `run_id` but its claim,
+    /// with the claims locked by the caller, so no claim is taken or
+    /// released meanwhile.
+    fn drop_kept(&self, run_id: &str) {
+        lock(&self.run_conversations).remove(run_id);
         lock(&self.resumed).remove(run_id);
-        self.forget_run(run_id);
+        lock(&self.taints).remove(run_id);
+        lock(&self.plans).remove(run_id);
+        self.journal.forget(run_id);
         self.telemetry.run_finished(run_id, None);
+    }
+
+    /// What this process keeps for each run, by run id, as the test hook
+    /// `held.json` reports it (test-hooks builds only; C of the architect's
+    /// review of #396 at `d3c445c1`): `conversation`, `resumed`, `claim`,
+    /// `taint`, `plan`, `span` and `writer`.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) async fn held(&self) -> BTreeMap<String, Vec<&'static str>> {
+        let mut held: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+        let mut note = |run_id: &str, part: &'static str| {
+            held.entry(run_id.to_owned()).or_default().push(part);
+        };
+        for run_id in lock(&self.run_conversations).keys() {
+            note(run_id, "conversation");
+        }
+        for run_id in lock(&self.resumed).iter() {
+            note(run_id, "resumed");
+        }
+        for run_id in lock(&self.claims).keys() {
+            note(run_id, "claim");
+        }
+        for run_id in lock(&self.taints).keys() {
+            note(run_id, "taint");
+        }
+        for run_id in lock(&self.plans).keys() {
+            note(run_id, "plan");
+        }
+        for run_id in self.telemetry.open_runs() {
+            note(&run_id, "span");
+        }
+        for run_id in self.journal.held_run_ids().await {
+            note(&run_id, "writer");
+        }
+        held
     }
 
     /// Stored script run `run_id`, joined to its conversations, goes on for
     /// `from`: the `run_state` that leaves its wait.
-    pub(crate) async fn running_again(&self, run_id: &str, from: &CallContext) {
-        self.running_again_as(run_id, from, "code").await;
+    /// Only under `claim` while it is the claim that holds the run here (C
+    /// of the architect's review of #396 at `d3c445c1`).
+    pub(crate) async fn running_again(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        from: &CallContext,
+    ) {
+        if self.holds(run_id, claim) {
+            self.running_again_as(run_id, from, "code").await;
+        }
     }
 
     /// [`running_again`](Self::running_again), for a run of mode `mode`
@@ -2519,10 +2832,13 @@ impl Calls {
     pub(crate) async fn refuse_script(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         end: RunEnd,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        self.refuse_script_kept(run_id, end, answer).await.answer
+        self.refuse_script_kept(run_id, claim, end, answer)
+            .await
+            .answer
     }
 
     /// [`refuse_script`](Self::refuse_script), with what a stored run
@@ -2531,11 +2847,14 @@ impl Calls {
     pub(crate) async fn refuse_script_kept(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         end: RunEnd,
         answer: &CallToolResult,
     ) -> Ended {
-        let ended = self.conclude(run_id, answer).await;
-        self.forget_run(run_id);
+        let ended = match self.conclude(run_id, claim, answer).await {
+            Ok(ended) => ended,
+            Err(withheld) => return withheld,
+        };
         let mut record = finished(run_id, end, &ended.answer);
         if let Some(code) = answer_code(&ended.answer) {
             record = record.code(code);
@@ -2554,13 +2873,16 @@ impl Calls {
     pub(crate) async fn stop_script(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         answer: &CallToolResult,
         code: &str,
         at: Option<(u64, Option<String>)>,
     ) -> Ended {
-        let ended = self.conclude(run_id, answer).await;
+        let ended = match self.conclude(run_id, claim, answer).await {
+            Ok(ended) => ended,
+            Err(withheld) => return withheld,
+        };
         let answer = &ended.answer;
-        self.forget_run(run_id);
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
         if let Some((seq, cause)) = at {
             record = record.sequence(seq);
@@ -2583,11 +2905,33 @@ impl Calls {
     pub(crate) async fn suspend_script(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        let answer = self.conclude(run_id, answer).await.answer;
-        self.forget_run(run_id);
-        answer
+        match self.conclude(run_id, claim, answer).await {
+            Ok(ended) | Err(ended) => ended.answer,
+        }
+    }
+
+    /// [`suspend_script`](Self::suspend_script) for a one-call run (#390),
+    /// whose span ends at the store, with the answer's code, as a run's end
+    /// ends it (Z of the architect's review of #396 at `d3c445c1`): the
+    /// run goes on in a resume, which starts a span of its own. A stale
+    /// claim's ends nothing.
+    pub(crate) async fn suspend_call(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        answer: &CallToolResult,
+    ) -> CallToolResult {
+        match self.conclude(run_id, claim, answer).await {
+            Ok(ended) => {
+                self.telemetry
+                    .run_finished(run_id, answer_code(&ended.answer));
+                ended.answer
+            }
+            Err(withheld) => withheld.answer,
+        }
     }
 
     /// Ends a script's run: its answer, what the script printed as the
@@ -2598,14 +2942,17 @@ impl Calls {
     pub(crate) async fn finish_script(
         &self,
         run_id: &str,
+        claim: Option<ClaimToken>,
         end: RunEnd,
         answer: &CallToolResult,
         printed: Option<Printed<'_>>,
         failing: Option<Failing<'_>>,
     ) -> Ended {
-        let ended = self.conclude(run_id, answer).await;
+        let ended = match self.conclude(run_id, claim, answer).await {
+            Ok(ended) => ended,
+            Err(withheld) => return withheld,
+        };
         let answer = &ended.answer;
-        self.forget_run(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(printed) = printed {
             record = record
@@ -2643,6 +2990,27 @@ pub(crate) struct Failing<'a> {
     pub(crate) kind: &'a str,
     /// The limit that stopped it, if one did.
     pub(crate) limit: Option<&'a str>,
+}
+
+/// `taint_unavailable` for a claimer of run `run_id` whose claim on what
+/// this process keeps for the run is no longer the current one (rule 4 of
+/// C of the architect's review of #396 at `d3c445c1`): a newer resume runs
+/// the run here, so this claimer's call is not decided and its answer is
+/// not delivered.
+pub(crate) fn stale_claim(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        format!(
+            "callgate withheld this answer: another resume of run `{run_id}` runs it now, in this \
+             process."
+        ),
+        "A run is run by one resume at a time. This one was taken over after its time ran out, \
+         so nothing more of it is decided, sent or delivered here.",
+        format!(
+            "For the run's result once it ends, call `resume_run` with `{run_id}`, or for a single \
+             tool call, make the same call again."
+        ),
+    )
 }
 
 /// A run's answer withheld because what the run read could not be added to
@@ -2747,6 +3115,9 @@ pub(crate) struct Begun<'a> {
     why: Vec<Taint>,
     /// How the run is stored if this call's ask suspends it (APP-006).
     suspend: Option<Suspend<'a>>,
+    /// The claim its runner holds on what this process keeps for the run
+    /// (C of the architect's review of #396 at `d3c445c1`).
+    claim: Option<ClaimToken>,
     /// The conversation's taint the gate decided this call with: the
     /// run's floor, which a run stored at this call keeps (GAT-005, J2).
     floor: Vec<String>,
@@ -2820,6 +3191,13 @@ pub(crate) struct Ready<'a> {
     output_schema: Option<Arc<Map<String, Value>>>,
     permit: Permit,
     rules: Vec<String>,
+    /// A stored one-call run's way to its store and its claim on its row,
+    /// checked once its send returns (W of the architect's review of #396
+    /// at `d3c445c1`).
+    holding: Option<(&'a Suspensions, &'a RowHold)>,
+    /// The claim its runner holds on what this process keeps for the run,
+    /// which its result's taint goes in under (C of the same review).
+    claim: Option<ClaimToken>,
 }
 
 /// How [`Calls::begin`] left a call.
@@ -2941,6 +3319,11 @@ pub(crate) enum CallEnd {
         /// When this claim's lease ends, in ms since the Unix epoch.
         lease_until_ms: u64,
     },
+    /// A stored one-call run's call was sent, and once its send returned
+    /// its claim no longer held the run's row (W of the architect's review
+    /// of #396 at `d3c445c1`): its result is not journaled, and its claimer
+    /// journals no end and keeps nothing.
+    Lost,
 }
 
 /// `internal_error`: the call to the tool the model named `name` failed

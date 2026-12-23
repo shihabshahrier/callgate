@@ -112,7 +112,7 @@ impl Surface for Passthrough {
     ) -> Result<CallToolResponse, ErrorData> {
         // Whatever the answer, a loaded secret in it does not reach the
         // model; a call can wait for its client's approval (APP-005).
-        match self.calls.approver() {
+        let answer = match self.calls.approver() {
             Some(approver) => {
                 let direct = self.clone();
                 let retried = from.retry().map(|_| request.clone());
@@ -138,7 +138,9 @@ impl Surface for Passthrough {
                 let answer = self.answer(request, from).await;
                 Ok(self.calls.secrets().result(answer).into())
             }
-        }
+        };
+        crate::approvals::terminal::write_held_if_asked(&self.calls).await;
+        answer
     }
 }
 

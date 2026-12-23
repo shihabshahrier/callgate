@@ -29,15 +29,15 @@ use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
 use super::{
-    CallEnd, Caller, Calls, Dispatch, LOCAL_USER, SEQUENCE, dispatch_error, not_listed,
+    CallEnd, Caller, Calls, ClaimToken, Dispatch, LOCAL_USER, SEQUENCE, dispatch_error, not_listed,
     quarantined_tool, unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, hand_over, joined,
-    journal_decided_once, kept_refusal, let_go, let_go_unless_held_here, lost_claim, retried_row,
-    take, take_retried, waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, joined,
+    journal_decided_once, kept_refusal, let_go, lost_claim, retried_row, take, take_retried,
+    waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -240,7 +240,12 @@ impl Calls {
             )
             .script(key, self.minted(from))
         });
+        // The run's start took its claim on what this process keeps for it
+        // (C of the architect's review of #396 at `d3c445c1`).
         let stored = RowHold::new();
+        if let Some(claim) = self.claim_of(run_id) {
+            stored.set_claim(claim);
+        }
         let storing = match (self.suspensions.as_deref(), &snapshot) {
             (Some(suspensions), Some(snapshot)) => Some(Storing {
                 suspensions,
@@ -356,12 +361,18 @@ impl Calls {
         shaper: &dyn Shaper,
     ) -> CallToolResult {
         let run_id = row.run_id.as_str();
+        // What this process keeps for the run is this claimer's from now on,
+        // taken right after the store gave it the row, so the claims of this
+        // process follow the row's (C of the architect's review of #396 at
+        // `d3c445c1`).
+        let claim = Some(self.take_claim(run_id));
         let stored = match suspensions.open(&row) {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored call does not open; it is not sent");
+                let error = state_unreadable(run_id);
                 return self
-                    .end_unsent(suspensions, &row, &state_unreadable(run_id), false, from)
+                    .end_unsent(suspensions, &row, claim, &error, false, from)
                     .await;
             }
         };
@@ -370,8 +381,9 @@ impl Calls {
                 run_id,
                 "a stored run claimed as a call is a script's; it is not sent"
             );
+            let error = state_unreadable(run_id);
             return self
-                .end_unsent(suspensions, &row, &state_unreadable(run_id), false, from)
+                .end_unsent(suspensions, &row, claim, &error, false, from)
                 .await;
         };
         // What was sent is decided from the journal, so its chain is checked
@@ -381,9 +393,10 @@ impl Calls {
             Err(error) => {
                 // An end only under a claim that still holds the row (N8).
                 if !ending(suspensions, &row).await {
-                    return lost_claim(self, suspensions, run_id, from).await;
+                    return lost_claim(self, suspensions, run_id, claim, from).await;
                 }
                 Recorded::refuse(&self.journal, run_id).await;
+                self.release(run_id, claim);
                 let kept = Kept {
                     answer: error_result(&error),
                     taint: Vec::new(),
@@ -401,6 +414,9 @@ impl Calls {
         // stored, which the chain just read says. The call decided again
         // below does not journal it a second time.
         let resumed = RowHold::claimed(&row);
+        if let Some(claim) = claim {
+            resumed.set_claim(claim);
+        }
         if self
             .journal_answer_once(run_id, &stored.approval_id, Some(&recorded))
             .await
@@ -413,14 +429,17 @@ impl Calls {
         // record, as a script's replay does (H of the architect's review of
         // #396): a stop there is `running` first, ends in both
         // conversations, and returns a stateless request's minted id.
-        self.resume_here(
-            run_id,
-            from,
-            stored.snapshot.conversation.as_deref(),
-            &stored.snapshot.floor,
-            &call.mode,
-        )
-        .await;
+        if let Some(claim) = claim {
+            self.resume_here(
+                run_id,
+                claim,
+                from,
+                stored.snapshot.conversation.as_deref(),
+                &stored.snapshot.floor,
+                &call.mode,
+            )
+            .await;
+        }
         let full = call.full_name();
         match recorded
             .serve(&self.journal, SEQUENCE, &full, &call.arguments)
@@ -439,7 +458,9 @@ impl Calls {
                     ErrorCode::InternalError => call_diverged(run_id, &call.name),
                     _ => error,
                 };
-                return self.end_unsent(suspensions, &row, &error, true, from).await;
+                return self
+                    .end_unsent(suspensions, &row, claim, &error, true, from)
+                    .await;
             }
             // Never reached: a one-call run's dispatch records no result
             // (`recorded: None`), so the journal never holds an outcome to
@@ -448,7 +469,9 @@ impl Calls {
             // answer is not rebuilt from the record.
             Served::Answer(_) => {
                 let error = sent_before(run_id, &call.name, &full);
-                return self.end_unsent(suspensions, &row, &error, true, from).await;
+                return self
+                    .end_unsent(suspensions, &row, claim, &error, true, from)
+                    .await;
             }
         }
         // The test stage `call_claimed`: a claimer after its claim and its
@@ -473,10 +496,12 @@ impl Calls {
             Ok(found) => found,
             Err(error) => {
                 if !ending(suspensions, &row).await {
-                    return lost_claim(self, suspensions, run_id, from).await;
+                    return lost_claim(self, suspensions, run_id, claim, from).await;
                 }
                 let answer = error_result(&error);
-                let ended = self.finish_ended(run_id, RunEnd::Failed, &answer).await;
+                let ended = self
+                    .finish_ended(run_id, claim, RunEnd::Failed, &answer)
+                    .await;
                 suspensions
                     .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                     .await;
@@ -537,6 +562,13 @@ impl Calls {
         shaper: &dyn Shaper,
         storing: Option<&Storing<'_>>,
     ) -> CallToolResult {
+        // Its runner's claim on what this process keeps for the run (C of
+        // the architect's review of #396 at `d3c445c1`): a run with no way
+        // to be stored has only its start's.
+        let claim = match storing {
+            Some(storing) => storing.stored.claim(),
+            None => self.claim_of(run_id),
+        };
         let (shown, end) = match end {
             CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
@@ -545,20 +577,21 @@ impl Calls {
                 (error_result(&error), RunEnd::Failed)
             }
             // Its claim had no time left to decide and send it (rule 2 of
-            // B of the architect's review of #396): nothing was journaled
-            // for the call past the request's answer and the run's
-            // `running` state, and nothing kept on the row. What this
+            // B of the architect's review of #396): what was journaled for
+            // the call is its decision, an `ask` that a resumed call may
+            // have journaled again, with the request's answer and the run's
+            // `running` state; no allow, no outcome, and nothing kept on
+            // the row, so the next claimer decides it again (Z of the
+            // review at `d3c445c1`). What this
             // process keeps for the run goes, and the claimer gives the row
             // back, so the next claimer sends the call at once, not once
             // this claim's lease passed (N4 of the review of `7f02e192`).
             //
-            // The row goes back first, and what this process keeps for the
-            // run goes only once nothing of this process's needs it (B1 of
-            // the review of `34b9457c`): it is keyed by run id, so a newer
-            // claimer of the run in this process shares it. Given back,
-            // the compare-and-set says no claim holds the row; not given
-            // back, it goes only when the row is gone or another process
-            // holds it.
+            // The row goes back first (B1 of the review of `34b9457c`), and
+            // the claimer lets go of what it keeps here whatever the row
+            // says: only its own claim's, so never what a newer claim of
+            // this process holds (C of the review at `d3c445c1`). Not given
+            // back, the row is another claim's, or gone.
             CallEnd::Unheld { lease_until_ms } => {
                 let Some(storing) = storing else {
                     // Not reached: only a call with a store holds a claim.
@@ -570,14 +603,23 @@ impl Calls {
                     Some(held) => suspensions.give_back(run_id, &held).await,
                     None => false,
                 };
+                let_go(self, run_id, claim);
                 let left = if given {
-                    let_go(self, run_id);
                     0
                 } else {
-                    let_go_unless_held_here(self, suspensions, run_id).await;
                     lease_until_ms.saturating_sub(now)
                 };
                 return error_result(&resuming_call(run_id, left));
+            }
+            // Another claim took the run while its call was sent (W of the
+            // review at `d3c445c1`): nothing was journaled for its result,
+            // and it journals no end.
+            CallEnd::Lost => {
+                let Some(storing) = storing else {
+                    // Not reached: only a call with a store holds a claim.
+                    return error_result(&resuming_call(run_id, 0));
+                };
+                return lost_claim(self, storing.suspensions, run_id, claim, from).await;
             }
             CallEnd::Suspended {
                 approval_id,
@@ -587,7 +629,7 @@ impl Calls {
                 let Some(storing) = storing else {
                     tracing::warn!(run_id, "a call was suspended with no store");
                     let answer = error_result(&super::internal_error(name));
-                    return self.finish(run_id, RunEnd::Failed, &answer).await;
+                    return self.finish(run_id, claim, RunEnd::Failed, &answer).await;
                 };
                 // Its answer came, and a resume elsewhere claimed the run
                 // first: the call goes on there, and nothing is journaled
@@ -595,19 +637,20 @@ impl Calls {
                 // meanwhile is not journaled `suspended` after its end
                 // (point 2 of the re-check of #368).
                 let suspensions = storing.suspensions;
-                // What this process keeps for the run goes with it only when
-                // its claimer is another process ([`hand_over`]), as for a
-                // script's run (F of the architect's review of #396).
+                // It stops running here, and lets go of what it keeps for the
+                // run: its own claim's only, so a claimer of this process
+                // keeps its own (F of the architect's review of #396; C of
+                // the review at `d3c445c1`).
                 match suspensions.at_stop(run_id).await {
                     AtStop::Claimed(row) => {
-                        hand_over(self, suspensions, &row);
+                        let_go(self, run_id, claim);
                         return claimed(self, suspensions, &row, suspensions.now_ms(), from).await;
                     }
                     // A join ended it meanwhile: what it ended with, never
                     // `approval_pending` for a run that ended (N10 of the
                     // architect's review of #396 at `7f02e192`).
                     AtStop::Ended => {
-                        let_go(self, run_id);
+                        let_go(self, run_id, claim);
                         return ended_answer(self, run_id)
                             .await
                             .unwrap_or_else(|| error_result(&call_run_gone()));
@@ -622,8 +665,9 @@ impl Calls {
                     shaper.offers_resume_run(),
                 ));
                 // Its conversation's taint so far joins now (GAT-005), as a
-                // script's does when it is stored.
-                return self.suspend_script(run_id, &answer).await;
+                // script's does when it is stored, and its span ends (Z of
+                // the review at `d3c445c1`).
+                return self.suspend_call(run_id, claim, &answer).await;
             }
         };
         // A claimer whose claim another claim took journals no end and keeps
@@ -631,10 +675,10 @@ impl Calls {
         if let Some(storing) = storing
             && !storing.stored.ending(storing.suspensions, run_id).await
         {
-            return lost_claim(self, storing.suspensions, run_id, from).await;
+            return lost_claim(self, storing.suspensions, run_id, claim, from).await;
         }
         let rejected = end == RunEnd::Rejected;
-        let ended = self.finish_ended(run_id, end, &shown).await;
+        let ended = self.finish_ended(run_id, claim, end, &shown).await;
         if rejected {
             // A call refused before the gate is stored before the model
             // hears of it, as in `reject`: it has no decision record that
@@ -696,7 +740,13 @@ impl Calls {
                 .await
                 .map(|recorded| recorded.contains(approval_id)),
         };
+        let journaled = !matches!(chain, Ok(true));
         journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
+        // The test stage `approval_journaled`, for the claimer that
+        // journaled it (C of the review at `d3c445c1`).
+        if journaled {
+            crate::script::approval_journaled(self).await;
+        }
         true
     }
 
@@ -708,6 +758,7 @@ impl Calls {
         &self,
         suspensions: &Suspensions,
         row: &SuspendedRow,
+        claim: Option<ClaimToken>,
         error: &ModelError,
         at_call: bool,
         from: &CallContext,
@@ -715,7 +766,7 @@ impl Calls {
         // By this claimer only while its claim holds the row (rule 3 of B
         // of the architect's review of #396).
         if !ending(suspensions, row).await {
-            return lost_claim(self, suspensions, &row.run_id, from).await;
+            return lost_claim(self, suspensions, &row.run_id, claim, from).await;
         }
         // A run ended before its chain was read (its state does not open)
         // still gets its request's answer, once (E of the architect's
@@ -732,6 +783,7 @@ impl Calls {
         let ended = self
             .stop_script(
                 &row.run_id,
+                claim,
                 &answer,
                 error.code().as_str(),
                 at_call.then_some((SEQUENCE, cause)),

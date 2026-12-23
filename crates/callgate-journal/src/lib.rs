@@ -1296,6 +1296,11 @@ enum Item {
     /// written (#393, criterion 4).
     #[cfg(test)]
     Held(oneshot::Sender<HeldRuns>),
+    /// The runs the writer keeps any state for, once every record before
+    /// it is written (test-hooks builds; C of the architect's review of
+    /// #396 at `d3c445c1`).
+    #[cfg(feature = "test-hooks")]
+    HeldIds(oneshot::Sender<Vec<String>>),
 }
 
 enum Body {
@@ -1834,6 +1839,20 @@ impl Journal {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl Journal {
+    /// The runs the writer keeps any state for (a chain, an end, unmatched
+    /// calls or asks), once every record queued before this call is
+    /// written: what `serve`'s test hook `held.json` reports as `writer`
+    /// (C of the architect's review of #396 at `d3c445c1`). Empty when the
+    /// writer is gone.
+    pub async fn held_run_ids(&self) -> Vec<String> {
+        let (done, held) = oneshot::channel();
+        self.push(Item::HeldIds(done), false);
+        held.await.unwrap_or_default()
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         lock(&self.shared.queue).closed = true;
@@ -1975,6 +1994,16 @@ impl Writer {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(self.held());
                     }
+                    #[cfg(feature = "test-hooks")]
+                    Item::HeldIds(done) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        let mut runs: std::collections::BTreeSet<String> =
+                            self.chains.keys().cloned().collect();
+                        runs.extend(self.finished.iter().cloned());
+                        runs.extend(self.unmatched_calls.keys().cloned());
+                        runs.extend(self.asked.keys().cloned());
+                        let _ = done.send(runs.into_iter().collect());
+                    }
                 }
             }
             self.write(segment).await;
@@ -1984,7 +2013,7 @@ impl Writer {
     /// Builds and stores the entries of `records`, one append per run.
     async fn write(&mut self, records: Vec<(String, u64, Body)>) {
         let mut groups: Vec<Group> = Vec::new();
-        for (run_id, at_ms, mut body) in records {
+        for (run_id, at_ms, body) in records {
             // A sealed result is a row of `results`, not an entry: it needs
             // no chain.
             if let Body::Recorded(row) = body {
@@ -2023,28 +2052,10 @@ impl Writer {
                     }
                 }
             }
-            // After a run's end, its state and its calls' outcomes are not
-            // journaled: a state queued after it (a stop that read the run
-            // as waiting just before a join ended it, point 2 of the
-            // re-check of #368) is dropped, and so is a call's result, such
-            // as that of a send that outlived its claim (N9 of the
-            // architect's review of #396 at `34b9457c`): the run ended
-            // without it. Records about a request (item 2 of the review of
-            // #394) and a replay's records after an end whose answer was
-            // not kept go on as before.
-            if self.finished.contains(&run_id) {
-                match body {
-                    Body::RunState(_) => continue,
-                    Body::Result(result) => {
-                        tracing::warn!(
-                            run_id = %run_id,
-                            seq = result.sequence,
-                            "a call's result queued after its run's end is not journaled",
-                        );
-                        continue;
-                    }
-                    other => body = other,
-                }
+            // A state queued after the run's end (a stop that read the run
+            // as waiting just before a join ended it) is dropped.
+            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
+                continue;
             }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;

@@ -384,6 +384,13 @@ impl Dispatcher {
                  it was not sent",
             )
         };
+        // A call whose answer may be waited for no time at all (a zero bound
+        // from N9's stored timeout) is not sent either: a send bounded by
+        // zero could reach the server and still be reported `timeout` (Z of
+        // the architect's review of #396 at `d3c445c1`).
+        if call.timeout_bound().is_some_and(|bound| bound.is_zero()) {
+            return Err(not_in_time());
+        }
         let lease = match call.send_wait() {
             Some(wait) if wait.is_zero() => return Err(not_in_time()),
             Some(wait) => tokio::time::timeout(wait, self.lease(server))

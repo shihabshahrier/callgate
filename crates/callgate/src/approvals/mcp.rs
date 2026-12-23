@@ -343,8 +343,10 @@ pub(crate) trait Resume: Send + Sync {
     /// The refusal of a retry, the call `retried`, whose state names run
     /// `run_id`, before the answer to `approval_id` is taken: a script's
     /// run, on a surface whose calls are one-call runs (A of the review of
-    /// #396); a one-call run, on any call but its own (N7 of the review of
-    /// `7f02e192`). `None` when the retry goes on.
+    /// #396), and on any call but `execute_code` of that same script,
+    /// matched by its sealed MAC and script (N13 of the review at
+    /// `34b9457c`); a one-call run, on any call but its own (N7 of the
+    /// review of `7f02e192`). `None` when the retry goes on.
     async fn refused(
         &self,
         _run_id: &str,
@@ -385,7 +387,8 @@ impl Approver {
     /// `execute_code`: a plan's retry is the plan's only if it is (criterion
     /// 8b of #397). `retried` is the call itself, for a retry: a one-call
     /// run's state opens only its own call (N7 of the architect's review
-    /// of #396 at `7f02e192`).
+    /// of #396 at `7f02e192`), and a script's run's only `execute_code` of
+    /// its own script (N13 of the review at `34b9457c`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,

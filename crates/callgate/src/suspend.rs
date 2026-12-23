@@ -35,6 +35,7 @@ use callgate_journal::{
     RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
+use crate::calls::ClaimToken;
 use crate::clock::Clock;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{Language, Limits};
@@ -567,12 +568,6 @@ impl Suspensions {
         }
     }
 
-    /// Whether `row`'s claim was made by this process: its claimer is this
-    /// `serve`'s own id.
-    pub(crate) fn claimed_here(&self, row: &SuspendedRow) -> bool {
-        row.claimer.as_deref() == Some(self.claimer.as_str())
-    }
-
     /// Decides the stop of run `run_id` for a person, a script's or a
     /// one-call run (#390), from its row
     /// and its journal, and journals `suspended` when it waits (point 2 of
@@ -900,6 +895,12 @@ pub(crate) struct RowHold {
     /// (E of the architect's review of #396): the call it decides again
     /// then journals it no second time.
     answer_journaled: AtomicBool,
+    /// The claim on what this process keeps for the run that its runner
+    /// holds (C of the architect's review of #396 at `d3c445c1`): taken
+    /// at the run's start here, or at the resume that runs it here. Every
+    /// removal of that state, its decisions and its end are given it, and
+    /// do nothing (or are refused) once a newer claim here took the run.
+    claim: std::sync::Mutex<Option<ClaimToken>>,
 }
 
 impl RowHold {
@@ -914,7 +915,25 @@ impl RowHold {
             stored: AtomicBool::new(true),
             held: std::sync::Mutex::new(Some(row.held())),
             answer_journaled: AtomicBool::new(false),
+            claim: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The claim its runner holds on what this process keeps for the run;
+    /// `None` before it took one, when it keeps nothing here.
+    pub(crate) fn claim(&self) -> Option<ClaimToken> {
+        *self
+            .claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Its runner took `claim` on what this process keeps for the run.
+    pub(crate) fn set_claim(&self, claim: ClaimToken) {
+        *self
+            .claim
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(claim);
     }
 
     /// Whether its claimer journaled the request's answer already.
@@ -972,7 +991,7 @@ impl RowHold {
         if !self.is_stored() {
             return true;
         }
-        match self.held() {
+        let holds = match self.held() {
             Some(held) => suspensions.still_holds(run_id, &held).await,
             None => match suspensions.claim_to_end(run_id).await {
                 Ok(Some(held)) => {
@@ -987,7 +1006,14 @@ impl RowHold {
                     true
                 }
             },
+        };
+        // The test stage `claim_held`: a claimer whose check said yes,
+        // before it journals its end (window (b) of C of the architect's
+        // review of #396 at `d3c445c1`).
+        if holds {
+            crate::approvals::terminal::hold_if_asked("claim_held").await;
         }
+        holds
     }
 
     /// Keeps `kept`, run `run_id`'s end, on its row when it has one, under

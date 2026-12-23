@@ -302,7 +302,7 @@ impl Surface for CodeMode {
         from: &CallContext,
     ) -> Result<CallToolResponse, ErrorData> {
         // A call can wait for its client's answer to an approval (APP-005).
-        match self.calls.approver() {
+        let answer = match self.calls.approver() {
             Some(approver) => {
                 // The call's script, which a plan's `requestState` retry
                 // must be (criterion 8b of #397).
@@ -330,7 +330,9 @@ impl Surface for CodeMode {
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
-        }
+        };
+        crate::approvals::terminal::write_held_if_asked(&self.calls).await;
+        answer
     }
 }
 
