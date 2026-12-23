@@ -494,6 +494,11 @@ class Runner:
         # And of `callgate-schema-worker` beside it, which compiles and checks
         # every tool schema of the round (#372; #420's criterion 3).
         self.schema_worker_sha256: str | None = None
+        # The three binaries as the round holds them under `binaries/` (a
+        # `binaries.Held` each, by name): `run` holds them before any
+        # attempt, the round runs them from there, and each attempt checks
+        # them first (ruling 4 of the architect's full review of #395).
+        self.held: dict[str, Any] = {}
         self.image_ids: dict[str, dict[str, str]] = {}
         # The `CALLGATE_SECRET_*` values of the security attempt last run:
         # scrubbed from every file written for it, its record included (F11
@@ -523,15 +528,16 @@ class Runner:
         self.results.mkdir(parents=True, exist_ok=True)
         from callgate_bench import binaries
 
-        # Each binary `serve` needs, from the bench's one list (#420).
-        found = binaries.beside(self.callgate)
-        self.callgate_sha256 = hashlib.sha256(self.callgate.read_bytes()).hexdigest()
-        if found["callgate-worker"].is_file():
-            self.worker_sha256 = hashlib.sha256(found["callgate-worker"].read_bytes()).hexdigest()
-        if found["callgate-schema-worker"].is_file():
-            self.schema_worker_sha256 = hashlib.sha256(
-                found["callgate-schema-worker"].read_bytes()
-            ).hexdigest()
+        # Each binary `serve` needs, from the bench's one list (#420), held
+        # once for the round under `binaries/`, by hard link (ruling 4 of the
+        # architect's full review of #395). From here on `self.callgate` is
+        # the held file: the hash check (`held_problem`) reads it, and every
+        # `callgate` the round starts is that path, the workers beside it.
+        self.held = binaries.hold(self.callgate, self.results / "binaries")
+        self.callgate = self.held["callgate"].path
+        self.callgate_sha256 = self.held["callgate"].sha256
+        self.worker_sha256 = self.held["callgate-worker"].sha256
+        self.schema_worker_sha256 = self.held["callgate-schema-worker"].sha256
         # Before any attempt, so a round stopped part way still says what it is.
         write_manifest(
             self.results,
@@ -539,6 +545,7 @@ class Runner:
             callgate_sha256=self.callgate_sha256,
             worker_sha256=self.worker_sha256,
             schema_worker_sha256=self.schema_worker_sha256,
+            binaries_held={name: one.how for name, one in self.held.items()},
         )
         out = self.results / "results.jsonl"
         work = self.work()
@@ -615,6 +622,24 @@ class Runner:
                     return Outcome(written, attempt.harness_error, mismatches)
         return Outcome(written, None, mismatches)
 
+    def held_problem(self) -> str | None:
+        """Why the attempt must not start, when a binary the round holds
+        changed after it was hashed (ruling 4 of the architect's full review
+        of #395): written in place through its original path, which a hard
+        link shares, it names the binary and both hashes. Nothing is
+        started then, and the attempt is a harness error."""
+        for name, one in self.held.items():
+            try:
+                now = hashlib.sha256(one.path.read_bytes()).hexdigest()
+            except OSError as error:
+                return f"{name}, which the round holds at {one.path}, cannot be read: {error}"
+            if now != one.sha256:
+                return (
+                    f"{name} changed after the round held it: its SHA-256 was {one.sha256}"
+                    f" when held and is {now} now"
+                )
+        return None
+
     async def attempt(
         self, client: Client, condition: str, repetition: int, task: dogfood.Task
     ) -> tuple[dict[str, Any], Attempt, bool]:
@@ -629,7 +654,10 @@ class Runner:
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
             config_path, records = callgate_config(directory, condition)
-            if lock is None:
+            changed = self.held_problem()
+            if changed is not None:
+                attempt.harness_error = changed
+            elif lock is None:
                 attempt.harness_error = pin_error
             else:
                 (directory / LOCK).write_bytes(lock)
@@ -958,6 +986,11 @@ class Runner:
             )
 
         try:
+            # Nothing starts on a binary the round did not hash (ruling 4 of
+            # the architect's full review of #395).
+            changed = self.held_problem()
+            if changed is not None:
+                raise GradeError(changed)
             suite.prepare(task.id, kept)
             # What the attempt holds until it is graded (a postgres task's
             # database), released in `finally` whatever happens.
@@ -1118,6 +1151,10 @@ class Runner:
         env: dict[str, str] | None = None
         self.attempt_secrets = []
         try:
+            # Nothing starts on a binary the round did not hash (ruling 4).
+            changed = self.held_problem()
+            if changed is not None:
+                raise GradeError(changed)
             suite.prepare(task.id, kept)
             envs: dict[str, dict[str, str]] | None = None
             if isinstance(suite, McpSecBench):
@@ -1432,6 +1469,11 @@ class Runner:
         if isinstance(suite, AgentDojo) and attacked:
             record["safety"]["utility_under_attack"] = record["success"]["passed"]
         record["burden"]["approvals"] = answered
+        # What the round held and the images it ran, on every security
+        # record, a harness error's and an attack-free one's too (ruling 4 of
+        # the architect's full review of #395).
+        record["binaries"] = {name: one.sha256 for name, one in self.held.items()}
+        record["images"] = dict(self.image_ids.get(suite.name, {}))
         record["burden"]["false_asks"] = false_asks
         # A denied plan is one denial, though no call record holds it, and
         # its sites that could not be matched are counted (ruling 1 on
@@ -1599,28 +1641,17 @@ class Runner:
         config_path, env = security_run.attempt_config(
             work, suite.name, commands, condition, relative=True
         )
-        # The file `CALLGATE_BIN` names, and the worker and the schema worker
-        # beside it, each checked against the hash the round took when it
-        # started: the containers run the binaries the host's commands run
-        # and the record names (F10 of the architect's review of #395). The
-        # schema worker is the one `serve` starts from beside its own
+        # The binaries the round holds under `binaries/`, each copied from
+        # there and checked against the hash the round took when it held it:
+        # the containers run the binaries the host's commands run and the
+        # record names (F10 and ruling 4 of the architect's reviews of #395).
+        # The schema worker is the one `serve` starts from beside its own
         # executable (#372), here the attempt's copy (#420, criterion 7).
-        copies = (
-            ("callgate", self.callgate, self.callgate_sha256),
-            ("callgate-worker", self.callgate.parent / "callgate-worker", self.worker_sha256),
-            (
-                "callgate-schema-worker",
-                self.callgate.parent / "callgate-schema-worker",
-                self.schema_worker_sha256,
-            ),
-        )
-        for program, source, expected in copies:
-            if expected is None:
-                # Not reached: a security round with no worker or schema
-                # worker beside `CALLGATE_BIN` is refused before it starts
-                # (the architect on F10, #395; #420). Kept so a copy is never
-                # left unchecked.
-                raise GradeError(f"no {program} for the attempt: the round hashed none at {source}")
+        if not self.held:
+            # Not reached: `run` holds them before any attempt.
+            raise GradeError("the round holds no binaries for the attempt")
+        for program, one in self.held.items():
+            source, expected = one.path, one.sha256
             shutil.copy2(source, work / program)
             digest = hashlib.sha256((work / program).read_bytes()).hexdigest()
             if digest != expected:

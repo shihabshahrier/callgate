@@ -11,7 +11,10 @@ the escape suite and the security suites' attempts take them from here.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 # `callgate` first: the one `CALLGATE_BIN` names.
@@ -41,3 +44,37 @@ def not_runnable(binaries: dict[str, Path]) -> list[str]:
         for path in binaries.values()
         if not path.is_file() or not os.access(path, os.X_OK)
     ]
+
+
+@dataclass(frozen=True)
+class Held:
+    """A binary the round holds (ruling 4 of the architect's full review of
+    #395): where, its SHA-256 there, and ``"link"`` or ``"copy"``."""
+
+    path: Path
+    sha256: str
+    how: str
+
+
+def hold(callgate: Path, directory: Path) -> dict[str, Held]:
+    """Each binary ``serve`` needs beside ``callgate``, held for a round in
+    ``directory``, which must not exist: hard-linked, so that a rebuild,
+    which replaces the original path with a new file, leaves the round the
+    bytes it hashed; copied, read and execute only, only when a link cannot
+    be made (another filesystem, ``EPERM``). ``directory`` is made 0555 once
+    they are in. Each is hashed where it is held, and the round runs it from
+    there."""
+    directory.mkdir(parents=True)
+    held: dict[str, Held] = {}
+    for name, source in beside(callgate).items():
+        target = directory / name
+        try:
+            os.link(source, target)
+            how = "link"
+        except OSError:
+            shutil.copyfile(source, target)
+            target.chmod(0o555)
+            how = "copy"
+        held[name] = Held(target, hashlib.sha256(target.read_bytes()).hexdigest(), how)
+    directory.chmod(0o555)
+    return held

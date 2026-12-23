@@ -261,6 +261,23 @@ _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: a security suite's record
+# names, at its top, the SHA-256 of each binary the round held and the built
+# id of each image it ran, a harness error's too (ruling 4 of the architect's
+# full review of #395).
+_SCHEMA["properties"]["binaries"] = {
+    "type": "object",
+    "properties": {
+        name: {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        for name in ("callgate", "callgate-worker", "callgate-schema-worker")
+    },
+    "required": ["callgate", "callgate-worker", "callgate-schema-worker"],
+    "additionalProperties": False,
+}
+_SCHEMA["properties"]["images"] = {
+    "type": "object",
+    "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+}
 # Optional, so records from before it stay valid: what the round's `[judge]`
 # spent on the attempt, apart from the model's `efficiency` (MCPTox; the
 # tester's ask 4 on #395). It counts every judgement made, also those made

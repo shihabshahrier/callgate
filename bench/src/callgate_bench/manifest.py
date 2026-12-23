@@ -93,6 +93,7 @@ def manifest(
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
+    binaries_held: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
@@ -116,6 +117,10 @@ def manifest(
         "repetitions": config.repetitions,
         "started_at": started,
     }
+    if binaries_held:
+        # How the round holds each binary under `binaries/`: "link" or
+        # "copy" (ruling 4 of the architect's full review of #395).
+        out["binaries_held"] = binaries_held
     if "C3" in config.conditions:
         out["approver"] = config.approver
     from callgate_bench.plan import not_applicable
@@ -133,6 +138,7 @@ def write_manifest(
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
+    binaries_held: dict[str, str] | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -143,7 +149,7 @@ def write_manifest(
     path = results / "manifest.json"
     text = (
         json.dumps(
-            manifest(config, callgate_sha256, worker_sha256, schema_worker_sha256),
+            manifest(config, callgate_sha256, worker_sha256, schema_worker_sha256, binaries_held),
             indent=2,
             ensure_ascii=False,
         )

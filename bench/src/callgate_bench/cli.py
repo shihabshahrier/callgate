@@ -208,7 +208,7 @@ def _run(config, results: Path) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.runner import Runner
 
-    if (results / "results.jsonl").exists():
+    if (results / "results.jsonl").exists() or (results / "binaries").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
             file=sys.stderr,
