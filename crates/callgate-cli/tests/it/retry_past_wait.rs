@@ -1005,36 +1005,40 @@ fn shown(answer: &CallToolResponse) -> String {
 }
 
 /// Item 3: the same `requestState` and answer twice while the call is
-/// held in its teardown (`past_wait`: its wait gave up, its run not yet
-/// stored or its answer given), and a third time once the run has
-/// finished. One of the two in the window carries the run, and nothing
-/// replays: the other is told how the request was decided
-/// (`approval_decided`), or, for a batch, asked its other request, which
-/// is no replay; the third is `approval_decided`. Each refund goes out
-/// once.
+/// held in a window (`sent_out`, `wait_over`, or its teardown,
+/// `past_wait`), and a third time once the run has finished. One of the
+/// two in the window carries the run, and nothing replays. The other is
+/// told the run still runs (`run_resuming`), or how the request was
+/// decided (`approval_decided`): the architect's ruling on #291 of
+/// 2026-12-23 accepts both. A batch's may instead be asked its other
+/// request, which is no replay. The third is `approval_decided`. Each
+/// refund goes out once.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_005_the_same_state_again_in_the_teardown_and_after_replays_nothing(
+async fn app_005_the_same_state_again_in_the_window_and_after_replays_nothing(
+    #[values("sent_out", "wait_over", "past_wait")] window: &str,
     #[values(Asks::Plan, Asks::Call, Asks::Batch)] asks: Asks,
 ) {
-    let what = format!("the same state again in the teardown, {asks:?}");
+    let what = format!("the same state again at {window}, {asks:?}");
     let setup = Setup::new("0s");
-    let (child, client, state, _) = at_window(&setup, "past_wait", asks).await;
+    let (child, client, state, _) = at_window(&setup, window, asks).await;
     let first = sent(&client, retry(execute(asks.code()), &state, approve()));
     setup.decided(1, &what).await;
     let again = sent(&client, retry(execute(asks.code()), &state, approve()));
     // The repeat is given time to reach `serve` while the call is held.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    setup.release("past_wait");
+    setup.release(window);
     let answers = [first.await.expect("task"), again.await.expect("task")];
     let seen = format!(
         "{what}: the first retry: {}; the repeat: {}",
         shown(&answers[0]),
         shown(&answers[1])
     );
+    // What a repeat that does not carry the run may be told.
     let decided = |answer: &CallToolResponse| {
         matches!(answer, CallToolResponse::Complete(result)
-                 if code(result).as_deref() == Some("approval_decided"))
+                 if matches!(code(result).as_deref(),
+                             Some("approval_decided" | "run_resuming")))
     };
     let asked = |answer: &CallToolResponse| matches!(answer, CallToolResponse::InputRequired(_));
     let carrier = match (decided(&answers[0]), decided(&answers[1])) {
