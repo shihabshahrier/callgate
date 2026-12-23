@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use callgate_proto::errors::ErrorCode;
+use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::python::READ_OUTPUT;
 use callgate_proto::text::join_error_text;
 use callgate_proto::{
@@ -29,7 +29,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::ExecError;
 use crate::executor::{
-    BatchCall, Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost,
+    BatchCall, Ending, Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost,
     ToolOutcome, Violation, ViolationKind,
 };
 use crate::sandbox::{Sandbox, Worker};
@@ -104,7 +104,11 @@ pub struct PoolMetrics {
     pub recycled: u64,
     /// Workers killed after a run hit a limit.
     pub killed_limit: u64,
-    /// Workers that crashed, or were found dead while idle.
+    /// Workers that crashed, or were found dead while idle. One that
+    /// crashed while its run's end or halt was pending
+    /// ([`ToolHost::ending`](crate::ToolHost::ending)) is counted as that end
+    /// is, `killed_limit` or `killed_stopped`: the run's end is the host's
+    /// (F8 of the review of the race fixes on #291).
     pub killed_crash: u64,
     /// Workers killed for breaking the protocol.
     pub killed_protocol: u64,
@@ -347,6 +351,7 @@ impl Executor for WorkerPool {
             calls: 0,
             tool_calls: 0,
             output: String::new(),
+            printed_at: BTreeMap::new(),
             logged: 0,
             started: Instant::now(),
         };
@@ -396,11 +401,14 @@ impl WorkerPool {
 }
 
 /// What the worker is sent for call `seq`'s `outcome`: [`wire`]'s message,
-/// or, when the host stops or halts the run, nothing: the run ends.
+/// or, when the host stops, halts or ends the run, nothing: the run ends.
 fn answer(outcome: ToolOutcome, seq: u64) -> Result<CallOutcome, Broken> {
     match outcome {
         ToolOutcome::Stop(message) => Err(Broken::Stopped(message)),
         ToolOutcome::Halt => Err(Broken::Halted(seq)),
+        // The host ended the run here: the worker never hears of it, so the
+        // script cannot catch it (APP-008).
+        ToolOutcome::End(error) => Err(Broken::Ended { error, limit: None }),
         outcome => Ok(wire(outcome)),
     }
 }
@@ -424,7 +432,9 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
             kind: CallErrorKind::TypeError,
             message,
         },
-        ToolOutcome::Error(error) => {
+        // An end never reaches the worker ([`answer`] ends the run first);
+        // were it to, the script sees it as the error it is.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
             let kind = match error.code() {
                 // A direct-only tool's refusal is a denial too (EXP-004),
                 // and so are a person's (APP-005), a budget's (GAT-007), an
@@ -459,6 +469,12 @@ struct Run<'r> {
     tool_calls: u32,
     /// What the script printed on stdout, from its `log` chunks.
     output: String,
+    /// For each call's `seq`, how much of [`output`](Self::output) there
+    /// was when the worker sent it. The worker sends what it printed before
+    /// a `call` or `calls` message, so this is what the script had printed
+    /// when it made the call (D1 of the ruling on #291's replay: see
+    /// [`Run::cut_at`]).
+    printed_at: BTreeMap<u64, usize>,
     /// Bytes logged so far, stdout and stderr.
     logged: usize,
     started: Instant,
@@ -477,6 +493,14 @@ enum Broken {
     /// The host stopped the run at a limit of its own
     /// ([`ToolOutcome::Stop`]).
     Stopped(String),
+    /// The host ended the run at a call ([`ToolOutcome::End`]), or the run
+    /// concluded while the host's end was pending ([`ToolHost::ending`]):
+    /// with [`LimitKind::WallTime`] when the wall time cut the calls still
+    /// out.
+    Ended {
+        error: ModelError,
+        limit: Option<LimitKind>,
+    },
     /// The host halted the run at call `seq` ([`ToolOutcome::Halt`]).
     Halted(u64),
 }
@@ -535,7 +559,12 @@ impl Run<'_> {
                 pooled.discard(match broken {
                     Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
-                    Broken::Timeout | Broken::Limit(..) | Broken::Stopped(_) => Kill::Limit,
+                    // A run the host stopped or ended is stopped mid-script,
+                    // as one past a limit is: its worker never serves another.
+                    Broken::Timeout
+                    | Broken::Limit(..)
+                    | Broken::Stopped(_)
+                    | Broken::Ended { .. } => Kill::Limit,
                     Broken::Halted(_) => Kill::Stopped,
                 });
                 if let Broken::Halted(seq) = broken {
@@ -590,19 +619,31 @@ impl Run<'_> {
         let mut ready: BTreeMap<u64, ToolOutcome> = BTreeMap::new();
         // The results the worker has had: every `seq` up to this one.
         let mut answered: u64 = 0;
-        loop {
+        // How the run would conclude, before the host's pending end is
+        // weighed against it ([`ToolHost::ending`]).
+        let concluded: Result<RunOutcome, Broken> = 'serve: loop {
             while let Some(outcome) = ready.remove(&(answered + 1)) {
                 answered += 1;
                 // A host's stop (DAT-002) ends the run at its turn: the
                 // worker never gets that result, nor any after it.
+                let outcome = match answer(outcome, answered) {
+                    Ok(outcome) => outcome,
+                    Err(broken) => {
+                        if matches!(broken, Broken::Ended { .. }) {
+                            self.cut_at(answered);
+                        }
+                        break 'serve Err(broken);
+                    }
+                };
                 let result = HostMessage::Result {
                     seq: answered,
-                    outcome: answer(outcome, answered)?,
+                    outcome,
                 };
-                tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
-                    .await
-                    .map_err(|_| Broken::Timeout)?
-                    .map_err(Broken::from)?;
+                match tokio::time::timeout_at(kill_at(), worker.channel.send(&result)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => break 'serve Err(Broken::from(error)),
+                    Err(_) => break 'serve Err(Broken::Timeout),
+                }
             }
             // While calls are out the host's deadline holds; while the worker
             // runs, it has a grace to report its own limit.
@@ -616,9 +657,12 @@ impl Run<'_> {
                 () = drive(&mut drivers), if !drivers.is_empty() => continue,
                 // A wait for a person moves the deadline on (APP-005).
                 () = expired(|| if out { deadline() } else { kill_at() }) => {
-                    return Err(Broken::Timeout);
+                    break 'serve Err(Broken::Timeout);
                 }
-                message = worker.channel.recv() => message.map_err(Broken::from)?,
+                message = worker.channel.recv() => match message {
+                    Ok(message) => message,
+                    Err(error) => break 'serve Err(Broken::from(error)),
+                },
             };
             match message {
                 WorkerMessage::Log { stream, chunk } => {
@@ -626,7 +670,7 @@ impl Run<'_> {
                     // count against the hard output cap (EXE-003).
                     self.logged += chunk.len();
                     if self.logged > MAX_LOG_BYTES {
-                        return Err(Broken::Limit(
+                        break 'serve Err(Broken::Limit(
                             LimitKind::Output,
                             format!(
                                 "the script printed more than {} MiB",
@@ -651,13 +695,21 @@ impl Run<'_> {
                         arguments,
                         position,
                     };
-                    let admitted = self.admit(vec![call], answered)?;
-                    self.dispatch(admitted, host, &done, &mut drivers);
+                    match self.admit(vec![call], answered) {
+                        Ok(admitted) => {
+                            self.mark_printed(&admitted);
+                            self.dispatch(admitted, host, &done, &mut drivers);
+                        }
+                        Err(broken) => break 'serve Err(broken),
+                    }
                 }
-                WorkerMessage::Calls { calls } => {
-                    let admitted = self.admit(calls, answered)?;
-                    self.dispatch(admitted, host, &done, &mut drivers);
-                }
+                WorkerMessage::Calls { calls } => match self.admit(calls, answered) {
+                    Ok(admitted) => {
+                        self.mark_printed(&admitted);
+                        self.dispatch(admitted, host, &done, &mut drivers);
+                    }
+                    Err(broken) => break 'serve Err(broken),
+                },
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
                 WorkerMessage::Done {
@@ -667,7 +719,7 @@ impl Run<'_> {
                 } => {
                     let mut printed = std::mem::take(&mut self.output);
                     printed.push_str(&output);
-                    return Ok(RunOutcome::Done {
+                    break 'serve Ok(RunOutcome::Done {
                         output: printed,
                         value,
                         stats: self.stats(Some(stats)),
@@ -682,7 +734,7 @@ impl Run<'_> {
                 } => {
                     let mut printed = std::mem::take(&mut self.output);
                     printed.push_str(&partial_output);
-                    return Ok(RunOutcome::Failed {
+                    break 'serve Ok(RunOutcome::Failed {
                         kind,
                         message,
                         line,
@@ -693,12 +745,142 @@ impl Run<'_> {
                     });
                 }
                 other => {
-                    return Err(Broken::Protocol(
+                    break 'serve Err(Broken::Protocol(
                         violation(ViolationKind::Malformed),
                         format!("`{}` in the middle of a run", other.kind()),
                     ));
                 }
             }
+        };
+        // The run's outcome is what the host decided, not what the worker
+        // did first (I2 of the ruling on #291's race): an end or a halt the
+        // host decided and has not sent yet wins over the ways the run would
+        // conclude that [`ToolHost::ending`] lists.
+        let Some(ending) = host.ending() else {
+            return concluded;
+        };
+        let overridden = match (&ending, &concluded) {
+            (_, Err(Broken::Ended { .. } | Broken::Halted(_) | Broken::Protocol(..))) => false,
+            // A halt does not override a stop that came first in `seq`
+            // order, nor the wall time.
+            (Ending::Halt, Err(Broken::Stopped(_) | Broken::Timeout)) => false,
+            _ => true,
+        };
+        if !overridden {
+            return concluded;
+        }
+        // What the script printed stays its partial output.
+        if let Ok(
+            RunOutcome::Done { output, .. }
+            | RunOutcome::Failed {
+                partial_output: output,
+                ..
+            },
+        ) = &concluded
+        {
+            self.output.clone_from(output);
+        }
+        let ended_at_wall_time = |ending: Ending, concluded| match ending {
+            Ending::End(error) => Err(Broken::Ended {
+                error,
+                limit: Some(LimitKind::WallTime),
+            }),
+            _ => concluded,
+        };
+        if matches!(concluded, Err(Broken::Timeout)) {
+            return ended_at_wall_time(ending, concluded);
+        }
+        // The host's outcomes, taken in `seq` order as the worker would
+        // have had them, until the end or the halt: every call the host
+        // sent before it is back and recorded first (N1 of the re-check of
+        // #291). Nothing more is read from the worker or sent to it.
+        let mut taken = answered;
+        loop {
+            while let Some(outcome) = ready.remove(&(taken + 1)) {
+                taken += 1;
+                match outcome {
+                    ToolOutcome::End(error) => {
+                        self.cut_at(taken);
+                        return Err(Broken::Ended { error, limit: None });
+                    }
+                    ToolOutcome::Halt => return Err(Broken::Halted(taken)),
+                    // An end certain before a stop's turn wins over it.
+                    ToolOutcome::Stop(message) if matches!(ending, Ending::Halt) => {
+                        return Err(Broken::Stopped(message));
+                    }
+                    _ => {}
+                }
+            }
+            if drivers.is_empty() {
+                // Every batch is over: what it sent is on `done` already.
+                let mut more = false;
+                while let Ok((seq, outcome)) = outcomes.try_recv() {
+                    ready.insert(seq, outcome);
+                    more = true;
+                }
+                if more {
+                    continue;
+                }
+                return match ending {
+                    Ending::End(error) => {
+                        // The call that ended it is held behind one whose
+                        // outcome never came: its end is still at that call.
+                        let at = ready.iter().find_map(|(seq, outcome)| {
+                            matches!(outcome, ToolOutcome::End(_)).then_some(*seq)
+                        });
+                        if let Some(at) = at {
+                            self.cut_at(at);
+                        }
+                        Err(Broken::Ended { error, limit: None })
+                    }
+                    _ => concluded,
+                };
+            }
+            tokio::select! {
+                biased;
+                Some((seq, outcome)) = outcomes.recv() => {
+                    ready.insert(seq, outcome);
+                }
+                () = drive(&mut drivers) => {}
+                () = expired(deadline) => return ended_at_wall_time(ending, Err(Broken::Timeout)),
+            }
+        }
+    }
+
+    /// Notes, for each call of a `call` or `calls` message that
+    /// [`admit`](Self::admit) accepted, how much the script had printed
+    /// when it sent the message: only for those, so a worker that is not
+    /// ours cannot grow the map past what `admit` allows (N2 of the
+    /// re-check of #291 at `da99bf61`).
+    fn mark_printed(&mut self, admitted: &[Admitted]) {
+        let printed = self.output.len();
+        for call in admitted {
+            let seq = match call {
+                Admitted::Read(seq, _) => *seq,
+                Admitted::Tool(call) => call.seq,
+                // A call the executor refuses itself (#399) never reaches
+                // the host, so it cannot end the run and needs no mark; and
+                // since it does not count toward `max_calls`, marking it
+                // would let the map grow past what `admit` allows.
+                Admitted::Refused(..) => continue,
+            };
+            self.printed_at.insert(seq, printed);
+        }
+    }
+
+    /// Cuts the output back to what the script had printed when it sent
+    /// call `seq`, the one whose end ended the run (D1 of the architect's
+    /// ruling on the replay of #291's ended runs). What the run does after
+    /// it sent the call that ended it is not part of the run: the script
+    /// may have printed on, catching an earlier result while calls were out,
+    /// and a replay, which has every outcome at once, never runs that far.
+    /// The same cut holds live and in a replay, so they print the same.
+    fn cut_at(&mut self, seq: u64) {
+        if let Some(&printed) = self.printed_at.get(&seq)
+            && printed <= self.output.len()
+            && self.output.is_char_boundary(printed)
+        {
+            self.output.truncate(printed);
         }
     }
 
@@ -853,6 +1035,14 @@ impl Run<'_> {
         let mut violation = None;
         let mut limit = None;
         let (kind, message) = match broken {
+            Broken::Ended { error, limit } => {
+                return RunOutcome::Ended {
+                    error,
+                    partial_output: std::mem::take(&mut self.output),
+                    stats: self.stats(None),
+                    limit,
+                };
+            }
             Broken::Timeout => {
                 limit = Some(LimitKind::WallTime);
                 (
@@ -1406,6 +1596,396 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(pool.metrics().killed_limit, 1);
+    }
+
+    /// The run's end at its second call (APP-008), or its halt there
+    /// (APP-006), decided from the start ([`ToolHost::ending`]): a batch's
+    /// first call fails at once, and its second is out for `out` (never
+    /// back for `None`) and comes back as the end or the halt.
+    struct Pending {
+        out: Option<Duration>,
+        halts: bool,
+        back: std::sync::atomic::AtomicBool,
+    }
+
+    impl Pending {
+        fn new(out: Option<Duration>) -> Self {
+            Self {
+                out,
+                halts: false,
+                back: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn halting(out: Duration) -> Self {
+            Self {
+                halts: true,
+                ..Self::new(Some(out))
+            }
+        }
+
+        fn end() -> ModelError {
+            ModelError::new(
+                ErrorCode::TooManyDenials,
+                "The run was stopped.",
+                "Too many denials.",
+                "Ask the user.",
+            )
+        }
+    }
+
+    impl ToolHost for Pending {
+        async fn call(
+            &self,
+            _: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            ToolOutcome::Error(ModelError::new(
+                ErrorCode::Denied,
+                format!("{tool} is denied."),
+                "Policy denies it.",
+                "Ask the user.",
+            ))
+        }
+
+        async fn calls(
+            &self,
+            calls: Vec<BatchCall>,
+            done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+        ) {
+            for call in calls {
+                if call.seq == 1 {
+                    let outcome = self
+                        .call(1, &call.tool, call.arguments, call.position)
+                        .await;
+                    let _ = done.send((1, outcome));
+                    continue;
+                }
+                match self.out {
+                    Some(out) => tokio::time::sleep(out).await,
+                    None => std::future::pending::<()>().await,
+                }
+                self.back.store(true, std::sync::atomic::Ordering::SeqCst);
+                let outcome = if self.halts {
+                    ToolOutcome::Halt
+                } else {
+                    ToolOutcome::End(Self::end())
+                };
+                let _ = done.send((call.seq, outcome));
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+
+        fn ending(&self) -> Option<Ending> {
+            Some(if self.halts {
+                Ending::Halt
+            } else {
+                Ending::End(Self::end())
+            })
+        }
+    }
+
+    /// The script catches the first call's error and finishes while the
+    /// second is out.
+    const CAUGHT: &str = "import asyncio\n\
+                          try:\n\
+                          \x20   await asyncio.gather(repo.delete_repo(name='a'), \
+                          repo.list_issues(owner='b'))\n\
+                          except Exception:\n\
+                          \x20   print('caught')\n";
+
+    #[tokio::test]
+    async fn app_008_a_run_whose_end_is_pending_ends_there_once_its_calls_are_back() {
+        // I2 of the ruling on #291's race: the worker's `done` comes first,
+        // and the run still ends with the host's end, once the call out is
+        // back.
+        let (pool, _root) = pool(1).await;
+        let host = Pending::new(Some(Duration::from_millis(300)));
+        let request = RunRequest::new("run-p", Language::Python, CAUGHT).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            limit,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, None);
+        // D1 of the ruling on #291's replay: the run's output is what the
+        // script had printed when it sent the call that ended it (#2,
+        // gathered with #1 before anything was printed). Its `print` in the
+        // handler came after, and is not part of the run.
+        assert_eq!(
+            partial_output, "",
+            "what the script printed after the ending call was sent is dropped"
+        );
+        assert!(
+            host.back.load(std::sync::atomic::Ordering::SeqCst),
+            "the call out was dropped"
+        );
+        assert_eq!(pool.metrics().killed_limit, 1);
+    }
+
+    #[tokio::test]
+    async fn app_008_a_run_whose_halt_is_pending_halts_there_once_its_calls_are_back() {
+        // The halt's form of the race: the worker's `done` comes first, and
+        // the run still halts at the call the host stopped it at.
+        let (pool, _root) = pool(1).await;
+        let host = Pending::halting(Duration::from_millis(300));
+        let request = RunRequest::new("run-h", Language::Python, CAUGHT).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(outcome, RunOutcome::Stopped { seq: 2, .. }),
+            "{outcome:?}"
+        );
+        assert!(host.back.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(pool.metrics().killed_stopped, 1);
+    }
+
+    /// D1's cut at the two other places an `End` is taken (the tester, on
+    /// #291's re-check at `da99bf61`): a host whose end is decided from the
+    /// start, and whose calls come back as `back` says: the outcome and
+    /// after how long, or never (`None`), the batch still ending.
+    struct Ends {
+        back: fn(u64) -> Option<(Duration, ToolOutcome)>,
+    }
+
+    impl ToolHost for Ends {
+        async fn call(
+            &self,
+            seq: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            match (self.back)(seq) {
+                Some((after, outcome)) => {
+                    tokio::time::sleep(after).await;
+                    outcome
+                }
+                None => ToolOutcome::Error(ModelError::new(
+                    ErrorCode::Denied,
+                    format!("{tool} is denied."),
+                    "Policy denies it.",
+                    "Ask the user.",
+                )),
+            }
+        }
+
+        async fn calls(
+            &self,
+            calls: Vec<BatchCall>,
+            done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+        ) {
+            for call in calls {
+                if let Some((after, outcome)) = (self.back)(call.seq) {
+                    tokio::time::sleep(after).await;
+                    let _ = done.send((call.seq, outcome));
+                }
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+
+        fn ending(&self) -> Option<Ending> {
+            Some(Ending::End(Pending::end()))
+        }
+    }
+
+    fn denied() -> ToolOutcome {
+        ToolOutcome::Error(ModelError::new(
+            ErrorCode::Denied,
+            "denied.",
+            "Policy denies it.",
+            "Ask the user.",
+        ))
+    }
+
+    #[tokio::test]
+    async fn app_008_an_end_taken_at_its_turn_cuts_what_was_printed_after_its_call() {
+        // D1, the end taken at its turn in the serve loop: the script
+        // catches #1's denial while #2 (the end) is out, prints, and waits
+        // on #3, whose result is held behind #2. When #2 is back, the run
+        // ends there, and its output is what the script had printed when it
+        // sent #2: nothing.
+        const AFTER: &str = "import asyncio\n\
+                             try:\n\
+                             \x20   await asyncio.gather(repo.delete_repo(name='a'), \
+                             repo.list_issues(owner='b'))\n\
+                             except Exception:\n\
+                             \x20   print('caught')\n\
+                             print(repo.list_issues(owner='c'))\n";
+        let (pool, _root) = pool(1).await;
+        let host = Ends {
+            back: |seq| match seq {
+                1 | 3 => Some((Duration::ZERO, denied())),
+                _ => Some((Duration::from_millis(300), ToolOutcome::End(Pending::end()))),
+            },
+        };
+        let request = RunRequest::new("run-t", Language::Python, AFTER).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            limit,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, None);
+        assert_eq!(
+            partial_output, "",
+            "what was printed after #2 was sent is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_008_an_end_held_behind_a_call_that_never_came_back_cuts_at_its_call() {
+        // D1, the end held behind a call whose outcome never came: [#1
+        // denied, #2 never back, #3 the end]. The script catches #1's
+        // denial, prints, and finishes; every batch is over, and #3's end
+        // is still behind #2. The run ends at #3, and its output is what
+        // the script had printed when it sent #3: nothing.
+        const HELD: &str = "import asyncio\n\
+                            try:\n\
+                            \x20   await asyncio.gather(repo.delete_repo(name='a'), \
+                            repo.list_issues(owner='b'), repo.list_issues(owner='c'))\n\
+                            except Exception:\n\
+                            \x20   print('caught')\n";
+        let (pool, _root) = pool(1).await;
+        let host = Ends {
+            back: |seq| match seq {
+                1 => Some((Duration::ZERO, denied())),
+                2 => None,
+                _ => Some((Duration::ZERO, ToolOutcome::End(Pending::end()))),
+            },
+        };
+        let request = RunRequest::new("run-n", Language::Python, HELD).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            limit,
+            ..
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, None);
+        assert_eq!(
+            partial_output, "",
+            "what was printed after #3 was sent is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_008_a_pending_end_at_the_wall_time_ends_the_run_with_that_limit() {
+        // The call out never comes back: at the wall time the run ends with
+        // the host's end, and the wall time as its limit.
+        let (pool, _root) = pool(1).await;
+        let host = Pending::new(None);
+        let limits = Limits {
+            duration_ms: 300,
+            ..DEFAULT_LIMITS
+        };
+        let request = RunRequest::new("run-w", Language::Python, CAUGHT)
+            .tools(STUBS, names())
+            .limits(limits);
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended { error, limit, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        assert_eq!(limit, Some(LimitKind::WallTime));
+        assert!(!host.back.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Ends the run at its second call (APP-008's `denials_per_run`).
+    #[derive(Default)]
+    struct Ender {
+        calls: Mutex<u64>,
+    }
+
+    impl ToolHost for Ender {
+        async fn call(
+            &self,
+            _: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            let mut calls = self.calls.lock().expect("calls");
+            *calls += 1;
+            let error = ModelError::new(
+                ErrorCode::Denied,
+                format!("{tool} is denied."),
+                "Policy denies it.",
+                "Ask the user.",
+            );
+            if *calls == 2 {
+                ToolOutcome::End(ModelError::new(
+                    ErrorCode::TooManyDenials,
+                    "The run was stopped.",
+                    "Too many denials.",
+                    "Ask the user.",
+                ))
+            } else {
+                ToolOutcome::Error(error)
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn app_008_a_run_the_host_ends_stops_its_worker_and_the_script_cannot_catch_it() {
+        let (pool, _root) = pool(1).await;
+        let host = Ender::default();
+        // The script catches every error, and would print and call again.
+        let code = "for i in range(5):\n    print('try', i)\n    try:\n        repo.delete_repo(name='x')\n    except Exception:\n        print('caught', i)\n";
+        let request = RunRequest::new("run-e", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            stats,
+            limit,
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        // Ended at its call's turn (`answer`), not at the wall time (F7 of
+        // the review of the race fixes on #291).
+        assert_eq!(limit, None);
+        // The first denial was caught; the second call ended the run before
+        // the script heard of it.
+        assert_eq!(partial_output, "try 0\ncaught 0\ntry 1\n");
+        assert_eq!(stats.calls, 2);
+        assert_eq!(
+            *host.calls.lock().expect("calls"),
+            2,
+            "a call after the end"
+        );
+        // Stopped mid-script, as past a limit: never returned to the pool.
+        assert_eq!(pool.metrics().killed_limit, 1);
+        // The pool still serves the next run.
+        let next =
+            RunRequest::new("run-f", Language::Python, "print('next')").tools(STUBS, names());
+        let RunOutcome::Done { output, .. } = pool.run(next, &Host::default()).await.expect("ran")
+        else {
+            panic!("the next run did not finish");
+        };
+        assert_eq!(output, "next\n");
     }
 
     #[tokio::test]

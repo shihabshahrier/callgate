@@ -69,6 +69,8 @@ const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA2LXRlc3RzLTMyLWJ5dGU=";
 const T1: &str = "2031-05-06T07:08:09Z";
 /// `T1` in seconds since the Unix epoch, as `time.time()` prints it.
 const T1_EPOCH: &str = "1935817689";
+/// `T1` in milliseconds since the Unix epoch.
+const T1_MS: u64 = 1_935_817_689_000;
 /// Ten minutes after `T1`, within the approvals' `timeout` of an hour: the
 /// clock moves here before a resume, which must still print `T1`, the
 /// stored `clock_ms` (criterion 4: the same seed and `clock_ms`).
@@ -1301,6 +1303,82 @@ fn tampered(state: &str) -> String {
     chars.into_iter().collect()
 }
 
+/// Stored run `run_id`'s wall-time deadline (`live_until_ms`): until it
+/// passes, some process may still run it (F2 of the re-check of #291).
+async fn live_until_ms(dir: &Path, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (until,): (i64,) = sqlx::query_as("SELECT live_until_ms FROM suspended WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the stored run");
+    pool.close().await;
+    u64::try_from(until).expect("a deadline")
+}
+
+/// The deadline of `run_id`, stored at `T1` within a short wait, checked
+/// to fall inside the approvals' hour so that moving past it expires no
+/// request.
+async fn deadline_within_the_hour(setup: &Setup, run_id: &str) -> u64 {
+    let deadline = live_until_ms(setup.path(), run_id).await;
+    assert!(
+        deadline > T1_MS,
+        "a run killed within the short wait has no deadline ahead: {deadline}"
+    );
+    assert!(
+        deadline < T1_MS + 50 * 60 * 1000,
+        "the deadline {deadline} is not within the approvals' hour"
+    );
+    deadline
+}
+
+/// The test clock just past `deadline`.
+fn past(deadline: u64) -> String {
+    callgate::clock::rfc3339_ms(i64::try_from(deadline + 1000).expect("ms"))
+}
+
+/// Checks that `answer` is `run_resuming` for `run_id`, retryable after no
+/// more than `left` ms, the time left to its deadline (the ruling on F2 of
+/// the re-check of #291, option 1).
+fn assert_still_running(answer: &Value, run_id: &str, left: u64, what: &str) {
+    assert_eq!(answer["isError"], json!(true), "{what}: {answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "run_resuming",
+        "{what}: {answer}"
+    );
+    let details = &answer["structuredContent"]["details"];
+    assert_eq!(details["run_id"], json!(run_id), "{what}: {answer}");
+    let retry = details["retry_after_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{what}: no retry_after_ms: {answer}"));
+    assert!(
+        retry > 0 && retry <= left,
+        "{what}: retry_after_ms {retry}, with {left} ms left to the deadline"
+    );
+}
+
+/// Checks by the journal that no call of `run_id` was sent twice: each
+/// sequence has at most one `result` record (APP-006, criterion 4).
+async fn sent_at_most_once(setup: &Setup, run_id: &str, what: &str) {
+    let results = entries_of(setup.path(), run_id, callgate_journal::EntryKind::Result).await;
+    let mut seen = std::collections::BTreeSet::new();
+    for result in &results {
+        let sequence = result["sequence"].as_u64().expect("sequence");
+        assert!(
+            seen.insert(sequence),
+            "{what}: call {sequence} has two results: {results:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
     // A 2026-07-28 client that can answer is asked through `input_required`
@@ -1308,9 +1386,16 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
     // 4). callgate is killed within the short wait (the run waits live) and
     // after it (the run is suspended). A new `serve`, on a new connection,
     // takes the client's retry: the same call, its answer and the same
-    // `requestState`. The answer decides the request and the retry resumes
-    // the stored run (ruling 5, Q3 on #280): the uninterrupted output, its
-    // run id, `ping` served from its record and `refund` sent once.
+    // `requestState`. The retry resumes the stored run (ruling 5, Q3 on
+    // #280): the uninterrupted output, its run id, `ping` served from its
+    // record and `refund` sent once.
+    //
+    // Killed within the short wait, the row keeps its wall-time deadline:
+    // no row tells a dead process from a live one, so until the deadline
+    // passes the retry answers `run_resuming`, retryable no later than the
+    // deadline, and resumes nothing (the ruling on F2 of the re-check of
+    // #291, option 1). Once the clock is past it, the same retry resumes
+    // the run.
     let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
     for short_wait in ["5m", "0s"] {
         let setup = Setup::with_channels(MCP, short_wait, false, "");
@@ -1318,6 +1403,18 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
         let asked = past_the_plan(&client, SEEDED).await;
         let (_, state) = the_request(&asked);
         let (_, run_id) = setup.one_pending().await;
+        if short_wait == "0s" {
+            // The answer comes on the short wait's timer, before the run's
+            // task has freed the row (#291's stress run; #405 removes this
+            // wait). With `5m` the run waits live and the kill within it is
+            // what the test is about, so it does not wait.
+            crate::approval_mcp::wait_until_stored_and_free(
+                &setup.path().join("journal.db"),
+                &run_id,
+                &asked,
+            )
+            .await;
+        }
         kill(child, client).await;
         assert_eq!(
             setup.received("refund"),
@@ -1326,6 +1423,31 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
         );
 
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        if short_wait == "5m" {
+            let deadline = deadline_within_the_hour(&setup, &run_id).await;
+            let early = serde_json::to_value(complete(
+                once(&client, retry(execute(SEEDED), &state, approve())).await,
+            ))
+            .expect("json");
+            assert_still_running(
+                &early,
+                &run_id,
+                deadline - T1_MS,
+                "the retry before the deadline",
+            );
+            assert_eq!(
+                setup.received("refund"),
+                0,
+                "the retry before the deadline sent the refund"
+            );
+            assert!(
+                entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Replayed)
+                    .await
+                    .is_empty(),
+                "the retry before the deadline replayed the run"
+            );
+            setup.set_clock(&past(deadline));
+        }
         let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
         stop(child, client).await;
         let resumed = serde_json::to_value(resumed).expect("json");
@@ -1345,7 +1467,63 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
             setup.pending().is_empty(),
             "{short_wait}: the retry's answer did not decide the request"
         );
+        sent_at_most_once(&setup, &run_id, short_wait).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_deadline() {
+    // The ruling on F2 of the re-check of #291 (option 1), for
+    // `resume_run`: `serve` is killed while the run waits live, and the
+    // request is approved. Until the row's wall-time deadline passes,
+    // `resume_run` answers `run_resuming`, retryable no later than the
+    // deadline, and sends and replays nothing. Once the clock is past it,
+    // `resume_run` resumes the run with the uninterrupted output, and no
+    // call is sent twice.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    let setup = Setup::new("5m", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    // The plan (APP-001) is approved first. Its refund site's argument is
+    // dynamic, so it binds nothing, and the refund asks when it runs: the
+    // per-call ask stored within the short wait that this test is about.
+    setup.approve_plan().await;
+    let (approval, run_id) = setup.one_pending().await;
+    kill(child, client).await;
+    started.abort();
+    assert_eq!(setup.received("refund"), 0, "sent before its approval");
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    let deadline = deadline_within_the_hour(&setup, &run_id).await;
+    let early = resume(&client, &run_id).await;
+    assert_still_running(
+        &early,
+        &run_id,
+        deadline - T1_MS,
+        "resume_run before the deadline",
+    );
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "resume_run before the deadline sent the refund"
+    );
+    assert!(
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Replayed)
+            .await
+            .is_empty(),
+        "resume_run before the deadline replayed the run"
+    );
+
+    setup.set_clock(&past(deadline));
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(output(&resumed), expected, "the output");
+    assert_eq!(setup.calls(), expected_calls, "the downstream log");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+    sent_at_most_once(&setup, &run_id, "resume_run").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1362,7 +1540,16 @@ async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
-    let _ = setup.one_pending().await;
+    let (_, run_id) = setup.one_pending().await;
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row; a stop then can close the journal first (#291's stress
+    // run, pass 86; #405 removes this wait).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked,
+    )
+    .await;
     stop(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -2261,6 +2448,14 @@ async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later()
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
     let (_, run_id) = setup.one_pending().await;
+    // The answer comes on the short wait's timer, before the run's task has
+    // freed the row (#291's stress run; #405 removes this wait).
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked,
+    )
+    .await;
     kill(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -3970,6 +4165,10 @@ async fn exe_006_the_sweep_ends_a_run_whose_every_request_refused() {
             callgate_journal::EntryKind::RunFinished,
         )
         .await;
+        // The batch's other request stays with the kept refusal, as with any
+        // kept answer (point 3 of the re-check of #368), until a caller is
+        // answered with it.
+        let kept_rows = k4_request_rows(setup.path(), &run_id).await;
         let (child, client) = setup.serve(&[]).await;
         let resumed = resume(&client, &run_id).await;
         stop(child, client).await;
@@ -3980,9 +4179,14 @@ async fn exe_006_the_sweep_ends_a_run_whose_every_request_refused() {
             "{denied_one}: serve's start did not end the run with {code}: {finished:?}"
         );
         assert_eq!(waiting_rows(setup.path(), &run_id).await, 0);
-        // The batch's other request stays with the kept refusal, as with any
-        // kept answer (point 3 of the re-check of #368).
-        assert_eq!(k4_request_rows(setup.path(), &run_id).await, 1);
+        assert_eq!(kept_rows, 1, "{denied_one}: kept with the refusal");
+        // The `resume_run` answered with the kept refusal took it, and the
+        // row went with its requests (ruling 2 on #291's merge of #417).
+        assert_eq!(
+            k4_request_rows(setup.path(), &run_id).await,
+            0,
+            "{denied_one}: the resume answered with the refusal did not take it"
+        );
         assert_eq!(resumed["structuredContent"]["code"], code, "{resumed}");
         assert!(refunded(&setup).is_empty());
         assert!(setup.pending().is_empty(), "a request left pending");
@@ -4377,8 +4581,27 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
         let asked = past_the_plan(&client, TWO_ASKS).await;
         let (message_1, state_1) = the_request(&asked);
         assert_eq!(setup.pending().len(), 2, "{short_wait}");
+        let run_id = setup.pending()[0]["run_id"]
+            .as_str()
+            .expect("run_id")
+            .to_owned();
+        // With `0s` each answer comes on the short wait's timer, before the
+        // run's task has freed the row (#291's stress run; #405 removes
+        // these waits). With `5m` the run waits live, by design.
+        let free = |last: &rmcp::model::InputRequiredResult| {
+            let journal = setup.path().join("journal.db");
+            let run_id = run_id.clone();
+            let last = format!("{last:?}");
+            async move {
+                if short_wait == "0s" {
+                    crate::approval_mcp::wait_until_stored_and_free(&journal, &run_id, &last).await;
+                }
+            }
+        };
+        free(&asked).await;
         let second =
             input_required(once(&client, retry(execute(TWO_ASKS), &state_1, approve())).await);
+        free(&second).await;
         let (message_2, state_2) = the_request(&second);
         assert_ne!(state_1, state_2, "{short_wait}: the same request again");
         assert_ne!(message_1, message_2, "{short_wait}: the same request again");
@@ -4399,7 +4622,10 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
             "{short_wait}: a refund went out"
         );
         let state_2 = match again {
-            rmcp::model::CallToolResponse::InputRequired(asked) => the_request(&asked).1,
+            rmcp::model::CallToolResponse::InputRequired(asked) => {
+                free(&asked).await;
+                the_request(&asked).1
+            }
             _ => state_2,
         };
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);
@@ -4434,24 +4660,32 @@ async fn exe_006_a_2026_client_declines_one_and_approves_the_other() {
         } else {
             "a"
         };
+        let run_id = setup.pending()[0]["run_id"]
+            .as_str()
+            .expect("run_id")
+            .to_owned();
         if short_wait == "0s" {
-            // The stopped call ends once its run is journaled `suspended`.
-            let run_id = setup.pending()[0]["run_id"]
-                .as_str()
-                .expect("run_id")
-                .to_owned();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !run_states(setup.path(), &run_id)
-                .await
-                .iter()
-                .any(|state| state == "suspended")
-            {
-                assert!(Instant::now() < deadline, "the run was not suspended");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            // The stopped call ends once its run is stored and free. The
+            // journal's `suspended` is written in `conclude`, before the
+            // row is freed, so it is not enough (#291's stress run; #405
+            // removes this wait).
+            crate::approval_mcp::wait_until_stored_and_free(
+                &setup.path().join("journal.db"),
+                &run_id,
+                &asked,
+            )
+            .await;
         }
         let next = once(&client, retry(execute(TWO_ASKS), &state_1, k4_decline())).await;
         let second = input_required(next);
+        if short_wait == "0s" {
+            crate::approval_mcp::wait_until_stored_and_free(
+                &setup.path().join("journal.db"),
+                &run_id,
+                &second,
+            )
+            .await;
+        }
         let (_, state_2) = the_request(&second);
         assert!(refunded(&setup).is_empty(), "{short_wait}");
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);

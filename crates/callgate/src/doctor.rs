@@ -1826,6 +1826,7 @@ mod tests {
             wall_ms: 1_000,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: 0,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),

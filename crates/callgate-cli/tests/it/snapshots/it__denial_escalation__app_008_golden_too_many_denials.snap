@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/denial_escalation.rs
+expression: "format!(\"{text}\\n\\n{}\",\nserde_json::to_string_pretty(structured).expect(\"json\"))"
+---
+too_many_denials: callgate did not make `svc.ping`: too many calls in this conversation were refused. It refused 1 call in this conversation (`svc.blocked`); at 1 (`denials_per_conversation` in [limits]), it refuses every later direct call and new script in it. Do not retry these calls or work around them; stop and ask the user how to go on.
+
+{
+  "code": "too_many_denials",
+  "message": "callgate did not make `svc.ping`: too many calls in this conversation were refused.",
+  "next": "Do not retry these calls or work around them; stop and ask the user how to go on.",
+  "reason": "It refused 1 call in this conversation (`svc.blocked`); at 1 (`denials_per_conversation` in [limits]), it refuses every later direct call and new script in it."
+}
