@@ -1892,6 +1892,44 @@ mod tests {
         assert_eq!(check.details["interrupted_runs"], 1);
     }
 
+    /// Finding 1 of the architect's read of #396 at `178378a6`, and its
+    /// answer: a script's claimer with no worker in time ends its claim at
+    /// once, the row still taken with a lease of 0. It did not stop
+    /// mid-way, so the config check does not count it as interrupted, now
+    /// or later; a claim past its lease still is counted.
+    #[tokio::test]
+    async fn app_006_doctor_does_not_count_a_claim_ended_at_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        let row = store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert!(
+            store.end_lease("run_1", &row.held()).await.expect("ended"),
+            "the claim was not ended"
+        );
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease).await, None);
+        assert_eq!(interrupted_runs(&loaded, u64::MAX / 2).await, None);
+        store
+            .take_suspended("run_2", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+    }
+
     /// Q4 on #280: runs suspended while a channel was configured, and a
     /// config that no longer has one, are named by the config check, with
     /// the fix; a config that keeps them resumable is not warned.
