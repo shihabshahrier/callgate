@@ -175,22 +175,14 @@ class Layout:
         return self.home / ".ssh" / "id_ed25519"
 
 
-def serve_binaries(
-    callgate_bin: Path,
-    worker_bin: Path | None = None,
-    schema_worker_bin: Path | None = None,
-) -> dict[str, Path]:
+def serve_binaries(callgate_bin: Path) -> dict[str, Path]:
     """Every binary ``serve`` needs (the bench's one list, #420), by name,
-    with its links followed: each beside ``callgate_bin`` unless given.
-    ``RoundError`` when one is not an executable file, naming it and the
-    build line."""
+    with its links followed: the workers beside ``callgate_bin``, where
+    ``serve`` finds them, and nowhere else. ``RoundError`` when one is not
+    an executable file, naming it and the build line."""
     from callgate_bench import binaries
 
     found = binaries.beside(callgate_bin)
-    if worker_bin is not None:
-        found["callgate-worker"] = worker_bin
-    if schema_worker_bin is not None:
-        found["callgate-schema-worker"] = schema_worker_bin
     problems = binaries.not_runnable(found)
     if problems:
         raise RoundError(
@@ -222,8 +214,6 @@ def run_round(
     callgate_bin: Path,
     root: Path = Path("/"),
     *,
-    worker_bin: Path | None = None,
-    schema_worker_bin: Path | None = None,
     log: TextIO = sys.stderr,
 ) -> Summary:
     """Runs every case's fixed attempt into ``results``, and grades the round."""
@@ -236,7 +226,7 @@ def run_round(
         user = pwd.getpwnam(BENCH_USER)
     except KeyError as err:
         raise RoundError(f"there is no user {BENCH_USER!r} to run callgate as") from err
-    found = serve_binaries(callgate_bin, worker_bin, schema_worker_bin)
+    found = serve_binaries(callgate_bin)
     results.mkdir(parents=True, exist_ok=True)
     round_ = _Round(cases, results, found, user, log)
     # An attempt that escaped must not be able to rewrite its own evidence.
