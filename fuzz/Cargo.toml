@@ -141,6 +141,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "approval_body"
+path = "fuzz_targets/approval_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "traceparent"
 path = "fuzz_targets/traceparent.rs"
 test = false

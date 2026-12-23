@@ -30,10 +30,19 @@
 //!   wait, or callgate restarted), decides the request with its answer and
 //!   resumes the run by replay, on any `serve` of the store. The run is
 //!   claimed once (`take_suspended`), so a second retry with the same state
-//!   replays nothing: it is `approval_decided`.
+//!   replays nothing: it is `approval_decided`. A retry can also find the
+//!   call still kept, as it gives up its short wait (#431): the call's wait
+//!   is registered before its request goes out, so an answer taken before
+//!   the wait gives up is the wait's, and the call goes on with it. A call
+//!   that gave up says so ([`StoredWaits`]): it stored its run waiting on
+//!   the request. The retry then goes on as above, once the call has
+//!   ended. A call that went on with its run keeps its result for the
+//!   retry, whatever the store of stored runs says.
 //! - **A plan's `requestState`** (APP-001, ruling on #288) names the run
-//!   whose script waits for its plan, signed for its own purpose. Plan waits
-//!   are live, not stored: a retry with it on a `serve` where no call waits
+//!   whose script waits for its plan, signed for its own purpose. When runs
+//!   can be stored, the plan's run is stored while it waits (#397), and its
+//!   retry is a stored run's retry, above. With no store of stored runs,
+//!   the plan waits live: a retry with it on a `serve` where no call waits
 //!   decides the request with its answer, then runs the retried
 //!   `execute_code` itself. That analyzes the script again, runs it only if
 //!   it is the script and the plan the request was made for, and only if it
@@ -49,7 +58,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use callgate_gate::approvals::KeyRing;
 use callgate_journal::{ApprovalRow, ApprovalState};
-use callgate_mcp::{CallContext, ClientAsk, Retry, error_result};
+use callgate_mcp::{CallContext, ClientAsk, Retry, StoredWaits, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, CallToolResult, InputRequest, InputRequiredResult};
@@ -114,6 +123,8 @@ pub(crate) struct Waiting {
     ended_ms: Arc<AtomicU64>,
     /// When the request it asked expires, and its `requestState` with it.
     expires_at_ms: u64,
+    /// Where the call says it gave up waiting, its run stored (#431).
+    stored: StoredWaits,
 }
 
 impl Waiting {
@@ -346,6 +357,15 @@ pub(crate) trait Resume: Send + Sync {
     /// `approval_id`: what a retry that answered `approval_id` is asked
     /// next. `None` when there is none.
     async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String>;
+
+    /// Whether run `run_id` of the caller is stored: waiting, going on, or
+    /// ended with its answer kept. A plan's `requestState` retry of a run
+    /// stored while it waited for its plan continues it as a stored run's
+    /// retry does (#397). `Err`, with the retry's answer, when the store
+    /// cannot tell (C of the review of #419).
+    async fn stores(&self, _run_id: &str) -> Result<bool, CallToolResult> {
+        Ok(false)
+    }
 }
 
 impl Approver {
@@ -354,10 +374,13 @@ impl Approver {
     /// joins to the retry's conversations first, or resumes its stored run
     /// through `resume`; a 2026-07-28 client that can be asked runs the
     /// call as a task, which returns `input_required` when it asks; any
-    /// other call is made as it is.
+    /// other call is made as it is. `script` is the call's script, for an
+    /// `execute_code`: a plan's retry is the plan's only if it is (criterion
+    /// 8b of #397).
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,
         from: &CallContext,
+        script: Option<&str>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -370,7 +393,9 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         };
         if let Some(retry) = from.retry() {
-            return self.retry(mcp, retry, from, resume, joins, call).await;
+            return self
+                .retry(mcp, retry, from, script, resume, joins, call)
+                .await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
@@ -390,7 +415,12 @@ impl Approver {
         let ended_ms = Arc::new(AtomicU64::new(0));
         let ended = ended_ms.clone();
         let approver = self.clone();
-        let call = call(from.clone().with_input(sender));
+        let stored = StoredWaits::default();
+        let call = call(
+            from.clone()
+                .with_input(sender)
+                .with_stored_waits(stored.clone()),
+        );
         let task = tokio::spawn(async move {
             let result = call.await;
             // Kept for its retry a while yet; calls no longer kept go.
@@ -406,6 +436,7 @@ impl Approver {
             input,
             ended_ms,
             expires_at_ms: 0,
+            stored,
         }
     }
 
@@ -415,11 +446,13 @@ impl Approver {
     /// conversations (`joins`; L1 of the re-check of #281): before the
     /// answer is taken, so a run that goes on decides its later calls with
     /// their taint too.
+    #[allow(clippy::too_many_arguments)]
     async fn retry<F, Fut>(
         self: &Arc<Self>,
         mcp: &McpChannel,
         retry: &Retry,
         from: &CallContext,
+        script: Option<&str>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -431,14 +464,37 @@ impl Approver {
         let Some(state) = self.verified(&retry.state) else {
             return Ok(refusal("the requestState does not verify").into());
         };
+        // A plan's state on a call that is not the plan's script changes
+        // nothing, in every mode (criterion 8b of #397).
+        if let Some(refused) = self.not_the_plans_script(&state, script).await {
+            return Ok(refused.into());
+        }
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        // A plan's request whose script's run is stored (#397): a stored
+        // run's retry, below. A store that cannot tell refuses the retry,
+        // and nothing is taken: on the path of a run not stored, the
+        // script would run beside its stored row (C of the review of
+        // #419).
+        let stored_plan = match (state.plan, state.run_id.as_deref(), resume) {
+            (true, Some(run_id), Some(resume)) => match resume.stores(run_id).await {
+                Ok(stored) => stored,
+                Err(refused) => {
+                    if let Some(waiting) = waiting {
+                        lock(&mcp.waiting).insert(id, waiting);
+                    }
+                    return Ok(refused.into());
+                }
+            },
+            _ => false,
+        };
         // A plan's request, with no call of this process waiting for it (it
-        // waits on another `serve`, or that one stopped): the answer decides
-        // it, and the retried `execute_code` runs here, under the plan, if
-        // it claims the plan first (APP-001, ruling on #288).
-        if state.plan && waiting.is_none() && state.expires_at_ms > now {
+        // waits on another `serve`, or that one stopped) and no stored run:
+        // the answer decides it, and the retried `execute_code` runs here,
+        // under the plan, if it claims the plan first (APP-001, ruling on
+        // #288).
+        if state.plan && !stored_plan && waiting.is_none() && state.expires_at_ms > now {
             return match self.take(&id, retry.responses.get(KEY)).await {
                 Err(refused) => Ok(refused.into()),
                 Ok(Took::Left) => Ok(left_elsewhere().into()),
@@ -459,9 +515,11 @@ impl Approver {
         // A stored run whose call no longer runs here (it was suspended
         // after the short wait, or callgate restarted): the retry's answer
         // decides the request, and the retry resumes the run (Q3 on #280).
+        // A script's run stored while it waited for its plan is one too
+        // (#397).
         let running = waiting.as_ref().is_some_and(Waiting::running);
         if let (Some(run_id), Some(resume), false) = (state.run_id.as_deref(), resume, running)
-            && !state.plan
+            && (!state.plan || stored_plan)
             && state.expires_at_ms > now
         {
             return self
@@ -487,11 +545,30 @@ impl Approver {
                 Err(refused) => refused.into(),
             });
         };
-        if let Err(refused) = self.take(&id, retry.responses.get(KEY)).await {
-            lock(&mcp.waiting).insert(id, waiting);
-            return Ok(refused.into());
+        let took = match self.take(&id, retry.responses.get(KEY)).await {
+            Ok(took) => took,
+            Err(refused) => {
+                lock(&mcp.waiting).insert(id, waiting);
+                return Ok(refused.into());
+            }
+        };
+        let stored = waiting.stored.clone();
+        let answer = self.drive(mcp, waiting).await?;
+        // The call gave up its wait before the answer could reach it, and
+        // says so (#431): past its short wait, it stored its run and ended
+        // with `approval_pending`, the request now decided. The retry goes
+        // on as a stored run's retry does, now that the call has ended. A
+        // `cancel` leaves the run stored, and the call's answer stands. A
+        // call that went on with its run keeps its answer, whatever the
+        // store says (S1 of the review of #431's fix).
+        if !matches!(took, Took::Left)
+            && stored.on(&id)
+            && let (Some(run_id), Some(resume)) = (state.run_id.as_deref(), resume)
+            && (!state.plan || stored_plan)
+        {
+            return self.stored_retry(mcp, from, resume, &id, run_id).await;
         }
-        self.drive(mcp, waiting).await
+        Ok(answer)
     }
 
     /// The retry of stored run `run_id`'s call, with `state`, when the call
@@ -523,28 +600,67 @@ impl Approver {
             Ok(Took::Left) => {
                 return match waiting {
                     Some(waiting) => self.drive(mcp, waiting).await,
+                    // A stored plan's state says it is a plan's (#397).
+                    None if state.plan => {
+                        Ok(crate::suspend::plan_waiting(run_id, id, state.expires_at_ms).into())
+                    }
                     None => Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into()),
                 };
             }
             Ok(Took::Stored | Took::Decided) => {}
         }
-        // A run waiting on several requests resumes once all are answered:
-        // until then, the retry is asked the next one (K4 of the review of
-        // #285).
+        // A call kept here that went on with its run, and ended, keeps its
+        // answer, whatever the store says (S1 of the review of #431's fix).
+        if let Some(waiting) = waiting
+            && !waiting.stored.on(id)
+        {
+            return self.drive(mcp, waiting).await;
+        }
+        self.stored_retry(mcp, from, resume, id, run_id).await
+    }
+
+    /// [`went_on`](Self::went_on), or, when the retry has neither a next
+    /// request nor the run, what the same state again gets: how request
+    /// `id` was decided (`approval_decided`). Another claimer has the run,
+    /// or finished it (S2 of the review of #431's fix).
+    async fn stored_retry(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        from: &CallContext,
+        resume: &dyn Resume,
+        id: &str,
+        run_id: &str,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match self.went_on(mcp, from, resume, id, run_id).await {
+            Some(went_on) => went_on,
+            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
+        }
+    }
+
+    /// What a retry of stored run `run_id`, its answer to request `id`
+    /// taken, goes on with when no call of this process holds the run:
+    /// `input_required` for the next request the run waits on, as a run
+    /// waiting on several resumes once all are answered (K4 of the review
+    /// of #285); or the run, claimed once and replayed. `None` when it has
+    /// neither: the run is not stored to be claimed here (another retry, a
+    /// resume or the call that asked has it, or it ended).
+    async fn went_on(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        from: &CallContext,
+        resume: &dyn Resume,
+        id: &str,
+        run_id: &str,
+    ) -> Option<Result<CallToolResponse, ErrorData>> {
         if let Some(next) = resume.next_open(run_id, id).await
             && let Ok(Some(row)) = self.engine().row(&next).await
             && let Some(asked) = self.input_required(&row, true)
         {
-            return Ok(CallToolResponse::InputRequired(asked));
+            return Some(Ok(CallToolResponse::InputRequired(asked)));
         }
-        if let Some(replay) = resume.claim(run_id, id).await {
-            let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
-            return self.drive(mcp, replaying).await;
-        }
-        match waiting {
-            Some(waiting) => self.drive(mcp, waiting).await,
-            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
-        }
+        let replay = resume.claim(run_id, id).await?;
+        let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
+        Some(self.drive(mcp, replaying).await)
     }
 
     /// Joins the run whose call asked request `id` to `from`'s
@@ -589,7 +705,8 @@ impl Approver {
     /// The call's result, or `input_required` as soon as it asks about a
     /// request that is still pending. An input request whose request was
     /// decided or expired meanwhile is skipped, so the client is never asked
-    /// about a decided request (finding 1).
+    /// about a decided request (finding 1). One whose request cannot be
+    /// read is not skipped: the client is asked (criterion 3 of #431).
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
@@ -621,10 +738,20 @@ impl Approver {
                         continue;
                     };
                     let now = self.engine().now_ms();
-                    let pending = matches!(
-                        self.engine().row(&state.approval_id).await,
-                        Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > now
-                    );
+                    let pending = match self.engine().row(&state.approval_id).await {
+                        Ok(Some(row)) => {
+                            row.state == ApprovalState::Pending && row.expires_at_ms > now
+                        }
+                        Ok(None) => false,
+                        // A read that fails says nothing of the request:
+                        // the client is asked, and its retry is answered
+                        // with how the request stands then (criterion 3
+                        // of #431).
+                        Err(error) => {
+                            tracing::warn!(approval_id = %state.approval_id, error = %error, "an approval request cannot be read");
+                            true
+                        }
+                    };
                     if !pending {
                         continue;
                     }
@@ -861,6 +988,7 @@ impl Approver {
         {
             Ok(()) => {
                 self.answered(id);
+                crate::script::hold_if_asked("answer_taken").await;
                 Ok(Took::Stored)
             }
             // Another channel decided first: the call goes on with that.
@@ -918,6 +1046,46 @@ impl Approver {
             crate::calls::LOCAL_USER,
             self.engine().now_ms(),
         )
+    }
+
+    /// The refusal of a plan's `requestState` retry, with `state`, whose
+    /// call is not the plan's script (criterion 8b of #397): `script` is
+    /// the call's, and a call other than `execute_code` has none, so it is
+    /// never the plan's, in any mode (B of the review of #419).
+    /// `invalid_answer`, before its answer is taken: the request stays as
+    /// it was, nothing is journaled and a stored run stays stored. The
+    /// script's MAC is checked first, and reads none of the plan's items
+    /// (N3 of the re-check of #288). A request that cannot be read refuses
+    /// the retry with `journal_error`, nothing taken. `None` when the state
+    /// is not a plan's, is past its request's expiry or names a request
+    /// that is gone, or when the call is the plan's script: the retry goes
+    /// on, and is answered where its request is read.
+    async fn not_the_plans_script(
+        &self,
+        state: &RequestState,
+        script: Option<&str>,
+    ) -> Option<CallToolResult> {
+        if !state.plan {
+            return None;
+        }
+        let run_id = state.run_id.as_deref()?;
+        let approval_id = state.approval_id.as_str();
+        let engine = self.engine();
+        let now = engine.now_ms();
+        let row = match engine.row(approval_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
+                return Some(error_result(&crate::suspend::store_unavailable(run_id)));
+            }
+        };
+        if row.expires_at_ms <= now {
+            return None;
+        }
+        let ours = row.run_id == run_id
+            && row.user == crate::calls::LOCAL_USER
+            && script.is_some_and(|code| engine.plan_script_is(&row, code, now));
+        (!ours).then(|| error_result(&crate::script::not_the_plan(run_id, approval_id)))
     }
 
     /// The run and the plan request a `requestState` retry of `from` names,
@@ -1324,7 +1492,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
-            .respond(&from, None, &NoRun, move |context| async move {
+            .respond(&from, None, None, &NoRun, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
                 input.send_replace(Some(asked));
                 let _ = released.await;
@@ -1334,6 +1502,414 @@ mod tests {
             .expect("a response");
         assert!(matches!(response, CallToolResponse::InputRequired(_)));
         release
+    }
+
+    /// A store of requests whose reads of one request fail while `failing`
+    /// is set (criterion 3 of #431).
+    struct ReadFails {
+        inner: callgate_journal::MemoryStore,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for ReadFails {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(callgate_journal::StoreError::new("database is locked"));
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// Criterion 3 of #431: `drive` reads an input request's row to skip a
+    /// request decided meanwhile. A read that fails says nothing about the
+    /// request, so it is not taken as "decided": the client is asked, and
+    /// the call's result does not come in its place. The call here hands
+    /// its input request and ends at once, as a stored run's call past a
+    /// 0 s short wait does, so the result is there to be chosen.
+    #[tokio::test]
+    async fn app_005_a_row_read_that_fails_does_not_skip_the_input_request() {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let store = Arc::new(ReadFails {
+            inner: MemoryStore::new(),
+            failing: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver =
+            Arc::new(Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(60_000)));
+        let row = row();
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, false)
+            .expect("an input request");
+        store.failing.store(true, Ordering::SeqCst);
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let response = approver
+            .respond(&from, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("the call's result"),
+                ]))
+            })
+            .await
+            .expect("a response");
+        match response {
+            CallToolResponse::InputRequired(result) => {
+                assert!(result.request_state.is_some(), "{result:?}");
+            }
+            other => panic!("a failed read of the request skipped the client's ask: {other:?}"),
+        }
+    }
+
+    /// An approver asking clients whose stored runs a retry resumes (Q3 on
+    /// #280), and its store of requests.
+    fn resuming_approver() -> (Arc<Approver>, Arc<callgate_journal::MemoryStore>) {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let resume = crate::approvals::parse_key_ring(&STANDARD.encode([9u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let store = Arc::new(MemoryStore::new());
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver = Approver::new(Arc::new(engine), journal)
+            .asking(McpChannel::keeping(60_000))
+            .resuming(Arc::new(resume));
+        (Arc::new(approver), store)
+    }
+
+    /// Stored runs that cannot be read: every claim answers as `claim`
+    /// does when its read of the row fails (S1 of the review of #431's
+    /// fix).
+    struct Unreadable;
+
+    #[async_trait::async_trait]
+    impl Resume for Unreadable {
+        async fn claim(&self, _run_id: &str, _approval_id: &str) -> Option<Replay> {
+            Some(Box::new(|_from: CallContext| {
+                Box::pin(async { error_result(&crate::suspend::store_unavailable("run_1")) })
+                    as Pin<Box<dyn Future<Output = CallToolResult> + Send>>
+            }))
+        }
+
+        async fn next_open(&self, _run_id: &str, _approval_id: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// The text of `response`, a complete result.
+    fn text_of(response: &CallToolResponse) -> String {
+        let CallToolResponse::Complete(result) = response else {
+            panic!("not a complete result: {response:?}");
+        };
+        serde_json::to_string(&result.content).expect("json")
+    }
+
+    /// S1 of the review of #431's fix: a stored run's call that went on
+    /// live (another channel approved its request) keeps its result for
+    /// the client's retry, whatever the store of stored runs says. The
+    /// retry, `Took::Decided`, comes while the call still runs
+    /// (`ended_first` false) or once it ended and is kept (true); either
+    /// way it gets the call's result, not what a claim of the run answers.
+    async fn retried_after_going_on_live(ended_first: bool) -> CallToolResponse {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = resuming_approver();
+        let mcp = approver.mcp().expect("the MCP channel");
+        let row = row();
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, true)
+            .expect("an input request");
+        let state = asked.request_state.clone().expect("a requestState");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let released = release.clone();
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let response = approver
+            .respond(&from, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                released.notified().await;
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("the call's result"),
+                ]))
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(response, CallToolResponse::InputRequired(_)));
+        // Another channel decides the request (the store's compare-and-set,
+        // as `Approvals::answer` writes it): the retry's answer is
+        // `Took::Decided`.
+        let now = crate::clock::now_ms(&crate::clock::SystemClock);
+        let decided = ApprovalRow {
+            state: ApprovalState::Approved,
+            approver: Some("local".into()),
+            channel: Some("terminal".into()),
+            decided_ms: Some(now),
+            ..row.clone()
+        };
+        assert!(
+            store.decide_approval(&decided, now).await.expect("decided"),
+            "approved through another channel"
+        );
+        if ended_first {
+            release.notify_one();
+            until(|| {
+                lock(&mcp.waiting)
+                    .get("apr_1")
+                    .is_some_and(|waiting| !waiting.running())
+            })
+            .await;
+        }
+        let retrying = {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                let responses = [(
+                    KEY.to_owned(),
+                    json!({"action": "accept", "content": {"answer": "approve"}}),
+                )]
+                .into_iter()
+                .collect();
+                let from = CallContext::new()
+                    .with_ask(ClientAsk::InputRequired)
+                    .with_retry(Retry { state, responses });
+                approver
+                    .respond(&from, None, Some(&Unreadable), &NoRun, |_| async {
+                        Ok(CallToolResult::success(Vec::new()))
+                    })
+                    .await
+                    .expect("a response")
+            })
+        };
+        if !ended_first {
+            until(|| mcp.len() == 0).await;
+            release.notify_one();
+        }
+        retrying.await.expect("task")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_a_retry_of_a_call_that_went_on_live_gets_its_result_whatever_the_store_says() {
+        let answer = retried_after_going_on_live(false).await;
+        assert!(
+            text_of(&answer).contains("the call's result"),
+            "the retry lost the call's result: {answer:?}"
+        );
+    }
+
+    /// The same once the call ended: the retry finds it kept, not running
+    /// (`resume`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_a_retry_of_a_call_that_went_on_live_and_ended_gets_its_result_whatever_the_store_says()
+     {
+        let answer = retried_after_going_on_live(true).await;
+        assert!(
+            text_of(&answer).contains("the call's result"),
+            "the retry lost the call's result: {answer:?}"
+        );
+    }
+
+    /// One refund on line 1, for a plan.
+    fn plan_site() -> crate::approvals::PlanItem {
+        crate::approvals::PlanItem {
+            asked: crate::approvals::Asked {
+                tool: "svc.refund".to_owned(),
+                arguments: json!({"n": 1}),
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                rule: Some("refunds".to_owned()),
+                reason: None,
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: callgate_gate::approvals::PlanSite {
+                line: 1,
+                column: 1,
+                context: "svc.refund(n=1)".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound: true,
+                dynamic: Vec::new(),
+            },
+            literal: true,
+            dynamic: Vec::new(),
+        }
+    }
+
+    /// S3 of the review of #431's fix (criterion 6 of #431): a plan that
+    /// waits live (no store of stored runs) and whose retry's answer is
+    /// taken after its request went out and before its wait first read
+    /// it (`sent_out`). The answer is the wait's, taken in this process:
+    /// the script runs under the plan here, and the retry gets its result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_a_live_plan_answered_as_its_request_goes_out_runs_under_the_plan() {
+        const SCRIPT: &str = "print(svc.refund(n=1))\n";
+        let (approver, _store) = approver(60_000);
+        let held = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *lock(&approver.sent_out_stage) = Some((held.clone(), release.clone()));
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let planning = approver.clone();
+        let response = approver
+            .respond(&from, None, None, &NoRun, move |context| async move {
+                let answer = planning
+                    .ask_plan(crate::approvals::PlanAsk {
+                        run_id: "run_1",
+                        items: vec![plan_site()],
+                        summary: callgate_gate::approvals::PlanSummary {
+                            sites_total: 1,
+                            sites_shown: 1,
+                            unresolved: 0,
+                        },
+                        script: SCRIPT,
+                        client: Some(&context),
+                        suspend: None,
+                    })
+                    .await;
+                let text = match answer {
+                    crate::approvals::PlanAnswer::Approved { .. } => {
+                        "the script ran under the plan".to_owned()
+                    }
+                    other => format!("the plan ended {other:?}"),
+                };
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(text),
+                ]))
+            })
+            .await
+            .expect("a response");
+        let CallToolResponse::InputRequired(asked) = response else {
+            panic!("the plan was not asked: {response:?}");
+        };
+        held.notified().await;
+        *lock(&approver.sent_out_stage) = None;
+        let state = asked.request_state.clone().expect("a requestState");
+        let retrying = {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                let responses = [(
+                    KEY.to_owned(),
+                    json!({"action": "accept",
+                    "content": {"answer": "approve"}}),
+                )]
+                .into_iter()
+                .collect();
+                let from = CallContext::new()
+                    .with_ask(ClientAsk::InputRequired)
+                    .with_retry(Retry { state, responses });
+                approver
+                    .respond(&from, Some(SCRIPT), None, &NoRun, |_| async {
+                        Ok(CallToolResult::success(Vec::new()))
+                    })
+                    .await
+                    .expect("a response")
+            })
+        };
+        let decided = || async {
+            let pending = approver.engine().pending(0).await.expect("read");
+            pending.is_empty()
+        };
+        for _ in 0..500 {
+            if decided().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(decided().await, "the retry's answer was not taken");
+        release.notify_one();
+        let answer = retrying.await.expect("task");
+        assert!(
+            text_of(&answer).contains("the script ran under the plan"),
+            "{answer:?}"
+        );
     }
 
     /// Waits up to 5 s for `what`, the margin #267 gives every wait of this
@@ -1431,7 +2007,9 @@ mod tests {
                 .with_ask(ClientAsk::InputRequired)
                 .with_retry(retry);
             let response = approver
-                .respond(&from, None, &NoRun, |_| async { panic!("no call is made") })
+                .respond(&from, None, None, &NoRun, |_| async {
+                    panic!("no call is made")
+                })
                 .await
                 .expect("a response");
             let CallToolResponse::Complete(result) = response else {

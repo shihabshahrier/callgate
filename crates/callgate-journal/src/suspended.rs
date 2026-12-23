@@ -65,7 +65,8 @@ pub(crate) const SCHEMA: &[&str] = &[
         answer      BLOB,
         wall_ms     INTEGER NOT NULL DEFAULT 0,
         claimer     TEXT,
-        lease_until_ms INTEGER NOT NULL DEFAULT 0
+        lease_until_ms INTEGER NOT NULL DEFAULT 0,
+        live_until_ms  INTEGER NOT NULL DEFAULT 0
     )",
     "CREATE TABLE IF NOT EXISTS suspended_requests (
         run_id      TEXT    NOT NULL,
@@ -94,6 +95,14 @@ pub(crate) const SCHEMA: &[&str] = &[
     )",
     "CREATE INDEX IF NOT EXISTS suspended_refusals_by_end ON suspended_refusals (until_ms)",
 ];
+
+/// The columns added to `suspended` since it was made, each with the
+/// statement that adds it to a table made before them: a row from then is
+/// run by no process (N2 of the re-check of #291).
+pub(crate) const ADDED: &[(&str, &str)] = &[(
+    "live_until_ms",
+    "ALTER TABLE suspended ADD COLUMN live_until_ms INTEGER NOT NULL DEFAULT 0",
+)];
 
 /// The most waiting runs a resubmission chooses among (#341): two runs of
 /// one script wait in one conversation only when both started before
@@ -178,6 +187,13 @@ pub struct SuspendedRow {
     /// time, plus `wall_ms`, plus [`LEASE_GRACE_MS`]; 0 unclaimed. A row
     /// claimed with no answer kept and past its lease is claimed again.
     pub lease_until_ms: u64,
+    /// Until when the process that stored it may still be running its run,
+    /// in milliseconds since 1970: the run's wall-time deadline plus
+    /// [`LEASE_GRACE_MS`] for its own end, set when it is stored, and 0
+    /// once the run suspended or ended. No sweep ends a
+    /// run before it (N2 of the re-check of #291), so a process that died
+    /// running one frees it by then.
+    pub live_until_ms: u64,
     /// Its state, sealed by [`ResultKey::seal_state`].
     pub sealed: Vec<u8>,
     /// The run's final answer, once it ended, sealed by
@@ -209,19 +225,33 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// Every row not claimed yet and with no answer, at most `limit`, by run
-    /// id: the runs that wait for a request, for a sweep of those whose
-    /// request expired (A8 of the review of #280). A row with an answer is
-    /// an ended run: never swept (M2 of the re-check of #368, and F1 of the
-    /// re-check of #291).
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+    /// Every row with no answer that no claim holds at `now_ms`, whose run
+    /// id sorts after `after` (`""` for the first), at most `limit`, by run
+    /// id: not claimed yet, or claimed under a lease that passed, the
+    /// condition a claim ([`take_suspended`]) finds a row free by. These are
+    /// the runs that wait for a request, or whose claimer stopped, a page at
+    /// a time, for a sweep of those whose request refused their call (A8 of
+    /// the review of #280; N3 of the re-check of #291; ruling 1 on the
+    /// tester's H tests of #419). A row with an answer is an ended run:
+    /// never swept (F1 of the re-check of #291 at `fc0021d5`; M2 of the
+    /// re-check of #368).
+    ///
+    /// [`take_suspended`]: SuspendedStore::take_suspended
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError>;
 
     /// Claims run `run_id`'s row for request `approval_id` with `claim`,
     /// by compare-and-set: the row as stored, `None` when it waits for
     /// another request, is not stored, is claimed under a lease that holds
-    /// at `claim.now_ms`, or has its answer. A claim whose lease passed
-    /// with no answer kept (the claimer stopped mid-way) is taken again:
-    /// never two replays at once (A2 of the review of #280).
+    /// at `claim.now_ms`, or has its answer, claimed or not: a row with an
+    /// answer is an ended run, never claimed (F1 of the re-check of #291 at
+    /// `fc0021d5`). A claim whose lease passed with no answer kept (the
+    /// claimer stopped mid-way) is taken again: never two replays at once
+    /// (A2 of the review of #280).
     async fn take_suspended(
         &self,
         run_id: &str,
@@ -244,10 +274,12 @@ pub trait SuspendedStore: Send + Sync {
     /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
 
-    /// Keeps run `run_id`'s refusal, `sealed`, in its row for the first
-    /// resubmission of its script until `until_ms`, and that end in clear,
-    /// in one transaction (point 3 of the re-check of #368, and S1 of the
-    /// tester's read). A run with no row keeps neither.
+    /// Keeps run `run_id`'s refusal, `sealed`, in its row until `until_ms`,
+    /// for the first caller answered with it to take ([`take_kept`]), and
+    /// that end in clear, in one transaction (point 3 of the re-check of
+    /// #368, and S1 of the tester's read). A run with no row keeps neither.
+    ///
+    /// [`take_kept`]: SuspendedStore::take_kept
     async fn put_refusal(
         &self,
         run_id: &str,
@@ -270,6 +302,10 @@ pub trait SuspendedStore: Send + Sync {
     /// refusal, which the journal records (A8 of the review of #280). Its
     /// script key goes with it; its joins stay, for `runs show`.
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
+
+    /// Marks run `run_id`'s row as run by no process: its run suspended or
+    /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError>;
 
     /// Keeps `script`, the script key of its run's row (#341), in place of
     /// an earlier one of the run.
@@ -297,8 +333,8 @@ pub trait SuspendedStore: Send + Sync {
     ) -> Result<Vec<String>, StoreError>;
 
     /// The runs of `user` whose script key is `conversation` and
-    /// `script_mac` and that keep a refusal for the first resubmission
-    /// (point 3 of the re-check of #368), newest run id first, at most
+    /// `script_mac` and that keep a refusal no caller took yet (point 3 of
+    /// the re-check of #368), newest run id first, at most
     /// [`MAX_JOIN_CANDIDATES`]. Only runs with an end in
     /// `suspended_refusals` (M1 of the re-check at `4cf7ae16`): a run's own
     /// final answer is kept for good, so runs of the script that finished
@@ -701,11 +737,27 @@ impl SuspendedStore for MemoryStore {
         Ok(joins)
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+            row.live_until_ms = 0;
+        }
+        Ok(())
+    }
+
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
             .values()
-            .filter(|row| !row.taken && row.answer.is_none())
+            .filter(|row| {
+                (!row.taken || row.lease_until_ms <= now_ms)
+                    && row.answer.is_none()
+                    && row.run_id.as_str() > after
+            })
             .cloned()
             .collect();
         rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
@@ -780,6 +832,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let taken: i64 = row.try_get("taken").map_err(bad)?;
     let wall_ms: i64 = row.try_get("wall_ms").map_err(bad)?;
     let lease: i64 = row.try_get("lease_until_ms").map_err(bad)?;
+    let live: i64 = row.try_get("live_until_ms").map_err(bad)?;
     Ok(SuspendedRow {
         run_id: row.try_get("run_id").map_err(bad)?,
         user: row.try_get("user").map_err(bad)?,
@@ -790,6 +843,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
         wall_ms: u64::try_from(wall_ms).unwrap_or(0),
         claimer: row.try_get("claimer").map_err(bad)?,
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
+        live_until_ms: u64::try_from(live).unwrap_or(0),
         sealed: row.try_get("sealed").map_err(bad)?,
         answer: row.try_get("answer").map_err(bad)?,
         also: Vec::new(),
@@ -848,7 +902,7 @@ impl SuspendedStore for SqliteStore {
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         let row = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms
+                    claimer, lease_until_ms, live_until_ms
              FROM suspended WHERE run_id = ?1",
         )
         .bind(run_id)
@@ -861,13 +915,24 @@ impl SuspendedStore for SqliteStore {
         }
     }
 
-    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+    async fn unclaimed(
+        &self,
+        now_ms: u64,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<SuspendedRow>, StoreError> {
+        // Free as `take_suspended` finds a row free: not claimed, or past
+        // its claim's lease, and with no answer.
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms
-             FROM suspended WHERE taken = 0 AND answer IS NULL ORDER BY run_id LIMIT ?1",
+                    claimer, lease_until_ms, live_until_ms
+             FROM suspended
+             WHERE answer IS NULL AND (taken = 0 OR lease_until_ms <= ?3) AND run_id > ?2
+             ORDER BY run_id LIMIT ?1",
         )
         .bind(i64::from(limit))
+        .bind(after)
+        .bind(int(now_ms))
         .fetch_all(self.pool())
         .await
         .map_err(sql)?;
@@ -897,14 +962,14 @@ impl SuspendedStore for SqliteStore {
         let _turn = self.write_turn().await?;
         // One statement: only one claim finds the row free, unclaimed or
         // past its lease, and never one that keeps its answer (M2 of the
-        // re-check of #368 at `4cf7ae16`).
+        // re-check of #368 at `4cf7ae16`; F1 of the re-check of #291).
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?3,
                  lease_until_ms = ?4 + wall_ms + ?5
              WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?4)
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                 claimer, lease_until_ms",
+                 claimer, lease_until_ms, live_until_ms",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -955,6 +1020,16 @@ impl SuspendedStore for SqliteStore {
                 .map_err(sql)?;
         }
         transaction.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
+    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+        let _turn = self.write_turn().await?;
+        sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(self.pool())
+            .await
+            .map_err(sql)?;
         Ok(())
     }
 
@@ -1258,13 +1333,14 @@ async fn put_row_on(
 ) -> Result<(), StoreError> {
     sqlx::query(
         "INSERT INTO suspended
-                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0)
+                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
+                  live_until_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
              ON CONFLICT (run_id) DO UPDATE SET
                  user = excluded.user, approval_id = excluded.approval_id,
                  sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
                  answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0",
+                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
     )
     .bind(&row.run_id)
     .bind(&row.user)
@@ -1272,6 +1348,7 @@ async fn put_row_on(
     .bind(sequence_of(row.sequence)?)
     .bind(&row.sealed)
     .bind(int(row.wall_ms))
+    .bind(int(row.live_until_ms))
     .execute(&mut *connection)
     .await
     .map_err(sql)?;
@@ -1333,6 +1410,7 @@ mod tests {
             wall_ms: 1_000,
             claimer: None,
             lease_until_ms: 0,
+            live_until_ms: 0,
             sealed: vec![1, 2, 3],
             answer: None,
             also: Vec::new(),
@@ -1583,7 +1661,8 @@ mod tests {
         assert_eq!(store.suspended("run_9").await.expect("peek"), None);
     }
 
-    /// M2 of the re-check of #368 at `4cf7ae16`: a stored row with an
+    /// F1 of the re-check of #291 at `fc0021d5`, and M2 of the re-check of
+    /// #368 at `4cf7ae16`: a stored row with an
     /// answer is an ended run. `take_suspended` never claims it, whether it
     /// was never claimed or was claimed and its lease passed, and neither
     /// does `claim_to_end`; `unclaimed` does not list it. The row and its
@@ -1642,13 +1721,14 @@ mod tests {
         let kept = store.suspended("run_2").await.expect("peek").expect("kept");
         assert_eq!(kept.claimer.as_deref(), Some("srv_a"));
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
-        // A sweep lists only the row with no answer.
+        // A sweep lists only the row with no answer, even with every
+        // lease passed.
         store
             .put_suspended(&row("run_3", "apr_3"))
             .await
             .expect("put");
         let listed: Vec<String> = store
-            .unclaimed(100)
+            .unclaimed(u64::MAX, "", 100)
             .await
             .expect("unclaimed")
             .into_iter()
@@ -2008,7 +2088,10 @@ mod tests {
             .expect("insert");
             let error = store.suspended("run_1").await.expect_err("does not decode");
             assert!(error.is_undecodable(), "{sequence}: {error}");
-            let unclaimed = store.unclaimed(10).await.expect("the others are read");
+            let unclaimed = store
+                .unclaimed(0, "", 10)
+                .await
+                .expect("the others are read");
             let ids: Vec<&str> = unclaimed.iter().map(|row| row.run_id.as_str()).collect();
             assert_eq!(ids, ["run_2"], "{sequence}");
         }
@@ -2050,11 +2133,7 @@ mod tests {
         use std::future::Future;
         use std::time::{Duration, Instant};
 
-        /// The most a refused write may take: the busy time (250 ms) with
-        /// room for a loaded runner. `is_err()` is what catches a write
-        /// that does not take the turn; this only catches one that waits
-        /// with no bound (the architect on #368, the read of `f5072f43`).
-        const REFUSED_WITHIN: Duration = Duration::from_secs(10);
+        use crate::store::REFUSED_WITHIN;
 
         /// `write`'s result, its value dropped, and how long it took.
         async fn timed<T>(
@@ -2137,5 +2216,50 @@ mod tests {
             "take_kept took the run"
         );
         assert_eq!(store.joins("run_1").await.expect("read").len(), 1);
+    }
+
+    /// #376 x #291 (the architect's read of the merge of main into #291):
+    /// marking a run's row as run by no process is a write, so it takes
+    /// the store's write turn. While the store's writer holds the turn, it
+    /// fails as a busy store does, within the bound, and the row keeps its
+    /// `live_until_ms`. #368's
+    /// `gat_005_the_suspended_runs_writes_take_the_stores_write_turn` tests
+    /// the suspended runs' other writes, with the same bound; this one stays
+    /// apart, since it also checks that a refused mark leaves the row as it
+    /// was.
+    #[tokio::test]
+    async fn app_006_marking_a_run_free_takes_the_stores_write_turn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open_busy(
+            &dir.path().join("journal.db"),
+            crate::Durability::Process,
+            std::time::Duration::from_millis(250),
+        )
+        .await
+        .expect("open");
+        let live = SuspendedRow {
+            live_until_ms: 5_000,
+            ..row("run_1", "apr_1")
+        };
+        store.put_suspended(&live).await.expect("put");
+        {
+            let _held = store.write_turn().await.expect("the turn");
+            let begun = std::time::Instant::now();
+            assert!(
+                store.not_running("run_1").await.is_err(),
+                "the row was marked while the store's writer held the turn"
+            );
+            let took = begun.elapsed();
+            assert!(
+                took < crate::store::REFUSED_WITHIN,
+                "the mark waited past {:?}: {took:?}",
+                crate::store::REFUSED_WITHIN
+            );
+        }
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row, Some(live.clone()), "the refused mark wrote");
+        store.not_running("run_1").await.expect("the turn is free");
+        let row = store.suspended("run_1").await.expect("peek");
+        assert_eq!(row.map(|row| row.live_until_ms), Some(0));
     }
 }

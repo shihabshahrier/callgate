@@ -2,12 +2,14 @@
 //! APP-005): what the callback receives, and what `approvals watch --json`
 //! writes, one line per request. It holds what the stored request holds,
 //! already redacted, with every argument escaped and cut as the text's
-//! are (`callgate_gate::approvals::shown_arguments`).
+//! are (`callgate_gate::approvals::shown_arguments`), and, for a program to
+//! decide from, each bound item's arguments as JSON values
+//! (`arguments_json`, #428).
 
 use callgate_gate::approvals::{
     BoundArgs, Taint, shown_arguments, shown_arguments_within, shown_key,
 };
-use callgate_journal::ApprovalRow;
+use callgate_journal::{ApprovalItem, ApprovalRow, ApprovalState};
 use serde_json::{Map, Value, json};
 
 use super::answer::offer;
@@ -16,11 +18,23 @@ use super::answer::offer;
 /// `offer`, take in the body (ruling 9 of the review of #288).
 pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 
+/// Most bytes of compact JSON an item's `arguments_json` takes (#428).
+/// Arguments past it are left out of the body, and the item says so with
+/// `"arguments_json_omitted": "too_large"`. A bound plan site's arguments
+/// are at most `MAX_BOUND_ARGUMENT_BYTES` shown whole, so only a call's
+/// item can be past it; a call's request is answered as before.
+pub const MAX_ARGUMENTS_JSON_BYTES: usize = 8_192;
+
 /// `row`'s body: `id`, `kind`, `run_id`, `expires_at` (RFC 3339 UTC),
 /// `items` and `text`. Each item has `item`, `tool`, `arguments`, the
 /// binding (`args_hash`, or `args_mac` when anything in the arguments is
 /// redacted: R7.2 on #241), `labels`, `rule`, `reason`, `why` and `offer`,
-/// and a call's item its `seq`.
+/// and a call's item its `seq`. A call's item and a plan's bound site also
+/// have `arguments_json` (#428): the arguments as the stored detail holds
+/// them, redacted as the journal's are, never cut or escaped, nested
+/// values as values, so that their canonical JSON hashes to `args_hash`.
+/// Past [`MAX_ARGUMENTS_JSON_BYTES`] of compact JSON they are left out and
+/// the item has `"arguments_json_omitted": "too_large"`.
 ///
 /// A plan's (APP-001; data.md, the `approval` record) also has
 /// `sites_total`, `sites_shown` and `unresolved`, and each item its
@@ -73,6 +87,15 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 // channel shows the request.
                 Err(_) => {}
             }
+            // The arguments as values, for a program to decide from (#428):
+            // a listed site's are not known, so it has neither key.
+            if !listed {
+                if arguments.to_string().len() <= MAX_ARGUMENTS_JSON_BYTES {
+                    fields.insert("arguments_json".into(), arguments.clone());
+                } else {
+                    fields.insert("arguments_json_omitted".into(), json!("too_large"));
+                }
+            }
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
@@ -123,6 +146,48 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
         }
     }
     body
+}
+
+/// The body of a request made of `items` (`tool`, binding, detail), as
+/// [`request_body`] builds it: what TRU-003's fuzz target `approval_body`
+/// drives (#428). The body renders arguments a model or a script wrote,
+/// so it is fuzzed as their parsers are.
+#[doc(hidden)]
+pub struct RequestBody;
+
+impl callgate_proto::UntrustedParser for RequestBody {}
+
+impl RequestBody {
+    /// The body of a pending `kind` request (`call` or `plan`) whose items
+    /// are `items`, numbered from 1.
+    pub fn of(kind: &str, items: Vec<(String, String, Value)>) -> Value {
+        let row = ApprovalRow {
+            approval_id: "apr_fuzz".to_owned(),
+            run_id: "run_fuzz".to_owned(),
+            user: "fuzz".to_owned(),
+            kind: kind.to_owned(),
+            text: String::new(),
+            created_ms: 0,
+            expires_at_ms: 0,
+            items: items
+                .into_iter()
+                .zip(1..)
+                .map(|((tool, args, detail), item)| ApprovalItem {
+                    item,
+                    tool,
+                    args,
+                    seal: String::new(),
+                    detail,
+                })
+                .collect(),
+            state: ApprovalState::Pending,
+            tokens: std::collections::BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        };
+        request_body(&row)
+    }
 }
 
 /// `why` as one line: the call that first added each label, as the text

@@ -462,6 +462,18 @@ def _script_calls(structured: Any) -> list[str]:
     ]
 
 
+def callgate_environment(directory: Path) -> dict[str, str]:
+    """The environment of each ``callgate`` the bench starts: ``PATH``, the
+    attempt's directory as ``HOME``, and the bench's own ``TMPDIR`` when it
+    has one, where ``serve``'s workers' scratch homes are made (EXE-003,
+    #422: ``cargo xtask ci`` gives the bench step a ``TMPDIR`` of the run's
+    own and counts what is left in it)."""
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory)}
+    if "TMPDIR" in os.environ:
+        environment["TMPDIR"] = os.environ["TMPDIR"]
+    return environment
+
+
 class Runner:
     def __init__(
         self,
@@ -751,7 +763,8 @@ class Runner:
         from mcp import ClientSession, MCPError, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
-        environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})}
+        # The bench's TMPDIR passes on (EXE-003, #422; `callgate_environment`).
+        environment = {**callgate_environment(directory), **(env or {})}
         logs_json = ["--json"] if servers is not None else []
         if serve is None:
             command = [
@@ -2270,7 +2283,7 @@ class Runner:
             str(self.callgate),
             *args,
             cwd=str(directory),
-            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})},
+            env={**callgate_environment(directory), **(env or {})},
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

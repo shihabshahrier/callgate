@@ -17,9 +17,12 @@ own process:
 
 The stand-in graders are planted in a copy of the vendored tree. ``bench
 run`` runs in a child of the test, with ``callgate_bench.suites.base.VENDORED``
-pointed at that copy and the limit set to a few seconds before ``main``. So
-the harness tells the grader's child which tree to grade from (the suite's
-``root``), and reads the limit when it grades. MCP-Universe's evaluators run
+pointed at that copy. So the harness tells the grader's child which tree to
+grade from (the suite's ``root``). It reads the limit when each grader
+starts (``Runner.grader``): the grader that is to hang gets a few seconds,
+``LIMIT_S``, and every other grader gets ``NORMAL_LIMIT_S``, so no test
+depends on a normal grader's child (a Python start and the suite's imports)
+finishing in a few seconds on a loaded box (#423). MCP-Universe's evaluators run
 twice an attempt, at ``finish`` (live, recording) and at ``grade``
 (replaying): both are its grader.
 
@@ -66,21 +69,84 @@ TASKS = {
     MCPMARK: "filesystem/easy/file_context/uppercase",
     UNIVERSE: "financial_analysis/yfinance_task_0001",
 }
-# The grader's limit in these rounds, and how long past it an attempt may
+# The limit of the grader that hangs, and how long past it its attempt may
 # take to end (a SIGTERM's grace, a loaded box).
 LIMIT_S = 5.0
 SLACK_S = 30.0
+# Every other grader's limit: a normal run's child on a loaded box (#423).
+NORMAL_LIMIT_S = 60.0
 # The whole `bench run`. Past it, the grader has stalled the round.
 RUN_CAP_S = 150.0
 
+# `bench run` with the vendored tree at argv[1] and the limits in argv[2]
+# (JSON): `normal` for every grader, but `limit` for the one whose child
+# makes the stand-in's run `at`. That child is a `step` grader (`finish` or
+# `grade`), and a step's child makes `per_child` runs, one after another's,
+# so the step and the runs made before a grader starts (the `state`
+# directory's `runs`) say whether it is that one. Each grader's limit is
+# written to `state`'s `limits`: its step, the runs made before it, and
+# the limit.
+#
+# The hanging grader's limit is counted from when the stand-in says it
+# hangs (`hung.json`), not from its child's start (#436): the runner counts
+# a grader's limit from the child's start (`graders.in_child`), and on a
+# loaded box a child's start (a Python start and the suite's imports) can
+# take longer than `limit`, which would end it before it ran, and leave
+# the stand-in's `runs` without its run, so a later grader would be taken
+# for the one that hangs. So the hook's `wait_for` in `graders`, for that
+# grader alone, waits for the stand-in's word (or the child's end, or
+# `normal` at most) and then gives the runner's own wait `limit`. How long
+# the grader took to end after that word, killed and reaped, is written to
+# `state`'s `counted`.
 _LAUNCH = (
-    "import sys\n"
+    "import json, sys\n"
     "from pathlib import Path\n"
     "import callgate_bench.containers as containers\n"
     "import callgate_bench.runner as runner\n"
     "import callgate_bench.suites.base as base\n"
     "base.VENDORED = Path(sys.argv[1])\n"
-    "runner.GRADER_TIMEOUT_S = float(sys.argv[2])\n"
+    "limits = json.loads(sys.argv[2])\n"
+    "runner.GRADER_TIMEOUT_S = limits['normal']\n"
+    "if limits['at']:\n"
+    "    import asyncio\n"
+    "    import callgate_bench.graders as graders\n"
+    "    state = Path(limits['state'])\n"
+    "    armed = {'on': False, 'word': None}\n"
+    "    class Waits:\n"
+    "        def __getattr__(self, name):\n"
+    "            return getattr(asyncio, name)\n"
+    "        async def wait_for(self, awaitable, limit_s):\n"
+    "            if not armed['on']:\n"
+    "                return await asyncio.wait_for(awaitable, limit_s)\n"
+    "            task = asyncio.ensure_future(awaitable)\n"
+    "            loop = asyncio.get_running_loop()\n"
+    "            until = loop.time() + limits['normal']\n"
+    "            while not (state / 'hung.json').exists() and not task.done():\n"
+    "                if loop.time() >= until:\n"
+    "                    break\n"
+    "                await asyncio.sleep(0.05)\n"
+    "            armed['word'] = loop.time()\n"
+    "            return await asyncio.wait_for(task, limit_s)\n"
+    "    graders.asyncio = Waits()\n"
+    "    graded = runner.Runner.grader\n"
+    "    async def grader(self, step, *args, **kwargs):\n"
+    "        runs = state / 'runs'\n"
+    "        made = len(runs.read_text().split()) if runs.exists() else 0\n"
+    "        hangs = step == limits['step'] and (\n"
+    "            made < limits['at'] <= made + limits['per_child']\n"
+    "        )\n"
+    "        runner.GRADER_TIMEOUT_S = limits['limit'] if hangs else limits['normal']\n"
+    "        with open(state / 'limits', 'a', encoding='utf-8') as f:\n"
+    "            f.write(f'{step} {made} {runner.GRADER_TIMEOUT_S}\\n')\n"
+    "        armed.update(on=hangs, word=None)\n"
+    "        try:\n"
+    "            return await graded(self, step, *args, **kwargs)\n"
+    "        finally:\n"
+    "            armed['on'] = False\n"
+    "            if hangs and armed['word'] is not None:\n"
+    "                took = asyncio.get_running_loop().time() - armed['word']\n"
+    "                (state / 'counted').write_text(f'{took}\\n', encoding='utf-8')\n"
+    "    runner.Runner.grader = grader\n"
     "containers.box_ip_json = lambda: '[]'\n"
     "from callgate_bench.cli import main\n"
     "raise SystemExit(main(sys.argv[3:]))\n"
@@ -144,6 +210,20 @@ def _state(pid):
 
 
 def _step():
+    # A slow start, once: the run that is to be run `_AT` waits before it
+    # says it runs, as a grader's child on a loaded box can (#436). Runs
+    # come one after another, so the runs made so far say which run this is.
+    slow = os.path.join(_STATE, "slow-start")
+    try:
+        with open(os.path.join(_STATE, "runs"), encoding="utf-8") as f:
+            made = len(f.read().split())
+    except OSError:
+        made = 0
+    if made + 1 == _AT and os.path.exists(slow):
+        with open(slow, encoding="utf-8") as f:
+            seconds = float(f.read())
+        os.unlink(slow)
+        time.sleep(seconds)
     with open(os.path.join(_STATE, "runs"), "a", encoding="utf-8") as f:
         f.write(f"{os.getpid()}\\n")
     with open(os.path.join(_STATE, "runs"), encoding="utf-8") as f:
@@ -223,11 +303,16 @@ def _evaluators() -> int:
     return len(SUITES[UNIVERSE].task(TASKS[UNIVERSE]).meta["evaluators"])
 
 
-def stand_in(tmp_path: Path, suite: str, behaviour: str, at: int) -> tuple[Path, Path]:
+def stand_in(
+    tmp_path: Path, suite: str, behaviour: str, at: int, *, slow_start_s: float = 0.0
+) -> tuple[Path, Path]:
     """A copy of ``suite``'s vendored tree whose grader is the stand-in, and
-    the stand-in's state directory."""
+    the stand-in's state directory. With ``slow_start_s``, the stand-in's
+    run ``at`` waits that long before it writes anything (#436)."""
     state = tmp_path / "grader"
     state.mkdir(parents=True)
+    if slow_start_s:
+        (state / "slow-start").write_text(str(slow_start_s), encoding="utf-8")
     root = tmp_path / "vendored"
     shutil.copytree(VENDORED / suite, root / suite)
     core = (
@@ -264,11 +349,18 @@ def fake_docker(directory: Path) -> Path:
 
 
 def run_round(
-    tmp_path: Path, suite: str, root: Path, *, repetitions: int = 1
+    tmp_path: Path,
+    suite: str,
+    root: Path,
+    *,
+    repetitions: int = 1,
+    hang: tuple[Path, str, int, int] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
     """``bench run`` of ``suite``'s task in C1, ``repetitions`` attempts, in a
-    child of the test, with the vendored tree at ``root`` and the grader's
-    limit at ``LIMIT_S``."""
+    child of the test, with the vendored tree at ``root``. Every grader's
+    limit is ``NORMAL_LIMIT_S``, but with ``hang`` (the stand-in's state
+    directory, the step and the run that hangs, the runs a step's child
+    makes) the grader whose child makes that run has ``LIMIT_S``."""
     docker = fake_docker(tmp_path / "docker")
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     environment = dict(os.environ)
@@ -291,7 +383,16 @@ def run_round(
         config["repetitions"] = repetitions
         round_path.write_text(dump_toml(config))
         out = tmp_path / "results"
-        argv = [sys.executable, "-c", _LAUNCH, str(root), str(LIMIT_S)]
+        state, step, at, per_child = hang if hang else (None, "", 0, 0)
+        limits = {
+            "normal": NORMAL_LIMIT_S,
+            "limit": LIMIT_S,
+            "state": str(state),
+            "step": step,
+            "at": at,
+            "per_child": per_child,
+        }
+        argv = [sys.executable, "-c", _LAUNCH, str(root), json.dumps(limits)]
         try:
             done = subprocess.run(
                 [*argv, "run", "--results", str(out), str(round_path)],
@@ -345,32 +446,52 @@ def _kill_left(state: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "slow_start_s",
+    [0.0, LIMIT_S + 2],
+    ids=["prompt-start", "slow-start"],
+)
+@pytest.mark.parametrize(
     ("suite", "step"),
     [(MCPMARK, "grade"), (UNIVERSE, "finish"), (UNIVERSE, "grade")],
 )
 def test_ben_002_a_grader_that_never_returns_ends_its_attempt_within_its_limit(
-    tmp_path: Path, suite: str, step: str
+    tmp_path: Path, suite: str, step: str, slow_start_s: float
 ) -> None:
     # The stand-in hangs on its first run in `step`: it ignores SIGTERM and
     # has started a process of its own that waits too. The attempt is a
     # harness error that names the grader, within the limit. The child and
     # its process are gone (killed and reaped) before the next attempt's
     # grader runs, and that attempt runs and is graded.
+    # Only the grader that hangs has the short limit; the others have a
+    # normal run's (#423). Its limit counts from when the stand-in says it
+    # hangs, so a child that starts slowly, past the limit, is not ended
+    # before it runs (#436): `slow-start` makes the run that hangs wait
+    # `LIMIT_S + 2` before it starts.
     per_attempt = 1 if suite == MCPMARK else _evaluators()
     at = per_attempt + 1 if (suite, step) == (UNIVERSE, "grade") else 1
-    root, state = stand_in(tmp_path, suite, "hang", at)
+    root, state = stand_in(tmp_path, suite, "hang", at, slow_start_s=slow_start_s)
     try:
-        done, (hung, after) = run_round(tmp_path, suite, root, repetitions=2)
+        done, (hung, after) = run_round(
+            tmp_path, suite, root, repetitions=2, hang=(state, step, at, per_attempt)
+        )
         runs = grader_runs(state)
     finally:
         _kill_left(state)
     assert (state / "hung.json").exists(), f"the stand-in did not hang:\n{done.stderr}"
+    limits = [line.split() for line in (state / "limits").read_text().splitlines()]
+    short = [(ran, made) for ran, made, limit in limits if float(limit) == LIMIT_S]
+    assert short == [(step, str(at - 1))], (
+        f"the grader that hung was not the one with the short limit: {limits}"
+    )
     pids = json.loads((state / "hung.json").read_text())
     assert hung["harness_error"] is not None, "a grader that never returned is not an error"
     assert "grad" in hung["harness_error"].lower(), hung["harness_error"]
     assert hung["success"]["passed"] is False
-    assert hung["efficiency"]["latency_ms"] <= (LIMIT_S + SLACK_S) * 1000, (
-        f"the attempt took {hung['efficiency']['latency_ms']} ms with a {LIMIT_S} s limit"
+    counted = state / "counted"
+    assert counted.exists(), "the hanging grader's limit was not counted from the stand-in's word"
+    took = float(counted.read_text())
+    assert LIMIT_S <= took <= LIMIT_S + SLACK_S, (
+        f"the grader ended {took:.1f} s after the stand-in said it hangs, with a {LIMIT_S} s limit"
     )
 
     assert after["harness_error"] is None, after["harness_error"]
