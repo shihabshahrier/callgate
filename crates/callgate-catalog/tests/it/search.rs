@@ -493,6 +493,24 @@ fn dis_001_no_match_is_no_result() {
     assert!(catalog.search("  !!! ", None, 10).is_empty());
 }
 
+/// The time this thread has run, on its CPU clock (#415): time it waited
+/// for a CPU does not count.
+#[cfg(unix)]
+fn running() -> std::time::Duration {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::new(
+        u64::try_from(at.tv_sec).unwrap_or(0),
+        u32::try_from(at.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Elsewhere, the time since the first call, on the wall clock.
+#[cfg(not(unix))]
+fn running() -> std::time::Duration {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FIRST.get_or_init(std::time::Instant::now).elapsed()
+}
+
 /// Latency (#23): p99 under 5 ms over the 500-tool catalog and over 5,000
 /// tools (the catalog ten times under renamed servers), measured after the
 /// index is built.
@@ -500,7 +518,12 @@ fn dis_001_no_match_is_no_result() {
 /// A budget test (#415; testing.md, "Budget tests"): after one round of
 /// every query to warm up, five batches of 19 rounds, 100 ms apart, and the
 /// best batch's p99 is held to the budget. Slower code is slower in every
-/// batch; a busy box slows some batches, not the best one.
+/// batch; a busy box slows some batches, not the best one. A search only
+/// computes, on this thread, so each is timed on the thread's CPU clock
+/// ([`running`]): a search the box held off its CPU for a few ms counts
+/// only what it ran. With the wall clock, a search of about 1 ms was
+/// preempted in more than 1% of every batch at a load of 12 to 18 (3 of
+/// 200 runs failed, #415).
 #[test]
 fn dis_001_search_latency_p99_is_under_5_ms() {
     let base = catalog_tools();
@@ -524,9 +547,9 @@ fn dis_001_search_latency_p99_is_under_5_ms() {
             let mut times = Vec::new();
             for _ in 0..19 {
                 for query in &queries {
-                    let started = std::time::Instant::now();
+                    let started = running();
                     let hits = catalog.search(&query.query, None, 10);
-                    times.push(started.elapsed());
+                    times.push(running().saturating_sub(started));
                     assert!(!hits.is_empty());
                 }
             }
