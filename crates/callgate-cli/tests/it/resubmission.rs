@@ -3391,3 +3391,50 @@ async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
     assert_eq!(setup.pending().await.len(), 3, "one plan request a run");
     assert_eq!(made(&setup), (0, 0), "a worker ran the script");
 }
+
+/// A of the review of #419, the start-up sweep's case: the plan is denied
+/// while `serve` is down, so the next start's sweep ends the run and keeps
+/// its refusal for the script, and the identical script takes it. A later
+/// `requestState` retry with the same state, after another restart, finds
+/// the plan claimed: `approval_decided`, with one `approval` record and one
+/// `run_finished`, and nothing ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothing_twice() {
+    use crate::approval_mcp::{approve, input_required, retry, the_request};
+    let setup = Setup::with_channels(MCP_AND_TERMINAL, "0s", "");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    let (_, state) = the_request(&asked);
+    let plan = the_plan(&setup).await;
+    let run = plan["run_id"].as_str().expect("run_id").to_owned();
+    let request = plan["id"].as_str().expect("id").to_owned();
+    stored(&setup, &run).await;
+    stop_answering(child, client).await;
+    deny(&setup, &request).await;
+
+    let (child, client) = setup.serve_answering().await;
+    let refused = completed(at_once(&client, execute(PLANNED, Some("c1"))).await);
+    stop_answering(child, client).await;
+    let (child, client) = setup.serve_answering().await;
+    let again = completed(
+        at_once(
+            &client,
+            retry(execute(PLANNED, Some("c1")), &state, approve()),
+        )
+        .await,
+    );
+    stop_answering(child, client).await;
+    assert_eq!(code_of(&refused), "approval_denied", "{refused}");
+    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(
+        approvals_of(setup.path(), &request).await,
+        1,
+        "the denial was not journaled once"
+    );
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the run did not end once"
+    );
+    assert_eq!(made(&setup), (0, 0), "a worker ran the script");
+}
