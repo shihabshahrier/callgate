@@ -310,7 +310,7 @@ pub fn check(root: &Path) -> ExitCode {
     }
     // #315, criterion 4: every artifact holds NOTICE, and LICENSE once the
     // root has it (the architect's ruling (b) on #315).
-    let held = required_license_files(root).join(" and ");
+    let held = listed(&required_license_files(root));
     let copies = crate_license_copy_problems(root);
     for problem in &copies {
         eprintln!("  {problem}");
@@ -625,7 +625,20 @@ enum Artifact {
 /// `names` (one path per line, as `tar tzf` or a wheel's `namelist` gives
 /// it). A file of either name anywhere else in the artifact does not count
 /// (#315, criterion 4: every artifact we ship holds both).
+#[cfg(test)]
 fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
+    let missing = missing_files(kind, names, &["LICENSE".to_owned(), "NOTICE".to_owned()]);
+    ["LICENSE", "NOTICE"]
+        .into_iter()
+        .filter(|file| missing.iter().any(|m| m == file))
+        .collect()
+}
+
+/// Which of `wanted` (paths such as `NOTICE` or `licenses/MPL-2.0.txt`) an
+/// artifact of `kind` lacks where its format keeps license files, from its
+/// file listing `names`, in the order of `wanted`. A file of that path
+/// anywhere else in the artifact does not count.
+fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> {
     let paths: Vec<&str> = names
         .lines()
         .map(str::trim_end)
@@ -645,37 +658,42 @@ fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
                     .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
         }
     };
-    ["LICENSE", "NOTICE"]
-        .into_iter()
+    wanted
+        .iter()
         .filter(|file| {
             !paths.iter().any(|path| {
-                path.rsplit_once('/')
-                    .is_some_and(|(dir, name)| name == *file && keeps(dir))
+                path.strip_suffix(file.as_str())
+                    .and_then(|dir| dir.strip_suffix('/'))
+                    .is_some_and(keeps)
             })
         })
+        .cloned()
         .collect()
 }
 
-/// The license files `check` requires in every artifact: `NOTICE` always,
-/// and `LICENSE` once the repository root has that file (O1). Until then a
-/// missing `LICENSE` is the warning `check` prints, so the check hardens in
-/// the commit that adds the file (the architect's ruling (b) on #315).
-fn required_license_files(root: &Path) -> &'static [&'static str] {
+/// The license files `check` requires in every artifact: `LICENSE` once the
+/// repository root has that file (O1), `NOTICE`, and each license text the
+/// root's `NOTICE` names (answer (a) on #315; ADR-020). Until the root has
+/// `LICENSE` a missing one is the warning `check` prints, so the check
+/// hardens in the commit that adds the file (the architect's ruling (b) on
+/// #315).
+fn required_license_files(root: &Path) -> Vec<String> {
+    let mut required = Vec::new();
     if root.join("LICENSE").is_file() {
-        &["LICENSE", "NOTICE"]
-    } else {
-        &["NOTICE"]
+        required.push("LICENSE".to_owned());
     }
+    required.push("NOTICE".to_owned());
+    // A NOTICE that cannot be read names nothing more; the copy check
+    // and every artifact still fail on it.
+    let notice = fs::read_to_string(root.join("NOTICE")).unwrap_or_default();
+    required.extend(notice_license_texts(&notice));
+    required
 }
 
 /// The files of [`required_license_files`] that an artifact of `kind` lacks
 /// where its format keeps license files, from its file listing `names`.
-fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<&'static str> {
-    let required = required_license_files(root);
-    missing_license_files(kind, names)
-        .into_iter()
-        .filter(|file| required.contains(file))
-        .collect()
+fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<String> {
+    missing_files(kind, names, &required_license_files(root))
 }
 
 /// Each published crate's directory must hold a copy of every file of
@@ -685,7 +703,7 @@ fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<&'stat
 fn crate_license_copy_problems(root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     for file in required_license_files(root) {
-        let Ok(original) = fs::read(root.join(file)) else {
+        let Ok(original) = fs::read(root.join(&file)) else {
             problems.push(format!("cannot read {file} at the repository root"));
             continue;
         };
@@ -701,6 +719,15 @@ fn crate_license_copy_problems(root: &Path) -> Vec<String> {
         }
     }
     problems
+}
+
+/// `files` as a list in a sentence: `a`, `a and b`, `a, b and c`.
+fn listed(files: &[String]) -> String {
+    match files {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// Whether the artifact at `path` holds every file of
@@ -748,6 +775,25 @@ fn find_artifact(dir: &Path, suffix: &str) -> Option<PathBuf> {
             path.file_name()
                 .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
         })
+}
+
+/// The license texts `notice` points to: each `licenses/<file>` it names,
+/// once, in the order it names them. Every artifact carries each one beside
+/// `NOTICE` (the architect's answer (a) on #315; ADR-020).
+fn notice_license_texts(notice: &str) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    for (at, _) in notice.match_indices("licenses/") {
+        let name: String = notice[at + "licenses/".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        let name = name.trim_end_matches('.');
+        let text = format!("licenses/{name}");
+        if !name.is_empty() && !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    texts
 }
 
 /// The prefix of every test hook's variable name (#32).
@@ -1332,6 +1378,133 @@ mod tests {
         assert_eq!(problems.len(), PUBLISHED_CRATES.len(), "{problems:?}");
         assert!(
             problems.iter().all(|p| p.contains("/LICENSE")),
+            "{problems:?}"
+        );
+    }
+
+    // --- #315, answer (a): every license text NOTICE names ships beside it -------------------
+
+    /// `NOTICE` names its license texts as `licenses/<file>`: each once, in
+    /// order, and none when it names none.
+    #[test]
+    fn exe_005_notice_names_its_license_texts() {
+        let notice = "callgate\nLicense: licenses/Python-2.0.1.txt, CPython's LICENSE file.\n\
+                      License: licenses/MPL-2.0.txt.\nAs in licenses/Python-2.0.1.txt\n";
+        assert_eq!(
+            notice_license_texts(notice),
+            ["licenses/Python-2.0.1.txt", "licenses/MPL-2.0.txt"]
+        );
+        assert_eq!(notice_license_texts("callgate\n"), Vec::<String>::new());
+    }
+
+    /// #315, answer (a): `check` asks every artifact for each license text
+    /// the root's `NOTICE` names, where its format keeps license files, after
+    /// `LICENSE` (once the root has it) and `NOTICE`. One elsewhere in the
+    /// artifact does not count.
+    #[test]
+    fn exe_005_an_artifact_without_a_license_text_notice_names_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(
+            root.path().join("NOTICE"),
+            "callgate\nLicense: licenses/A-1.0.txt, as shipped.\nLicense: licenses/B.txt\n",
+        )
+        .expect("NOTICE");
+        assert_eq!(
+            required_license_files(root.path()),
+            ["NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]
+        );
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(
+                failures(&["NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]),
+                Vec::<&str>::new(),
+                "{kind:?}, every one"
+            );
+            assert_eq!(
+                failures(&["NOTICE", "licenses/B.txt"]),
+                ["licenses/A-1.0.txt"],
+                "{kind:?}, one left out"
+            );
+            assert_eq!(
+                failures(&["NOTICE"]),
+                ["licenses/A-1.0.txt", "licenses/B.txt"],
+                "{kind:?}, none"
+            );
+        }
+        assert_eq!(
+            license_file_failures(
+                root.path(),
+                Artifact::Crate,
+                "callgate-0.0.1/NOTICE\ncallgate-0.0.1/licenses/B.txt\n\
+                 callgate-0.0.1/src/licenses/A-1.0.txt\n"
+            ),
+            ["licenses/A-1.0.txt"],
+            "under src/"
+        );
+        assert_eq!(
+            license_file_failures(
+                root.path(),
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/licenses/NOTICE\n\
+                 callgate-0.0.1.dist-info/licenses/licenses/B.txt\n\
+                 callgate-0.0.1.dist-info/licenses/A-1.0.txt\n"
+            ),
+            ["licenses/A-1.0.txt"],
+            "a wheel keeps it at .dist-info/licenses/licenses/ (PEP 639 keeps the path)"
+        );
+        fs::write(root.path().join("LICENSE"), "Apache License\n").expect("LICENSE");
+        assert_eq!(
+            required_license_files(root.path()),
+            ["LICENSE", "NOTICE", "licenses/A-1.0.txt", "licenses/B.txt"]
+        );
+    }
+
+    /// The copy check asks each published crate for a copy of each license
+    /// text the root's `NOTICE` names, equal to the root's, and says when
+    /// the root lacks one.
+    #[test]
+    fn exe_005_a_missing_or_stale_license_text_copy_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        let notice = "callgate\nLicense: licenses/A.txt\n";
+        fs::write(at("NOTICE"), notice).expect("NOTICE");
+        fs::create_dir_all(at("licenses")).expect("licenses/");
+        fs::write(at("licenses/A.txt"), "a 2\n").expect("a license text");
+        for name in PUBLISHED_CRATES {
+            fs::create_dir_all(at(&format!("crates/{name}/licenses"))).expect("a crate directory");
+            fs::write(at(&format!("crates/{name}/NOTICE")), notice).expect("a copy");
+            fs::write(at(&format!("crates/{name}/licenses/A.txt")), "a 2\n").expect("a copy");
+        }
+        assert_eq!(
+            crate_license_copy_problems(root.path()),
+            Vec::<String>::new()
+        );
+
+        fs::write(at("crates/callgate-mcp/licenses/A.txt"), "a 1\n").expect("a stale copy");
+        fs::remove_file(at("crates/callgate/licenses/A.txt")).expect("a copy removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate-mcp/licenses/A.txt")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate/licenses/A.txt")),
+            "{problems:?}"
+        );
+
+        fs::remove_file(at("licenses/A.txt")).expect("the root's text removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("licenses/A.txt") && p.contains("repository root")),
             "{problems:?}"
         );
     }
