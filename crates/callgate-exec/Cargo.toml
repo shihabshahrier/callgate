@@ -24,8 +24,9 @@ tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "tim
 [target.'cfg(unix)'.dependencies]
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
 libc.workspace = true
-# The effective uid whose stale scratch homes a start removes (EXE-003, #422).
-rustix = { workspace = true, features = ["process"] }
+# The effective uid whose stale scratch homes a start removes, and the
+# descriptor-relative steps of that removal (EXE-003, #422).
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # A run's CPU budget: prlimit(RLIMIT_CPU) on the worker, safely (EXE-003).
