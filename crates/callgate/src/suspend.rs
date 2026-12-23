@@ -1887,6 +1887,8 @@ mod tests {
                 )
                 .expect("no lock"),
             ),
+            // The schema work in this process: a unit test has no worker.
+            Arc::new(callgate_schema::InProcess::new()),
         );
         (calls, journal)
     }
