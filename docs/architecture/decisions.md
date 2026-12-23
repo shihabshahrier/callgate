@@ -189,7 +189,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Async runtime | tokio | latest 1.x | MIT |
 | MCP client and server | rmcp | 3.8 | Apache-2.0 |
 | HTTP server | axum (with rmcp `StreamableHttpService`) | latest | MIT |
-| Python Tier 0 | monty, monty-type-checking | 1.4 | MIT |
+| Python Tier 0 | monty, monty-type-checking | 1.7 | MIT; Python-2.0.1 for the three CPython modules `monty` embeds (ADR-020) |
 | JS Tier 0 | rquickjs | 0.14 | MIT |
 | TS strip, JS parse | oxc | 0.156 | MIT |
 | Python parse | ruff_python_parser | 0.0.21 (Monty's pin) | MIT |

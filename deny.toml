@@ -114,7 +114,7 @@ skip = [
     { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
     { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
     { crate = "phf_codegen@0.11", reason = "unicode_names2_generator 4.0 (monty 1.7's build) uses phf_codegen 0.11, ruff_unicode_names2_generator 0.0.21 uses 0.14; remove with phf@0.11" },
-    { crate = "phf@0.13", reason = "strum 0.28 (jsonschema 0.60) uses phf 0.13, ruff_unicode_names2 0.0.21 (monty's parser) uses 0.14; remove when strum moves to 0.14" },
+    { crate = "phf@0.13", reason = "strum 0.28 (monty 1.7, monty-types 1.7 and speedate 0.18 in the worker; jsonschema 0.65 in the schema worker) uses phf 0.13, ruff_unicode_names2 0.0.21 (monty's parser) uses 0.14; remove when strum moves to 0.14" },
     { crate = "phf_generator@0.13", reason = "via phf 0.13 in strum 0.28; remove with phf@0.13" },
     { crate = "phf_shared@0.13", reason = "via phf 0.13 in strum 0.28; remove with phf@0.13" },
     { crate = "rand@0.8", reason = "unicode_names2 4.0's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
