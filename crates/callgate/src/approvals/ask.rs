@@ -643,6 +643,9 @@ impl Approver {
         let end = self.wait(approval_id, &woken, short_wait).await;
         lock(&self.waiting).remove(approval_id);
         let here = lock(&self.answered_here).remove(approval_id);
+        if matches!(end, WaitEnd::ShortWaitOver) {
+            crate::script::hold_if_asked("past_wait").await;
+        }
         (end, here)
     }
 
@@ -1006,6 +1009,7 @@ impl Approver {
             if let Some(until) = short_wait {
                 let short = until.saturating_duration_since(Instant::now());
                 if short.is_zero() {
+                    crate::script::hold_if_asked("wait_over").await;
                     return WaitEnd::ShortWaitOver;
                 }
                 left = left.min(short);

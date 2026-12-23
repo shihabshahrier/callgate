@@ -2195,6 +2195,7 @@ impl Scripts {
         if let (Ok(RunOutcome::Stopped { .. }), Some(Stop::Suspended { .. }), Some(suspensions)) =
             (&outcome, &stop, self.suspensions.as_deref())
         {
+            hold_if_asked("stopped_stored").await;
             match suspensions.peek(&run_id).await {
                 Ok(None) => {
                     tracing::warn!(run_id = %run_id, "a stored run was ended while it still ran");
@@ -2667,8 +2668,18 @@ fn panic_once_if_asked() {}
 ///   (item 1 of the review of #291's merge of #417).
 /// - `answer_claimed`: a `resume_run` that found its run claimed, before it
 ///   waits for an end under way here.
+/// - `stopped_stored`: a run that stored itself while it asked, once its
+///   worker has stopped and before it reads its row to see whether it was
+///   ended meanwhile (the guard of item 4 of the review of #291's merge of
+///   #417), so a test can end the row from another process there.
+/// - `wait_over`: a wait for an approval request (a call's, a batch's or a
+///   plan's) that found its short wait over with the request still
+///   pending, before it gives up the wait: an answer taken now still
+///   reaches it (#431).
+/// - `past_wait`: the same wait once it has given up, past its short wait,
+///   before the call stores its run or answers (#431).
 #[cfg(feature = "test-hooks")]
-async fn hold_if_asked(stage: &str) {
+pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
@@ -2702,7 +2713,7 @@ async fn hold_if_asked(stage: &str) {
 }
 
 #[cfg(not(feature = "test-hooks"))]
-async fn hold_if_asked(_stage: &str) {}
+pub(crate) async fn hold_if_asked(_stage: &str) {}
 
 /// How often `serve` sweeps for stored runs whose request expired, or was
 /// denied by another process: well within the minute R6 of the re-check
