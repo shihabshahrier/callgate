@@ -4036,8 +4036,10 @@ mod tests {
         let named =
             CallContext::new().with_conversation(Conversation::named("chat-1").expect("an id"));
         let run_id = calls.start("direct", &named, None).await;
-        calls.taint(&run_id, [untrusted("svc.read")]);
-        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        calls.taint(&run_id, calls.claim_of(&run_id), [untrusted("svc.read")]);
+        let answer = calls
+            .finish(&run_id, calls.claim_of(&run_id), RunEnd::Done, &forged())
+            .await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         let meta = answer.meta.expect("the server's other key stays");
         assert_eq!(meta.0.get("other"), Some(&json!(1)));
@@ -4062,7 +4064,9 @@ mod tests {
         let minted = conversation.id().to_owned();
         let from = CallContext::new().with_conversation(conversation);
         let run_id = calls.start("passthrough", &from, None).await;
-        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        let answer = calls
+            .finish(&run_id, calls.claim_of(&run_id), RunEnd::Done, &forged())
+            .await;
         let meta = answer.meta.expect("_meta");
         assert_eq!(meta.0.get(CONVERSATION_META_KEY), Some(&json!(minted)));
     }
@@ -4073,8 +4077,10 @@ mod tests {
         let named =
             CallContext::new().with_conversation(Conversation::named("chat-2").expect("an id"));
         let run_id = calls.start("direct", &named, None).await;
-        calls.taint(&run_id, [untrusted("svc.read")]);
-        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        calls.taint(&run_id, calls.claim_of(&run_id), [untrusted("svc.read")]);
+        let answer = calls
+            .finish(&run_id, calls.claim_of(&run_id), RunEnd::Done, &forged())
+            .await;
         assert_eq!(answer.is_error, Some(true), "{answer:?}");
         let structured = answer.structured_content.expect("structured");
         assert_eq!(structured["code"], "taint_unavailable");
@@ -4086,7 +4092,9 @@ mod tests {
 
         // A run that read nothing has nothing to record: its answer stands.
         let run_id = calls.start("direct", &named, None).await;
-        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        let answer = calls
+            .finish(&run_id, calls.claim_of(&run_id), RunEnd::Done, &forged())
+            .await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
     }
 
@@ -4192,8 +4200,10 @@ mod tests {
             CallContext::new().with_conversation(Conversation::for_request().expect("randomness"))
         };
         let first = calls.start("passthrough", &stateless(), None).await;
-        calls.taint(&first, [untrusted("svc.read")]);
-        let _ = calls.finish(&first, RunEnd::Done, &forged()).await;
+        calls.taint(&first, calls.claim_of(&first), [untrusted("svc.read")]);
+        let _ = calls
+            .finish(&first, calls.claim_of(&first), RunEnd::Done, &forged())
+            .await;
 
         let second = calls.start("passthrough", &stateless(), None).await;
         assert_eq!(
@@ -4600,13 +4610,20 @@ mod tests {
         calls.conversation_activity(&named).await;
         let run_id = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&run_id, Caller::Direct).await,
+            calls
+                .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
+                .await,
             Ok(vec!["untrusted".to_owned()])
         );
         assert_eq!(store.take(), (1, 0), "before the decision: (reads, writes)");
 
         let answer = calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         assert_eq!(store.take(), (0, 0), "at delivery: (reads, writes)");
@@ -4631,24 +4648,38 @@ mod tests {
             .expect("seeded");
         let from = CallContext::new().with_conversation(conversation);
         let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
-        calls.resume_here(run_id, &from, None, &[], "direct").await;
+        let claim = calls.take_claim(run_id);
+        calls
+            .resume_here(run_id, claim, &from, None, &[], "direct")
+            .await;
         assert_eq!(
-            calls.decision_taint(run_id, Caller::Direct).await,
+            calls
+                .decision_taint(run_id, Caller::Direct, Some(claim))
+                .await,
             Ok(vec!["untrusted".to_owned()])
         );
         lock(&calls.run_conversations).remove(run_id);
-        assert_eq!(calls.decision_taint(run_id, Caller::Direct).await, Err(()));
+        assert_eq!(
+            calls
+                .decision_taint(run_id, Caller::Direct, Some(claim))
+                .await,
+            Err(())
+        );
         let read = CallToolResult::success(vec![rmcp::model::ContentBlock::text("read")]);
-        let ended = calls.finish_ended(run_id, RunEnd::Done, &read).await;
+        let ended = calls
+            .finish_ended(run_id, Some(claim), RunEnd::Done, &read)
+            .await;
         for (what, answer) in [("now", &ended.answer), ("kept", &ended.kept.answer)] {
             assert_eq!(answer.is_error, Some(true), "{what}: {answer:?}");
             let text = serde_json::to_string(answer).expect("json");
             assert!(text.contains("taint_unavailable"), "{what}: {text}");
             assert!(!text.contains("\"read\""), "{what}: {text}");
         }
+        let never = "run_01NEVERJOINEDHEREXXXXXXXXX";
+        let started = calls.take_claim(never);
         assert_eq!(
             calls
-                .decision_taint("run_01NEVERJOINEDHEREXXXXXXXXX", Caller::Direct)
+                .decision_taint(never, Caller::Direct, Some(started))
                 .await,
             Ok(Vec::new())
         );
@@ -4679,7 +4710,9 @@ mod tests {
 
         let run_id = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&run_id, Caller::Direct).await,
+            calls
+                .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
+                .await,
             Ok(vec!["untrusted".to_owned()])
         );
         assert_eq!(store.take(), (1, 1), "before the decision: (reads, writes)");
@@ -4696,7 +4729,12 @@ mod tests {
         );
 
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (0, 0), "at delivery: (reads, writes)");
     }
@@ -4718,19 +4756,26 @@ mod tests {
 
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
-        calls.taint(&run_id, [finance("svc.read")]);
+        calls.taint(&run_id, calls.claim_of(&run_id), [finance("svc.read")]);
         store.take();
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
 
         let next = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&next, Caller::Direct).await,
+            calls
+                .decision_taint(&next, Caller::Direct, calls.claim_of(&next))
+                .await,
             Ok(vec!["finance".to_owned(), "untrusted".to_owned()])
         );
         assert_eq!(store.take(), (1, 0), "the next call: (reads, writes)");
@@ -4753,7 +4798,7 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
         store.take();
@@ -4770,7 +4815,12 @@ mod tests {
             "the conversation has not expired"
         );
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
         // The write is the run's taint, its floor included, not a bare
@@ -4809,7 +4859,7 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
         store.take();
@@ -4817,7 +4867,12 @@ mod tests {
         clock.advance(2 * callgate_journal::touch_margin_ms(HOUR_MS));
         let before = calls.conversation_now();
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
         assert_eq!(store.written(), [vec!["untrusted".to_owned()]]);
@@ -4858,7 +4913,12 @@ mod tests {
         let run_id = calls.start_script("pass", 1_000, None, facts, &named).await;
         assert_eq!(store.take(), (1, 0), "at the start: (reads, writes)");
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
     }
@@ -4937,7 +4997,7 @@ mod tests {
         store.take();
         for _ in 0..3 {
             calls
-                .decision_taint(&run_id, Caller::Code)
+                .decision_taint(&run_id, Caller::Code, calls.claim_of(&run_id))
                 .await
                 .expect("taint");
             assert_eq!(store.take().0, 1, "a script's call read nothing");
@@ -4964,23 +5024,37 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let x = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&x, Caller::Direct).await,
+            calls
+                .decision_taint(&x, Caller::Direct, calls.claim_of(&x))
+                .await,
             Ok(vec!["untrusted".to_owned()])
         );
         clock.advance(HOUR_MS + callgate_journal::touch_margin_ms(HOUR_MS) + 1_000);
         let y = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&y, Caller::Direct).await,
+            calls
+                .decision_taint(&y, Caller::Direct, calls.claim_of(&y))
+                .await,
             Ok(Vec::new()),
             "the row did not expire"
         );
-        calls.taint(&y, [finance("svc.read")]);
+        calls.taint(&y, calls.claim_of(&y), [finance("svc.read")]);
         calls
-            .finish(&y, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &y,
+                calls.claim_of(&y),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         store.take();
         let answer = calls
-            .finish(&x, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &x,
+                calls.claim_of(&x),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         assert_eq!(store.take(), (1, 1), "X at delivery: (reads, writes)");
@@ -5005,13 +5079,20 @@ mod tests {
             CallContext::new().with_conversation(Conversation::named("chat-t2").expect("an id"));
         let run_id = calls.start("direct", &named, None).await;
         assert_eq!(
-            calls.decision_taint(&run_id, Caller::Direct).await,
+            calls
+                .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
+                .await,
             Ok(Vec::new())
         );
-        calls.taint(&run_id, [finance("svc.read")]);
+        calls.taint(&run_id, calls.claim_of(&run_id), [finance("svc.read")]);
         store.take();
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
         assert_eq!(
@@ -5041,7 +5122,7 @@ mod tests {
         let named = CallContext::new().with_conversation(first);
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
         let retry =
@@ -5050,7 +5131,12 @@ mod tests {
         store.take();
         store.written();
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 1), "at delivery: (reads, writes)");
         assert_eq!(store.written(), [vec!["untrusted".to_owned()]]);
@@ -5080,13 +5166,18 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
         store.take();
         clock.back(1_000);
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(store.take(), (1, 0), "at delivery: (reads, writes)");
     }
@@ -5106,13 +5197,15 @@ mod tests {
         let named = CallContext::new().with_conversation(conversation);
         let run_id = calls.start("direct", &named, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
-        calls.taint(&run_id, [finance("svc.read")]);
+        calls.taint(&run_id, calls.claim_of(&run_id), [finance("svc.read")]);
         store.take();
         store.fail_reads(1);
-        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        let answer = calls
+            .finish(&run_id, calls.claim_of(&run_id), RunEnd::Done, &forged())
+            .await;
         assert_eq!(answer.is_error, Some(true), "{answer:?}");
         let structured = answer.structured_content.expect("structured");
         assert_eq!(structured["code"], "taint_unavailable");
@@ -5141,7 +5234,9 @@ mod tests {
         let run_id = calls.start("direct", &named, None).await;
         assert_eq!(store.take().0, 1, "the start did not read");
         assert_eq!(
-            calls.decision_taint(&run_id, Caller::Direct).await,
+            calls
+                .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
+                .await,
             Ok(vec!["untrusted".to_owned()])
         );
         assert_eq!(store.take().0, 1, "the decision did not read");
@@ -5163,7 +5258,9 @@ mod tests {
         store.take();
         for (decision, reads) in [("first", 0), ("second", 1)] {
             assert_eq!(
-                calls.decision_taint(&run_id, Caller::Direct).await,
+                calls
+                    .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
+                    .await,
                 Ok(vec!["untrusted".to_owned()]),
                 "the {decision} decision"
             );
@@ -5215,7 +5312,7 @@ mod tests {
         let long = CallContext::new().with_conversation(long);
         let run_id = calls.start("direct", &long, None).await;
         calls
-            .decision_taint(&run_id, Caller::Direct)
+            .decision_taint(&run_id, Caller::Direct, calls.claim_of(&run_id))
             .await
             .expect("taint");
         clock.advance(2 * margin);
@@ -5229,7 +5326,12 @@ mod tests {
         calls.conversation_activity(&fresh).await;
         store.take();
         calls
-            .finish(&run_id, RunEnd::Done, &CallToolResult::success(Vec::new()))
+            .finish(
+                &run_id,
+                calls.claim_of(&run_id),
+                RunEnd::Done,
+                &CallToolResult::success(Vec::new()),
+            )
             .await;
         assert_eq!(
             store.take(),

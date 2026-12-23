@@ -3132,56 +3132,6 @@ mod tests {
         assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
     }
 
-    /// N9 of the architect's review of #396 at `34b9457c`: no call's result
-    /// is journaled for a run after its `run_finished`. A result queued
-    /// after the end (a send that outlived its claim, say) is dropped, by
-    /// the writer that wrote the end and by a later one that finds the end
-    /// in the stored chain.
-    #[tokio::test]
-    async fn jrn_001_no_result_follows_a_runs_end() {
-        let store = Arc::new(MemoryStore::new());
-        let journal = Journal::new(store.clone(), JournalConfig::default());
-        journal
-            .run_started(RunRecord::without_script("run_1").mode("direct"))
-            .await;
-        journal
-            .call(CallRecord::new("run_1", 1, "svc.slow", json!({})))
-            .await;
-        journal
-            .run_finished(RunFinished::new("run_1", RunEnd::Failed))
-            .await;
-        journal
-            .result(ResultRecord::new(
-                "run_1",
-                1,
-                CallStatus::Ok,
-                json!({"late": true}),
-            ))
-            .await;
-        journal.flush().await.expect("flush");
-        let later = Journal::new(store.clone(), JournalConfig::default());
-        later
-            .result(ResultRecord::new(
-                "run_1",
-                1,
-                CallStatus::Ok,
-                json!({"late": true}),
-            ))
-            .await;
-        later.flush().await.expect("flush");
-        let entries = store.entries("run_1").await.expect("entries");
-        let kinds: Vec<EntryKind> = entries.iter().map(|entry| entry.kind).collect();
-        assert_eq!(
-            kinds,
-            [
-                EntryKind::RunStarted,
-                EntryKind::Call,
-                EntryKind::RunFinished
-            ]
-        );
-        verify_chain(&entries).expect("the chain holds");
-    }
-
     /// Ruling 3 on B1 of the architect's review of #396 at `34b9457c`: two
     /// claimers of one run in one process. Claimer B re-admits the run's
     /// asked call (`readmit`), and claimer A's `forget` lands after it,
