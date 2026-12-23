@@ -1434,6 +1434,12 @@ impl Scripts {
                 return ended.answer;
             }
         };
+        // A row stored before the pre-run window gets it now, before the
+        // chain is read (finding 4 of the architect's read of #396 at
+        // `178378a6`).
+        let row = suspensions
+            .with_window(row, stored.snapshot.limits.duration_ms)
+            .await;
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
         if stored.plan {
@@ -7071,6 +7077,18 @@ mod tests {
             held: &callgate_journal::Held,
         ) -> Result<bool, callgate_journal::StoreError> {
             self.0.end_lease(run_id, held).await
+        }
+
+        async fn widen_claim(
+            &self,
+            run_id: &str,
+            held: &callgate_journal::Held,
+            wall_ms: u64,
+            lease_until_ms: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .widen_claim(run_id, held, wall_ms, lease_until_ms)
+                .await
         }
 
         async fn put_answer(

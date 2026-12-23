@@ -19,6 +19,10 @@
   with `server_unavailable`, cause `not_sent_in_time`. A resumed call's send waits for its
   answer no longer than the smaller of the server's timeout when it asked and the server's
   timeout now.
+- A resumed script's run, and a live one whose plan is answered within the short wait, starts
+  only within 60 seconds of its claim. With no worker free by then it runs nothing, gives the
+  run back and answers `run_resuming`, and the next resume may start it at once. A script's
+  run stored by an earlier callgate gets those 60 seconds at its first claim.
 - A one-call run's `unknown_outcome`, its divergence (`internal_error`, cause
   `replay_diverged`), and the `journal_error` of a join the store cannot read are worded for
   a call, not a script, and name no `resume_run`.

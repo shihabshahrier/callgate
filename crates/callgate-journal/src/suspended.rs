@@ -176,6 +176,14 @@ const END_LEASE: &str = "UPDATE suspended SET lease_until_ms = 0
      WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
        AND answer IS NULL";
 
+/// A script's row stored before the pre-run window gets it at its first
+/// claim, by compare-and-set on that claim, while the row keeps no answer:
+/// its `wall_ms` and the claim's lease in one statement (finding 4 of the
+/// architect's read of #396 at `178378a6`).
+const WIDEN_CLAIM: &str = "UPDATE suspended SET wall_ms = ?4, lease_until_ms = ?5
+     WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
+       AND answer IS NULL";
+
 /// Who claims a stored run, and until when (A2 of the review of #280).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -335,6 +343,21 @@ pub trait SuspendedStore: Send + Sync {
     /// the next claimer and the sweep must not read the row as never
     /// claimed (finding 1 of the read at `178378a6`).
     async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
+
+    /// Sets run `run_id`'s row's `wall_ms` to `wall_ms` and the claim
+    /// `held`'s lease to `lease_until_ms`, in one statement, by
+    /// compare-and-set on that claim, while the row keeps no answer. `true`
+    /// when they were set. Only a script's claimer whose row was stored
+    /// before the pre-run window does this, once, right after its claim
+    /// (finding 4 of the architect's read of #396 at `178378a6`): a format
+    /// update, not a renewal.
+    async fn widen_claim(
+        &self,
+        run_id: &str,
+        held: &Held,
+        wall_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
     /// later `resume_run` of the run gets. Kept by compare-and-set on the
@@ -598,6 +621,23 @@ impl SuspendedStore for MemoryStore {
         Ok(match self.suspended_rows().get_mut(run_id) {
             Some(row) if holds(row, held) && row.answer.is_none() => {
                 row.lease_until_ms = 0;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn widen_claim(
+        &self,
+        run_id: &str,
+        held: &Held,
+        wall_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<bool, StoreError> {
+        Ok(match self.suspended_rows().get_mut(run_id) {
+            Some(row) if holds(row, held) && row.answer.is_none() => {
+                row.wall_ms = wall_ms;
+                row.lease_until_ms = lease_until_ms;
                 true
             }
             _ => false,
@@ -1174,6 +1214,28 @@ impl SuspendedStore for SqliteStore {
             .rows_affected()
             == 1;
         Ok(ended)
+    }
+
+    async fn widen_claim(
+        &self,
+        run_id: &str,
+        held: &Held,
+        wall_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let widened = sqlx::query(WIDEN_CLAIM)
+            .bind(run_id)
+            .bind(&held.claimer)
+            .bind(int(held.lease_until_ms))
+            .bind(int(wall_ms))
+            .bind(int(lease_until_ms))
+            .execute(self.pool())
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        Ok(widened)
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {

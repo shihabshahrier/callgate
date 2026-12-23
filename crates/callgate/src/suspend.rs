@@ -939,6 +939,46 @@ impl Suspensions {
         }
     }
 
+    /// `row`, a script's row as its claim returned it, with the pre-run
+    /// window, for a run whose wall time is `duration_ms` (finding 4 of the
+    /// architect's read of #396 at `178378a6`). A row stored before the
+    /// window has a `wall_ms` of the wall time only, so its claim leaves
+    /// no time to start the run: its claimer sets `wall_ms` to the wall
+    /// time plus [`RESUME_PRE_RUN_MS`] and its claim's lease
+    /// [`RESUME_PRE_RUN_MS`] later, in one statement by compare-and-set on
+    /// its own claim ([`SuspendedStore::widen_claim`]), before it reads the
+    /// chain. That is the lease the claim would have set on a row stored
+    /// with the window: a format update of an older row, once, and not a
+    /// renewal. A row with the window is returned as it is; so is one
+    /// whose claim is no longer this claimer's, or when the store fails:
+    /// its start-by instant is then its claim's time, so it starts no run.
+    pub(crate) async fn with_window(
+        &self,
+        mut row: SuspendedRow,
+        duration_ms: u64,
+    ) -> SuspendedRow {
+        if row.wall_ms != duration_ms {
+            return row;
+        }
+        let wall_ms = duration_ms.saturating_add(RESUME_PRE_RUN_MS);
+        let lease_until_ms = row.lease_until_ms.saturating_add(RESUME_PRE_RUN_MS);
+        match self
+            .store
+            .widen_claim(&row.run_id, &row.held(), wall_ms, lease_until_ms)
+            .await
+        {
+            Ok(true) => {
+                row.wall_ms = wall_ms;
+                row.lease_until_ms = lease_until_ms;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(run_id = %row.run_id, error = %error, "a stored run's claim could not be given its pre-run window");
+            }
+        }
+        row
+    }
+
     /// What `row` holds, if it opens for its run and user under the key.
     pub(crate) fn open(&self, row: &SuspendedRow) -> Result<Stored, String> {
         let bytes = self
@@ -2084,6 +2124,18 @@ impl SuspendedStore for FailingPut {
 
     async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
         self.0.end_lease(run_id, held).await
+    }
+
+    async fn widen_claim(
+        &self,
+        run_id: &str,
+        held: &Held,
+        wall_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.0
+            .widen_claim(run_id, held, wall_ms, lease_until_ms)
+            .await
     }
 
     async fn put_answer(
