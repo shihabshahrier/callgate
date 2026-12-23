@@ -371,8 +371,10 @@ impl Service {
         }
         parts.dispatcher.shutdown().await;
         // Released only now (#383, criterion 3): the front end has stopped
-        // and the dispatcher has shut down, so a run sends nothing more, and
-        // a call it had in flight has ended with its record. The live waits
+        // and the dispatcher has shut down for good, so a run sends nothing
+        // more (a call it makes from now on is refused with cause
+        // `stopping`, and no server starts again), and a call it had in
+        // flight has ended with its record. The live waits
         // end, and the stop waits for every run task of this process to end
         // (criterion 7): its end or suspension journaled, its conversation
         // written, its row released. One deadline for the whole wait, from

@@ -534,6 +534,11 @@ impl Dispatcher {
     /// group gets SIGTERM, and SIGKILL after another grace. The groups of
     /// servers that failed to start are ended too. Returns once they are
     /// gone and what they wrote on stderr is logged.
+    ///
+    /// It is final (#383, criterion 7; A of the review of #388): from its
+    /// start, the dispatcher gives no lease and starts no server, and every
+    /// request is refused with `stopping` and sends nothing. A start under
+    /// way when it begins finishes first, and its server is stopped here.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
@@ -548,7 +553,6 @@ impl Dispatcher {
         // for a process that left its group and still holds the pipe.
         self.inner.drains.close();
         let _ = tokio::time::timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;
-        self.inner.drains.reopen();
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {

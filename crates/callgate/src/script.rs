@@ -187,7 +187,11 @@ impl RunTasks {
     /// Waits until every task has ended, or until `deadline`. Past it, one
     /// warning names the runs left (up to [`NAMED_LEFT`] run ids, and how
     /// many more): each is left as a kill would leave it, a stored one free
-    /// at its deadline (condition 4).
+    /// at its deadline (condition 4). It counts runs, not tasks: two
+    /// resumes of one run are one run, and each unnamed task (a script
+    /// before its run started) is one. None is left when the last task
+    /// ended past the deadline, before this looked: no warning then (C2
+    /// and C3 of the review of #388 at `52dd9d12`).
     pub(crate) async fn wait_until(&self, deadline: tokio::time::Instant) {
         let started = tokio::time::Instant::now();
         let at_start = self.state().tasks.len();
@@ -210,14 +214,23 @@ impl RunTasks {
             );
             return;
         }
-        let left: Vec<Option<String>> = self.state().tasks.values().cloned().collect();
-        let named: Vec<&str> = left.iter().filter_map(Option::as_deref).collect();
-        let shown = named.len().min(NAMED_LEFT);
+        let (named, unnamed) = {
+            let state = self.state();
+            let named: std::collections::BTreeSet<String> =
+                state.tasks.values().flatten().cloned().collect();
+            let unnamed = state.tasks.values().filter(|name| name.is_none()).count();
+            (named, unnamed)
+        };
+        let runs = named.len() + unnamed;
+        if runs == 0 {
+            return;
+        }
+        let shown: Vec<&str> = named.iter().take(NAMED_LEFT).map(String::as_str).collect();
         tracing::warn!(
-            runs = left.len(),
-            run_ids = %named[..shown].join(", "),
-            more = left.len() - shown,
-            "runs did not finish within STOP_RUNS as serve stopped: the journal closed without their last writes, and each stored one is free at its deadline, as after a kill",
+            runs,
+            run_ids = %shown.join(", "),
+            more = runs - shown.len(),
+            "runs had not finished at the STOP_RUNS deadline as serve stopped: serve stops without them, and each stored one is free at its deadline, as after a kill",
         );
     }
 }
@@ -287,9 +300,15 @@ impl Scripts {
     }
 
     /// A run task for run `run_id` (a resume's), or `None` once `serve`'s
-    /// stop has begun.
+    /// stop has begun. `run_id` is the caller's, model input of any length:
+    /// the task is named after it only once it is a run id (C4 of the review
+    /// of #388 at `52dd9d12`), and a resume answers any other `unknown_run`.
     pub(crate) fn begin_task(&self, run_id: &str) -> Option<RunTask> {
-        self.tasks.begin(Some(run_id))
+        let task = self.tasks.begin(None)?;
+        if is_run_id(run_id) {
+            task.named(run_id);
+        }
+        Some(task)
     }
 
     /// Stores runs that wait for a person in `suspensions` (APP-006): they
@@ -5211,8 +5230,10 @@ pub(crate) enum Stopped {
 }
 
 /// `executor_unavailable` for a call that would start or resume a run once
-/// `serve`'s stop has begun (#383, criterion 7): nothing ran, nothing was
-/// sent and nothing was journaled; a stored run stays stored.
+/// `serve`'s stop has begun (#383, criterion 7): no run starts or resumes,
+/// nothing is claimed and nothing is sent; a stored run stays stored, and
+/// an answer a `requestState` retry carried is kept (C1 of the review of
+/// #388 at `52dd9d12`).
 pub(crate) fn stopping(what: Stopped) -> ModelError {
     let message = match what {
         Stopped::Script => "callgate is stopping, so the script did not start.",
@@ -5768,7 +5789,7 @@ fn known_not_sent(error: &ModelError) -> bool {
             .details_value()
             .and_then(|details| details.get("cause"))
             .and_then(Value::as_str)
-            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large")),
+            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large" | "stopping")),
         _ => false,
     }
 }
