@@ -1651,13 +1651,14 @@ mod tests {
         let kept = store.suspended("run_2").await.expect("peek").expect("kept");
         assert_eq!(kept.claimer.as_deref(), Some("srv_a"));
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
-        // A sweep lists only the row with no answer.
+        // A sweep lists only the row with no answer, even with every
+        // lease passed.
         store
             .put_suspended(&row("run_3", "apr_3"))
             .await
             .expect("put");
         let listed: Vec<String> = store
-            .unclaimed(100)
+            .unclaimed(u64::MAX, 100)
             .await
             .expect("unclaimed")
             .into_iter()
@@ -2017,7 +2018,7 @@ mod tests {
             .expect("insert");
             let error = store.suspended("run_1").await.expect_err("does not decode");
             assert!(error.is_undecodable(), "{sequence}: {error}");
-            let unclaimed = store.unclaimed(10).await.expect("the others are read");
+            let unclaimed = store.unclaimed(0, 10).await.expect("the others are read");
             let ids: Vec<&str> = unclaimed.iter().map(|row| row.run_id.as_str()).collect();
             assert_eq!(ids, ["run_2"], "{sequence}");
         }
