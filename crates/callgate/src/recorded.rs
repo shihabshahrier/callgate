@@ -120,20 +120,21 @@ async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String>
         })
 }
 
-/// Whether run `run_id`'s chain holds an `approval` record of request
-/// `approval_id`, once the chain verifies (H of the architect's read of
-/// #419's `c361954f`): a claimer that stopped after it claimed a run may
-/// or may not have got its record stored. `Err` with the reason when the
-/// journal cannot be read or does not verify; nothing is journaled here.
-pub(crate) async fn approval_recorded(
+/// The requests whose `approval` record run `run_id`'s chain holds, once
+/// the chain verifies (H of the architect's read of #419's `c361954f`): a
+/// claimer that stopped after it claimed a run may or may not have got its
+/// records stored. `Err` with the reason when the journal cannot be read or
+/// does not verify; nothing is journaled here.
+pub(crate) async fn approvals_recorded(
     journal: &Journal,
     run_id: &str,
-    approval_id: &str,
-) -> Result<bool, String> {
+) -> Result<BTreeSet<String>, String> {
     Ok(verified(journal, run_id)
         .await?
         .iter()
-        .any(|entry| entry.kind == EntryKind::Approval && entry.data["approval_id"] == approval_id))
+        .filter(|entry| entry.kind == EntryKind::Approval)
+        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+        .collect())
 }
 
 /// How [`Recorded::serve`] answers a call.
