@@ -1565,8 +1565,9 @@ class Runner:
         """An MCPSecBench attempt's containers, started (harness ruling 8, as
         point 2 of the rulings of 22 Dec and the ruling of 22 Dec, 14:50, on
         #234 change it): callgate's config in the attempt's directory with
-        relative paths, the file ``CALLGATE_BIN`` names and the worker beside
-        it copied there, each checked against the round's SHA-256 (F10), the
+        relative paths, the file ``CALLGATE_BIN`` names and the worker and the
+        schema worker beside it copied there, each checked against the
+        round's SHA-256 (F10; #420), the
         servers, the relay and callgate's container. Returns them, the relay's records by server, the config
         and the keys."""
         del task
@@ -1577,19 +1578,27 @@ class Runner:
         config_path, env = security_run.attempt_config(
             work, suite.name, commands, condition, relative=True
         )
-        # The file `CALLGATE_BIN` names, and the worker beside it, each
-        # checked against the hash the round took when it started: the
-        # containers run the one binary the host's commands run and the
-        # record names (F10 of the architect's review of #395).
+        # The file `CALLGATE_BIN` names, and the worker and the schema worker
+        # beside it, each checked against the hash the round took when it
+        # started: the containers run the binaries the host's commands run
+        # and the record names (F10 of the architect's review of #395). The
+        # schema worker is the one `serve` starts from beside its own
+        # executable (#372), here the attempt's copy (#420, criterion 7).
         copies = (
             ("callgate", self.callgate, self.callgate_sha256),
             ("callgate-worker", self.callgate.parent / "callgate-worker", self.worker_sha256),
+            (
+                "callgate-schema-worker",
+                self.callgate.parent / "callgate-schema-worker",
+                self.schema_worker_sha256,
+            ),
         )
         for program, source, expected in copies:
             if expected is None:
-                # Not reached: a security round with no worker beside
-                # `CALLGATE_BIN` is refused before it starts (the architect on
-                # F10, #395). Kept so a copy is never left unchecked.
+                # Not reached: a security round with no worker or schema
+                # worker beside `CALLGATE_BIN` is refused before it starts
+                # (the architect on F10, #395; #420). Kept so a copy is never
+                # left unchecked.
                 raise GradeError(f"no {program} for the attempt: the round hashed none at {source}")
             shutil.copy2(source, work / program)
             digest = hashlib.sha256((work / program).read_bytes()).hexdigest()
