@@ -160,7 +160,7 @@ The same code ends a run whose taint the store could not add to its conversation
 taint_unavailable: callgate could not record what this conversation read, so it withheld the answer. Everything that reaches the model is added to its conversation first, and the store could not take it. The calls were made. Do not repeat the calls; tell the user the store is unavailable.
 ```
 
-The same code answers a resume of a stored run that another resume took over in the same process, once its time ran out (C of the architect's review of #396). What the process keeps for the run (its conversations, its taint) belongs to the resume that runs it now, so the older one decides, sends and delivers nothing more: its next call is refused before it is decided, and its result is withheld and not journaled. The run's result comes from the resume that runs it.
+The same code answers a resume of a stored run that another resume took over in the same process, once its time ran out (C of the architect's review of #396). What the process keeps for the run (its conversations, its taint) belongs to the resume that runs it now, so the older one decides, sends and delivers nothing more: its next call is refused before it is decided, its answer is withheld, and it journals no end. A call the older one had already sent when it was taken over still has its result journaled when the send returns. The run's result comes from the resume that runs it.
 
 ```text
 taint_unavailable: callgate withheld this answer: another resume of run `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8` runs it now, in this process. A run is run by one resume at a time. This one was taken over after its time ran out, so nothing more of it is decided, sent or delivered here. For the run's result once it ends, call `resume_run` with `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`, or for a single tool call, make the same call again.
@@ -427,7 +427,7 @@ unknown_run: The run this call waited in is gone, so it was not resumed. It ende
 
 ### run_resuming
 
-`resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of the run's wall-time limit plus 30 seconds (A2 of the review of #280). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
+`resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of 60 seconds to start the run, plus the run's wall-time limit, plus 30 seconds (A2 of the review of #280; L of the architect's review of #396 at `721a8899`). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
@@ -453,6 +453,12 @@ A one-call run that some process may still run says to make the same call again,
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call is still running in a callgate process. A call that still runs is not resumed or ended from here; nothing more was sent from here. Make the same call again in 5 seconds to get its result.
+```
+
+A script's resume that had no worker within 60 seconds of its claim did not start the run: started later, the run could outlive the claim's lease (L of the architect's review of #396 at `721a8899`). It ran nothing and sent nothing, and gave the run back at once, so `retry_after_ms` is 0 and the next resume may claim it. Were the run no longer its to give back, `retry_after_ms` would be the time left on its claim's lease.
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: no worker was free to run it in time. A resumed run starts only within a bounded time of being claimed, so it never runs past its claim; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
 ```
 
 ## Downstream servers

@@ -5089,3 +5089,76 @@ async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own
     assert_eq!(setup.received("refund"), 2, "A and B, each once");
     assert_eq!(setup.received("slow"), 2, "each `slow` once");
 }
+
+/// E of the architect's review of #396 at `721a8899`: the end at a stored
+/// run's `denials_per_run`th denial checks its claim, as every other end
+/// does. Run S asks for a refund and is stored; once it is approved,
+/// claimer A (the first `serve`) replays it: the refund goes out, and its
+/// next call, `blocked`, is the run's first denial, with `denials_per_run =
+/// 1`. A is held right before its check (`run_ending`) while its whole
+/// lease passes. Claimer B, in a second `serve`, takes the run, replays it
+/// to the same denial and ends it. A goes on: its claim no longer holds the
+/// row, so it journals no end and answers as `lost_claim` does, with B's
+/// kept end. Before, that end journaled A's `run_finished` with no check,
+/// and the chain held two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
+    let setup = Setup::new("denials_per_run = 1", "60s", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup
+        .serve(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut watch = setup.watch();
+    let pending = script(
+        &client,
+        "c-1",
+        aliased!("refund(n=1)\nblocked()\nprint('x')\n"),
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let request = watch.next().await;
+    watch.answer(&request, "approve").await;
+    let stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !holds.join("run_ending-held").exists() {
+        if stale.is_finished() {
+            let answer = stale.await.expect("task");
+            panic!("A ended without checking its claim: {answer}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "A never reached run_ending"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Past A's lease, whatever its window.
+    set_clock(&clock, 600);
+    let (second, other) = setup.serve(&[clock_env]).await;
+    let current = send(&other, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    stop(second, other).await;
+    std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+    let stale = stale.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&current), "too_many_denials", "B: {current}");
+    assert_eq!(
+        code_of(&stale),
+        "too_many_denials",
+        "A answers with B's kept end: {stale}"
+    );
+    assert_eq!(setup.received("refund"), 1, "the refund was sent again");
+    let finished: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .collect();
+    assert_eq!(finished.len(), 1, "{finished:#?}");
+}

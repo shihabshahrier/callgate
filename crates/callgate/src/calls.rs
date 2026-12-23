@@ -4713,6 +4713,130 @@ mod tests {
         }
     }
 
+    /// A store whose next conversation read, once armed, says it has
+    /// begun (`reading`) and then waits for `go`.
+    #[derive(Default)]
+    struct Paused {
+        inner: MemoryStore,
+        armed: std::sync::atomic::AtomicBool,
+        reading: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Conversations for Paused {
+        async fn touch_conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.touch_conversation(key, now_ms, ttl_ms).await
+        }
+        async fn conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<Option<callgate_journal::ConversationRead>, callgate_journal::StoreError>
+        {
+            if self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.reading.notify_one();
+                self.go.notified().await;
+            }
+            self.inner.conversation(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_taint(
+            &self,
+            key: &str,
+            labels: &[String],
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+        async fn conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+            self.inner.conversation_denials(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_denial(
+            &self,
+            key: &str,
+            tool: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .add_conversation_denial(key, tool, now_ms, ttl_ms)
+                .await
+        }
+        async fn reset_conversation_denials(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+    }
+
+    /// T of the architect's review of #396 at `721a8899`: a call's taint
+    /// is read under its claimer's claim from the check to the answer.
+    /// Another claim takes the run while the read is at the store, and,
+    /// in the second case, joins the run's conversation again, as a resume
+    /// does: the stale claimer gets `Err` (`taint_unavailable`), never the
+    /// list a read without the run's entry gives, and the newer claim reads
+    /// its own. The check and the lookup of the run's
+    /// entry are one step under the claims' lock, so no claim comes
+    /// between those two.
+    #[tokio::test]
+    async fn app_002_t_a_takeover_during_a_calls_taint_read_fails_it_closed() {
+        for rejoined in [false, true] {
+            let store = Arc::new(Paused::default());
+            let calls = calls_over(store.clone());
+            let conversation = Conversation::named("chat-t").expect("an id");
+            calls
+                .seed_conversation(&conversation, &["untrusted".to_owned()])
+                .await
+                .expect("seeded");
+            let named = CallContext::new().with_conversation(conversation);
+            let run_id = calls.start("code", &named, None).await;
+            let stale = calls.claim_of(&run_id);
+            assert!(stale.is_some(), "the start holds a claim");
+            store
+                .armed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let (read, newer) =
+                tokio::join!(calls.decision_taint(&run_id, Caller::Code, stale), async {
+                    store.reading.notified().await;
+                    let newer = calls.take_claim(&run_id);
+                    if rejoined {
+                        calls.join_script(&run_id, newer, &named, None, &[]).await;
+                    }
+                    store.go.notify_one();
+                    newer
+                });
+            assert_eq!(read, Err(()), "rejoined: {rejoined}");
+            if rejoined {
+                assert_eq!(
+                    calls
+                        .decision_taint(&run_id, Caller::Code, Some(newer))
+                        .await,
+                    Ok(vec!["untrusted".to_owned()]),
+                    "the newer claim's own read"
+                );
+            }
+        }
+    }
+
     /// F1 of the review of #281: the taint a run starts with is a floor.
     /// When the conversation's taint expires while the run runs, each call
     /// is still decided with it.

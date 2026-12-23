@@ -1090,6 +1090,16 @@ pub(crate) fn script_key(result_key: &[u8; 32]) -> [u8; 32] {
 /// [`LEASE_GRACE_MS`] (data.md, "Suspended runs").
 pub(crate) const CALL_PRE_SEND_MS: u64 = 60_000;
 
+/// How long a claimer that runs a worker (a script's replay, or the
+/// continuation of a run that waited for its plan) has, from its claim, for
+/// everything before its run starts (L of the architect's review of #396 at
+/// `721a8899`): the chain's read, the listing and the wait for a worker. A
+/// script's claim's lease is this, plus the run's wall time, plus
+/// [`LEASE_GRACE_MS`], so a claimer that is not stalled is ended by its
+/// wall-time kill within its lease. One that has no worker by the end of
+/// it does not start its run, and gives its row back.
+pub(crate) const RESUME_PRE_RUN_MS: u64 = 60_000;
+
 /// A run's hold on its row (B of the architect's review of #396): whether
 /// it has one, and the claim it took the row under once it took it. The
 /// run and the [`Suspend`] its calls store it with share it, so the claim
@@ -1607,6 +1617,29 @@ pub(crate) fn still_runs(run_id: &str, retry_after_ms: u64) -> ModelError {
             "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
             retry_after_ms.div_ceil(1000)
         ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
+}
+
+/// `run_resuming` for script run `run_id`, whose claimer had no worker by
+/// the end of its pre-run window and did not start it (L of the
+/// architect's review of #396 at `721a8899`): `retry_after_ms` is 0 once
+/// its row was given back, so a resume may claim it at once.
+pub(crate) fn not_started(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!("Run {run_id} was not resumed: no worker was free to run it in time."),
+        "A resumed run starts only within a bounded time of being claimed, so it never runs \
+         past its claim; nothing was run or sent from here.",
+        if retry_after_ms == 0 {
+            format!("Call `resume_run` with run_id \"{run_id}\" again to get its result.")
+        } else {
+            format!(
+                "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its \
+                 result.",
+                retry_after_ms.div_ceil(1000)
+            )
+        },
     )
     .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
@@ -2237,6 +2270,89 @@ mod tests {
         )
         .scripts_keyed(Some(script_key(&result_key)));
         (store, suspensions)
+    }
+
+    /// A clock stopped at its milliseconds since 1970.
+    #[derive(Debug)]
+    struct At(u64);
+
+    impl Clock for At {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(self.0))
+        }
+    }
+
+    /// L4 of the architect's review of #396 at `721a8899`: the claim of a
+    /// script's row, for its replay, or of a row waiting for its plan, for
+    /// the plan's continuation, has a lease of its claim's time, plus the
+    /// time before its run starts ([`RESUME_PRE_RUN_MS`]), plus the run's
+    /// wall time, plus [`LEASE_GRACE_MS`]. A one-call run's lease is as
+    /// before: its claim's time, plus its call's wall time, which holds its
+    /// own time before the send, plus the grace.
+    #[tokio::test]
+    async fn app_006_l4_a_script_claims_lease_has_its_pre_run_window() {
+        const NOW: u64 = 1_935_817_689_000;
+        for plan in [false, true] {
+            let (_, suspensions) = keyed([3; 32]);
+            let suspensions = suspensions.clocked(Arc::new(At(NOW)));
+            let snapshot = snapshot();
+            let stored = RowHold::new();
+            let suspend = Suspend {
+                suspensions: &suspensions,
+                snapshot: &snapshot,
+                stored: &stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            let asked = request("apr_1", "run_01");
+            if plan {
+                suspend.store_plan(&asked).await.expect("stored");
+            } else {
+                suspend.store("apr_1", 2, &asked).await.expect("stored");
+            }
+            let row = suspensions
+                .take("run_01", "apr_1")
+                .await
+                .expect("take")
+                .expect("claimed");
+            assert_eq!(
+                row.lease_until_ms,
+                NOW + RESUME_PRE_RUN_MS + snapshot.limits.duration_ms + LEASE_GRACE_MS,
+                "plan: {plan}"
+            );
+        }
+        let (_, suspensions) = keyed([3; 32]);
+        let suspensions = suspensions.clocked(Arc::new(At(NOW)));
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+        };
+        let key = suspensions.call_mac(&call.full_name(), &call.arguments);
+        let one_call =
+            Snapshot::of_call("run_01", "local", Some("conv-1"), call, 90_000).script(key, false);
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &one_call,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        suspend
+            .store("apr_1", 1, &request("apr_1", "run_01"))
+            .await
+            .expect("stored");
+        let row = suspensions
+            .take("run_01", "apr_1")
+            .await
+            .expect("take")
+            .expect("claimed");
+        assert_eq!(row.lease_until_ms, NOW + 90_000 + LEASE_GRACE_MS);
     }
 
     /// #341, criterion 2: a script's MAC is keyed (another result key gives
@@ -2994,6 +3110,18 @@ mod tests {
         let text = error.text();
         eprintln!("GOLDEN run_resuming (given back)\n{text}");
         assert_eq!(text, errors_md_example("run_resuming", 3));
+        assert_eq!(error.details_value().expect("details")["retry_after_ms"], 0);
+    }
+
+    /// L of the architect's review of #396 at `721a8899`: a script's resume
+    /// with no worker by the end of its window, its row given back, is
+    /// errors.md's sixth `run_resuming` example.
+    #[test]
+    fn app_006_l_a_resume_with_no_worker_in_time_is_errors_md_golden() {
+        let error = not_started("run_01JDA8Z0J5V3Q2F6K9M4N7P1R8", 0);
+        let text = error.text();
+        eprintln!("GOLDEN run_resuming (not started)\n{text}");
+        assert_eq!(text, errors_md_example("run_resuming", 6));
         assert_eq!(error.details_value().expect("details")["retry_after_ms"], 0);
     }
 

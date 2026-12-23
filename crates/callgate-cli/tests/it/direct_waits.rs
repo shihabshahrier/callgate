@@ -349,8 +349,17 @@ impl Setup {
     /// `serve --stdio` for a 2026-07-28 client that answers
     /// `input_required` (APP-005).
     async fn serve_answering(&self) -> (Child, RunningService<RoleClient, ClientConfig>) {
+        self.serve_answering_with(&[]).await
+    }
+
+    /// As [`Setup::serve_answering`], with `env` over the setup's.
+    async fn serve_answering_with(
+        &self,
+        env: &[(&str, &str)],
+    ) -> (Child, RunningService<RoleClient, ClientConfig>) {
         let mut child = self
             .command(&["serve", "--stdio"])
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
@@ -1345,7 +1354,7 @@ fn telemetry_to(collector: &callgate_testkit::otlp::Collector) -> String {
 /// returned its latest `tools/call`: the parts named (`conversation`,
 /// `resumed`, `claim`, `taint`, `plan`, `span`, `writer`); empty when it
 /// keeps nothing.
-fn held_for(holds: &Path, run: &str) -> Vec<String> {
+pub(crate) fn held_for(holds: &Path, run: &str) -> Vec<String> {
     let path = holds.join("held.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{}: {e}: the hook wrote nothing", path.display()));
@@ -2731,4 +2740,235 @@ async fn app_002_b1_r4_a_claimer_that_lets_its_run_go_ends_its_span() {
         .wait_for(Duration::from_secs(10), |spans| of_run(spans) > 0)
         .await;
     assert_eq!(of_run(&spans), 1, "{spans:#?}");
+}
+
+/// The config of L's tests: one worker, so a run that holds it keeps every
+/// other run waiting for one.
+const ONE_WORKER: &str = "[execute]\npool_size = 1\n";
+
+/// A refund the loop hides from the plan preview, so the script asks for it
+/// only when it runs (APP-001).
+const ONE_REFUND: &str = "for _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
+
+/// Waits until `stage` holds in `holds`.
+async fn wait_held(holds: &Path, stage: &str) {
+    let held = holds.join(format!("{stage}-held"));
+    let deadline = Instant::now() + LIMIT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "{stage} was never reached");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Lets `stage` go on in `holds`.
+fn release(holds: &Path, stage: &str) {
+    std::fs::write(holds.join(format!("{stage}-release")), b"").expect("release");
+}
+
+/// Makes `stage` hold the next one to reach it, once the last one passed.
+fn rearm(holds: &Path, stage: &str) {
+    std::fs::remove_file(holds.join(format!("{stage}-release"))).expect("re-arm");
+    std::fs::remove_file(holds.join(format!("{stage}-held"))).expect("re-arm");
+}
+
+/// L1 of the architect's review of #396 at `721a8899`: a claimer that has
+/// no worker by the end of its window (`RESUME_PRE_RUN_MS` from its claim)
+/// does not start its run. Script run S asks for a refund and is stored.
+/// Run O, in another conversation, holds the one worker (its call is held
+/// at `script_call`). S is approved, and claimer A claims it at 0 s and
+/// waits for a worker; the clock passes the window. A gives its row back,
+/// lets go of what it keeps here, journals no end and no result, and
+/// answers `run_resuming`. Once O ends, a resume at 61 s (well within the
+/// lease A's claim took) claims the run and runs it to its end, its refund
+/// sent once. Before, A waited for a worker with no bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_l1_a_claimer_with_no_worker_by_the_end_of_its_window_gives_its_row_back() {
+    let setup = Setup::with("code", "0s", ONE_WORKER);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call,worker_waiting:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    // S's own call passes its hold; S asks and is stored.
+    let asked = {
+        let s = setup.past_plans(&client, "c1", ONE_REFUND);
+        tokio::pin!(s);
+        until_held(&mut s, &holds, "script_call").await;
+        release(&holds, "script_call");
+        s.await
+    };
+    rearm(&holds, "script_call");
+    let (run, id) = waiting(&asked);
+    let occupier = {
+        let peer = client.peer().clone();
+        tokio::spawn(async move {
+            peer.call_tool(params(
+                "execute_code",
+                json!({"code": "svc.ping()\nprint('pinged')\n"}),
+                Some("c2"),
+            ))
+            .await
+        })
+    };
+    wait_held(&holds, "script_call").await;
+    setup.approve(&id).await;
+    let given_back = {
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "worker_waiting").await;
+        release(&holds, "worker_waiting");
+        // A is in its wait for a worker when its window passes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_clock(&clock, 61);
+        tokio::time::timeout(Duration::from_secs(20), a)
+            .await
+            .expect("A waited for a worker past its window")
+    };
+    let kept_here = held_for(&holds, &run);
+    let refunds_then = setup.called("refund");
+    let written_then: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run
+                && matches!(
+                    e.kind,
+                    callgate_journal::EntryKind::RunFinished | callgate_journal::EntryKind::Result
+                )
+        })
+        .collect();
+    release(&holds, "script_call");
+    let pinged = tokio::time::timeout(LIMIT, occupier)
+        .await
+        .expect("O ends")
+        .expect("task")
+        .expect("O's answer");
+    let pinged = serde_json::to_value(pinged).expect("json");
+    let done = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&given_back), "run_resuming", "{given_back}");
+    assert!(
+        kept_here.is_empty(),
+        "A keeps {kept_here:?} for run {run} here"
+    );
+    assert_eq!(refunds_then, 0, "A sent the refund");
+    assert!(written_then.is_empty(), "A journaled {written_then:#?}");
+    assert!(pinged.to_string().contains("pinged"), "{pinged}");
+    assert!(
+        done["isError"] != json!(true) && done.to_string().contains("done"),
+        "the later resume: {done}"
+    );
+    assert_eq!(setup.called("refund"), 1);
+    assert_eq!(ends(setup.path(), &run).await.len(), 1);
+}
+
+/// L2 of the architect's review of #396 at `721a8899`: a claimer that got
+/// its worker late in its window and runs for its whole wall time keeps
+/// its run until its lease passes. Script run S asks for a refund and is
+/// stored; approvals come through the client (`mcp`). Claimer A, the
+/// approving `requestState` retry, claims S at 0 s, gets the worker at
+/// 59 s, and is held in its run at its refund (`script_call`). At 119 s,
+/// within A's lease (claim, 60 s window, 30 s wall time, 30 s grace), a
+/// `resume_run` and the same retry again, from the same `serve` and from a
+/// second one, take nothing: `run_resuming`, or for the retry how its
+/// request was decided (`approval_decided`; the ruling on #291 of
+/// 2026-12-23). A goes on: the run ends once, done, its refund sent once.
+/// Before, A's lease was its claim, its wall time and the grace, so at
+/// 119 s any of them took the run from a healthy A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_l2_a_late_started_resume_keeps_its_run_until_its_lease() {
+    let setup = Setup::with("code", "0s", ONE_WORKER);
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config").replacen(
+        "channels = [\"terminal\"]",
+        "channels = [\"mcp\"]",
+        1,
+    );
+    std::fs::write(&config, text).expect("write the config");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:script_call,worker_waiting:{}", holds.display());
+    let clock_path = clock.to_str().expect("a UTF-8 path");
+    let env = [
+        ("CALLGATE_TEST_CLOCK", clock_path),
+        ("CALLGATE_TEST_STORE", hook.as_str()),
+    ];
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let execute = CallToolRequestParams::new("execute_code")
+        .with_arguments(object(json!({"code": ONE_REFUND})));
+    // S's own call passes its hold; S asks, and is stored past the short
+    // wait.
+    let asked = {
+        let peer = client.peer().clone();
+        let first = execute.clone();
+        let s = tokio::spawn(async move { peer.call_tool_once(first).await });
+        wait_held(&holds, "script_call").await;
+        release(&holds, "script_call");
+        input_required(
+            tokio::time::timeout(LIMIT, s)
+                .await
+                .expect("S asks")
+                .expect("task")
+                .expect("S's answer"),
+        )
+    };
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run).await;
+    rearm(&holds, "script_call");
+    let a = {
+        let peer = client.peer().clone();
+        let approving = retry(execute.clone(), &state, approve());
+        tokio::spawn(async move { peer.call_tool_once(approving).await })
+    };
+    wait_held(&holds, "worker_waiting").await;
+    set_clock(&clock, 59);
+    release(&holds, "worker_waiting");
+    wait_held(&holds, "script_call").await;
+    set_clock(&clock, 119);
+    let resume =
+        || CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": run})));
+    let here = [
+        complete(once(&client, resume()).await),
+        complete(once(&client, retry(execute.clone(), &state, approve())).await),
+    ];
+    let (second, other) = setup.serve_answering_with(&env).await;
+    let there = [
+        complete(once(&other, resume()).await),
+        complete(once(&other, retry(execute.clone(), &state, approve())).await),
+    ];
+    stop_answering(second, other).await;
+    release(&holds, "script_call");
+    let done = complete(
+        tokio::time::timeout(LIMIT, a)
+            .await
+            .expect("A ends")
+            .expect("task")
+            .expect("A's answer"),
+    );
+    stop_answering(child, client).await;
+    for (place, [resumed, retried]) in [("here", here), ("on a second serve", there)] {
+        let resumed = serde_json::to_value(resumed).expect("json");
+        assert_eq!(code_of(&resumed), "run_resuming", "{place}: {resumed}");
+        let retried = serde_json::to_value(retried).expect("json");
+        assert!(
+            matches!(code_of(&retried), "run_resuming" | "approval_decided"),
+            "{place}: {retried}"
+        );
+    }
+    assert_ne!(done.is_error, Some(true), "A: {done:?}");
+    assert!(texts(&done).contains("done"), "A: {done:?}");
+    assert_eq!(setup.called("refund"), 1);
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["state"], "done", "{ends:?}");
 }

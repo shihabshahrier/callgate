@@ -5436,3 +5436,53 @@ fn plan_state_for(state: &str, run_id: &str) -> String {
     let token = sign_for(&ring, "mcp_plan_state", &claims);
     format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
 }
+
+/// P of the architect's review of #396 at `721a8899`: a live start whose
+/// plan a 2026-07-28 client's retry answered on another `serve`
+/// (`PlanAnswer::Elsewhere`) lets go of what this process keeps for the
+/// run (its claim, conversations, span and writer state), as every
+/// claimer that stops does (rule 3 of C). Serve A asks; serve B takes the
+/// retry and runs the script. A's wait sees the answer and leaves the run
+/// to B; A's next `tools/call` then reports nothing kept for the run.
+/// Before, all of it stayed until A stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_p_a_start_whose_plan_went_on_elsewhere_keeps_nothing_here() {
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\nprint(svc.fetch())\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    // No stage holds; the hook only writes `held.json`.
+    let hook = format!("hold:none:{}", holds.display());
+    let (child_a, client_a) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let plan = input_required(once(&client_a, execute(code)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let (_, run_id) = setup.one_pending().await;
+
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let ran = complete(once(&client_b, retry(execute(code), &state, approve())).await);
+    let ran = serde_json::to_value(ran).expect("json");
+    assert!(output(&ran).contains("refunded"), "{ran}");
+    stop(child_b, client_b).await;
+
+    // A's wait sees the answer within its poll; each call on A after that
+    // reports what A keeps.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let kept = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = once(&client_a, execute("print(1)\n")).await;
+        let kept = crate::direct_waits::held_for(&holds, &run_id);
+        if kept.is_empty() || Instant::now() > deadline {
+            break kept;
+        }
+    };
+    stop(child_a, client_a).await;
+    assert!(kept.is_empty(), "serve A keeps {kept:?} for run {run_id}");
+    assert_eq!(
+        setup.calls(),
+        ["ping", "refund", "fetch"],
+        "the downstream log"
+    );
+}
