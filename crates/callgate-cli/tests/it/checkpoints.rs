@@ -479,7 +479,7 @@ async fn decisions(journal: &Path, tool: &str) -> i64 {
 async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
     let copy = tempfile::tempdir().expect("dir");
     let file = copy.path().join("copy.db");
-    std::fs::copy(setup.journal(), &file).expect("copy journal.db");
+    std::fs::write(&file, settled_copy(&setup.journal()).await).expect("write the copy");
     let pool = reader(&file).await;
     let count = sqlx::query_scalar(
         "SELECT count(*) FROM journal_entries
@@ -493,6 +493,29 @@ async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
         Ok(count) => count,
         Err(error) if error.to_string().contains("no such table") => 0,
         Err(error) => panic!("the copy of journal.db: {error}"),
+    }
+}
+
+/// `journal`'s bytes, read while no checkpoint was writing them: a copy
+/// taken while `serve` checkpoints can hold pages from before and after
+/// the checkpoint's writes, and SQLite then finds it malformed (builder
+/// 1 on #396, 2026-12-23). So the file is read until two reads in a row
+/// are the same, within `WITHIN`.
+async fn settled_copy(journal: &Path) -> Vec<u8> {
+    let read = || std::fs::read(journal).unwrap_or_else(|e| panic!("read journal.db: {e}"));
+    let deadline = Instant::now() + WITHIN;
+    let mut last = read();
+    loop {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let now = read();
+        if now == last {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "journal.db changed between every two reads for {WITHIN:?}"
+        );
+        last = now;
     }
 }
 
