@@ -2051,6 +2051,9 @@ impl Writer {
             // Any other failure, or a second one, fails the run.
             if result.as_ref().is_err_and(StoreError::is_index_taken) {
                 result = match self.rebuild(&mut group).await {
+                    // Nothing left to store: the group held only states of
+                    // a run another process ended meanwhile (#368).
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(()),
                     Ok(()) => {
                         tracing::info!(
                             run_id = %group.run_id,
@@ -2102,10 +2105,24 @@ impl Writer {
 
     /// Builds `group`'s entries again on the run's head as the store holds
     /// it: each entry's index, `prev_hash` and hash, its data unchanged.
+    /// When the stored chain holds the run's `run_finished`, written by
+    /// another process meanwhile, the group's `run_state` entries are dropped
+    /// first, since no state follows a run's end (point 2 of the re-check of
+    /// #368), and the run is marked finished; its other records are built on
+    /// the head after the end, as any record of another process is (#393).
     async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
         let stored = self
             .within_timeout(self.store.entries(&group.run_id))
             .await?;
+        if stored
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished)
+        {
+            group
+                .entries
+                .retain(|entry| entry.kind != EntryKind::RunState);
+            self.finished.insert(group.run_id.clone());
+        }
         let (mut index, mut prev_hash) = stored
             .last()
             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
