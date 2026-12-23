@@ -3392,7 +3392,9 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     // anything of the end is journaled) is not told the run is being
     // resumed by another process: it is not answered while the end is
     // held, and once released it answers `approval_denied`. The run has one
-    // `run_finished`, and its row keeps the refusal (#368, point 3).
+    // `run_finished`, and its row is gone: the sweep's end kept the refusal
+    // on it (#368, point 3), and the resume answered with it took it (the
+    // ruling on #291's merge of #417, point 2).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3437,8 +3439,8 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     .await;
     assert_eq!(
         kept(&setup, &run_id).await,
-        Some((true, true)),
-        "the sweep's end did not keep its refusal on the row"
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
     );
 }
 
@@ -3656,8 +3658,9 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     // places the race) and finds the run claimed. It is not told that
     // another process resumes the run: it waits for that end, and once the
     // end is released it answers `approval_denied`, the refusal the end
-    // kept on the row. The run has one `run_finished`, and its row keeps
-    // the refusal (#368, point 3).
+    // kept on the row. The run has one `run_finished`, and its row is gone:
+    // the retry answered with the kept refusal took it (the ruling on
+    // #291's merge of #417, point 2).
     use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
     let setup = Setup::new("", "60s", "");
     with_mcp(&setup, "short_wait = \"0s\"");
@@ -3715,8 +3718,8 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     .await;
     assert_eq!(
         kept(&setup, &run_id).await,
-        Some((true, true)),
-        "the sweep's end did not keep its refusal on the row"
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
     );
 }
 
@@ -3728,8 +3731,10 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     // `resume_run` reads the row as claimed and is held right after that
     // read (`hold:answer_claimed`). The sweep is released and finishes: the
     // run's end is journaled, its refusal kept on its row (#368, point 3),
-    // and the end's mark here dropped. Then the resume goes on. It must not answer `run_resuming`
-    // from the row it read: it answers the run's end, `approval_denied`.
+    // and the end's mark here dropped. Then the resume goes on. It must not
+    // answer `run_resuming` from the row it read: it answers the run's end,
+    // `approval_denied`, and takes the kept refusal, so the row is gone
+    // (the ruling on #291's merge of #417, point 2).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3785,6 +3790,502 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
         "the ended run",
     )
     .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with its kept refusal did not take it"
+    );
+}
+
+// --- the ruling on #291's merge of #417 (points 1 to 3): a kept refusal is given once ---------
+
+/// `[approvals]` with the MCP channel and the callback, and `line`: a
+/// person answers through the callback a request a 2026-07-28 client waits
+/// on in the protocol.
+fn with_mcp_and_callback(
+    setup: &Setup,
+    receiver: &crate::approval_flows::Receiver,
+    listen: &str,
+    line: &str,
+) {
+    with_callback(setup, receiver, listen, line);
+    let path = setup.path().join("callgate.toml");
+    let config = std::fs::read_to_string(&path).expect("config");
+    let changed = config.replacen(
+        "channels = [\"callback\"]",
+        "channels = [\"mcp\", \"callback\"]",
+        1,
+    );
+    assert_ne!(changed, config, "the config lists the callback");
+    std::fs::write(&path, changed).expect("config");
+}
+
+/// The request stored run `run_id` waits on, as its row names it.
+async fn waits_on(setup: &Setup, run_id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let id: String = sqlx::query_scalar("SELECT approval_id FROM suspended WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the stored run");
+    pool.close().await;
+    id
+}
+
+/// Waits up to 20 s until a sweep's end of run `run_id` kept its refusal
+/// on the row ([`kept`]).
+async fn refusal_kept(setup: &Setup, run_id: &str, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let row = kept(setup, run_id).await;
+        if row == Some((true, true)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: no sweep kept the run's refusal in 20 s: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The script runs started, oldest first.
+async fn script_runs(setup: &Setup) -> Vec<String> {
+    journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["mode"] == "code")
+        .map(|e| e.run_id)
+        .collect()
+}
+
+/// The text blocks of an answer `send` got.
+fn text_of(answer: &Value) -> String {
+    answer["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// That an answer is run `run_id`'s own refusal (errors.md's second
+/// example), the run's end at request `approval_id`, with code `want`:
+/// not how the request was decided, nor `approval_pending`.
+fn assert_runs_refusal(
+    code: Option<&str>,
+    text: &str,
+    (run_id, approval_id): (&str, &str),
+    want: &str,
+    what: &str,
+) {
+    assert_eq!(code, Some(want), "{what}: {text}");
+    let named = format!("Run {run_id} waited for approval {approval_id}, ");
+    assert!(
+        text.contains(&named),
+        "{what}: not the run's refusal: {text}"
+    );
+}
+
+/// `resume_run` of `run_id`, for an MCP client.
+fn resume_run_params(run_id: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("resume_run")
+        .with_arguments(crate::approval_mcp::object(json!({"run_id": run_id})))
+}
+
+/// Script `code` (a runtime refund, under the plan preview) from a
+/// 2026-07-28 client: its plan approved by a `requestState` retry, then
+/// stored, waiting on its call's request and free. Its run and the
+/// `requestState` of that request.
+async fn asked_in_protocol(
+    client: &RunningService<RoleClient, ClientConfig>,
+    setup: &Setup,
+    code: &str,
+) -> (String, String) {
+    use crate::approval_mcp::{approve, input_required, once, retry, the_request};
+    let before = script_runs(setup).await;
+    let plan = input_required(once(client, execute(code)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let asked = input_required(once(client, retry(execute(code), &state, approve())).await);
+    let (_, state) = the_request(&asked);
+    let run_id = script_runs(setup)
+        .await
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a new script run");
+    crate::approval_mcp::wait_until_stored_and_free(
+        &setup.path().join("journal.db"),
+        &run_id,
+        &asked,
+    )
+    .await;
+    (run_id, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_kept_refusal_a_resume_was_answered_with_is_taken_and_the_same_script_runs_again()
+{
+    // Points 2 and 3 of the architect's ruling on #291's merge of #417: a
+    // kept refusal is given once. A person denies a stored run's request
+    // through `serve`'s own channel; the woken sweep ends the run and
+    // keeps the refusal on its row. `resume_run` is answered with it and
+    // takes it: the row is gone. The identical script then starts a new
+    // run, which asks again (interface.md: "once the run has ended and its
+    // end has been answered, the same script starts a new run"), and a
+    // second `resume_run` of the first run answers the same refusal.
+    const CODE: &str = aliased!("print(refund(n=1))\n");
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let pending = script(&client, "c-1", CODE).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    refusal_kept(&setup, &run_id, "the denied run").await;
+
+    let first = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    assert_runs_refusal(
+        code_of(&first).as_str(),
+        &text_of(&first),
+        (&run_id, &id),
+        "approval_denied",
+        "the first resume_run",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with its kept refusal did not take it"
+    );
+
+    let again = script(&client, "c-1", CODE).await;
+    assert_eq!(
+        code_of(&again),
+        "approval_pending",
+        "the same script did not start a new run that asks: {again}"
+    );
+    let new_run = run_id_of(&again);
+    assert_ne!(new_run, run_id, "{again}");
+    let (_, asked) = delivered_request(&receiver, 2).await;
+    assert_eq!(asked, new_run, "the new run did not ask");
+
+    let second = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(
+        second["structuredContent"], first["structuredContent"],
+        "the second resume_run did not answer the same refusal: {second}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the first run",
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_kept_refusal_a_retry_was_answered_with_is_taken_and_the_same_script_runs_again()
+{
+    // Points 1 to 3 of the ruling on #291's merge of #417. A person
+    // denies, through the callback, the request a client waits on in the
+    // protocol; the woken sweep ends the run and keeps the refusal. The
+    // client's `requestState` retry then names that request: `claim`'s
+    // first read finds the kept refusal, and the retry is answered with the
+    // run's refusal and takes it. The identical script starts a new run,
+    // which asks again, and `resume_run` of the first run answers the same
+    // refusal.
+    use crate::approval_mcp::{code, complete, input_required, once, retry, texts, the_request};
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let (mut child, client) = serve_answering(&setup, &[]).await;
+    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let id = waits_on(&setup, &run_id).await;
+    answer_in(&listen, &id, "deny", "the call's request").await;
+    refusal_kept(&setup, &run_id, "the denied run").await;
+
+    let retried = complete(
+        once(
+            &client,
+            retry(
+                execute(RUNTIME_REFUND),
+                &state,
+                json!({"action": "decline"}),
+            ),
+        )
+        .await,
+    );
+    assert_runs_refusal(
+        code(&retried).as_deref(),
+        &texts(&retried),
+        (&run_id, &id),
+        "approval_denied",
+        "the retry",
+    );
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+
+    let again = once(&client, execute(RUNTIME_REFUND)).await;
+    let (message, _) = the_request(&input_required(again));
+    assert!(
+        message.contains("Plan approval needed"),
+        "the same script did not start a new run that asks: {message}"
+    );
+    let resumed = complete(once(&client, resume_run_params(&run_id)).await);
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_eq!(
+        resumed.structured_content, retried.structured_content,
+        "resume_run did not answer the same refusal: {resumed:?}"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the first run",
+    )
+    .await;
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_two_callers_answered_with_a_kept_refusal_at_once_both_get_it_and_it_is_taken_once()
+{
+    // Point 3 of the ruling on #291's merge of #417: two callers answered
+    // at once. A person denies a stored run's request; the woken sweep
+    // claims the run to end it (held by `hold:end_refused`). Two
+    // `resume_run`s sent meanwhile both wait for that end. Released, the
+    // end keeps the refusal, and both are answered with it: one takes it
+    // (`take_kept`'s compare-and-set), the other reads the end from the
+    // journal. Both get the same refusal, the run has one `run_finished`,
+    // and the row is gone.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused:{}", hold.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let pending = script(&client, "c-1", aliased!("print(refund(n=1))\n")).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (id, asked) = delivered_request(&receiver, 1).await;
+    assert_eq!(asked, run_id);
+    answer_in(&listen, &id, "deny", "the request").await;
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+
+    let one = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    let two = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = one.is_finished() || two.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release");
+    let one = one.await.expect("task");
+    let two = two.await.expect("task");
+    stop(child, client).await;
+    assert!(!early, "a resume was answered while the end was held");
+    for (answer, what) in [(&one, "the first resume_run"), (&two, "the second")] {
+        assert_runs_refusal(
+            code_of(answer).as_str(),
+            &text_of(answer),
+            (&run_id, &id),
+            "approval_denied",
+            what,
+        );
+    }
+    assert_eq!(
+        one["structuredContent"], two["structuredContent"],
+        "the two callers got different refusals"
+    );
+    ended_once(
+        &setup,
+        &run_id,
+        &[("code", "approval_denied")],
+        "the ended run",
+    )
+    .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: neither caller answered with its kept refusal took it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_end_lost_the_take_to_the_sweep_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, the first site. A
+    // client declines run R1's request by a `requestState` retry; its
+    // `claim` reads R1's row unclaimed and goes to end the run (held by
+    // `hold:claim_end`: a stage, for builder 3 to add, in `claim`'s
+    // `Standing::Refused` arm before `end_refused(.., true)`). The sweep
+    // takes R1 first, ends it and keeps the refusal. The retry's end loses
+    // the take (`lost_claim`): it is answered with R1's refusal, never
+    // `approval_pending`, and takes it. To place the race, the sweep is
+    // first held (`hold:end_refused`) ending another run, R0, denied
+    // through the callback, so the retry reads R1's row before the sweep
+    // reaches it.
+    use crate::approval_mcp::{code, complete, retry, texts};
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let setup = Setup::new("", "60s", "");
+    with_mcp_and_callback(&setup, &receiver, &listen, "short_wait = \"0s\"");
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:end_refused,claim_end:{}", hold.display());
+    let (mut child, client) =
+        serve_answering(&setup, &[("CALLGATE_TEST_STORE", hook.as_str())]).await;
+    let (r1, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let r1_request = waits_on(&setup, &r1).await;
+    let r0_code = "for _ in range(1):\n    print(svc.refund(n=2))\n";
+    let (r0, _) = asked_in_protocol(&client, &setup, r0_code).await;
+    let r0_request = waits_on(&setup, &r0).await;
+    answer_in(&listen, &r0_request, "deny", "R0's request").await;
+    reached(&hold.join("held"), "the sweep's end of R0").await;
+    assert_eq!(claimed(&setup, &r0).await, Some(true), "R0 not claimed");
+
+    let peer = client.peer().clone();
+    let declining = tokio::spawn(async move {
+        let decline = retry(
+            execute(RUNTIME_REFUND),
+            &state,
+            json!({"action": "decline"}),
+        );
+        tokio::time::timeout(LIMIT, peer.call_tool_once(decline))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_end-held"), "the retry's end of R1").await;
+    assert_eq!(
+        claimed(&setup, &r1).await,
+        Some(false),
+        "R1 was claimed before the retry read it"
+    );
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    refusal_kept(&setup, &r1, "R1, ended by the sweep").await;
+    std::fs::write(hold.join("claim_end-release"), b"").expect("release the retry");
+    let answer = complete(declining.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&r1, &r1_request),
+        "approval_denied",
+        "the retry that lost the take",
+    );
+    ended_once(&setup, &r1, &[("code", "approval_denied")], "R1").await;
+    assert_eq!(
+        kept(&setup, &r1).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, the second site: the
+    // take at the end of `claim`. A client approves a stored run's request
+    // by a `requestState` retry; its `claim` reads the request approved and
+    // goes to take the run (held by `hold:claim_take`). Before it does, the
+    // approval expires unused (the clock moves past it), and the sweep ends
+    // the run with that refusal (`approval_expired`, A8) and keeps it. The
+    // retry's take loses (`lost_claim`): it is answered with the run's
+    // refusal, never `approval_pending`, and takes it. Nothing runs.
+    use crate::approval_mcp::{approve, code, complete, retry, texts};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take:{}", hold.display());
+    let (mut child, client) = serve_answering(
+        &setup,
+        &[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ],
+    )
+    .await;
+    let (run_id, state) = asked_in_protocol(&client, &setup, RUNTIME_REFUND).await;
+    let id = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(RUNTIME_REFUND), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run was claimed before the retry's take"
+    );
+    // Past the approval's expiry: the timed sweep ends the run, unused.
+    set_clock(&clock, 3 * 60);
+    refusal_kept(&setup, &run_id, "the run whose approval expired unused").await;
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    let answer = complete(approving.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&run_id, &id),
+        "approval_expired",
+        "the retry that lost the take",
+    );
+    assert!(
+        texts(&answer).contains(
+            "which was approved, but the run was not resumed before the approval expired"
+        ),
+        "{answer:?}"
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], "the run").await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+    assert_eq!(setup.received("refund"), 0, "the refund was sent");
 }
 
 // --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
