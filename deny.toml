@@ -95,7 +95,6 @@ skip = [
     # #228) and the ruff 0.0.21 crates it parses with pin other releases than
     # the rest of the tree (approved on #27). Each entry says when to remove it.
     { crate = "itertools@0.14", reason = "prost-derive 0.14 (opentelemetry-proto, JRN-006) uses itertools 0.14, ruff_python_* 0.0.21 (monty's parser) use 0.15; remove when prost-derive moves to 0.15" },
-    { crate = "fancy-regex@0.19", reason = "jsonschema 0.60 uses fancy-regex 0.19, monty 1.7 uses 0.20; remove when jsonschema moves to 0.20" },
     { crate = "phf@0.11", reason = "unicode_names2 4.0 (monty 1.7) uses phf 0.11, strum 0.28 0.13 and ruff_unicode_names2 0.0.21 0.14; remove when unicode_names2 moves on" },
     { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
     { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
