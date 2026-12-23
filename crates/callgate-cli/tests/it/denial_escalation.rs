@@ -2975,6 +2975,29 @@ async fn claimed(setup: &Setup, run_id: &str) -> Option<bool> {
     taken.map(|taken| taken != 0)
 }
 
+/// Run `run_id`'s stored row's claim, `None` once it is gone: whether it
+/// is taken, by which claimer, and until when. The claimer names its
+/// process, so a claim by another `serve` differs.
+async fn claim_of(setup: &Setup, run_id: &str) -> Option<(bool, Option<String>, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let claim: Option<(i64, Option<String>, i64)> =
+        sqlx::query_as("SELECT taken, claimer, lease_until_ms FROM suspended WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the stored run");
+    pool.close().await;
+    claim.map(|(taken, claimer, lease)| (taken != 0, claimer, lease))
+}
+
 /// What is left of run `run_id`'s stored row once its run ended: `None`
 /// if the row is gone; else whether it keeps an answer, and whether that
 /// answer is a kept refusal, with its end in `suspended_refusals`. A
@@ -3182,9 +3205,11 @@ async fn answer_in(listen: &str, id: &str, answer: &str, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
     // F1 of the re-check of #291 at `fc0021d5`: a run that ends while its
-    // ask waits keeps its stored row, with its answer, unclaimed. A stored
-    // row with an answer is an ended run: it is never claimed, never swept
-    // and never ended again, and a resume of it returns the kept answer.
+    // ask waits keeps its stored row, with its answer, claimed only by its
+    // own end (rule 3 of B of the architect's review of #396: a live run
+    // claims its row to end it). A stored row with an answer is an ended
+    // run: it is never claimed again, never swept and never ended again,
+    // and a resume of it returns the kept answer.
     // The request is then denied through `serve`'s own channel (which
     // wakes the sweep), or left to expire.
     //
@@ -3208,10 +3233,12 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
         assert_eq!(asked, run_id, "{refusal}");
         let _ = finished_within(&setup, &run_id, Duration::from_secs(30)).await;
         ended_once(&setup, &run_id, LIMIT_END, refusal).await;
-        assert_eq!(
-            claimed(&setup, &run_id).await,
-            Some(false),
-            "{refusal}: the ended run's row is not stored, unclaimed"
+        let ended_claim = claim_of(&setup, &run_id).await;
+        assert!(
+            ended_claim
+                .as_ref()
+                .is_some_and(|(taken, claimer, _)| *taken && claimer.is_some()),
+            "{refusal}: the ended run's row is not stored, claimed by its end: {ended_claim:?}"
         );
         if refusal == "deny" {
             answer_in(&listen, &id, "deny", refusal).await;
@@ -3245,9 +3272,9 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
         assert_eq!(code_of(&resumed), "limit_exceeded", "{refusal}: {resumed}");
         ended_once(&setup, &run_id, LIMIT_END, refusal).await;
         assert_eq!(
-            claimed(&setup, &run_id).await,
-            Some(false),
-            "{refusal}: the row and its answer are not kept, unclaimed"
+            claim_of(&setup, &run_id).await,
+            ended_claim,
+            "{refusal}: the row and its answer are not kept, under its end's claim alone"
         );
         assert_eq!(setup.received("refund"), 0, "{refusal}: a refund was sent");
     }
