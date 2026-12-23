@@ -1674,6 +1674,7 @@ impl Scripts {
                 // (A3 and A8). Another claimer may take it first, such as
                 // the sweep this retry's refusal woke (F3).
                 Ok(Standing::Refused(refused_id, refusal)) => {
+                    hold_if_asked("claim_end").await;
                     if let Some(answer) =
                         end_refused(calls, suspensions, &row, waits, &refused_id, refusal, true)
                             .await
@@ -2660,6 +2661,10 @@ fn panic_once_if_asked() {}
 ///   here and reads the run again.
 /// - `claim_take`: a `requestState` retry's [`Scripts::claim`], after its
 ///   last read of the run and directly before it claims the run (`take`).
+/// - `claim_end`: a `requestState` retry's [`Scripts::claim`] that read the
+///   run unclaimed with every request refused, directly before it ends the
+///   run (`end_refused`), so a test can let the sweep take the run first
+///   (item 1 of the review of #291's merge of #417).
 /// - `answer_claimed`: a `resume_run` that found its run claimed, before it
 ///   waits for an end under way here.
 #[cfg(feature = "test-hooks")]
