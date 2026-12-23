@@ -18,6 +18,8 @@ mod pool;
 mod sandbox;
 #[cfg(unix)]
 mod schema_pool;
+#[cfg(unix)]
+mod scratch;
 mod support;
 
 pub use callgate_proto::LimitKind;
@@ -35,4 +37,14 @@ pub use schema_pool::{
     CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,
     SCHEMA_WORKER_LIFETIME, SCHEMA_WORKER_VERSION, SchemaFailure, SchemaPool,
 };
+#[cfg(unix)]
+pub use scratch::release_scratch;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use scratch::sweep_scratch_as;
+
+/// Removes this process's workers' scratch homes (EXE-003). There are no
+/// workers off Unix (Phase 5), so there is nothing to remove.
+#[cfg(not(unix))]
+pub fn release_scratch() {}
 pub use support::{LANDLOCK_ABI, Support, support};
