@@ -2692,3 +2692,53 @@ fn warnings_that(serve: &Serve, start: &str) -> Vec<Map<String, Value>> {
         })
         .collect()
 }
+
+/// #378, the third read of #417, after E2: counts still kept when the
+/// store stops are written once at the stop. E2's scenario: an idle
+/// `serve` past R with a reader holding the frames, so each close falls
+/// short and keeps its count. The `serve` is stopped with the reader still
+/// holding: `wal_restart` then has every close the task went to, all
+/// short, and `doctor` on the stopped store shows them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_short_closes_kept_when_serve_stops_are_written_and_doctor_shows_them() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["close"]).await;
+    let closes_seen = EveryHit::start(&setup, "close");
+    note(&serve.client).await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_CLOSE {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 12, "the WAL never passed R");
+    }
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    let idle = closes_seen.hits();
+    closes_seen
+        .more_than(
+            idle + 2,
+            "three quiet intervals past R, with a reader holding",
+        )
+        .await;
+
+    serve.stop().await;
+    let closes = i64::try_from(closes_seen.hits()).expect("a count");
+    drop(closes_seen);
+    let stopped = counts(&setup.journal()).await;
+    assert_eq!(
+        (stopped.closes, stopped.short_closes, stopped.restarts),
+        (closes, closes, 0),
+        "every close, all short, written at the stop: {stopped:?}"
+    );
+    let config = doctor_config(&setup, None);
+    let (message, _, wal) = doctor_wal(&config, stopped, false);
+    assert!(
+        message.contains(&format!(
+            "{closes} closes at 16.0 MiB tried ({closes} fell short)"
+        )),
+        "{message}"
+    );
+    assert_eq!(wal["short_closes"], closes, "{wal:#?}");
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+}
