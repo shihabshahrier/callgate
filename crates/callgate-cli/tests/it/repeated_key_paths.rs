@@ -639,6 +639,7 @@ async fn tru_003_a_secret_in_a_repeated_key_is_not_shown() {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
+            .env("TMPDIR", home.path())
             .envs(env);
         let mut session = Session::start(command).await;
         session
@@ -740,6 +741,7 @@ async fn tru_003_a_key_of_whole_copies_of_a_secret_shows_no_part_of_the_last() {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home.path())
+            .env("TMPDIR", home.path())
             .env("CALLGATE_SECRET_SVC_TOKEN", &secret)
             .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC);
         let mut session = Session::start(command).await;
@@ -779,7 +781,8 @@ async fn serve_http(project: &Project) -> (tokio::process::Child, String) {
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
+        .env("HOME", &home)
+        .env("TMPDIR", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1075,6 +1078,7 @@ async fn tru_003_a_clients_refused_answer_to_an_approval_request_approves_nothin
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.path())
+        .env("TMPDIR", setup.path())
         .envs(crate::approval_flows::Setup::env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1329,6 +1333,7 @@ async fn tru_003_a_clients_refused_answer_over_http_is_a_400_with_no_id_and_appr
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.path())
+        .env("TMPDIR", setup.path())
         .envs(crate::approval_flows::Setup::env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
