@@ -41,5 +41,9 @@ rstest.workspace = true
 tiktoken-rs.workspace = true
 serde_json.workspace = true
 
+# DIS-001's budget test times each search on the thread's CPU clock (#415).
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
+
 [lints]
 workspace = true
