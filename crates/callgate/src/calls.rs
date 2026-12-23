@@ -506,8 +506,8 @@ impl Calls {
     }
 
     /// `[taint] conversation_ttl`, in milliseconds: how long a refusal a
-    /// sweep kept is given to the first resubmission (point 3 of the
-    /// re-check of #368).
+    /// sweep kept waits for the first caller answered with it (point 3 of
+    /// the re-check of #368; ruling 2 on #291's merge of #417).
     pub(crate) fn conversation_ttl_ms(&self) -> u64 {
         u64::try_from(self.conversation_ttl_ms).unwrap_or(0)
     }

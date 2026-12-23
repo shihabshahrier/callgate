@@ -264,8 +264,10 @@ pub(crate) struct Kept {
     pub(crate) answer: CallToolResult,
     pub(crate) taint: Vec<String>,
     /// For a refusal a sweep kept, when no caller was answered: until when
-    /// the first resubmission of its script gets it (point 3 of the
-    /// re-check of #368), under the seal. `None` for a run's own answer.
+    /// the first caller answered with it takes it, a resubmission of its
+    /// script, a `resume_run`, a join or a `requestState` retry (point 3 of
+    /// the re-check of #368; ruling 2 on #291's merge of #417), under the
+    /// seal. `None` for a run's own answer, which stays.
     #[serde(default)]
     pub(crate) refused_until_ms: Option<u64>,
 }

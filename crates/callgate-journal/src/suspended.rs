@@ -274,10 +274,12 @@ pub trait SuspendedStore: Send + Sync {
     /// refusal's end kept for it goes ([`put_refusal`](Self::put_refusal)).
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
 
-    /// Keeps run `run_id`'s refusal, `sealed`, in its row for the first
-    /// resubmission of its script until `until_ms`, and that end in clear,
-    /// in one transaction (point 3 of the re-check of #368, and S1 of the
-    /// tester's read). A run with no row keeps neither.
+    /// Keeps run `run_id`'s refusal, `sealed`, in its row until `until_ms`,
+    /// for the first caller answered with it to take ([`take_kept`]), and
+    /// that end in clear, in one transaction (point 3 of the re-check of
+    /// #368, and S1 of the tester's read). A run with no row keeps neither.
+    ///
+    /// [`take_kept`]: SuspendedStore::take_kept
     async fn put_refusal(
         &self,
         run_id: &str,
@@ -331,8 +333,8 @@ pub trait SuspendedStore: Send + Sync {
     ) -> Result<Vec<String>, StoreError>;
 
     /// The runs of `user` whose script key is `conversation` and
-    /// `script_mac` and that keep a refusal for the first resubmission
-    /// (point 3 of the re-check of #368), newest run id first, at most
+    /// `script_mac` and that keep a refusal no caller took yet (point 3 of
+    /// the re-check of #368), newest run id first, at most
     /// [`MAX_JOIN_CANDIDATES`]. Only runs with an end in
     /// `suspended_refusals` (M1 of the re-check at `4cf7ae16`): a run's own
     /// final answer is kept for good, so runs of the script that finished

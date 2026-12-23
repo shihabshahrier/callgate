@@ -3328,9 +3328,10 @@ async fn end_refused(
         suspensions.remove(run_id).await;
     } else {
         // Nobody was answered (a sweep): the refusal is kept, sealed, for
-        // the first resubmission of its script, for `[taint]
-        // conversation_ttl`, so the model learns that a person said no
-        // (point 3 of the re-check of #368). The script key stays.
+        // the first caller answered with it, the script's resubmission
+        // among them, for `[taint] conversation_ttl`, so the model learns
+        // that a person said no (point 3 of the re-check of #368; ruling 2
+        // on #291's merge of #417). The script key stays.
         let kept = Kept {
             answer: answer.clone(),
             taint: Vec::new(),
