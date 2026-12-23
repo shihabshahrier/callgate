@@ -788,8 +788,17 @@ async fn app_002_a_waiting_call_is_awaiting_call_approval_and_made_at_most_once(
     let script = script_in_background(&client, LITERAL_THEN_DYNAMIC);
     let plan = next_request(&mut lines).await;
     suspending.answer("approve", &plan);
+    // #397: under `"0s"` the plan's wait is stored with its run, so the call
+    // answered `approval_pending` for the plan, and the script has not run.
+    // `resume_run` runs it under the approved plan, and it suspends at the
+    // runtime ask, as the call did when the plan waited live.
+    let stored = result_of(&script.await.expect("the script's task"));
+    let pending = if stored["structuredContent"]["details"]["approval_id"] == plan["id"] {
+        call(&client, "resume_run", json!({"run_id": run_id(&stored)})).await
+    } else {
+        stored
+    };
     let runtime = next_request(&mut lines).await;
-    let pending = result_of(&script.await.expect("the script's task"));
     suspending.answer("approve", &runtime);
     let run = run_id(&pending);
     let resumed = call(&client, "resume_run", json!({"run_id": run})).await;
