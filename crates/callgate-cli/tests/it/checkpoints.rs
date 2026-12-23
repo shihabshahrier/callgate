@@ -2467,3 +2467,73 @@ async fn jrn_001_with_the_task_ended_a_writer_keeps_b_at_once_and_says_the_task_
     // The supervisor still waits at `task_restart`; a stop would wait too.
     serve.kill().await;
 }
+
+/// #378, the third read of #417, E2: a close that falls short writes
+/// nothing of its own. An idle `serve` is past R with a reader holding the
+/// frames, so the task goes to close once a quiet interval and each close
+/// falls short. Over five such closes `-wal` does not grow, and
+/// `wal_restart` does not change: the short closes' counts are kept. Once
+/// the reader ends, the next close restarts the WAL, and its write carries
+/// every close: as many as went to close, all but the last short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until_it_restarts() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["close"]).await;
+    let closes_seen = EveryHit::start(&setup, "close");
+    note(&serve.client).await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_CLOSE {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 12, "the WAL never passed R");
+    }
+    // The calls' type samples are stored (TYP-004); from here on the
+    // `serve` makes no call and stores nothing of its own accord.
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    let idle = closes_seen.hits();
+    closes_seen.more_than(idle, "the last call, past R").await;
+
+    let wal = std::fs::metadata(setup.wal()).expect("-wal").len();
+    let in_use = wal_in_use(&setup.wal());
+    let before = counts(&setup.journal()).await;
+    let from = closes_seen.hits();
+    closes_seen
+        .more_than(
+            from + 4,
+            "five quiet intervals past R, with a reader holding",
+        )
+        .await;
+    assert_eq!(
+        (
+            std::fs::metadata(setup.wal()).expect("-wal").len(),
+            wal_in_use(&setup.wal())
+        ),
+        (wal, in_use),
+        "-wal grew over five closes of an idle `serve` that fell short (its length, then the \
+         bytes in use)"
+    );
+    assert_eq!(
+        counts(&setup.journal()).await,
+        before,
+        "a close that fell short wrote its count"
+    );
+
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    restarted(&setup, Some(first), None, "the reader ended").await;
+    let closes = i64::try_from(closes_seen.hits()).expect("a count");
+    let after = counts(&setup.journal()).await;
+    assert_eq!(
+        (after.closes, after.short_closes),
+        (closes, closes - 1),
+        "the restart write carries every close, all but the last short: {after:?}"
+    );
+    assert!(
+        wal_in_use(&setup.wal()) < WAL_CLOSE,
+        "the WAL is past R after the restart"
+    );
+    serve.stop().await;
+    drop(closes_seen);
+}
