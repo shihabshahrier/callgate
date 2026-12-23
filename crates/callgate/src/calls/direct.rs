@@ -701,9 +701,7 @@ impl Calls {
                     // architect's review of #396 at `7f02e192`).
                     AtStop::Ended => {
                         let_go(self, run_id, claim);
-                        return ended_answer(self, run_id)
-                            .await
-                            .unwrap_or_else(|| error_result(&call_run_gone()));
+                        return ended_call_answer(self, run_id).await;
                     }
                     AtStop::Waiting => {}
                 }
@@ -859,6 +857,17 @@ pub(crate) enum Retried<'a> {
     Script(&'a str),
     /// Anything else: another meta-tool, or a call no tool answers.
     Other,
+}
+
+/// What a one-call run `run_id` whose wait gave up past the short wait
+/// answers when a join ended it meanwhile (N10 of the architect's review of
+/// #396 at `7f02e192`): the end it was ended with ([`ended_answer`]), or
+/// `call_run_gone` when its journal holds no such end. A seam of its own,
+/// so a unit test reaches it without the whole stack (8005971394 on #396).
+pub(crate) async fn ended_call_answer(calls: &Calls, run_id: &str) -> CallToolResult {
+    ended_answer(calls, run_id)
+        .await
+        .unwrap_or_else(|| error_result(&call_run_gone()))
 }
 
 /// `invalid_answer`: a `requestState` of script run `run_id`'s request

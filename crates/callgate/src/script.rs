@@ -2024,9 +2024,7 @@ impl Scripts {
                             // at `7f02e192`).
                             AtStop::Ended => {
                                 let_go(calls, &run_id, claim);
-                                return ended_answer(calls, &run_id)
-                                    .await
-                                    .unwrap_or_else(|| error_result(&unknown_run()));
+                                return ended_run_answer(calls, &run_id).await;
                             }
                             AtStop::Waiting => {}
                         },
@@ -3077,6 +3075,17 @@ fn waiting_call(
         )),
         None => waiting_all(run_id, open),
     }
+}
+
+/// What a script run `run_id` that stopped past its short wait answers
+/// when a join ended it meanwhile (N10 of the architect's review of #396
+/// at `7f02e192`): the end it was ended with ([`ended_answer`]), or
+/// `unknown_run` when its journal holds no such end. A seam of its own, so
+/// a unit test reaches it without a worker (8005971394 on #396).
+pub(crate) async fn ended_run_answer(calls: &Calls, run_id: &str) -> CallToolResult {
+    ended_answer(calls, run_id)
+        .await
+        .unwrap_or_else(|| error_result(&unknown_run()))
 }
 
 /// The answer of run `run_id` of the caller that ended on its request's
