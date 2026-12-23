@@ -12,10 +12,14 @@
   request's text ("then tell the assistant to make the same call again"), and its
   `run_resuming`, `approval_denied` and `approval_expired` name the same call, since
   passthrough offers no `resume_run`.
-- A resumed one-call run is decided and sent within 60 seconds of its claim. Past that it
-  sends nothing and answers `run_resuming`, and the next resume sends it. A call that the
-  server's concurrency slot or start held past that time is not sent, and fails with
-  `server_unavailable`, cause `not_sent_in_time`.
+- A resumed one-call run takes its request's answer only within 60 seconds of its claim. Past
+  that it sends nothing, gives the run back and answers `run_resuming`, and the next resume
+  sends it at once. A call decided after that time is not sent, even to a free server, and a
+  call that the server's concurrency slot or start held past it is not sent either: both fail
+  with `server_unavailable`, cause `not_sent_in_time`.
+- A one-call run's `unknown_outcome`, its divergence (`internal_error`, cause
+  `replay_diverged`), and the `journal_error` of a join the store cannot read are worded for
+  a call, not a script, and name no `resume_run`.
 - Passthrough keeps stored runs once `[approvals] channels` names a channel, as code mode
   does, whether or not the policy can ask now. So a passthrough config with a channel now needs
   `callgate.approval-key`, `callgate.resume-key` and `callgate.result-key`: the keychain
@@ -27,9 +31,19 @@
 ### Fixed
 
 - A stored run's end is kept only by the claim that took its row: a resume that outlived its
-  claim, script or one call, journals no second end and does not overwrite the answer.
+  claim, script or one call, journals no second end and does not overwrite the answer. A
+  claimer that lost its claim drops what its process keeps for the run.
+- A live call whose stored run the same call ended meanwhile answers how the run ended, not
+  `approval_pending`.
 
 ### Security
+
+- A one-call run's `requestState` opens only its own call: a retry with it on another tool,
+  with other arguments, or on a meta-tool other than `call_tool` of that call, gets
+  `invalid_answer` (cause `not_the_same_call`) before its answer is taken. Before, such a
+  retry sent the stored call and answered the other tool with its result.
+- A resumed one-call run is decided on its conversation's taint as it is right before the
+  decision, not as it was before the tool's lookup, which may take tens of seconds.
 
 - A stored call's arguments are sealed in its run's state under `callgate.result-key`, and
   the call is found again by a keyed MAC over its tool and canonical arguments, never by the
