@@ -847,9 +847,11 @@ mod tests {
         }
     }
 
-    /// R6 of the re-check of #289: as `serve` starts, every row that is
-    /// expired, revoked or not readable goes, by its columns or by its row;
-    /// a live one stays. And a run's end finds its rows by an index.
+    /// R6 of the re-check of #289: as `serve` starts, every row that has
+    /// expired, by its columns or by its row, or is not readable goes; a
+    /// revoked one stays until its own expiry (F1 of the review at
+    /// `ad454994`), and a live one stays. And a run's end finds its rows by
+    /// an index.
     #[tokio::test]
     async fn app_004_ended_grants_are_swept_and_a_runs_rows_are_indexed() {
         let dir = tempfile::tempdir().expect("dir");
@@ -864,6 +866,7 @@ mod tests {
             grant("grt_revoked", "gh.a", Some(10_000)),
             grant("grt_row_revoked", "gh.a", Some(10_000)),
             grant("grt_unreadable", "gh.a", None),
+            grant("grt_row_expired", "gh.a", Some(10_000)),
         ];
         for row in &rows {
             sqlite.insert_grant(row).await.expect("insert");
@@ -877,15 +880,20 @@ mod tests {
             "UPDATE grants SET data = json_set(data, '$.revoked_ms', 2000) \
              WHERE grant_id = 'grt_row_revoked'",
             "UPDATE grants SET data = 'not a grant' WHERE grant_id = 'grt_unreadable'",
+            // Expired in its row, the expiry column cleared by a writer: only
+            // the sweep's reading of each row finds it (N4 of the read of
+            // #289 at `74205124`).
+            "UPDATE grants SET expires_at_ms = NULL, \
+             data = json_set(data, '$.expires_at_ms', 1000) WHERE grant_id = 'grt_row_expired'",
         ] {
             sqlx::query(statement)
                 .execute(sqlite.pool())
                 .await
                 .expect(statement);
         }
-        // The expired row and the unreadable one go; the revoked ones stay,
+        // The expired rows and the unreadable one go; the revoked ones stay,
         // granting nothing, until they expire.
-        assert_eq!(sqlite.sweep_grants(5_000).await, Ok(2));
+        assert_eq!(sqlite.sweep_grants(5_000).await, Ok(3));
         let left: Vec<String> = sqlx::query_scalar("SELECT grant_id FROM grants ORDER BY grant_id")
             .fetch_all(sqlite.pool())
             .await
@@ -973,6 +981,54 @@ mod tests {
             );
             assert_eq!(store.sweep_grants(10_000).await, Ok(1), "{name}");
             assert_eq!(store.grant_known("grt_apr_1").await, Ok(false), "{name}");
+        }
+    }
+
+    /// S4 of the read of #289 at `74205124`: a run's end removes its live
+    /// run grants only. A revoked one stays, granting nothing, until its own
+    /// expiry, so a later claim of the run never makes its id again; the
+    /// sweep removes it then. In both stores.
+    #[tokio::test]
+    async fn app_004_a_revoked_run_grant_outlives_its_runs_end_and_stays_known() {
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let stores: [(&str, Arc<dyn GrantStore>); 2] = [
+            ("memory", Arc::new(MemoryStore::new())),
+            ("sqlite", Arc::new(sqlite)),
+        ];
+        for (name, store) in stores {
+            let mut live = grant("grt_1_1", "gh.create_pull_request", Some(10_000));
+            live.scope = "run".to_owned();
+            live.keys = vec!["run_1".to_owned()];
+            let mut revoked = live.clone();
+            revoked.grant_id = "grt_1_2".to_owned();
+            for row in [&live, &revoked] {
+                assert_eq!(store.insert_grant(row).await, Ok(true), "{name}");
+            }
+            store
+                .revoke_grant("grt_1_2", "local", 2_000, sealing())
+                .await
+                .expect("revoke");
+            assert_eq!(
+                store.end_run_grants("run_1").await,
+                Ok(vec!["grt_1_1".to_owned()]),
+                "{name}: the run's end"
+            );
+            assert_eq!(store.grant_known("grt_1_1").await, Ok(false), "{name}");
+            assert_eq!(
+                store.grant_known("grt_1_2").await,
+                Ok(true),
+                "{name}: a revoked run grant went with its run"
+            );
+            assert_eq!(
+                store.insert_grant(&revoked).await,
+                Ok(false),
+                "{name}: a revoked run grant was kept again"
+            );
+            assert_eq!(store.sweep_grants(10_000).await, Ok(1), "{name}");
+            assert_eq!(store.grant_known("grt_1_2").await, Ok(false), "{name}");
         }
     }
 }

@@ -3894,7 +3894,9 @@ async fn app_004_a_bound_sites_offer_line_sits_under_that_site() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_plans_grant_is_made_once_by_a_retry_on_another_serve() {
     // The review of 8d148ea7 on #289: a plan's grants on a retry on
-    // another `serve` (`script.rs`, the `run_planned` path). Serve A asks
+    // another `serve`. Since #397 the plan's run is stored, so the retry
+    // continues the stored run (`Resume::claim`, then `continue_plan`), not
+    // `run_planned`, which only a run with no stored row reaches. Serve A asks
     // THIRD_ASKS's plan; serve B takes the retry that grants site 3, with
     // A still waiting and with A killed. The grant is made once, by B, in
     // the scope the answer gave, and site 3's call is allowed by it with
@@ -4328,6 +4330,16 @@ async fn app_004_a_revoked_grant_is_not_made_again_when_its_run_is_claimed_again
             };
             let again = resume_in(&client_b, "c-1", &run_id).await;
             stop(child_b, client_b).await;
+            // B took the run up: its two reads were sent, and site 3,
+            // granted by nothing now, asks (S2 of the read at `74205124`).
+            assert_eq!(code_of(&again), "approval_pending", "{case}: {again}");
+            let reads = setup
+                .gh
+                .requests()
+                .iter()
+                .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("list_repos"))
+                .count();
+            assert_eq!(reads, 2, "{case}: the run did not go on: {again}");
 
             let entries = journal_entries(setup.path()).await;
             let made: Vec<Value> = grant_records(&entries)
@@ -4462,5 +4474,62 @@ async fn app_004_a_run_claimed_again_whose_plan_changed_ends_its_run_grants() {
     stop(child, client).await;
     // `plan_changed`'s code (`invalid_answer`): the approval no longer holds.
     assert_eq!(code_of(&again), "invalid_answer", "{again}");
+    assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_run_claimed_again_over_a_broken_chain_ends_its_run_grants() {
+    // N3 of the read of #289 at `74205124`: F3's second end. `serve` A
+    // takes the plan up, makes a `run` grant, and is killed there. The
+    // run's chain is then changed, so `serve` B, claiming the run again,
+    // cannot read what was recorded: the run ends with `journal_error`,
+    // nothing runs, and its run grant goes.
+    let (setup, run_id) = granted_plan("run").await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:plan_grants_made:{}", hold.display());
+    let (mut child_a, client_a) = setup.serve(&[("CALLGATE_TEST_STORE", &held)]).await;
+    let resumed_a = direct(&client_a, "c-1", "resume_run", json!({"run_id": run_id}));
+    let started = std::time::Instant::now();
+    while !hold.join("plan_grants_made-held").exists() {
+        assert!(started.elapsed() < LIMIT, "A never made the grant");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(setup.grants().len(), 1, "A made no grant");
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    resumed_a.abort();
+    drop(client_a);
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    // The run's first entry changed in place, as `resubmission.rs`'s
+    // `break_chain` does.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET data = json_set(data, '$.changed', 1) \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .expect("change the first entry")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "the run has no first entry");
+
+    let (child, client) = setup.serve(&[]).await;
+    let again = resume_in(&client, "c-1", &run_id).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&again), "journal_error", "{again}");
+    assert_eq!(pull_requests(&setup), 0, "something ran: {again}");
     assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
 }

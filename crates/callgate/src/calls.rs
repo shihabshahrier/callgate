@@ -6514,4 +6514,29 @@ mod tests {
         calls.join_planned("run_f4", &named).await.expect("joined");
         assert_eq!(calls.grant_scopes("run_f4"), ["run"]);
     }
+
+    /// S3 of the read of #289 at `74205124`: a run with no stored row,
+    /// joined on another `serve`, keys a `conversation` grant by the
+    /// conversation its start names only when the joining request names
+    /// that one too (R8; F2 keeps this rule for `run_planned`). A request
+    /// that names none, or another, gets `run` alone.
+    #[tokio::test]
+    async fn app_004_a_planned_run_owns_its_start_conversation_only_when_the_request_names_it() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let named = |name: &str| {
+            CallContext::new().with_conversation(Conversation::named(name).expect("an id"))
+        };
+        let run = calls.start("code", &named("chat-s3"), None).await;
+        calls.journal().flush().await.expect("flush");
+        for (case, from, scopes) in [
+            ("none", CallContext::new(), vec!["run"]),
+            ("another", named("chat-other"), vec!["run"]),
+            ("its own", named("chat-s3"), vec!["run", "conversation"]),
+        ] {
+            // As another `serve` finds it: nothing of the run held here.
+            lock(&calls.run_conversations).remove(&run);
+            calls.join_planned(&run, &from).await.expect("joined");
+            assert_eq!(calls.grant_scopes(&run), scopes, "a request naming {case}");
+        }
+    }
 }
