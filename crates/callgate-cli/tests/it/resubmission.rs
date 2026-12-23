@@ -3896,7 +3896,8 @@ async fn break_chain(dir: &Path, run_id: &str) {
     edit_store(dir, "DROP TRIGGER IF EXISTS journal_entries_no_update", &[]).await;
     let changed = edit_store(
         dir,
-        "UPDATE journal_entries SET data = data || ' ' WHERE run_id = ?1 AND idx = 0",
+        "UPDATE journal_entries SET data = json_set(data, '$.changed', 1) \
+         WHERE run_id = ?1 AND idx = 0",
         &[run_id],
     )
     .await;
