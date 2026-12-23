@@ -15,7 +15,7 @@ version = "0.0.1"
 source = "https://github.com/shihabshahrier/callgate"
 # callgate ships in the same repository as the suite: its commit is the suite's.
 commit = "suite"
-install = "cargo build --release --locked -p callgate-cli --bin callgate --bin callgate-worker"
+install = "cargo build --release --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker"
 probe_language = "python"
 model_api = "openai_chat_completions"
 code_format = "tool_call"

@@ -189,6 +189,11 @@ pub(crate) struct Parts {
     /// Observed types (TYP-004): every sample queued is stored before the
     /// journal closes.
     pub(crate) observations: Arc<Observations>,
+    /// The pending tools (CON-004), on a pool of their own in the journal's
+    /// store: closed before the journal, so the journal's last connection
+    /// is the store's last, and its close checkpoints the WAL and removes
+    /// `-wal` and `-shm` (#131, #378).
+    pub(crate) pending: Arc<PendingTools>,
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
@@ -331,6 +336,8 @@ impl Service {
         // Samples queued before the stop are kept for the next start; a
         // store that hangs never holds the exit past the bound.
         let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
+        // Nothing records a pending tool once the servers are stopped.
+        parts.pending.close().await;
         parts
             .journal
             .close()
@@ -474,6 +481,8 @@ pub(crate) async fn open(
         )
     })?;
     let store = Arc::new(open_store(path, &loaded.path, loaded.journal.durability).await?);
+    // The WAL's Case 2 and Case 1 events are dated on the same clock (#378).
+    store.date_wal_events(clock.clone());
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
@@ -549,20 +558,20 @@ pub(crate) async fn open(
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open(path)
+    let pending = PendingTools::open_serving(path, &store)
         .await
         .map_err(|error| {
             ServeError(format!(
                 "cannot open the journal at {}: {error}",
                 path.display()
             ))
-        })?
-        .taking_turns(&store);
+        })?;
+    let pending = Arc::new(pending);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
             loaded.lock_bound(),
-            Arc::new(pending),
+            pending.clone(),
         )
         .map_err(ServeError)?,
     );
@@ -635,6 +644,7 @@ pub(crate) async fn open(
             listener,
             telemetry,
             observations,
+            pending,
             suspensions,
             stopping,
         },
@@ -843,7 +853,9 @@ async fn open_store(
 ) -> Result<SqliteStore, ServeError> {
     crate::journal_store::migrate(path).map_err(ServeError)?;
     journal_dir(path, config).map_err(ServeError)?;
-    SqliteStore::open_with(path, durability)
+    // As `serve` opens it: no commit runs a checkpoint; the WAL's
+    // checkpoint task does (#378).
+    SqliteStore::open_serving(path, durability)
         .await
         .map_err(|error| {
             ServeError(format!(

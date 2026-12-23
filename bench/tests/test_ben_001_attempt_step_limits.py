@@ -31,6 +31,7 @@ from fakes import (
     KEY_VARIABLES,
     FakeProvider,
     dogfood_round,
+    link_workers,
     real_callgate,
     reference_model,
     results,
@@ -109,6 +110,7 @@ def _stalling_callgate(directory: Path, real: Path, state: Path, step: str) -> P
         .replace("@REAL@", repr(str(real)))
     )
     wrapper.chmod(0o755)
+    link_workers(directory, real)
     return wrapper
 
 

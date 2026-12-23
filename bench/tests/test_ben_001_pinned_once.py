@@ -27,6 +27,7 @@ from fakes import (
     FakeProvider,
     dogfood_round,
     fixture_tools,
+    link_workers,
     real_callgate,
     reference_model,
     results,
@@ -79,6 +80,7 @@ def _round(tmp_path: Path, conditions: tuple[str, ...], *, fail_first_pin: bool 
         .replace("@REAL@", repr(str(real_callgate())))
     )
     wrapper.chmod(0o755)
+    link_workers(wrapper.parent, real_callgate())
     out = tmp_path / "results"
     with FakeProvider(reference_model(tasks)) as fake:
         round_path = dogfood_round(
