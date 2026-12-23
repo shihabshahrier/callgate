@@ -28,9 +28,7 @@ use std::time::Duration;
 use callgate_testkit::Revision;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use rmcp::RoleClient;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientConfig, MetaObject, RequestMetaObject,
-};
+use rmcp::model::{CallToolRequestParams, ClientConfig, MetaObject, RequestMetaObject};
 use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
