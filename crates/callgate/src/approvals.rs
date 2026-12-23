@@ -315,6 +315,9 @@ pub(crate) enum RequestError {
     /// A call's arguments hold a redacted value, and there is no journal
     /// MAC key to bind them by.
     Unbound(NoMacKey),
+    /// A call's request asked for with other than exactly one item, this
+    /// many (#428, the architect on #434): a call's request is for one call.
+    CallItems(usize),
     /// The store failed.
     Store(StoreError),
 }
@@ -709,6 +712,11 @@ impl Approvals {
         now_ms: u64,
         resumable: bool,
     ) -> Result<Pending, RequestError> {
+        // A call's request is for one call: its callers pass one item each,
+        // and a request of more or none is refused before anything is made.
+        if kind == Kind::Call && items.len() != 1 {
+            return Err(RequestError::CallItems(items.len()));
+        }
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
