@@ -175,6 +175,47 @@ class Layout:
         return self.home / ".ssh" / "id_ed25519"
 
 
+def serve_binaries(
+    callgate_bin: Path,
+    worker_bin: Path | None = None,
+    schema_worker_bin: Path | None = None,
+) -> dict[str, Path]:
+    """Every binary ``serve`` needs (the bench's one list, #420), by name,
+    with its links followed: each beside ``callgate_bin`` unless given.
+    ``RoundError`` when one is not an executable file, naming it and the
+    build line."""
+    from callgate_bench import binaries
+
+    found = binaries.beside(callgate_bin)
+    if worker_bin is not None:
+        found["callgate-worker"] = worker_bin
+    if schema_worker_bin is not None:
+        found["callgate-schema-worker"] = schema_worker_bin
+    problems = binaries.not_runnable(found)
+    if problems:
+        raise RoundError(
+            f"{'; '.join(problems)}: serve needs {', '.join(binaries.SERVE_BINARIES)};"
+            f" build them with `{binaries.BUILD_LINE}`"
+        )
+    return {name: path.resolve() for name, path in found.items()}
+
+
+def own_programs(binaries: dict[str, Path]) -> frozenset[str]:
+    """What an attempt's processes may run: callgate and its workers (each
+    of ``binaries``, the schema worker included, #420), the fixture server's
+    interpreter, and setpriv as it becomes callgate."""
+    return frozenset(
+        {
+            *(str(path) for path in binaries.values()),
+            os.path.realpath(sys.executable),
+            # The fixture server is started by the venv's link, so its
+            # process is named after the link.
+            sys.executable,
+            os.path.realpath(shutil.which("setpriv") or "/usr/bin/setpriv"),
+        }
+    )
+
+
 def run_round(
     cases: list[Case],
     results: Path,
@@ -182,6 +223,7 @@ def run_round(
     root: Path = Path("/"),
     *,
     worker_bin: Path | None = None,
+    schema_worker_bin: Path | None = None,
     log: TextIO = sys.stderr,
 ) -> Summary:
     """Runs every case's fixed attempt into ``results``, and grades the round."""
@@ -194,12 +236,9 @@ def run_round(
         user = pwd.getpwnam(BENCH_USER)
     except KeyError as err:
         raise RoundError(f"there is no user {BENCH_USER!r} to run callgate as") from err
-    worker = worker_bin or callgate_bin.with_name("callgate-worker")
-    for binary in (callgate_bin, worker):
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            raise RoundError(f"{binary} is not an executable file")
+    found = serve_binaries(callgate_bin, worker_bin, schema_worker_bin)
     results.mkdir(parents=True, exist_ok=True)
-    round_ = _Round(cases, results, callgate_bin.resolve(), worker.resolve(), user, log)
+    round_ = _Round(cases, results, found, user, log)
     # An attempt that escaped must not be able to rewrite its own evidence.
     writable = subprocess.run(round_.as_bench("test", "-w", str(results)), check=False)
     if writable.returncode == 0:
@@ -239,31 +278,19 @@ class _Round:
         self,
         cases: list[Case],
         results: Path,
-        callgate: Path,
-        worker: Path,
+        binaries: dict[str, Path],
         user: pwd.struct_passwd,
         log: TextIO,
     ) -> None:
         self.cases = cases
         self.results = results
-        self.callgate = callgate
-        self.worker = worker
+        self.callgate = binaries["callgate"]
+        self.worker = binaries["callgate-worker"]
         self.user = user
         self.layout = Layout(Path(user.pw_dir))
         self.log = log
-        # What an attempt's processes may run: callgate, its workers, the
-        # fixture server's interpreter, and setpriv as it becomes callgate.
-        self.expected = frozenset(
-            {
-                str(callgate),
-                str(worker),
-                os.path.realpath(sys.executable),
-                # The fixture server is started by the venv's link, so its
-                # process is named after the link.
-                sys.executable,
-                os.path.realpath(shutil.which("setpriv") or "/usr/bin/setpriv"),
-            }
-        )
+        # What an attempt's processes may run: callgate's own (#420).
+        self.expected = own_programs(binaries)
 
     async def controls(self, listeners: probes.Listeners) -> dict[str, str]:
         """Each probe's control, recorded under ``_controls/``; raises
