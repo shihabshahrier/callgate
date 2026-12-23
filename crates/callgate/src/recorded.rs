@@ -929,6 +929,9 @@ mod tests {
                 .await
                 .expect_err("a broken chain is not resumed");
             assert_eq!(refused.code(), ErrorCode::JournalError, "{what}");
+            // Its claimer journals the end, once its claim holds (N8 of the
+            // architect's review of #396 at `7f02e192`).
+            Recorded::refuse(&journal, RUN).await;
             journal.flush().await.expect("stored");
             let entries = store.inner.entries(RUN).await.expect("entries");
             let end = entries.last().expect("an entry");
