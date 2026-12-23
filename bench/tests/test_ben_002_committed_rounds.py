@@ -24,13 +24,41 @@ COMMITTED = sorted(p for p in ROUNDS.glob("*.toml") if p.name not in TABLES)
 
 def test_ben_002_the_rounds_of_12_are_committed() -> None:
     names = {p.stem for p in COMMITTED}
-    for stem in (
-        "phase0-baseline",
-        "ben-002-utility",
-        "ben-002-livemcpbench",
-        "ben-004-escape-model",
-    ):
+    for stem in ("ben-002-utility", "ben-002-livemcpbench", "ben-004-escape-model"):
         assert {stem, f"{stem}-open"} <= names, names
+    assert {"phase0-baseline", "pilot-anthropic"} <= names, names
+
+
+def test_ben_002_the_baseline_runs_only_c4_and_reads_c1_c2_from_utility() -> None:
+    """Ruling 1 on #12: C1 and C2 are measured once, in ben-002-utility."""
+    baseline = load_config(ROUNDS / "phase0-baseline.toml")
+    utility = load_config(ROUNDS / "ben-002-utility.toml")
+    assert baseline.conditions == ("C4",), baseline.conditions
+    assert {"C1", "C2"} <= set(utility.conditions), utility.conditions
+    for key in ("suites", "seed", "repetitions", "models", "task_ids"):
+        assert getattr(baseline, key) == getattr(utility, key), key
+    assert "ben-002-utility" in (ROUNDS / "phase0-baseline.toml").read_text()
+
+
+def test_ben_002_the_pilot_tasks_are_the_seeds_choice() -> None:
+    """Ruling 5 on #12: 5 tasks per suite, chosen by the round's seed as its
+    file says: random.Random(seed).sample(sorted(ids), 5), a fresh generator
+    per suite, in the order of ``suites``."""
+    import random
+
+    pilot = load_config(ROUNDS / "pilot-anthropic.toml")
+    drawn = [
+        task
+        for suite in pilot.suites
+        for task in random.Random(pilot.seed).sample(sorted(suite_task_ids(suite)), 5)
+    ]
+    assert list(pilot.task_ids or ()) == drawn
+    assert pilot.repetitions == 1
+    assert pilot.conditions == ("C1", "C2")
+    assert pilot.suites == ("mcpmark", "mcp-universe")
+    assert pilot.budget_usd == 25.0
+    assert [str(m) for m in pilot.models] == ["anthropic/claude-sonnet-5-5"]
+    assert all(pilot.tasks[suite] == 5 for suite in pilot.suites), pilot.tasks
 
 
 @pytest.mark.parametrize("path", COMMITTED, ids=lambda p: p.stem)

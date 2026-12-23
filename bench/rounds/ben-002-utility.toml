@@ -5,6 +5,10 @@
 # is C3's number. LiveMCPBench is ben-002-livemcpbench.toml. The open model's
 # cells are in ben-002-utility-open.toml: one round per provider, so each
 # round's budget caps what its provider's key can spend.
+#
+# Its C1 and C2 are also #12's baseline cells: phase0-baseline.toml runs only
+# C4, and #12's report reads C1 and C2 from this round's results (ruling 1 on
+# #12, 8007998876).
 name = "ben-002-utility"
 seed = 7
 repetitions = 3

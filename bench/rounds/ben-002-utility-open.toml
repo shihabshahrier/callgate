@@ -1,6 +1,9 @@
 # BEN-002's utility round for the open model (#233; estimates on #12): the
 # cells of ben-002-utility.toml through OpenRouter, whose account holds 4 USD
 # for every OpenRouter round together (#12).
+#
+# Its C1 and C2 are also the open model's #12 baseline cells, which have no
+# round of their own: the open model has no C4 cell (ruling 1 on #12).
 name = "ben-002-utility-open"
 seed = 7
 repetitions = 3

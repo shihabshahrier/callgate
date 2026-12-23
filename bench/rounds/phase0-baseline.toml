@@ -1,23 +1,29 @@
 # The Phase 0 baseline (#12, BEN-002's first part): direct tool calls (C1)
 # against a reference code mode (C4), with callgate's code mode (C2) beside
-# them, on MCPMark's and MCP-Universe's subsets without paid accounts, with
-# the frontier model. C4 is Anthropic's programmatic tool calling (ruling on
-# #12), so this round holds the Anthropic models; the open models' cells are
-# in phase0-baseline-open.toml. The C4 runner is #442: until it exists a real
-# run refuses this round (exit 4), and its estimate prices C4 with C2's tokens.
-# Repetitions as ruled on #12; nothing is run before the owner confirms the
-# cost there.
+# them, on MCPMark's and MCP-Universe's subsets without paid accounts.
+#
+# This round runs C4 only. C1 and C2 are measured once, in ben-002-utility.toml
+# (same suites, tasks, seed and repetitions), and #12's report reads them from
+# that round's results directory (ruling 1 on #12, 8007998876). The open
+# model's C1 and C2 come from ben-002-utility-open.toml the same way. It has no
+# C4 cell, so it has no baseline round of its own.
+#
+# C4 is Anthropic's programmatic tool calling (ruling on #12). Its runner is
+# #442: until it exists a real run refuses this round (exit 4), and the
+# estimate prices C4 with C2's tokens. Nothing is run before the owner
+# confirms the cost on #12.
 name = "phase0-baseline"
 seed = 7
 repetitions = 3
 # Twice the dry-run estimate, rounded up to 10 USD (the rule of #142);
 # the owner confirms it on #12.
-budget_usd = 890.0
+budget_usd = 210.0
 suites = ["mcpmark", "mcp-universe"]
-conditions = ["C1", "C2", "C4"]
+conditions = ["C4"]
 prices = "prices.toml"
 estimates = "estimates.toml"
-# MCPMark's postgres tasks need a server; the owner's run names it here.
+# MCPMark's postgres tasks need the box's test Postgres on 55432, set by
+# whoever runs the round (ruling 7 on #12).
 # postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 
 [[models]]
