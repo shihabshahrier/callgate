@@ -2296,6 +2296,40 @@ mod tests {
             .expect("append");
     }
 
+    /// #378, review of #417 (the tester's proposal, accepted): the
+    /// checkpoint task's connection and the bound's have no busy handler
+    /// (`busy_timeout = 0`), whatever the store's own, so nothing they do
+    /// sleeps waiting for a lock. Read on each connection, under both
+    /// durabilities.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_task_and_the_bound_connections_have_no_busy_handler() {
+        for durability in [Durability::Process, Durability::Fsync] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = SqliteStore::open_serving(&path, durability)
+                .await
+                .expect("open as serve does");
+            let mut pooled = store.pool().acquire().await.expect("a connection");
+            let busy: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *pooled)
+                .await
+                .expect("the pool's busy_timeout");
+            drop(pooled);
+            assert!(
+                busy > 0,
+                "{}: the pool's own busy handler",
+                durability.as_str()
+            );
+            assert_eq!(
+                store.checkpoint_busy_timeouts().await,
+                (Some(0), Some(0)),
+                "{}: the bound's and the task's busy_timeout",
+                durability.as_str()
+            );
+            crate::Store::close(&store).await;
+        }
+    }
+
     /// #378, criterion 7: no write `serve` makes runs a checkpoint of its
     /// own. Every connection of the store `serve` opens reports
     /// `wal_autocheckpoint = 0`: all four of the pool's at once, and one the
