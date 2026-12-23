@@ -40,13 +40,18 @@ use std::time::{Duration, Instant};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
-use rmcp::model::{CallToolRequestParams, MetaObject, RequestMetaObject};
+use rmcp::model::{CallToolRequestParams, ClientConfig, MetaObject, RequestMetaObject};
+use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::approval_flows::stop as stop_answering;
+use crate::approval_mcp::{
+    answering_client, approve, complete, input_required, object, once, retry, texts, the_request,
+};
 use crate::support::journal_entries;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -323,6 +328,69 @@ impl Setup {
     }
 
     /// How many times the server was called for `tool`.
+    /// As [`Setup::new`], with the MCP channel alone (APP-005): a
+    /// 2026-07-28 client answers in the protocol itself. In `hybrid`,
+    /// `svc.refund` is a direct tool.
+    fn mcp(mode: &str, short_wait: &str) -> Setup {
+        let setup = Setup::new(mode, short_wait);
+        let config = setup.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config)
+            .expect("config")
+            .replacen("channels = [\"terminal\"]", "channels = [\"mcp\"]", 1)
+            .replacen(
+                "mode = \"hybrid\"\n",
+                "mode = \"hybrid\"\ndirect = [\"svc.refund\"]\n",
+                1,
+            );
+        std::fs::write(&config, text).expect("write the config");
+        setup
+    }
+
+    /// `serve --stdio` for a 2026-07-28 client that answers
+    /// `input_required` (APP-005).
+    async fn serve_answering(&self) -> (Child, RunningService<RoleClient, ClientConfig>) {
+        let mut child = self
+            .command(&["serve", "--stdio"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle(
+                answering_client(),
+                transport,
+                Revision::V2026_07_28.lifecycle(),
+            ),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    /// Waits until run `run_id` is journaled `suspended`: its call no longer
+    /// waits live, and a retry finds it stored.
+    async fn suspended(&self, run_id: &str) {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let entries = journal_entries(self.path()).await;
+            if entries.iter().any(|e| {
+                e.run_id == run_id
+                    && e.kind == callgate_journal::EntryKind::RunState
+                    && e.data["state"] == "suspended"
+            }) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "run {run_id} was not suspended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     fn called(&self, tool: &str) -> usize {
         self.svc
             .requests()
@@ -1183,6 +1251,99 @@ async fn app_002_a_stored_call_takes_its_budget_once() {
     assert!(refunded(&retry), "{retry}");
     assert_eq!(code_of(&over), "budget_exceeded", "{over}");
     assert_eq!(setup.called("refund"), 1);
+}
+
+// --- A of the architect's review of #396: a `requestState` retry on a direct tool -------------
+
+/// `svc__refund` of `order`, a direct tool's call (passthrough, or hybrid's
+/// `[expose] direct`).
+fn direct_refund(order: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("svc__refund").with_arguments(object(json!({"order": order})))
+}
+
+#[rstest::rstest]
+#[case::passthrough_on_the_same_serve("passthrough", false)]
+#[case::passthrough_after_a_restart("passthrough", true)]
+#[case::hybrid_on_the_same_serve("hybrid", false)]
+#[case::hybrid_after_a_restart("hybrid", true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_request_state_retry_resumes_a_direct_tools_one_call_run(
+    #[case] mode: &str,
+    #[case] restart: bool,
+) {
+    // A of the architect's review of #396 (criterion 2): a 2026-07-28
+    // client calls a direct tool and gets `input_required`; the short wait
+    // passes and the run is stored. The client's retry, with its approval
+    // and the same `requestState`, decides the request and resumes the run,
+    // on the same `serve` or after a restart: the call is sent once, and
+    // its result answers the retry.
+    let setup = Setup::mcp(mode, "0s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, direct_refund("o-1")).await);
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run_id = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run_id).await;
+    let (child, client) = if restart {
+        stop_answering(child, client).await;
+        setup.serve_answering().await
+    } else {
+        (child, client)
+    };
+    assert_eq!(
+        setup.called("refund"),
+        0,
+        "{mode}: sent before its approval"
+    );
+
+    let resumed = complete(once(&client, retry(direct_refund("o-1"), &state, approve())).await);
+    stop_answering(child, client).await;
+    assert_ne!(resumed.is_error, Some(true), "{mode}: {resumed:?}");
+    assert!(texts(&resumed).contains("refunded"), "{mode}: {resumed:?}");
+    assert_eq!(setup.called("refund"), 1, "{mode}: not sent once");
+    assert!(
+        setup.pending().await.is_empty(),
+        "{mode}: the retry's answer did not decide the request"
+    );
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        entries.iter().any(|e| e.run_id == run_id
+            && e.kind == callgate_journal::EntryKind::RunFinished
+            && e.data["state"] == "done"),
+        "{mode}: run {run_id} did not end done"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_scripts_request_state_on_a_direct_tool_is_refused_before_its_answer() {
+    // A of the architect's review of #396: a `requestState` that names a
+    // script's run, retried on hybrid's direct tool, is refused as a plan's
+    // is on a call that is not its script (`invalid_answer`): its answer
+    // is not taken, the request stays pending, and nothing is sent.
+    let setup = Setup::mcp("hybrid", "0s");
+    let (child, client) = setup.serve_answering().await;
+    let execute = CallToolRequestParams::new("execute_code").with_arguments(object(json!({
+        "code": "for _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n"
+    })));
+    let mut asked = input_required(once(&client, execute.clone()).await);
+    // Past the plan, if one is asked for first (APP-001).
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(execute.clone(), &state, approve())).await);
+    }
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run_id = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run_id).await;
+
+    let refused = complete(once(&client, retry(direct_refund("o-1"), &state, approve())).await);
+    stop_answering(child, client).await;
+    let refused = serde_json::to_value(refused).expect("json");
+    assert_eq!(code_of(&refused), "invalid_answer", "{refused}");
+    assert_eq!(setup.called("refund"), 0, "the script's call was sent");
+    let still = setup.pending().await;
+    assert_eq!(still.len(), 1, "the request was answered: {still:?}");
+    assert_eq!(still[0]["run_id"], json!(run_id), "{still:?}");
 }
 
 // --- criterion 9: docs ----------------------------------------------------------------------
