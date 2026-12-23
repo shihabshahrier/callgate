@@ -1499,7 +1499,10 @@ mod tests {
     /// the run's module, under the name the run's `names` map to it. An
     /// offered `get-issue`, a changed `get_issue` and a new `get.issue`, in
     /// each order: the offered and the changed tool each have exactly one
-    /// `def`, and the new one has none and no name.
+    /// `def`, and the new one has none and no name. Criterion 1, as the
+    /// architect ruled in the review of #416: the new tool reserves no name
+    /// either, so the offered tool is `get_issue_2` in every order, as it
+    /// is without the new tool.
     #[tokio::test(flavor = "multi_thread")]
     async fn con_004_each_listed_tool_has_one_def_under_the_name_the_run_maps_to_it() {
         let named = |name: &str, description: &str| -> Tool {
@@ -1566,6 +1569,14 @@ mod tests {
                 tools,
                 ["svc.get-issue", "svc.get_issue"],
                 "{order:?}: the new tool has no name"
+            );
+            assert_eq!(
+                mapped,
+                [
+                    ("svc.get-issue", "get_issue_2"),
+                    ("svc.get_issue", "get_issue")
+                ],
+                "{order:?}: the new tool reserves no name"
             );
             let mut sorted = defs.clone();
             sorted.sort_unstable();
