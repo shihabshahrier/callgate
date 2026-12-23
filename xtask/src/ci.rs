@@ -10,6 +10,7 @@
 //! runs without the environment variables that would make it differ from CI
 //! ([`changes_results`]).
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -37,6 +38,9 @@ struct Step {
     /// upstream event may turn red is not counted with what a change is
     /// responsible for. It still fails the run when it fails.
     apart: bool,
+    /// It fails when it leaves more workers' scratch directories in the
+    /// system's temporary directory than there were (EXE-003, #422).
+    leaves_no_scratch: bool,
 }
 
 enum Run {
@@ -86,6 +90,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                     env: env.to_vec(),
                 },
                 apart: false,
+                leaves_no_scratch: false,
             }
         };
     // The changelog checks run this binary, shown as `cargo xtask`.
@@ -101,6 +106,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             timeout: minutes(30),
             run: Run::NoPendingSnapshots,
             apart: false,
+            leaves_no_scratch: false,
         },
         command(
             "fmt",
@@ -152,27 +158,33 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
-        // `RUST_BACKTRACE` is set as `ci.yml` sets it.
-        command(
-            "test: tests, doctests and snapshots",
-            minutes(30),
-            "cargo",
-            &[
-                "insta",
-                "test",
-                "--workspace",
-                "--test-runner",
-                "nextest",
-                "--check",
-                "--unreferenced=reject",
-            ],
-            None,
-            &[
-                ("NEXTEST_PROFILE", "ci"),
-                ("CI", "true"),
-                ("RUST_BACKTRACE", "1"),
-            ],
-        ),
+        // `RUST_BACKTRACE` is set as `ci.yml` sets it. Every worker a test
+        // starts has its scratch root in the test's own directory, so the
+        // tests leave none in the system's (EXE-003, #422).
+        {
+            let mut step = command(
+                "test: tests, doctests and snapshots",
+                minutes(30),
+                "cargo",
+                &[
+                    "insta",
+                    "test",
+                    "--workspace",
+                    "--test-runner",
+                    "nextest",
+                    "--check",
+                    "--unreferenced=reject",
+                ],
+                None,
+                &[
+                    ("NEXTEST_PROFILE", "ci"),
+                    ("CI", "true"),
+                    ("RUST_BACKTRACE", "1"),
+                ],
+            );
+            step.leaves_no_scratch = true;
+            step
+        },
         // Advisories are their own job (#343).
         command(
             "cargo-deny",
@@ -431,10 +443,16 @@ pub fn run(root: &Path, base: &str) -> ExitCode {
     let mut failed = Vec::new();
     // The advisories' own verdict, reported apart (#343).
     let mut apart = Vec::new();
+    let temp = std::env::temp_dir();
     for (index, step) in steps.iter().enumerate() {
         let began = Instant::now();
         let log = logs.join(format!("{:02}.log", index + 1));
-        let (outcome, output) = execute(root, step, &removed, &log);
+        let scratch = step.leaves_no_scratch.then(|| scratch_entries(&temp));
+        let (mut outcome, mut output) = execute(root, step, &removed, &log);
+        if let Some(left) = scratch.and_then(|before| scratch_left(&temp, &before)) {
+            outcome = Outcome::Failed;
+            output.push_str(&left);
+        }
         let seconds = began.elapsed().as_secs_f64();
         let verdict = match outcome {
             Outcome::Passed => "ok  ".to_owned(),
@@ -572,6 +590,48 @@ fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome
         Ok((outcome, output)) => (outcome, output),
         Err(error) => (Outcome::Failed, format!("cannot run `{program}`: {error}")),
     }
+}
+
+/// The names callgate gives what it makes under a scratch root: a process's
+/// home and, before EXE-003's homes, a worker's directory (#422).
+const SCRATCH_PREFIXES: [&str; 2] = ["callgate-serve-", "callgate-worker-"];
+
+/// The entries directly under `dir` named as callgate's scratch directories.
+fn scratch_entries(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            SCRATCH_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect()
+}
+
+/// What a step that must leave no scratch directory says when `dir` holds
+/// more of them than `before` did: their counts and the new names. Another
+/// process of this user's can make and remove them meanwhile, so it is the
+/// count that must not grow.
+fn scratch_left(dir: &Path, before: &BTreeSet<String>) -> Option<String> {
+    let after = scratch_entries(dir);
+    if after.len() <= before.len() {
+        return None;
+    }
+    let new: Vec<&str> = after
+        .difference(before)
+        .map(String::as_str)
+        .take(10)
+        .collect();
+    Some(format!(
+        "the step left workers' scratch directories in {}: {} before, {} after; new: {}\n",
+        dir.display(),
+        before.len(),
+        after.len(),
+        new.join(", ")
+    ))
 }
 
 /// Runs `command` with its output in `log`, stopping it and every process
